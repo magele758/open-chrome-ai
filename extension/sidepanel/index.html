@@ -13,6 +13,7 @@
   <link rel="stylesheet" href="temu-listing.css" />
   <link rel="stylesheet" href="../flows/shopee/marketing-panel.css" />
   <link rel="stylesheet" href="sidechat.css" />
+  <link rel="stylesheet" href="hub.css" />
   <link rel="stylesheet" href="settings.css" />
   <link rel="stylesheet" href="../vendor/katex/katex.min.css" />
 </head>
@@ -412,6 +413,8 @@
 
         <div class="composer">
           <div class="delegate-tasks hidden" id="delegate-tasks" aria-label="外部委托任务"></div>
+          <div class="hub-online-bar hidden" id="hub-online-bar" aria-label="本机 Agent 状态" hidden></div>
+          <div class="hub-followup-strip hidden" id="hub-followup-strip" aria-label="单独跟进外部任务" hidden></div>
           <div class="trust-bar hidden" id="trust-bar">
             <div class="trust-row">
               <span class="trust-icon" aria-hidden="true">🔐</span>
@@ -457,10 +460,17 @@
           <div class="composer-input">
             <div class="slash-menu hidden" id="slash-menu" role="listbox" aria-label="快捷指令"></div>
             <div class="input-box">
-              <div class="compose-chip" id="compose-chip">
-                <svg class="ico tiny"><use href="#i-file"/></svg>
-                <span id="compose-chip-label">当前网页</span>
-                <button type="button" id="btn-clear-ref" class="chip-x" aria-label="去掉网页上下文" data-tooltip="去掉网页上下文">×</button>
+              <div class="compose-chips">
+                <div class="compose-chip" id="compose-chip">
+                  <svg class="ico tiny"><use href="#i-file"/></svg>
+                  <span id="compose-chip-label">当前网页</span>
+                  <button type="button" id="btn-clear-ref" class="chip-x" aria-label="去掉网页上下文" data-tooltip="去掉网页上下文">×</button>
+                </div>
+                <div class="compose-chip is-hub-target hidden" id="hub-target-chip" role="status">
+                  <span id="hub-target-chip-label"></span>
+                  <button type="button" id="btn-clear-hub-target" class="chip-x" aria-label="取消发送给外部 Agent" data-tooltip="取消发送给外部 Agent">×</button>
+                </div>
+                <button type="button" id="hub-context-chip" class="hub-context-chip hidden" aria-pressed="false" title="附带本段最近对话发送给外部 Agent">带上这段对话</button>
               </div>
               <div class="row">
                 <button class="ghost" type="button" id="btn-shot" data-tooltip="截图" aria-label="截图">
@@ -905,12 +915,38 @@
                 </span>
                 <span class="group-text">
                   <strong>外部 Agent</strong>
-                  <small>MCP 网关 · token · 审计</small>
+                  <small>交给本机 Agent · MCP 网关 · token · 审计</small>
                 </span>
                 <span class="state settings-state" id="settings-state-agents">未启用</span>
                 <span class="chev">›</span>
               </summary>
               <div class="inner" id="block-agent-gateway">
+                <section class="hub-outbound-section" id="hub-outbound-section" aria-label="交给本机 Agent">
+                  <div class="hub-outbound-head">
+                    <h4>交给本机 Agent</h4>
+                    <button class="compact secondary" type="button" id="btn-hub-refresh">刷新状态</button>
+                  </div>
+                  <p class="hint">从输入框输入 <code>/</code> 选在线 Hub，或由 PageLens 提出委派建议并经你确认后异步执行，不阻塞当前对话。</p>
+                  <ul id="hub-outbound-list" class="hub-outbound-list" aria-label="本机外部 Hub 在线状态"></ul>
+                  <label class="field">默认外部 Hub
+                    <select id="hub-default-select" aria-label="默认外部 Hub">
+                      <option value="opc-os" selected>OPC OS</option>
+                      <option value="agent-home">Agent Home</option>
+                      <option value="herdr">Herdr</option>
+                      <option value="orca">Orca</option>
+                    </select>
+                  </label>
+                  <label class="field">URL → 本地仓库目录映射（每行一条，如 <code>https://github.com/org/repo -&gt; ~/code/repo</code>）
+                    <textarea id="hub-repo-mappings" rows="2" spellcheck="false" placeholder="https://github.com/org/repo -> ~/code/repo"></textarea>
+                  </label>
+                  <div class="row-btns">
+                    <button class="compact secondary" type="button" id="btn-hub-save-mappings">保存映射</button>
+                    <span class="status" id="hub-outbound-status" role="status"></span>
+                  </div>
+                </section>
+
+                <div class="divider"></div>
+                <h4>他们调用 PageLens</h4>
                 <p class="hint">让 Cursor / Claude Code / Codex / 脚本通过 MCP 或本机 socket（~/.pagelens/bridge.sock）操作这个 Chrome。每个 Agent 用自己的 token，按 scope 与 origin 范围放行，调用不弹窗、全部记审计。需要先安装 Native Host。</p>
                 <label class="check">
                   <input type="checkbox" id="agent-gateway" />
@@ -975,6 +1011,7 @@
                 <h4>审计</h4>
                 <div class="row-btns">
                   <button class="compact secondary" type="button" id="btn-agent-audit-view">查看最近 50 条</button>
+                  <button class="compact secondary" type="button" id="btn-hub-audit-view">出站委派日志</button>
                   <button class="compact secondary" type="button" id="btn-agent-audit-export">导出 JSON</button>
                   <button class="compact secondary" type="button" id="btn-agent-audit-clear">清空</button>
                   <span class="status" id="agent-audit-status" role="status"></span>

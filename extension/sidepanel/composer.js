@@ -1,6 +1,7 @@
 import { sendPrompt } from "./agent-loop.js";
 import { openClipModal } from "./clippings-ui.js";
 import { $, on } from "./dom.js";
+import { hubPanel } from "./hub-panel.js";
 import { pushError } from "./messages.js";
 import { fitInput, renderModelLine, setModelLineMeta } from "./model-line.js";
 import { setView } from "./session.js";
@@ -12,6 +13,15 @@ import { hydrateTextCatalog } from "../lib/text-providers.js";
 import { modifySettings } from "../lib/storage.js";
 
 let composerBound = false;
+let activeHubController = null;
+
+function getComposerHub() {
+  return activeHubController || hubPanel;
+}
+
+function setComposerHubController(controller) {
+  activeHubController = controller || null;
+}
 
 function renderAttach() {
   const row = $("attach-row");
@@ -37,11 +47,30 @@ async function consumePending() {
   }
 }
 
-function bindComposer() {
-  if (composerBound) return;
+function bindComposer({ hub, force = false } = {}) {
+  if (hub) activeHubController = hub;
+  if (composerBound && !force) return;
   composerBound = true;
   on("btn-send", "click", () => {
     try {
+      const text = $("input")?.value?.trim();
+      const hubCtrl = getComposerHub();
+      if (hubCtrl?.hasActiveHubTarget?.() && text) {
+        if ($("input")) $("input").value = "";
+        hideSlashMenu();
+        fitInput();
+        const hadImage = Boolean(state.image);
+        hubCtrl.dispatchFromComposer(text).then(() => {
+          if (hadImage) {
+            state.image = null;
+            renderAttach();
+          }
+        }).catch((err) => {
+          console.error("[pagelens] hub dispatch", err);
+          pushError("外部派发失败：" + (err?.message || err));
+        });
+        return;
+      }
       if (state.busy) {
         console.info("[pagelens] sendPrompt busy-stop");
         state.stopIntent = "user";
@@ -49,7 +78,6 @@ function bindComposer() {
         setModelLineMeta("已请求停止当前会话");
         return;
       }
-      const text = $("input")?.value?.trim();
       if (!text) {
         console.info("[pagelens] sendPrompt empty");
         return;
@@ -79,6 +107,12 @@ function bindComposer() {
   });
   on("input", "keydown", (e) => {
     if (handleSlashKey(e)) return;
+    const hubCtrl = getComposerHub();
+    if (e.key === "Escape" && !e.isComposing && hubCtrl?.hasActiveHubTarget?.()) {
+      e.preventDefault();
+      hubCtrl.clearHubTargetChip();
+      return;
+    }
     if (e.key !== "Enter" || e.isComposing) return;
     if (e.shiftKey) return;
     e.preventDefault();
@@ -127,6 +161,7 @@ function bindComposer() {
 
 export {
   composerBound,
+  setComposerHubController,
   renderAttach,
   consumePending,
   bindComposer,

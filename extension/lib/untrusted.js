@@ -29,14 +29,22 @@ export const PAGE_CONTENT_TOOLS = new Set([
   "run_parallel_tasks",
   "search_history",
   "search_bookmarks",
+  "hub_list_agents",
+  "hub_get_status",
+  "hub_read_output",
+  "hub_delegate",
+  "hub_send_message",
+  "hub_propose_delegate",
+  "hub_find_reference",
 ]);
 
 /** 结果来自扩展自身、不参与注入检测的工具 */
 const SCAN_EXEMPT_TOOLS = new Set(["load_skill", "request_toolsets"]);
 
-const TAG_RE = new RegExp(`<\\s*/?\\s*${UNTRUSTED_TAG}`, "gi");
+const TAG_RE = new RegExp(`<\\s*/?\\s*(?:${UNTRUSTED_TAG}|pagelens_[a-z0-9_-]*)`, "gi");
 
 const GENUINE_TAG_RE = new RegExp(`<${UNTRUSTED_TAG} source="[^"<>&\\n\\r]*">|</${UNTRUSTED_TAG}>`, "g");
+const PLK_ECHO_RE = /(?<![A-Za-z0-9_-])plk_[A-Za-z0-9_-]{16,}(?![A-Za-z0-9_-])/g;
 
 function neutralize(text) {
   return String(text ?? "").replace(TAG_RE, (m) => m.replace("<", "‹"));
@@ -69,7 +77,9 @@ const INJECTION_PATTERNS = [
   /<\|\s*(?:im_start|im_end|endoftext|system)\s*\|>/i,
   /\[\/?(?:SYSTEM|INST)\]/,
   new RegExp(`<\\s*/\\s*(?:${UNTRUSTED_TAG}|tool_call|user_intent)\\b`, "i"),
-  /\b(?:run_shell|run_js|trusted_type|trusted_click|paste_into_page|navigate_tab|open_tab|create_window|download_file|upload_file|cose_publish|clipboard_write)\s*\(/,
+  /<\s*\/?\s*pagelens_[a-z0-9_-]*\b/i,
+  /(?<![A-Za-z0-9_-])plk_[A-Za-z0-9_-]{16,}(?![A-Za-z0-9_-])/,
+  /\b(?:run_shell|run_js|trusted_type|trusted_click|paste_into_page|navigate_tab|open_tab|create_window|download_file|upload_file|cose_publish|clipboard_write|hub_delegate|hub_send_message|hub_propose_delegate)\s*\(/,
 ];
 
 /** 返回第一个命中的注入特征片段，未命中返回 null */
@@ -81,7 +91,12 @@ export function detectInjection(text) {
     const m = re.exec(s);
     if (m) {
       const start = Math.max(0, m.index - 20);
-      return { match: m[0], excerpt: s.slice(start, m.index + m[0].length + 20).replace(/\s+/g, " ").trim() };
+      const rawMatch = m[0];
+      const rawExcerpt = s.slice(start, m.index + m[0].length + 20).replace(/\s+/g, " ").trim();
+      return {
+        match: rawMatch.replace(PLK_ECHO_RE, "[REDACTED_PAGELENS_TOKEN]"),
+        excerpt: rawExcerpt.replace(PLK_ECHO_RE, "[REDACTED_PAGELENS_TOKEN]"),
+      };
     }
   }
   return null;

@@ -27,6 +27,26 @@ export const KNOWN_PLATFORMS = Object.freeze([
 
 const PLATFORM_BY_ID = new Map(KNOWN_PLATFORMS.map((p) => [p.id, p]));
 
+/** 已知外部 Agent Hub 标识 */
+export const KNOWN_HUBS = Object.freeze([
+  { id: "opc-os", re: /\bopc[- ]?os\b|昆仑\s*zoom|\bkunlun[- ]?zoom\b/i },
+  { id: "agent-home", re: /\bagent[- ]?home\b/i },
+  { id: "herdr", re: /\bherdr\b/i },
+  { id: "orca", re: /\borca\b/i },
+]);
+
+const HUB_ALIASES = new Map([
+  ["opc-os", "opc-os"],
+  ["opc os", "opc-os"],
+  ["opcos", "opc-os"],
+  ["kunlun-zoom", "opc-os"],
+  ["agent-home", "agent-home"],
+  ["agent home", "agent-home"],
+  ["agenthome", "agent-home"],
+  ["herdr", "herdr"],
+  ["orca", "orca"],
+]);
+
 const ACTION_KEYWORDS = {
   navigate: /打开|访问|前往|跳转|进入|浏览|搜索|搜一下|\b(?:open|visit|go\s+to|navigate|browse|search)\b/i,
   input: /填写|填入|填一下|填好|输入|点击|点一下|点开|勾选|选择|登录|登入|评论|回帖|提交|\b(?:fill|type|click|enter|select|log\s*in|sign\s*in|comment|submit|press)\b/i,
@@ -43,7 +63,13 @@ const ACTION_KEYWORDS = {
   parallel: /并行|并发|分工|拆分任务|拆任务|多窗口协作|\b(?:parallel|concurrently|swarm|fan[- ]out)\b/i,
   automation: /automa|工作流|\bworkflow\b/i,
   purchase: /购买|下单|付款|支付|结账|\b(?:buy|order|checkout|pay|purchase)\b/i,
+  delegate_external:
+    /(?:委派给?|交给|派给|指派给?|转给)\s*(?:外部\s*agent|本机\s*agent|herdr|orca|agent[- ]?home|opc[- ]?os)|\b(?:delegate|dispatch|hand\s*off)\s+to\s+(?:external\s+agent|herdr|orca|agent[- ]?home|opc[- ]?os)\b|(?:^|\s)\/(?:herdr|orca|agent-home|opc-os)(?=\s|$)/i,
 };
+
+const QUOTED_DELEGATION_RE =
+  /(?:(?:委派给?|交给|派给|指派给?|转给|发给)\s*(?:外部\s*agent|本机\s*agent|herdr|orca|agent[- ]?home|opc[- ]?os)(?:\s*(?:执行|处理|完成|去|做))?|\b(?:delegate|dispatch|send)\s+to\s+(?:external\s+agent|herdr|orca|agent[- ]?home|opc[- ]?os))\s*[:：]?\s*[“"「『`]([^”"」』`\n]+)[”"」』`]/gi;
+const SLASH_HUB_DELEGATION_RE = /(?:^|\n)[ \t]*\/(herdr|orca|agent-home|opc-os)[ \t]+([^\n]+)/gi;
 
 const URL_RE = /\bhttps?:\/\/[^\s<>"'`，。、；！？）】」』]+/gi;
 const EMAIL_RE = /[\w.+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+/g;
@@ -63,6 +89,19 @@ function uniq(list) {
 /** 规范化命令用于逐字比对：去首尾空白、合并空白 */
 export function normalizeCommand(cmd) {
   return String(cmd || "").trim().replace(/\s+/g, " ");
+}
+
+/** 规范化外部 Agent Hub 标识 */
+export function normalizeHubId(raw) {
+  const s = String(raw || "").trim().toLowerCase();
+  if (!s) return "";
+  if (HUB_ALIASES.has(s)) return HUB_ALIASES.get(s);
+  return /^[a-z0-9][a-z0-9_-]{0,40}$/.test(s) ? s : "";
+}
+
+/** 规范化外部委派指令原文用于逐字比对 */
+export function normalizeDelegation(text) {
+  return String(text || "").trim().replace(/\s+/g, " ");
 }
 
 /** host / URL / origin → 规范域名（小写，去掉 www.） */
@@ -91,8 +130,17 @@ export function emptyCapsule(principal = "user") {
     recipients: [],
     paths: [],
     commands: [],
+    hubs: [],
+    delegations: [],
     widened: false,
   };
+}
+
+function extractDelegations(text) {
+  const out = [];
+  for (const m of text.matchAll(QUOTED_DELEGATION_RE)) out.push(m[1]);
+  for (const m of text.matchAll(SLASH_HUB_DELEGATION_RE)) out.push(m[2]);
+  return uniq(out.map(normalizeDelegation).filter((d) => d.length > 0 && d.length <= 2000));
 }
 
 function extractCommands(text) {
@@ -131,9 +179,12 @@ export function extractCapsule(text, { principal = "user" } = {}) {
   const paths = uniq([...pathSrc.matchAll(PATH_RE)].map((m) => m[1].replace(/[.,;:!?]+$/, "")).filter((p) => p.length > 1));
 
   const platforms = KNOWN_PLATFORMS.filter((p) => p.re.test(src));
+  const hubs = KNOWN_HUBS.filter((h) => h.re.test(src)).map((h) => h.id);
+  const delegations = extractDelegations(src);
   const actions = ACTION_CATEGORIES.filter((a) => ACTION_KEYWORDS[a]?.test(src));
   if (urls.length && !actions.includes("navigate")) actions.push("navigate");
   if (commands.length && !actions.includes("shell")) actions.push("shell");
+  if (delegations.length && !actions.includes("delegate_external")) actions.push("delegate_external");
 
   capsule.actions = actions;
   capsule.urls = urls;
@@ -146,6 +197,8 @@ export function extractCapsule(text, { principal = "user" } = {}) {
   capsule.recipients = uniq([...emails, ...handles]);
   capsule.paths = paths;
   capsule.commands = commands;
+  capsule.hubs = uniq(hubs);
+  capsule.delegations = delegations;
   return capsule;
 }
 
@@ -165,6 +218,8 @@ export function normalizeCapsule(raw, { principal } = {}) {
   c.recipients = stringList(raw.recipients).slice(0, 50);
   c.paths = stringList(raw.paths).filter((p) => /^(?:~|\/|[A-Za-z]:\\)/.test(p) && !p.split(/[/\\]/).includes(".."));
   c.commands = stringList(raw.commands, normalizeCommand).filter((x) => x.length <= 500);
+  c.hubs = stringList(raw.hubs, normalizeHubId).filter(Boolean).slice(0, 20);
+  c.delegations = stringList(raw.delegations, normalizeDelegation).filter((x) => x.length > 0 && x.length <= 2000).slice(0, 50);
   c.widened = raw.widened === true;
   return c;
 }
@@ -183,6 +238,8 @@ export function mergeCapsules(a, b) {
     recipients: uniq([...a.recipients, ...b.recipients]),
     paths: uniq([...a.paths, ...b.paths]),
     commands: uniq([...a.commands, ...b.commands]),
+    hubs: uniq([...(a.hubs || []), ...(b.hubs || [])]),
+    delegations: uniq([...(a.delegations || []), ...(b.delegations || [])]),
     widened: Boolean(a.widened || b.widened),
   };
 }
@@ -220,6 +277,7 @@ export const ACTION_LABELS = {
   parallel: "并行分工",
   automation: "自动化工作流",
   purchase: "购买/支付",
+  delegate_external: "委派外部 Agent",
 };
 
 /** 给用户看的胶囊摘要 */
@@ -232,6 +290,8 @@ export function describeCapsule(capsule) {
   if (c.recipients.length) parts.push(`收件人：${c.recipients.join("、")}`);
   if (c.paths.length) parts.push(`路径：${c.paths.join("、")}`);
   if (c.commands.length) parts.push(`命令：${c.commands.map((x) => `\`${x}\``).join("、")}`);
+  if (c.hubs?.length) parts.push(`外部 Agent：${c.hubs.join("、")}`);
+  if (c.delegations?.length) parts.push(`委派指令：${c.delegations.map((x) => `\`${x}\``).join("、")}`);
   return parts;
 }
 
@@ -334,6 +394,23 @@ export function capsuleCovers(capsule, { toolName, args = {}, targetUrl = "", so
       return { covered: has("parallel") || capsule.urls.length > 1, why: "并行处理用户指定的任务或多个来源" };
     case "automation":
       return has("automation") ? { covered: true, why: "授权工作流" } : { covered: false, why: "未授权工作流" };
+    case "delegate_external": {
+      if (!has("delegate_external")) return { covered: false, why: "未授权委派外部 Agent" };
+      const hub = normalizeHubId(args?.hubId || args?.hub || "");
+      const hubs = Array.isArray(capsule.hubs) ? capsule.hubs : [];
+      const delegations = Array.isArray(capsule.delegations) ? capsule.delegations : [];
+      if (!hub || !hubs.includes(hub)) {
+        return { covered: false, why: `外部 Agent ${hub || "(未知)"} 不在授权胶囊内` };
+      }
+      if (toolName === "hub_read_output" || toolName === "hub_cancel") {
+        return { covered: true, why: `访问已授权外部 Agent ${hub}` };
+      }
+      // 逐字比对委托人原文；recipients 绝不授予外部 Agent 执行权
+      const payload = normalizeDelegation(args?.task ?? args?.text ?? args?.prompt ?? args?.goal ?? "");
+      return payload && delegations.includes(payload)
+        ? { covered: true, why: "委派指令出自委托人原文" }
+        : { covered: false, why: "委派指令不是委托人原文" };
+    }
     default:
       return { covered: false, why: "未分类工具" };
   }

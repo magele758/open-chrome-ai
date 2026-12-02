@@ -106,15 +106,105 @@ export function createTabLeases({ now = () => Date.now(), groups = null, tabs = 
     return leases.get(tabId) || null;
   }
 
-  /** owner: { sessionId, agentId, agentName }；null = 无 token 的旧入口。 */
+  /** owner: { sessionId, agentId, agentName, tokenId?, taskId? }；null = 无 token 的旧入口。 */
   function check(tabId, owner) {
     const lease = leases.get(tabId);
-    if (!lease || (owner?.sessionId && lease.sessionId === owner.sessionId)) return;
+    if (!lease) return;
+    if (owner?.sessionId && lease.sessionId === owner.sessionId) return;
+    if (
+      lease.borrowed &&
+      ((owner?.taskId && lease.taskId && lease.taskId === owner.taskId) ||
+        (owner?.tokenId && lease.tokenId && lease.tokenId === owner.tokenId) ||
+        (owner?.agentId && lease.tokenId && lease.tokenId === owner.agentId))
+    ) {
+      return;
+    }
     throw new BridgeError(ERROR_CODES.TAB_LEASED, `标签 ${tabId} 已被「${lease.agentName || "另一个 Agent"}」占用。`, {
       retryable: true,
       hint: "换一个标签，或等对方 tab_release / 断开后重试。",
       details: { tabId, holder: holderInfo(lease) },
     });
+  }
+
+  /** 将标签临时出借给外部任务的 Task Token，不持有窗口独占锁；归还时恢复原持有者（若有）。 */
+  function transferTab(tabId, { fromSessionId = null, toTaskId, tokenId = null, agentName = "" } = {}) {
+    if (!Number.isInteger(tabId) || tabId < 1) {
+      throw new BridgeError(ERROR_CODES.BAD_ARGS, "tabId 必须是正整数。");
+    }
+    const cleanTaskId = String(toTaskId || "").trim();
+    if (!cleanTaskId) {
+      throw new BridgeError(ERROR_CODES.BAD_ARGS, "toTaskId 不能为空。");
+    }
+    const existing = leases.get(tabId);
+    let previousLease = null;
+    if (existing) {
+      const sameBorrower = existing.borrowed && existing.taskId === cleanTaskId;
+      const ownedByLender = fromSessionId && existing.sessionId === fromSessionId;
+      if (!sameBorrower && !ownedByLender) {
+        throw new BridgeError(ERROR_CODES.TAB_LEASED, `标签 ${tabId} 已被「${existing.agentName || "另一个 Agent"}」占用，无法出借。`, {
+          retryable: true,
+          details: { tabId, holder: holderInfo(existing) },
+        });
+      }
+      previousLease = sameBorrower ? existing.previousLease : { ...existing };
+    }
+    const lease = {
+      sessionId: `task:${cleanTaskId}`,
+      agentId: tokenId || `task:${cleanTaskId}`,
+      agentName: agentName || `task:${cleanTaskId}`,
+      since: now(),
+      borrowed: true,
+      taskId: cleanTaskId,
+      tokenId: tokenId || null,
+      fromSessionId: fromSessionId || null,
+      previousLease,
+    };
+    leases.set(tabId, lease);
+    return {
+      tabId,
+      borrowed: true,
+      taskId: cleanTaskId,
+      tokenId: lease.tokenId,
+      fromSessionId: lease.fromSessionId,
+      since: lease.since,
+    };
+  }
+
+  /** 任务结束或取消时归还该任务借用的全部标签；若原会话之前持有租约则恢复之。 */
+  function releaseBorrowedTabs(taskId) {
+    const cleanTaskId = String(taskId || "").trim();
+    if (!cleanTaskId) return [];
+    const released = [];
+    const toUngroup = [];
+    for (const [tabId, lease] of [...leases.entries()]) {
+      if (!lease.borrowed || lease.taskId !== cleanTaskId) continue;
+      released.push(tabId);
+      const grouped = takeAdoptedGroup(tabId, lease);
+      if (grouped) toUngroup.push(grouped);
+      if (lease.previousLease) {
+        leases.set(tabId, lease.previousLease);
+      } else {
+        leases.delete(tabId);
+      }
+    }
+    ungroupSafe(toUngroup).catch(() => {});
+    return released;
+  }
+
+  function getTabLease(tabId) {
+    const lease = leases.get(tabId);
+    if (!lease) return null;
+    return {
+      tabId,
+      sessionId: lease.sessionId,
+      agentId: lease.agentId || null,
+      agentName: lease.agentName || "agent",
+      since: lease.since,
+      borrowed: lease.borrowed === true,
+      ...(lease.borrowed
+        ? { taskId: lease.taskId, tokenId: lease.tokenId, fromSessionId: lease.fromSessionId }
+        : {}),
+    };
   }
 
   function claim(tabId, owner) {
@@ -139,6 +229,11 @@ export function createTabLeases({ now = () => Date.now(), groups = null, tabs = 
     const freed = [];
     const toUngroup = [];
     for (const [tabId, lease] of leases) {
+      if (lease.borrowed && lease.previousLease?.sessionId === sessionId) {
+        lease.previousLease = null;
+        lease.fromSessionId = null;
+        continue;
+      }
       if (lease.sessionId === sessionId) {
         leases.delete(tabId);
         freed.push(tabId);
@@ -212,8 +307,11 @@ export function createTabLeases({ now = () => Date.now(), groups = null, tabs = 
 
   return {
     holder,
+    getTabLease,
     check,
     claim,
+    transferTab,
+    releaseBorrowedTabs,
     release,
     releaseSession,
     owned,

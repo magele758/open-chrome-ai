@@ -29,13 +29,13 @@ import { isUrlAllowed } from "./policy.js";
 import { createBridgeTools } from "./tools.js";
 import { flowBridgeCall } from "./tools-flow.js";
 import { publicTokenInfo, requireScope, scopeAllows, tokenUrlAllowed, verifyToken } from "./auth.js";
-import { loadAgentTokens } from "./token-store.js";
+import { adoptTaskTokenTab, loadAllActiveTokens, touchTaskToken } from "./token-store.js";
 import { auditEntry, getAuditLog, originOfUrl } from "./audit.js";
 import { createEventBus, installEventSources } from "./events.js";
 import { chromeTabGroups, createKeyedQueue, createTabLeases, leaseGuarded, openedTabIds, queueKeys } from "./leases.js";
 import { chromeSessionStorage, createJobStore } from "./jobs.js";
 import { SESSION_META, SESSION_META_TOOLS, createSessionMeta, jobView } from "./session-tools.js";
-import { enforceTokenGuards } from "./trust-guard.js";
+import { createWaitForTable, enforceTaskTokenGuards, enforceTokenGuards } from "./trust-guard.js";
 import { chromeStorageAdapter, createApprovalQueue } from "../agent/trust/approval-queue.js";
 import { onAgentTaskEvent } from "../agent/delegate.js";
 
@@ -78,7 +78,9 @@ export function createDefaultEnv() {
     sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
     now: () => Date.now(),
     extensionVersion: () => chrome.runtime.getManifest().version,
-    getAgentTokens: () => loadAgentTokens(),
+    getAgentTokens: () => loadAllActiveTokens(),
+    touchTaskToken: (id, ts) => touchTaskToken(id, ts),
+    adoptTaskTokenTab: (id, tabId) => adoptTaskTokenTab(id, tabId),
     auditLog: getAuditLog(),
     sessionStorage: chromeSessionStorage(),
     get tabGroups() {
@@ -142,6 +144,34 @@ export function createBridge(env = createDefaultEnv()) {
   const jobs = createJobStore({ storage: env.sessionStorage || null, now });
   const approvals = env.approvals || createApprovalQueue({ now: () => env.now() });
   const flowRuns = new Map();
+  const waitFor = env.waitFor || createWaitForTable();
+  const taskCallCounts = new Map();
+  const taskAdoptedTabs = new Map();
+
+  const effectiveTaskCalls = (rec) => Math.max(rec?.callCount || 0, taskCallCounts.get(rec?.id) || 0);
+  const getAdoptedTabs = (id) => taskAdoptedTabs.get(id) || null;
+  const noteAdoptedTabs = async (rec, ids) => {
+    if (rec?.kind !== "task" || rec.bind?.allowNewTabs !== true || !ids.length) return;
+    let set = taskAdoptedTabs.get(rec.id);
+    if (!set) {
+      set = new Set();
+      taskAdoptedTabs.set(rec.id, set);
+    }
+    for (const id of ids) {
+      set.add(id);
+      if (typeof env.adoptTaskTokenTab === "function") {
+        await Promise.resolve(env.adoptTaskTokenTab(rec.id, id)).catch(() => {});
+      }
+    }
+  };
+  const bumpTaskCall = async (rec, ts) => {
+    if (rec?.kind !== "task") return;
+    const next = effectiveTaskCalls(rec) + 1;
+    taskCallCounts.set(rec.id, next);
+    if (typeof env.touchTaskToken === "function") {
+      await Promise.resolve(env.touchTaskToken(rec.id, ts)).catch(() => {});
+    }
+  };
 
   const describe = (t) => ({
     name: t.name,
@@ -153,7 +183,9 @@ export function createBridge(env = createDefaultEnv()) {
   });
   const visibleTools = (auth) => tools.filter((tool) => !tool.flowOnly && (
     auth
-      ? scopeAllows(auth.record, tool.scope) && (tool.requiredScopes?.({}) || []).every((scope) => scopeAllows(auth.record, scope))
+      ? !(auth.record.kind === "task" && (tool.name === "run_agent_task" || tool.name.startsWith("agent_task_")))
+        && scopeAllows(auth.record, tool.scope)
+        && (tool.requiredScopes?.({}) || []).every((scope) => scopeAllows(auth.record, scope))
       : !tool.sessionOnly),
   );
   const metaTools = [
@@ -179,6 +211,11 @@ export function createBridge(env = createDefaultEnv()) {
 
   async function authenticate(session) {
     const record = await verifyToken(await loadTokens(), session?.token, env.now());
+    if (record.kind === "task" && record.maxCalls != null && effectiveTaskCalls(record) >= record.maxCalls) {
+      throw new BridgeError(ERROR_CODES.UNAUTHORIZED, `token「${record.name}」已达最大调用次数上限。`, {
+        retryable: false,
+      });
+    }
     return {
       record,
       sessionId: String(session?.sessionId || "") || null,
@@ -268,7 +305,15 @@ export function createBridge(env = createDefaultEnv()) {
     return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
   }
 
-  const owner = (auth) => (auth ? { sessionId: auth.sessionId, agentId: auth.record.id, agentName: auth.agentName || auth.record.name } : null);
+  const owner = (auth) => (auth
+    ? {
+        sessionId: auth.sessionId,
+        agentId: auth.record.id,
+        agentName: auth.agentName || auth.record.name,
+        tokenId: auth.record.id,
+        taskId: auth.record.taskId || null,
+      }
+    : null);
   const sessionMeta = createSessionMeta({
     events,
     leases,
@@ -415,11 +460,35 @@ export function createBridge(env = createDefaultEnv()) {
       }
       if (SESSION_META.has(req.tool)) {
         checkArgs(metaByName.get(req.tool), req.args);
+        if (auth?.record?.kind === "task") {
+          enforceTaskTokenGuards(auth.record, req, {
+            now: env.now(),
+            waitFor,
+            deferQueue: true,
+            settings,
+            callCount: effectiveTaskCalls(auth.record),
+            adoptedTabIds: getAdoptedTabs(auth.record.id),
+            checkTrust: false,
+          });
+          await bumpTaskCall(auth.record, env.now());
+        }
         return okResponse(req.id, await sessionMeta(req.tool, req.args, auth, settings), { meta });
       }
       const tool = byName.get(req.tool);
       if (!tool || tool.flowOnly && !flow) {
         throw new BridgeError(ERROR_CODES.UNKNOWN_TOOL, `未知工具：${req.tool}`, { hint: "用 list_tools 查看可用工具。" });
+      }
+      if (auth?.record?.kind === "task") {
+        // 先于 requireScope 校验深度防环、有效期、调用次数、重入表与建页权限
+        enforceTaskTokenGuards(auth.record, req, {
+          now: env.now(),
+          waitFor,
+          deferQueue: true,
+          settings,
+          callCount: effectiveTaskCalls(auth.record),
+          adoptedTabIds: getAdoptedTabs(auth.record.id),
+          checkTab: false,
+        });
       }
       if (auth) {
         requireScope(auth.record, tool.scope, tool.name);
@@ -483,6 +552,20 @@ export function createBridge(env = createDefaultEnv()) {
             const hinted = await tool.trustHint(req.args, ctx);
             if (typeof hinted === "string") elementText = hinted;
           }
+          if (auth.record.kind === "task") {
+            enforceTaskTokenGuards(auth.record, req, {
+              now: env.now(),
+              waitFor,
+              deferQueue: true,
+              settings,
+              tab: ctx.tab,
+              targetUrl: ctx.tab?.url || String(req.args?.url || ""),
+              sourceUrl: ctx.tab?.url || "",
+              elementText,
+              callCount: effectiveTaskCalls(auth.record),
+              adoptedTabIds: getAdoptedTabs(auth.record.id),
+            });
+          }
           trust = await enforceTokenGuards(tool.name, req.args, {
             record: auth.record,
             settings,
@@ -491,6 +574,9 @@ export function createBridge(env = createDefaultEnv()) {
             approvals,
             sessionId: auth.sessionId,
           });
+          if (auth.record.kind === "task") {
+            await bumpTaskCall(auth.record, env.now());
+          }
         }
         flow?.signal.throwIfAborted();
         if (controller) return executeFlow(tool, req, ctx, auth, session, controller);
@@ -498,8 +584,23 @@ export function createBridge(env = createDefaultEnv()) {
         return tool.execute(req.args, ctx);
       };
       const guarded = tool.exclusive ? () => queue.run(queueKeys(tool, req.args, tool.needsTab ? req.args.tabId : null), run) : run;
-      const result = await withTimeout(guarded(), req.timeoutMs, req.tool, controller);
-      if (auth) await leases.adopt(openedTabIds(tool.name, result), owner(auth)).catch(() => {});
+      let result = await withTimeout(guarded(), req.timeoutMs, req.tool, controller);
+      if (auth) {
+        const opened = openedTabIds(tool.name, result);
+        await leases.adopt(opened, owner(auth)).catch(() => {});
+        if (auth.record.kind === "task") {
+          await noteAdoptedTabs(auth.record, opened);
+          if (req.tool === "list_tabs" && Array.isArray(result)) {
+            const bind = auth.record.bind || {};
+            const boundTabs = new Set([...(bind.tabIds || []), ...(getAdoptedTabs(auth.record.id) || [])]);
+            result = result.filter((t) => {
+              if (Number.isInteger(bind.windowId) && t.windowId !== bind.windowId) return false;
+              if (boundTabs.size > 0 && !boundTabs.has(t.id)) return false;
+              return true;
+            });
+          }
+        }
+      }
       meta.ms = env.now() - started;
       if (trust?.confirmed) meta.confirmed = true;
       record({ ts: started, id: req.id, tool: req.tool, tabId, ok: true, ms: meta.ms, trust }, req, auth, origin);
@@ -591,6 +692,7 @@ export function createBridge(env = createDefaultEnv()) {
     events,
     leases,
     jobs,
+    waitFor,
     /** 网关会话断开（socket 关闭）：清掉它的订阅与租约。 */
     closeSession(sessionId) {
       for (const run of flowRuns.values()) {

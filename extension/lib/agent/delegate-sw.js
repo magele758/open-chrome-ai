@@ -14,6 +14,18 @@ import { describeCapsule } from "./trust/capsule.js";
 import { chromeStorageAdapter, createApprovalQueue } from "./trust/approval-queue.js";
 import { DelegateError, createDelegateManager, sessionTaskStorage, setDelegateManager } from "./delegate.js";
 
+// 结构性防环：SW 委托任务永远不暴露外部 Hub 派发/读写工具，彻底杜绝 A→B→A 循环
+export const FORBIDDEN_DELEGATE_TOOLS = new Set([
+  "hub_delegate",
+  "hub_send_message",
+  "hub_propose_delegate",
+  "hub_read_output",
+]);
+
+export function filterDelegateTools(tools) {
+  return (Array.isArray(tools) ? tools : []).filter((t) => !FORBIDDEN_DELEGATE_TOOLS.has(t?.name));
+}
+
 // Window-to-window jobs receive browser tools that resolve their targets inside the recipient window.
 const WINDOW_TASK_TOOLS = new Set([
   "extract_page", "extract_pages", "get_page_info", "get_selection", "get_links", "get_captions",
@@ -105,12 +117,13 @@ export async function createSwRun({ task, settings, signal }) {
     onOwnedTabCreated: trackParallelTab,
   });
 
+  const safeTools = filterDelegateTools(tools);
   return {
     windowId,
     getTabId: () => currentTabId,
-    tools: task.requesterWindowId != null ? tools.filter(t => WINDOW_TASK_TOOLS.has(t.name)) : tools,
+    tools: task.requesterWindowId != null ? safeTools.filter(t => WINDOW_TASK_TOOLS.has(t.name)) : safeTools,
     activeTools: (wrapped) =>
-      resolveActiveTools({ userText: task.prompt, tools: wrapped, hasVideo, requestedDomains: [...requestedDomains] }),
+      resolveActiveTools({ userText: task.prompt, tools: filterDelegateTools(wrapped), hasVideo, requestedDomains: [...requestedDomains] }),
     systemPrompt: delegateSystemPrompt(settings, task),
     getTabUrl: async (tabId) => (await tabInWindow(tabId, windowId)).url,
     refLabel: (tabId, index) => (refLabel ? refLabel(tabId, index) : ""),

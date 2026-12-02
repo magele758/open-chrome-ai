@@ -52,6 +52,24 @@ export const SCOPE_PRESETS = Object.freeze({
 
 export const MAX_TOKEN_NAME = 40;
 
+export const TASK_TOKEN_DEFAULT_TTL_MS = 10 * 60 * 1000;
+export const TASK_TOKEN_MAX_TTL_MS = 60 * 60 * 1000;
+
+/** Task Token 永不授予的高危 scope；仅允许 page:read / tabs:read 与显式 opt-in 的 page:act / tabs:manage */
+export const TASK_TOKEN_FORBIDDEN_SCOPES = Object.freeze([
+  "agent:delegate",
+  "host:shell",
+  "host:fs",
+  "cookies",
+  "settings:write",
+  "upload",
+  "downloads",
+  "page:js",
+  "clipboard",
+]);
+const TASK_FORBIDDEN_SET = new Set(TASK_TOKEN_FORBIDDEN_SCOPES);
+const VALID_TAINTS = new Set(["clean", "data", "high"]);
+
 function toHex(buf) {
   return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
@@ -106,18 +124,74 @@ export function tokenFileName(name) {
   return slug || "agent";
 }
 
+function normalizeTaskBind(raw) {
+  const src = raw && typeof raw === "object" ? raw : {};
+  const win = src.windowId != null && Number.isInteger(Number(src.windowId)) ? Number(src.windowId) : null;
+  const tabIds = Array.isArray(src.tabIds)
+    ? [...new Set(src.tabIds.map(Number).filter((n) => Number.isInteger(n) && n >= 1))]
+    : [];
+  return {
+    windowId: win,
+    tabIds,
+    allowNewTabs: src.allowNewTabs === true,
+  };
+}
+
 export function normalizeTokenRecord(raw) {
   if (!raw || typeof raw !== "object") return null;
   const hash = String(raw.hash || "").toLowerCase();
   if (!/^[0-9a-f]{64}$/.test(hash)) return null;
   const num = (v) => (Number.isFinite(Number(v)) && v != null ? Number(v) : null);
+  const kind = raw.kind === "task" ? "task" : "agent";
+  const baseScopes = normalizeScopes(raw.scopes);
+  const baseOrigins = normalizeTokenOrigins(raw.origins);
+  const baseEgress = normalizeTokenOrigins(raw.egress);
+
+  if (kind === "task") {
+    const depth = Number.isInteger(Number(raw.delegationDepth)) && Number(raw.delegationDepth) >= 1
+      ? Number(raw.delegationDepth)
+      : 1;
+    const maxCalls = Number.isInteger(Number(raw.maxCalls)) && Number(raw.maxCalls) > 0 ? Number(raw.maxCalls) : 200;
+    const callCount = Number.isInteger(Number(raw.callCount)) && Number(raw.callCount) >= 0 ? Number(raw.callCount) : 0;
+    const ttlMs = Number.isFinite(Number(raw.ttlMs)) && Number(raw.ttlMs) > 0
+      ? Math.min(TASK_TOKEN_MAX_TTL_MS, Math.floor(Number(raw.ttlMs)))
+      : TASK_TOKEN_DEFAULT_TTL_MS;
+    return {
+      id: String(raw.id || `ttok_${hash.slice(0, 12)}`),
+      kind: "task",
+      name: normalizeTokenName(raw.name) || "task",
+      hash,
+      scopes: baseScopes.filter((s) => !TASK_FORBIDDEN_SET.has(s)),
+      origins: baseOrigins.filter((o) => o !== "*"),
+      egress: baseEgress.filter((o) => o !== "*"),
+      skipIrreversible: false,
+      expiresAt: num(raw.expiresAt),
+      absMaxAt: num(raw.absMaxAt),
+      ttlMs,
+      createdAt: num(raw.createdAt) ?? 0,
+      revokedAt: num(raw.revokedAt),
+      revokedReason: raw.revokedReason ? String(raw.revokedReason).slice(0, 120) : null,
+      taskId: raw.taskId ? String(raw.taskId).trim().slice(0, 128) : null,
+      correlationId: raw.correlationId ? String(raw.correlationId).trim().slice(0, 128) : null,
+      hubId: raw.hubId ? String(raw.hubId).trim().slice(0, 48) : null,
+      delegationDepth: depth,
+      bind: normalizeTaskBind(raw.bind),
+      taint: VALID_TAINTS.has(raw.taint) ? raw.taint : "data",
+      capsule: raw.capsule && typeof raw.capsule === "object" && !Array.isArray(raw.capsule) ? raw.capsule : null,
+      maxCalls,
+      callCount,
+      bootstrapNonce: raw.bootstrapNonce ? String(raw.bootstrapNonce).slice(0, 128) : null,
+    };
+  }
+
   return {
     id: String(raw.id || hash.slice(0, 12)),
+    kind: "agent",
     name: normalizeTokenName(raw.name) || "agent",
     hash,
-    scopes: normalizeScopes(raw.scopes),
-    origins: normalizeTokenOrigins(raw.origins),
-    egress: normalizeTokenOrigins(raw.egress),
+    scopes: baseScopes,
+    origins: baseOrigins,
+    egress: baseEgress,
     skipIrreversible: raw.skipIrreversible === true,
     expiresAt: num(raw.expiresAt),
     createdAt: num(raw.createdAt) ?? 0,
@@ -133,6 +207,8 @@ export function tokenState(record, now = Date.now()) {
   if (!record) return "missing";
   if (record.revokedAt != null) return "revoked";
   if (record.expiresAt != null && now >= record.expiresAt) return "expired";
+  if (record.absMaxAt != null && now >= record.absMaxAt) return "expired";
+  if (record.kind === "task" && record.maxCalls != null && (record.callCount || 0) >= record.maxCalls) return "exhausted";
   return "active";
 }
 
@@ -166,6 +242,95 @@ export async function createTokenRecord(
   return { token, record };
 }
 
+/** 新建短期任务回调 Task Token：禁止 * origin、禁止高危 scope、强制 skipIrreversible=false、delegationDepth=1。 */
+export async function createTaskTokenRecord(
+  {
+    taskId,
+    correlationId = null,
+    hubId = "external",
+    windowId = null,
+    tabIds = [],
+    origins = [],
+    egress = [],
+    scopes = ["tabs:read", "page:read"],
+    allowNewTabs = false,
+    taint = "data",
+    capsule = null,
+    ttlMs = TASK_TOKEN_DEFAULT_TTL_MS,
+    absMaxMs = TASK_TOKEN_MAX_TTL_MS,
+    maxCalls = 200,
+    bootstrapNonce = null,
+    name = "",
+  } = {},
+  { now = Date.now(), randomBytes = (n) => crypto.getRandomValues(new Uint8Array(n)), id } = {},
+) {
+  const cleanTaskId = String(taskId || "").trim();
+  if (!cleanTaskId) throw new BridgeError(ERROR_CODES.BAD_ARGS, "Task token 需要非空的 taskId。");
+
+  const rawOriginList = Array.isArray(origins) ? origins : typeof origins === "string" ? origins.split(/[\s,]+/) : [];
+  if (rawOriginList.some((o) => String(o || "").trim() === "*")) {
+    throw new BridgeError(ERROR_CODES.BAD_ARGS, "Task token 禁止使用通配符 * origin。");
+  }
+  const rawEgressList = Array.isArray(egress) ? egress : typeof egress === "string" ? egress.split(/[\s,]+/) : [];
+  if (rawEgressList.some((o) => String(o || "").trim() === "*")) {
+    throw new BridgeError(ERROR_CODES.BAD_ARGS, "Task token 禁止使用通配符 * egress。");
+  }
+
+  const rawScopes = Array.isArray(scopes) ? scopes : [];
+  const forbidden = rawScopes.filter((s) => TASK_FORBIDDEN_SET.has(s));
+  if (forbidden.length) {
+    throw new BridgeError(ERROR_CODES.SCOPE_DENIED, `Task token 禁止授予高危 scope：${forbidden.join(", ")}`, {
+      details: { forbiddenScopes: forbidden },
+    });
+  }
+  const cleanScopes = normalizeScopes(rawScopes).filter((s) => !TASK_FORBIDDEN_SET.has(s));
+  if (!cleanScopes.length) {
+    throw new BridgeError(ERROR_CODES.BAD_ARGS, "Task token 至少需要一个允许的 scope。");
+  }
+
+  const cleanAbsMaxMs = Math.min(TASK_TOKEN_MAX_TTL_MS, Math.max(1000, Math.floor(Number(absMaxMs) || TASK_TOKEN_MAX_TTL_MS)));
+  const cleanTtlMs = Math.min(cleanAbsMaxMs, Math.max(1000, Math.floor(Number(ttlMs) || TASK_TOKEN_DEFAULT_TTL_MS)));
+  const cleanMaxCalls = Math.max(1, Math.min(10000, Math.floor(Number(maxCalls) || 200)));
+
+  const token = generateToken(randomBytes);
+  const hash = await hashToken(token);
+  const nonce = bootstrapNonce ? String(bootstrapNonce).slice(0, 128) : base64url(randomBytes(16));
+  const cleanHub = String(hubId || "external").trim().slice(0, 48) || "external";
+
+  const record = normalizeTokenRecord({
+    id: id || `ttok_${hash.slice(0, 12)}`,
+    kind: "task",
+    name: normalizeTokenName(name || `task:${cleanHub}:${cleanTaskId}`),
+    hash,
+    scopes: cleanScopes,
+    origins: normalizeTokenOrigins(rawOriginList),
+    egress: normalizeTokenOrigins(rawEgressList),
+    skipIrreversible: false,
+    expiresAt: now + cleanTtlMs,
+    absMaxAt: now + cleanAbsMaxMs,
+    ttlMs: cleanTtlMs,
+    createdAt: now,
+    revokedAt: null,
+    revokedReason: null,
+    taskId: cleanTaskId,
+    correlationId: correlationId ? String(correlationId).trim().slice(0, 128) : null,
+    hubId: cleanHub,
+    delegationDepth: 1,
+    bind: {
+      windowId: windowId != null && Number.isInteger(Number(windowId)) ? Number(windowId) : null,
+      tabIds: Array.isArray(tabIds) ? tabIds : [],
+      allowNewTabs: allowNewTabs === true,
+    },
+    taint: VALID_TAINTS.has(taint) ? taint : "data",
+    capsule: capsule && typeof capsule === "object" && !Array.isArray(capsule) ? structuredClone(capsule) : null,
+    maxCalls: cleanMaxCalls,
+    callCount: 0,
+    bootstrapNonce: nonce,
+  });
+
+  return { token, record };
+}
+
 /** 给 UI / hello 用的公开信息（无哈希）。 */
 export function publicTokenInfo(record, now = Date.now()) {
   if (!record) return null;
@@ -188,6 +353,7 @@ export async function verifyToken(records, token, now = Date.now()) {
   if (state === "missing") throw new BridgeError(ERROR_CODES.UNAUTHORIZED, "token 无效。");
   if (state === "revoked") throw new BridgeError(ERROR_CODES.UNAUTHORIZED, `token「${record.name}」已吊销。`);
   if (state === "expired") throw new BridgeError(ERROR_CODES.UNAUTHORIZED, `token「${record.name}」已过期。`);
+  if (state === "exhausted") throw new BridgeError(ERROR_CODES.UNAUTHORIZED, `token「${record.name}」已达最大调用次数上限。`);
   return record;
 }
 

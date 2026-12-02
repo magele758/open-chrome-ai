@@ -19,6 +19,7 @@ import { installDelegate } from "./lib/agent/delegate-sw.js";
 import { installResearchWindowService } from "./lib/agent/research-window-sw.js";
 import { getCdp } from "./lib/cdp.js";
 import { installAgentGateway } from "./lib/bridge/gateway.js";
+import { installHubService } from "./lib/hub/client.js";
 import { createTemporaryMarkerWindow, focusOpenSavedGroup } from "./lib/agent/saved-group-focus.js";
 import { chooseNativeProductDirectory, nativeSend } from "./lib/native-host.js";
 
@@ -37,7 +38,9 @@ onAgentTaskEvent((ev) => {
     researchWindows.cleanupTaskWindow(ev.taskId, { reason: ev.status || "finished" }).catch(() => {});
   }
 });
-installAgentGateway(installBridge());
+const bridge = installBridge();
+installAgentGateway(bridge);
+const hubService = installHubService({ bridge, singleton: true });
 installInboxConfirm();
 createInterpretRouter().install();
 const interpretSync = installInterpretSync({ role: "pagelens", normalizeSettings });
@@ -55,6 +58,8 @@ chrome.runtime.onInstalled.addListener((details) => {
   confirmDevelopmentUpdate(details).catch(() => {});
   applyOptionalLocalSettings().catch(() => {});
   syncAgentInboxAlarm().catch(() => {});
+  hubService.ensureAlarm().catch(() => {});
+  hubService.kick();
   interpretSync.syncWithPeer({ reason: "installed" }).catch(() => {});
   chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => {});
   chrome.contextMenus.removeAll(() => {
@@ -74,6 +79,8 @@ chrome.runtime.onInstalled.addListener((details) => {
 chrome.runtime.onStartup.addListener(() => {
   applyOptionalLocalSettings().catch(() => {});
   syncAgentInboxAlarm().catch(() => {});
+  hubService.ensureAlarm().catch(() => {});
+  hubService.kick();
   interpretSync.syncWithPeer({ reason: "startup" }).catch(() => {});
   chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => {});
 });

@@ -13,6 +13,7 @@ export const IRREVERSIBLE_ITEMS = Object.freeze([
   { id: "shell_write", label: "本机命令写操作（rm / mv / 重定向覆盖 / chmod / git push 等）" },
   { id: "settings_change", label: "修改 PageLens 设置" },
   { id: "checkout_pay", label: "付款 / 结账页面上的操作（checkout、pay、cashier 类网址）" },
+  { id: "external_agent", label: "委派外部 Agent 在本机执行任务 / 向运行中的 Agent 发消息 / 授予回调权限" },
 ]);
 
 export const IRREVERSIBLE_IDS = IRREVERSIBLE_ITEMS.map((i) => i.id);
@@ -120,6 +121,9 @@ export function matchIrreversible(toolName, args = {}, settings = {}, ctx = {}) 
   if (PAGE_ACT_TOOLS.has(toolName) && ctx.targetUrl && isCheckoutUrl(ctx.targetUrl)) {
     hits.push(item("checkout_pay", "在付款/结账页面上操作"));
   }
+  if (toolName === "hub_delegate") hits.push(item("external_agent", "委派外部 Agent 在本机执行任务"));
+  if (toolName === "hub_send_message") hits.push(item("external_agent", "向运行中的外部 Agent 发消息"));
+  if (toolName === "hub_propose_delegate") hits.push(item("external_agent", "委派外部 Agent 在本机执行任务"));
   return hits.find(Boolean) || null;
 }
 

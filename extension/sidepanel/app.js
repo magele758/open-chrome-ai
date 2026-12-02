@@ -40,6 +40,7 @@ import {
   syncHistSortControls,
 } from "./history.js";
 import { updateHitlBadge } from "./hitl-ui.js";
+import { hubPanel } from "./hub-panel.js";
 import { paintLibraryStatus, refreshLibraryStatus } from "./library-ui.js";
 import {
   applyMediaLayout,
@@ -819,6 +820,7 @@ function wire() {
   });
   trustPanel.render();
   delegatePanel.render();
+  hubPanel.bind();
   $("hitl-badge")?.addEventListener("click", () => {
     state.sessionHitlOverride = false;
     state.settings.hitlMode = "balanced";
@@ -863,6 +865,7 @@ function wire() {
   createAgentGatewayPanel({
     root: $("view-settings"),
     copyText,
+    hub: hubPanel,
     onGatewayChanged: (enabled) => {
       state.settings.agentGatewayEnabled = enabled;
     },
@@ -964,6 +967,7 @@ async function boot() {
   }
   refreshLibraryStatus().catch((err) => console.warn("[pagelens] library", err));
   refreshNativeHost({ silent: true }).catch(() => {});
+  hubPanel.refreshStatus().catch(() => {});
   try {
     const active = await loadActiveSession(await resolveWindowId());
     debugLog("session.boot", {

@@ -3,6 +3,7 @@ import { tabInWindow, withSessionTask } from "../lib/window-scope.js";
 import { renderAttach } from "./composer.js";
 import { $ } from "./dom.js";
 import { flagInjection, ingestTaint, showHitlModal, updateHitlBadge } from "./hitl-ui.js";
+import { hubPanel } from "./hub-panel.js";
 import { finishLiveModelTurn, noteLiveModelOutput, startLiveModelTurn } from "./live-status.js";
 import { renderContext } from "./media-chrome.js";
 import {
@@ -40,6 +41,7 @@ import { createArticleSummaryLoop } from "./article-summary-loop.js";
 import { isCurrentPageSummary, isResumableRun } from "../lib/agent/context.js";
 import { buildEgressPolicy } from "../lib/agent/egress.js";
 import { auditConfirmReason, auditToolCall } from "../lib/agent/guardrail.js";
+import { createHubAgentTools } from "../lib/agent/hub-tools.js";
 import { LOOP_ENGINE_ID, createKernelAgentLoop } from "../lib/agent/loop-kernel.js";
 import { RESEARCH_MODES, classifyResearchIntent, isKeepResearchRequested } from "../lib/agent/research-intent.js";
 import { createResearchRunClient } from "../lib/agent/research-window.js";
@@ -182,7 +184,7 @@ function paintBot(botMsg, { liveOnly = false, session } = {}) {
 
 function lastUserAskedForSkill(skills, messages = state.messages) {
   const lastUser = [...(messages || [])].reverse().find((m) => m.role === "user" && m.text);
-  return userInvokedSkill(lastUser?.text || "", skills);
+  return userInvokedSkill(lastUser?.text || "", skills, hubPanel.getSnapshot?.().hubs);
 }
 
 function confirmAgentSettingsChange({ text, sensitive, reason, signal, session }) {
@@ -224,6 +226,63 @@ function applyAgentSettings(saved) {
   renderSkills();
   if (!$("view-settings")?.classList.contains("hidden")) renderSettingsForm();
   else settingsPage?.refreshSummary();
+}
+
+function parseHubProposalFromToolEvent(ev, taintLevel = "clean") {
+  if (!ev || ev.name !== "hub_propose_delegate" || ev.ok === false) return null;
+  let parsed = null;
+  const raw = ev.result !== undefined ? ev.result : ev.content;
+  if (raw && typeof raw === "object") {
+    parsed = raw;
+  } else if (typeof raw === "string" && raw.trim()) {
+    const stripped = raw
+      .replace(/^<(?:untrusted_page|untrusted_data)[^>]*>\s*/i, "")
+      .replace(/\s*<\/(?:untrusted_page|untrusted_data)>\s*$/i, "")
+      .trim();
+    try {
+      parsed = JSON.parse(stripped);
+    } catch {
+      const start = stripped.indexOf("{");
+      const end = stripped.lastIndexOf("}");
+      if (start >= 0 && end > start) {
+        try {
+          parsed = JSON.parse(stripped.slice(start, end + 1));
+        } catch {
+          parsed = null;
+        }
+      }
+    }
+  }
+  if (!parsed || typeof parsed !== "object" || parsed.ok === false) return null;
+  const fallbackArgs = ev.args && typeof ev.args === "object" ? ev.args : {};
+  const taskText = typeof parsed.task === "string" ? parsed.task : (typeof fallbackArgs.task === "string" ? fallbackArgs.task : "");
+  if (parsed.status !== "proposal" && !parsed.proposalId) return null;
+  if (!taskText.trim()) return null;
+  return {
+    proposalId: String(parsed.proposalId || `proposal-${Date.now()}`),
+    status: "proposal",
+    hubId: String(parsed.hubId || fallbackArgs.hubId || ""),
+    targetId: parsed.targetId || fallbackArgs.targetId || undefined,
+    title: String(parsed.title || fallbackArgs.title || ""),
+    task: taskText,
+    reason: String(parsed.reason || fallbackArgs.reason || ""),
+    cwd: parsed.cwd || fallbackArgs.cwd || undefined,
+    requestedAttachments: parsed.requestedAttachments || fallbackArgs.requestedAttachments || {},
+    requestedCallbackScopes: Array.isArray(parsed.requestedCallbackScopes)
+      ? parsed.requestedCallbackScopes
+      : (Array.isArray(fallbackArgs.requestedCallbackScopes) ? fallbackArgs.requestedCallbackScopes : []),
+    yolo: false,
+    taint: taintLevel || "clean",
+  };
+}
+
+function loadOptionalHubTools(ctx) {
+  try {
+    const list = createHubAgentTools(ctx);
+    return Array.isArray(list) ? list : [];
+  } catch {
+    return [];
+  }
 }
 
 function createPageLensLoop(host) {
@@ -407,6 +466,48 @@ async function executeLoop({
         onInjection: (hit) => flagInjection(hit, botMsg, session),
         onIngest: (info) => ingestTaint(info, session),
       });
+      const attachProposalOnce = (proposal) => {
+        if (!proposal || typeof proposal !== "object") return;
+        if (!Array.isArray(botMsg.hubProposals)) botMsg.hubProposals = [];
+        if (proposal.proposalId && botMsg.hubProposals.some((p) => p.proposalId === proposal.proposalId)) return;
+        botMsg.hubProposals.push(proposal);
+        hubPanel.attachProposalToTurn(botMsg.id, proposal);
+      };
+      const rawHubTools = summaryPage
+        ? []
+        : loadOptionalHubTools({
+            sendHubMessage: (msg) => chrome.runtime.sendMessage(msg),
+            getContext: () => {
+              const tabRef = capturedTab ?? state.tab;
+              const packRef = capturedPack ?? state.pack;
+              const pageUrl = packRef?.url || tabRef?.url || "";
+              const pageTitle = packRef?.title || tabRef?.title || "";
+              return {
+                tab: tabRef,
+                pack: packRef,
+                url: pageUrl,
+                page: pageUrl ? { url: pageUrl, title: pageTitle } : null,
+                defaultHub: hubPanel.getSnapshot?.().defaultHub || "opc-os",
+                sessionId: session.id,
+                windowId,
+                taint: session.taint,
+              };
+            },
+            onProposal: (rawProposal) => {
+              const normalized = parseHubProposalFromToolEvent(
+                { name: "hub_propose_delegate", ok: true, result: rawProposal },
+                session.taint?.level || "clean",
+              );
+              if (normalized) attachProposalOnce(normalized);
+            },
+          });
+      const hubTools = rawHubTools.length
+        ? withUntrustedOutput(rawHubTools, {
+            onInjection: (hit) => flagInjection(hit, botMsg, session),
+            onIngest: (info) => ingestTaint(info, session),
+          })
+        : [];
+      session._attachHubProposalOnce = attachProposalOnce;
 
       loop = summaryPage ? createArticleSummaryLoop({
         page: summaryPage,
@@ -421,7 +522,7 @@ async function executeLoop({
         },
       }) : createKernelAgentLoop({
         maxTurns: 0,
-        allTools: tools,
+        allTools: [...tools, ...hubTools],
         systemPrompt: [systemPrompt(state.settings, {
           useSkills,
           windowMail: true,
@@ -429,13 +530,16 @@ async function executeLoop({
         }), useSkills ? skillCatalogText(skills) : ""].filter(Boolean).join("\n\n"),
         get tools() {
           const lastUser = [...session.messages].reverse().find((m) => m.role === "user" && m.text);
-          return resolveActiveTools({
+          const active = resolveActiveTools({
             userText: userText || lastUser?.text || "",
             history,
             tools,
             hasVideo: Boolean((capturedPack ?? state.pack)?.hasVideo),
             requestedDomains: Array.from(requestedDomains),
           });
+          if (!hubTools.length) return active;
+          const names = new Set(active.map((t) => t.name));
+          return [...active, ...hubTools.filter((t) => !names.has(t.name))];
         },
         async interceptToolCall({ tool, args, signal: callSignal }) {
           const hitlMode = state.settings.hitlMode || "balanced";
@@ -483,6 +587,7 @@ async function executeLoop({
             capsule: session.capsule,
             taint: session.taint,
             attended: true,
+            delegationDepth: 0,
             settings: state.settings,
             elementText,
             ...(researchClient ? { ownedResearchTab: tool.name === "close_tab" && ownedResearchTab } : {}),
@@ -742,6 +847,10 @@ async function executeLoop({
             finishTraceTool(botMsg, ev);
             setSessionLivePhase(session, "waiting");
             paintBot(botMsg, { session });
+            if (ev.name === "hub_propose_delegate") {
+              const proposal = parseHubProposalFromToolEvent(ev, session.taint?.level || "clean");
+              if (proposal) session._attachHubProposalOnce?.(proposal);
+            }
           }
         } catch (err) {
           console.warn("[pagelens] onEvent", err);
@@ -1240,6 +1349,7 @@ export {
   lastUserAskedForSkill,
   confirmAgentSettingsChange,
   applyAgentSettings,
+  parseHubProposalFromToolEvent,
   createPageLensLoop,
   executeLoop,
   withTimeout,

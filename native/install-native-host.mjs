@@ -18,6 +18,7 @@ import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 import { HOST_NAME } from "./pagelens-host.mjs";
+import { writeBinIndex } from "./hubs/bin-resolver.mjs";
 import { checkMacAccessibility, ensureMacAxHelper } from "./saved-tab-groups.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -266,6 +267,10 @@ async function agentCommands() {
   return false;
 }
 
+export function installBinIndex({ home: homeDir = home, env = process.env, indexPath, overrides } = {}) {
+  return writeBinIndex({ home: homeDir, env, indexPath, overrides });
+}
+
 function main() {
   if (hasFlag("--help") || hasFlag("-h")) {
     console.log(`Usage:
@@ -297,8 +302,13 @@ function main() {
 
   const runner = writeWrapper();
   const written = dirs.map((dir) => writeHostManifest(dir, runner, ids));
+  const binIndex = installBinIndex({ home, env: process.env });
+  const binSummary = Object.entries(binIndex.bins)
+    .map(([name, resolved]) => `${name}=${resolved || "(none)"}`)
+    .join(", ");
   console.log(`host: ${HOST_NAME}`);
   console.log(`runner: ${runner}`);
+  console.log(`bin-index: ${binIndex.indexPath} [${binSummary}]`);
   console.log(`extension-id: ${ids.join(", ")}`);
   console.log(`manifest:\n${written.join("\n")}`);
   console.log("请到 chrome://extensions 重新加载 PageLens，再到设置点「测试 host」。");

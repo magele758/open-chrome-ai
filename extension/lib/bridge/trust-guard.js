@@ -6,7 +6,9 @@
  * bridge 工具名到 P4 判定用的工具名的映射都在这里；bridge/index.js 与 inbox 只调用 enforceTokenGuards。
  */
 import { checkEgress, buildEgressPolicy } from "../agent/egress.js";
+import { decideToolCall } from "../agent/trust/decide.js";
 import { IRREVERSIBLE_ITEMS, matchIrreversible, normalizeIrreversibleActions } from "../agent/trust/irreversible.js";
+import { READ_ONLY_TOOLS } from "../agent/trust/tool-classes.js";
 import { isSensitiveSetting } from "../agent/settings-tools.js";
 import { BridgeError, ERROR_CODES } from "./protocol.js";
 import { isSensitiveUploadPath } from "./tools-browser.js";
@@ -127,4 +129,379 @@ export async function enforceTokenGuards(toolName, args = {}, { record, settings
     hint: "已放入待批准队列。请用户在 PageLens 侧栏「待批准」里批准，然后用完全相同的参数重试（每次批准只放行一次）。",
     details: { pendingId: entry.id, item: { id: item.id, label: item.label } },
   });
+}
+
+// ---- Ephemeral Task Token Guards & Wait-For Reentrancy Table ----
+
+const BRIDGE_READ_ONLY_TOOLS = new Set([
+  ...READ_ONLY_TOOLS,
+  "read_rendered_html",
+  "pick_rich_editor",
+  "wechat_pick_body_editor",
+  "verify_editor_content",
+  "list_windows",
+  "list_tools",
+  "job_status",
+  "audit_log",
+  "events_subscribe",
+  "events_unsubscribe",
+  "events_poll",
+]);
+
+const TASK_TRUST_ALIASES = Object.freeze({
+  set_input_value: "fill",
+  paste_rich_trusted: "paste_into_page",
+  activate_tab: "switch_tab",
+  go_back: "navigate_tab",
+  go_forward: "navigate_tab",
+  set_checks: "click",
+  copy_selection_trusted: "copy_selection",
+  "inbox.cose_publish": "cose_publish",
+  "inbox.paste_html": "paste_into_page",
+  "inbox.wechat_fill_draft": "paste_into_page",
+});
+
+function isTaskDelegationLoopTool(toolName) {
+  return toolName === "run_agent_task" || toolName.startsWith("agent_task_");
+}
+
+/**
+ * 等待链重入检测表：记录“等待者 → 被等待目标”（例如 PageLens 会话/任务 A 正在等待外部任务 B），
+ * 通过 BFS 检出直接或传递环路（A→B→A / A→B→C→A），阻断重入死锁与递归放大。
+ */
+export function createWaitForTable() {
+  const edges = new Map(); // waiterId -> Set<targetId>
+  const byCorrelation = new Map(); // correlationId -> Set<taskId>
+
+  function addWait(waiterId, targetId, { correlationId = null } = {}) {
+    const w = String(waiterId || "").trim();
+    const t = String(targetId || "").trim();
+    if (!w || !t) return;
+    if (!edges.has(w)) edges.set(w, new Set());
+    edges.get(w).add(t);
+    if (correlationId) {
+      const c = String(correlationId).trim();
+      if (!byCorrelation.has(c)) byCorrelation.set(c, new Set());
+      byCorrelation.get(c).add(t);
+    }
+  }
+
+  function removeWait(waiterId, targetId) {
+    const w = String(waiterId || "").trim();
+    const t = String(targetId || "").trim();
+    const set = edges.get(w);
+    if (set) {
+      set.delete(t);
+      if (set.size === 0) edges.delete(w);
+    }
+  }
+
+  function clearWaiter(waiterId) {
+    edges.delete(String(waiterId || "").trim());
+  }
+
+  function clearTarget(targetId) {
+    const t = String(targetId || "").trim();
+    for (const [w, set] of edges) {
+      set.delete(t);
+      if (set.size === 0) edges.delete(w);
+    }
+    for (const [c, set] of byCorrelation) {
+      set.delete(t);
+      if (set.size === 0) byCorrelation.delete(c);
+    }
+  }
+
+  /** 若加入边 fromId -> toId 会形成环（即从 toId 沿现有等待边可达 fromId），返回 true。 */
+  function wouldCycle(fromId, toId) {
+    const from = String(fromId || "").trim();
+    const to = String(toId || "").trim();
+    if (!from || !to) return false;
+    if (from === to) return true;
+    const visited = new Set([to]);
+    const queue = [to];
+    while (queue.length) {
+      const cur = queue.shift();
+      const nexts = edges.get(cur);
+      if (!nexts) continue;
+      for (const next of nexts) {
+        if (next === from) return true;
+        if (!visited.has(next)) {
+          visited.add(next);
+          queue.push(next);
+        }
+      }
+    }
+    return false;
+  }
+
+  function hasCorrelation(correlationId) {
+    const c = String(correlationId || "").trim();
+    return Boolean(c && byCorrelation.get(c)?.size);
+  }
+
+  function isWaitingOn(waiterId, targetId) {
+    return Boolean(edges.get(String(waiterId || "").trim())?.has(String(targetId || "").trim()));
+  }
+
+  return {
+    addWait,
+    removeWait,
+    clearWaiter,
+    clearTarget,
+    wouldCycle,
+    hasCorrelation,
+    isWaitingOn,
+    size: () => edges.size,
+  };
+}
+
+function mapContainsCycle(map, fromId, targetId) {
+  const from = String(fromId || "").trim();
+  const to = String(targetId || "").trim();
+  if (!from || !to) return false;
+  if (from === to) return true;
+  const visited = new Set([to]);
+  const queue = [to];
+  while (queue.length) {
+    const cur = queue.shift();
+    const val = map.get(cur);
+    const nexts = val instanceof Set ? [...val] : Array.isArray(val) ? val : val ? [val] : [];
+    for (const n of nexts) {
+      const s = String(n || "").trim();
+      if (s === from) return true;
+      if (s && !visited.has(s)) {
+        visited.add(s);
+        queue.push(s);
+      }
+    }
+  }
+  return false;
+}
+
+function checkWaitForReentrancy(record, request, ctx) {
+  const waitFor = ctx?.waitFor;
+  if (!waitFor) return;
+  const args = request?.args || {};
+  const candidates = [
+    ctx.targetTaskId,
+    ctx.targetSessionId,
+    ctx.targetId,
+    request?.targetTaskId,
+    request?.targetSessionId,
+    request?.targetId,
+    args.targetTaskId,
+    args.taskId,
+    args.sessionId,
+    args.targetSessionId,
+  ]
+    .map((v) => String(v || "").trim())
+    .filter(Boolean);
+
+  const winId = ctx.tab?.windowId ?? (Number.isInteger(Number(args.windowId)) ? Number(args.windowId) : null);
+  if (winId != null) candidates.push(`window:${winId}`);
+  const reqCorr = String(request?.correlationId || args?.correlationId || ctx?.correlationId || "").trim();
+  if (reqCorr) candidates.push(reqCorr);
+
+  const selfNodes = [record.taskId, record.correlationId].map((v) => String(v || "").trim()).filter(Boolean);
+
+  let hit = false;
+  if (typeof waitFor.wouldCycle === "function") {
+    for (const self of selfNodes) {
+      for (const target of candidates) {
+        if (waitFor.wouldCycle(self, target)) {
+          hit = true;
+          break;
+        }
+      }
+      if (hit) break;
+    }
+    if (!hit && reqCorr && typeof waitFor.hasCorrelation === "function" && waitFor.hasCorrelation(reqCorr)) {
+      hit = true;
+    }
+  } else if (waitFor instanceof Set) {
+    if (candidates.some((c) => waitFor.has(c))) hit = true;
+    if (!hit && ctx.reentrant === true && selfNodes.some((s) => waitFor.has(s))) hit = true;
+  } else if (waitFor instanceof Map) {
+    for (const self of selfNodes) {
+      for (const target of candidates) {
+        if (mapContainsCycle(waitFor, self, target)) {
+          hit = true;
+          break;
+        }
+      }
+      if (hit) break;
+    }
+  } else if (typeof waitFor === "function") {
+    hit = Boolean(waitFor(record, request, ctx));
+  }
+
+  if (hit) {
+    throw new BridgeError(ERROR_CODES.REENTRANT_DELEGATION, "检测到委派等待链重入循环，已拒绝回调。", {
+      retryable: false,
+      details: { taskId: record.taskId || null, correlationId: record.correlationId || null, tool: String(request?.tool || "") },
+    });
+  }
+}
+
+function collectReferencedTabIds(args, ctx) {
+  const out = [];
+  if (Number.isInteger(ctx?.tab?.id)) out.push(ctx.tab.id);
+  if (Number.isInteger(args?.tabId)) out.push(args.tabId);
+  if (Number.isInteger(args?.source?.tabId)) out.push(args.source.tabId);
+  if (Number.isInteger(args?.groupWithTab)) out.push(args.groupWithTab);
+  if (Array.isArray(args?.tabIds)) {
+    for (const id of args.tabIds) if (Number.isInteger(id)) out.push(id);
+  }
+  return [...new Set(out)];
+}
+
+function collectReferencedWindowIds(args, ctx) {
+  const out = [];
+  if (Number.isInteger(ctx?.tab?.windowId)) out.push(ctx.tab.windowId);
+  if (Number.isInteger(args?.windowId)) out.push(args.windowId);
+  return [...new Set(out)];
+}
+
+/**
+ * 短期回调 Task Token 专属护栏：
+ * 1. 禁止调用 run_agent_task / agent_task_*（DELEGATION_LOOP, retryable: false）
+ * 2. 校验吊销、expiresAt、absMaxAt 与 maxCalls（UNAUTHORIZED）
+ * 3. 检查 wait-for 重入表（REENTRANT_DELEGATION, retryable: false）
+ * 4. 校验 bind.tabIds / bind.windowId / allowNewTabs（TASK_SCOPE_VIOLATION, retryable: false）
+ * 5. 若 record.taint !== "clean" 且为写/操作工具，用 decideToolCall({ attended: false }) 校验 record.capsule
+ */
+export function enforceTaskTokenGuards(record, request, ctx = {}) {
+  if (!record || record.kind !== "task") {
+    return { ok: true, isTaskToken: false, decision: null };
+  }
+  const toolName = String(request?.tool || request?.toolName || "").trim();
+  const args = request?.args && typeof request.args === "object" ? request.args : {};
+
+  // 1. 深度 1 结构防环
+  if (isTaskDelegationLoopTool(toolName)) {
+    throw new BridgeError(ERROR_CODES.DELEGATION_LOOP, `任务回调 token 禁止调用 ${toolName}（最大委派深度为 1）。`, {
+      retryable: false,
+      details: { taskId: record.taskId || null, tool: toolName },
+    });
+  }
+
+  // 2. 有效期（expiresAt / absMaxAt）与最大调用次数（maxCalls）
+  const now = typeof ctx.now === "function" ? ctx.now() : (ctx.now ?? Date.now());
+  if (record.revokedAt != null) {
+    throw new BridgeError(ERROR_CODES.UNAUTHORIZED, `任务 token「${record.name || record.id}」已吊销。`, {
+      retryable: false,
+    });
+  }
+  if ((record.absMaxAt != null && now >= record.absMaxAt) || (record.expiresAt != null && now >= record.expiresAt)) {
+    throw new BridgeError(ERROR_CODES.UNAUTHORIZED, `任务 token「${record.name || record.id}」已过期。`, {
+      retryable: false,
+      details: { expiresAt: record.expiresAt ?? null, absMaxAt: record.absMaxAt ?? null },
+    });
+  }
+  const callsUsed = Number.isInteger(ctx.callCount) ? ctx.callCount : (record.callCount || 0);
+  if (record.maxCalls != null && callsUsed >= record.maxCalls) {
+    throw new BridgeError(ERROR_CODES.UNAUTHORIZED, `任务 token「${record.name || record.id}」已达到最大调用次数上限（${record.maxCalls}）。`, {
+      retryable: false,
+      details: { maxCalls: record.maxCalls, callCount: callsUsed },
+    });
+  }
+
+  // 3. wait-for 重入环路检测
+  checkWaitForReentrancy(record, request, ctx);
+
+  // 4. bind.tabIds / bind.windowId / allowNewTabs 范围强制
+  const bind = record.bind || {};
+  const boundTabIds = new Set([
+    ...(Array.isArray(bind.tabIds) ? bind.tabIds : []),
+    ...(ctx.adoptedTabIds ? [...ctx.adoptedTabIds] : []),
+  ]);
+  const boundWindowId = Number.isInteger(bind.windowId) ? bind.windowId : null;
+  const allowNewTabs = bind.allowNewTabs === true;
+
+  if (toolName === "open_tab" || toolName === "create_window") {
+    if (!allowNewTabs) {
+      throw new BridgeError(ERROR_CODES.TASK_SCOPE_VIOLATION, `任务 token 未允许新建标签或窗口（allowNewTabs=false）：${toolName}`, {
+        retryable: false,
+        details: { tool: toolName, allowNewTabs: false },
+      });
+    }
+    if (toolName === "create_window" && boundWindowId != null) {
+      throw new BridgeError(ERROR_CODES.TASK_SCOPE_VIOLATION, `任务 token 已绑定到窗口 ${boundWindowId}，禁止新建窗口。`, {
+        retryable: false,
+        details: { tool: toolName, boundWindowId },
+      });
+    }
+  }
+
+  if (boundTabIds.size > 0) {
+    for (const tid of collectReferencedTabIds(args, ctx)) {
+      if (!boundTabIds.has(tid)) {
+        throw new BridgeError(ERROR_CODES.TASK_SCOPE_VIOLATION, `标签 ${tid} 不在任务 token 绑定的标签范围内。`, {
+          retryable: false,
+          details: { tabId: tid, boundTabIds: [...boundTabIds] },
+        });
+      }
+    }
+  }
+
+  if (boundWindowId != null) {
+    for (const wid of collectReferencedWindowIds(args, ctx)) {
+      if (wid !== boundWindowId) {
+        throw new BridgeError(ERROR_CODES.TASK_SCOPE_VIOLATION, `窗口 ${wid} 不在任务 token 绑定的窗口（${boundWindowId}）内。`, {
+          retryable: false,
+          details: { windowId: wid, boundWindowId },
+        });
+      }
+    }
+  }
+
+  // 5. 污点非 clean 时的写/操作工具必须落入 record.capsule（经 decideToolCall attended:false 校验）
+  let decision = null;
+  if (ctx.checkTrust !== false && ctx.checkTab !== false && !BRIDGE_READ_ONLY_TOOLS.has(toolName) && record.taint !== "clean") {
+    const mappedTool = TASK_TRUST_ALIASES[toolName] || toolName;
+    const targetUrl = String(ctx.targetUrl || ctx.tab?.url || args?.url || "");
+    const sourceUrl = String(ctx.sourceUrl || ctx.tab?.url || "");
+    decision = decideToolCall({
+      toolName: mappedTool,
+      args,
+      targetUrl,
+      userUrl: sourceUrl,
+      capsule: record.capsule || null,
+      taint: record.taint || "data",
+      attended: false,
+      settings: ctx.settings || {},
+      tokenEgress: [...(record.origins || []), ...(record.egress || [])],
+      skipIrreversible: false,
+      elementText: String(ctx.elementText || ""),
+      delegationDepth: record.delegationDepth ?? 1,
+    });
+
+    if (decision.decision === "deny") {
+      if (decision.code === ERROR_CODES.EGRESS_NOT_ALLOWED) {
+        throw new BridgeError(ERROR_CODES.EGRESS_NOT_ALLOWED, decision.reason, {
+          retryable: false,
+          details: decision.egress || undefined,
+        });
+      }
+      if (decision.code === ERROR_CODES.DELEGATION_LOOP) {
+        throw new BridgeError(ERROR_CODES.DELEGATION_LOOP, decision.reason, { retryable: false });
+      }
+      if (decision.code === "SENSITIVE_PATH") {
+        throw new BridgeError(ERROR_CODES.PATH_NOT_ALLOWED, decision.reason, { retryable: false });
+      }
+      throw new BridgeError(ERROR_CODES.TASK_SCOPE_VIOLATION, decision.reason, {
+        retryable: false,
+        details: { trustCode: decision.code, taint: decision.taint, inCapsule: decision.inCapsule },
+      });
+    }
+    if (decision.decision === "queue" && !ctx.deferQueue) {
+      throw new BridgeError(ERROR_CODES.CONFIRMATION_REQUIRED, decision.reason, {
+        retryable: true,
+        details: { item: decision.irreversible },
+      });
+    }
+  }
+
+  return { ok: true, isTaskToken: true, decision };
 }

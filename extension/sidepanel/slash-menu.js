@@ -1,5 +1,6 @@
 import { withTimeout } from "./agent-loop.js";
 import { $ } from "./dom.js";
+import { hubPanel } from "./hub-panel.js";
 import { fitInput, renderModelLine, skillsOn } from "./model-line.js";
 import { settingsPage } from "./panel-refs.js";
 import { setView } from "./session.js";
@@ -9,10 +10,41 @@ import { state } from "./state.js";
 import { escapeAttr } from "./text-providers-ui.js";
 import { loadRuntimeSkills } from "../lib/agent/skills.js";
 import { ensureSkillBody, skillFolderStatus } from "../lib/skill-folder.js";
-import { applySlashItem, filterSlashItems, parseSlashToken, slashItemsFromSkills } from "../lib/slash.js";
+import { applySlashItem, filterSlashItems, parseSlashToken, slashItemsFromHubs, slashItemsFromSkills } from "../lib/slash.js";
 
 let skillScanGen = 0;
 let slash = { open: false, items: [], index: 0, token: null };
+let hubItemsProvider = () => hubPanel.getOnlineHubSlashItems();
+let hubPickHandler = (item) => {
+  hubPanel.setHubTargetChip({
+    hubId: item.hub?.id || item.id,
+    hubName: item.name,
+  });
+};
+
+function configureSlashHubs({ getHubItems, onPickHub } = {}) {
+  if (typeof getHubItems === "function") hubItemsProvider = getHubItems;
+  if (typeof onPickHub === "function") hubPickHandler = onPickHub;
+}
+
+function removeSlashToken(text, token) {
+  const res = applySlashItem(text, token, { kind: "hub" });
+  return { text: res.text, cursor: res.cursor };
+}
+
+function normalizeHubSlashItems(raw) {
+  const list = Array.isArray(raw) ? raw : [];
+  const out = [];
+  for (const entry of list) {
+    if (!entry || typeof entry !== "object") continue;
+    if (entry.kind === "hub") {
+      if (entry.hub?.available !== false) out.push(entry);
+    } else if (entry.id) {
+      out.push(...slashItemsFromHubs([entry]));
+    }
+  }
+  return out;
+}
 
 function hideSlashMenu() {
   slash = { open: false, items: [], index: 0, token: null };
@@ -34,31 +66,42 @@ function renderSlashMenu() {
   if (!slash.items.length) {
     const empty = document.createElement("div");
     empty.className = "slash-empty";
-    empty.textContent = state.skillsMetaLoading
+    empty.textContent = skillsOn() && state.skillsMetaLoading
       ? "正在扫描 skill…"
-      : state.skillsMetaError
+      : skillsOn() && state.skillsMetaError
         ? state.skillsMetaError
-        : (state.skills || []).length
-          ? "没有匹配的 skill"
-          : "没有可用 skill。到设置选择 skill 目录。";
+        : skillsOn()
+          ? ((state.skills || []).length ? "没有匹配的 skill 或本机 Agent" : "没有可用 skill。到设置选择 skill 目录。")
+          : "没有匹配的本机 Agent";
     el.appendChild(empty);
     return;
   }
   slash.items.forEach((item, i) => {
     const btn = document.createElement("button");
     btn.type = "button";
-    btn.className = "slash-item" + (i === slash.index ? " active" : "");
+    const isHub = item.kind === "hub";
+    btn.className = "slash-item" + (isHub ? " is-hub" : "") + (i === slash.index ? " active" : "");
     btn.setAttribute("role", "option");
+    btn.dataset.kind = isHub ? "hub" : "skill";
+    if (isHub) btn.dataset.hubId = String(item.hub?.id || item.id || "");
     const n = document.createElement("div");
     n.className = "n";
     n.textContent = item.name;
     btn.appendChild(n);
-    const detail = [item.id !== item.name ? item.id : "", item.hint].filter(Boolean).join(" · ");
+    const detail = isHub
+      ? String(item.hint || "")
+      : [item.id !== item.name ? item.id : "", item.hint].filter(Boolean).join(" · ");
     if (detail) {
       const d = document.createElement("div");
       d.className = "d";
       d.textContent = detail;
       btn.appendChild(d);
+    }
+    if (isHub) {
+      const badge = document.createElement("span");
+      badge.className = "slash-kind-badge";
+      badge.textContent = "本机 Agent";
+      btn.appendChild(badge);
     }
     btn.addEventListener("pointerdown", (e) => {
       e.preventDefault();
@@ -71,7 +114,9 @@ function renderSlashMenu() {
 
 function updateSlashMenu() {
   const input = $("input");
-  if (!input || state.view !== "chat" || !skillsOn()) {
+  const rawHubItems = normalizeHubSlashItems(hubItemsProvider?.());
+  const showSkills = skillsOn();
+  if (!input || state.view !== "chat" || (!showSkills && !rawHubItems.length)) {
     hideSlashMenu();
     return;
   }
@@ -80,13 +125,18 @@ function updateSlashMenu() {
     hideSlashMenu();
     return;
   }
-  if (state.skillsMetaLoading || !state.skillsMetaReady) {
-    slash = { open: true, items: [], index: 0, token };
+  if (showSkills && (state.skillsMetaLoading || !state.skillsMetaReady)) {
+    const hubOnly = filterSlashItems(rawHubItems, token.query);
+    slash = { open: true, items: hubOnly, index: 0, token };
     renderSlashMenu();
     if (!state.skillsMetaLoading && !state.skillsMetaError) ensureSkillsMeta();
     return;
   }
-  const items = filterSlashItems(slashItemsFromSkills(state.skills), token.query);
+  const combined = [
+    ...rawHubItems,
+    ...(showSkills ? slashItemsFromSkills(state.skills) : []),
+  ];
+  const items = filterSlashItems(combined, token.query);
   const sameQuery = slash.open && slash.token && slash.token.query === token.query;
   slash = {
     open: true,
@@ -106,6 +156,16 @@ function pickSlashItem(item) {
   const token = slash.token || parseSlashToken(input.value, input.selectionStart);
   if (!token) {
     hideSlashMenu();
+    return;
+  }
+  if (item.kind === "hub") {
+    const next = applySlashItem(input.value, token, item);
+    input.value = next.text;
+    input.setSelectionRange(next.cursor, next.cursor);
+    hideSlashMenu();
+    hubPickHandler?.(item);
+    fitInput();
+    input.focus();
     return;
   }
   const next = applySlashItem(input.value, token, item);
@@ -278,6 +338,8 @@ function openShortcutSettings() {
 export {
   skillScanGen,
   slash,
+  configureSlashHubs,
+  removeSlashToken,
   hideSlashMenu,
   renderSlashMenu,
   updateSlashMenu,

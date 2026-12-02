@@ -14,6 +14,18 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { MAX_PORT_MESSAGE_BYTES, SOCKET_PROTOCOL, connectGateway, createBroker, defaultSocketPath } from "./gateway.mjs";
+import { createBinResolver } from "./hubs/bin-resolver.mjs";
+import { assertWithinNativeFrame, createPayloadStore } from "./hubs/payload-store.mjs";
+import { createHubRegistry } from "./hubs/registry.mjs";
+import {
+  HUB_ERROR_CODES,
+  HUB_PROTOCOL,
+  HubError,
+  MAX_NATIVE_FRAME_BYTES,
+  isValidProfileMarker,
+  serializeHubError,
+  utf8ByteLength,
+} from "./hubs/types.mjs";
 import { shellPolicyBlock } from "../extension/lib/agent/shell-policy.js";
 import { loadProductDirectory, readProductSizeChartChunk } from "./product-directory.mjs";
 import { pickProductDirectory } from "./product-directory-picker.mjs";
@@ -472,10 +484,142 @@ export function handleFs(req) {
   }
 }
 
-export async function handleRequest(req, { pickDirectory = pickProductDirectory } = {}) {
+let defaultHubRegistry = null;
+
+function getDefaultHubRegistry() {
+  if (!defaultHubRegistry) {
+    defaultHubRegistry = createHubRegistry({
+      payloadStore: createPayloadStore(),
+      binResolver: createBinResolver(),
+    });
+  }
+  return defaultHubRegistry;
+}
+
+/**
+ * Guarantees every outbound host->extension frame is strictly < 1 MiB UTF-8.
+ * Oversized hub frames are auto-externalized via payloadStore (0600 by-ref);
+ * if still >= 1 MiB (or no store), returns a clean PAYLOAD_TOO_LARGE error frame.
+ */
+export function prepareOutboundHubFrame(frame, payloadStore) {
+  try {
+    assertWithinNativeFrame(frame, MAX_NATIVE_FRAME_BYTES);
+    return frame;
+  } catch (err) {
+    if (!(err instanceof HubError) || err.code !== HUB_ERROR_CODES.PAYLOAD_TOO_LARGE) {
+      throw err;
+    }
+  }
+
+  if (payloadStore && frame && typeof frame === "object") {
+    try {
+      if (frame.type === "hub.result" && frame.ok) {
+        const payloadRef = payloadStore.put(JSON.stringify(frame.result), { mime: "application/json" });
+        const slim = {
+          type: "hub.result",
+          callId: frame.callId ?? null,
+          ok: true,
+          externalized: true,
+          payloadRef,
+        };
+        assertWithinNativeFrame(slim, MAX_NATIVE_FRAME_BYTES);
+        return slim;
+      }
+      if (frame.type === "hub.event") {
+        const payloadRef = payloadStore.put(JSON.stringify(frame.event), { mime: "application/json" });
+        const slim = {
+          type: "hub.event",
+          profileMarker: frame.profileMarker,
+          hubId: frame.hubId,
+          seq: frame.seq,
+          event: {
+            type: typeof frame.event?.type === "string" ? frame.event.type : "externalized",
+            externalized: true,
+            payloadRef,
+          },
+        };
+        assertWithinNativeFrame(slim, MAX_NATIVE_FRAME_BYTES);
+        return slim;
+      }
+      if (frame.op === "hub" && frame.ok) {
+        const payloadRef = payloadStore.put(JSON.stringify(frame.result), { mime: "application/json" });
+        const slim = {
+          ok: true,
+          op: "hub",
+          method: frame.method,
+          externalized: true,
+          payloadRef,
+        };
+        assertWithinNativeFrame(slim, MAX_NATIVE_FRAME_BYTES);
+        return slim;
+      }
+    } catch {
+      /* fall through to PAYLOAD_TOO_LARGE error */
+    }
+  }
+
+  const bytes = utf8ByteLength(frame);
+  const errorObj = serializeHubError(
+    new HubError(
+      HUB_ERROR_CODES.PAYLOAD_TOO_LARGE,
+      `Native frame exceeds 1 MiB limit (${bytes} bytes >= ${MAX_NATIVE_FRAME_BYTES} bytes)`,
+      {
+        retryable: false,
+        hint: "Use payloadStore by-ref payloadRef or chunked transfer.",
+        details: { bytes, maxBytes: MAX_NATIVE_FRAME_BYTES },
+      },
+    ),
+  );
+
+  if (frame?.type === "hub.result") {
+    return {
+      type: "hub.result",
+      callId: typeof frame.callId === "string" ? frame.callId.slice(0, 128) : frame.callId ?? null,
+      ok: false,
+      error: errorObj,
+    };
+  }
+  if (frame?.type === "hub.event") {
+    return {
+      type: "hub.event",
+      profileMarker: typeof frame.profileMarker === "string" ? frame.profileMarker.slice(0, 128) : "default",
+      hubId: typeof frame.hubId === "string" ? frame.hubId.slice(0, 64) : "unknown",
+      seq: frame.seq,
+      event: { type: "hub.error", error: errorObj },
+    };
+  }
+  if (frame?.op === "hub") {
+    return { ok: false, op: "hub", method: frame.method, error: errorObj };
+  }
+  return {
+    ok: false,
+    ...(typeof frame?.op === "string" ? { op: frame.op } : {}),
+    code: HUB_ERROR_CODES.PAYLOAD_TOO_LARGE,
+    error: errorObj.message,
+  };
+}
+
+export async function handleRequest(req, { pickDirectory = pickProductDirectory, hubRegistry } = {}) {
   const op = String(req?.op || "").trim();
   if (op === "learn_clip") return writeLearningClip(req.clip);
   if (op === "saved_tab_groups") return handleSavedTabGroups(req);
+  if (op === "hub") {
+    const registry = hubRegistry || getDefaultHubRegistry();
+    const method = String(req.method || req.action || "").trim();
+    const profileMarker = req.profileMarker || "default";
+    try {
+      if (!method) {
+        throw new HubError(HUB_ERROR_CODES.BAD_ARGS, "hub method is required");
+      }
+      const result =
+        method === "reconcile" || method === "hub.reconcile"
+          ? await registry.reconcile({ profileMarker, cursors: req.cursors || req.args?.cursors || {} })
+          : await registry.call(method, req.args || {}, { profileMarker });
+      return prepareOutboundHubFrame({ ok: true, op: "hub", method, result }, registry.payloadStore);
+    } catch (err) {
+      return { ok: false, op: "hub", method, error: serializeHubError(err) };
+    }
+  }
   if (op === "ping") {
     return {
       ok: true,
@@ -957,20 +1101,75 @@ function writeReply(obj) {
 }
 
 /**
- * Chrome 端口上的消息分发。一次性 op（ping/exec/fs/clipboard_write）照旧一问一答；
- * connectNative 长连接发 broker.start 后进入 broker 模式，bridge.* 消息转给 socket 会话。
+ * Chrome 端口上的消息分发。一次性 op（ping/exec/fs/clipboard_write/hub）照旧一问一答；
+ * connectNative 长连接可独立发 hub.attach（出站 External Agent Hub，不绑定 bridge.sock）
+ * 或 broker.start（入站 MCP 网关，绑定 bridge.sock），两者互不影响。
  */
-export function createHostMessageHandler({ write, socketPath = defaultSocketPath(), makeBroker = createBroker, log = () => {} }) {
+export function createHostMessageHandler({
+  write,
+  socketPath = defaultSocketPath(),
+  makeBroker = createBroker,
+  log = () => {},
+  hubRegistry,
+  payloadStore,
+  binResolver,
+  tasksDir,
+}) {
   let broker = null;
   let starting = null;
-  const draft = draftPort(write);
+  let registryInstance = hubRegistry || null;
+  const ownsRegistry = !hubRegistry;
+  const attachedProfiles = new Map();
+  let activeProfileMarker = "default";
+
+  function getHubRegistry() {
+    if (!registryInstance) {
+      const store = payloadStore || createPayloadStore();
+      const resolver = binResolver || createBinResolver();
+      registryInstance = createHubRegistry({ payloadStore: store, binResolver: resolver, tasksDir });
+    }
+    return registryInstance;
+  }
+
+  function safeWrite(obj) {
+    if (obj?.type === "bridge.call") {
+      const bytes = utf8ByteLength(obj);
+      if (bytes >= MAX_NATIVE_FRAME_BYTES) {
+        broker?.handleExtensionMessage({
+          type: "bridge.result",
+          sessionId: obj.sessionId,
+          callId: obj.callId,
+          response: {
+            v: 1,
+            id: obj.request?.id ?? null,
+            ok: false,
+            error: {
+              code: HUB_ERROR_CODES.PAYLOAD_TOO_LARGE,
+              message: `bridge.call exceeds 1 MiB native frame limit (${bytes} bytes >= ${MAX_NATIVE_FRAME_BYTES} bytes)`,
+              retryable: false,
+              hint: "Pass large data by payloadStore reference instead of inline.",
+              details: { bytes, maxBytes: MAX_NATIVE_FRAME_BYTES },
+            },
+            meta: {},
+          },
+        });
+        return;
+      }
+      write(obj);
+      return;
+    }
+    const store = registryInstance?.payloadStore || payloadStore || null;
+    write(prepareOutboundHubFrame(obj, store));
+  }
+
+  const draft = draftPort(safeWrite);
   let pendingRead;
   let inspecting = false;
 
   async function startBroker() {
     if (broker) return broker;
     starting ||= (async () => {
-      const b = makeBroker({ socketPath, post: write, log });
+      const b = makeBroker({ socketPath, post: safeWrite, log });
       await b.start();
       broker = b;
       return b;
@@ -983,8 +1182,8 @@ export function createHostMessageHandler({ write, socketPath = defaultSocketPath
   return {
     async onMessage(msg) {
       if (msg?.type === "mx.create" || msg?.type === "mx.repair" || msg?.type === "mx.seller") {
-        try { write({ type: "mx.done", ok: true, result: await draft.start(msg) }); }
-        catch (e) { write({ type: "mx.done", ok: false, error: e.message }); }
+        try { safeWrite({ type: "mx.done", ok: true, result: await draft.start(msg) }); }
+        catch (e) { safeWrite({ type: "mx.done", ok: false, error: e.message }); }
         return;
       }
       if (msg?.type === "mx.tool_result") { draft.reply(msg); return; }
@@ -995,11 +1194,11 @@ export function createHostMessageHandler({ write, socketPath = defaultSocketPath
           const { inspectWithPtc } = await import("./mx-ptc-inspect.mjs");
           const result = await inspectWithPtc(msg, () => new Promise((resolve, reject) => {
             pendingRead = { resolve, reject };
-            write({ type: "ptc.read_saved" });
+            safeWrite({ type: "ptc.read_saved" });
           }));
-          write({ type: "ptc.done", ok: true, result });
+          safeWrite({ type: "ptc.done", ok: true, result });
         } catch (error) {
-          write({ type: "ptc.done", ok: false, error: error.message });
+          safeWrite({ type: "ptc.done", ok: false, error: error.message });
         } finally { pendingRead = null; inspecting = false; }
         return;
       }
@@ -1010,44 +1209,190 @@ export function createHostMessageHandler({ write, socketPath = defaultSocketPath
         else pending?.reject(Error(msg.error || "Browser read failed"));
         return;
       }
+      if (msg?.type === "hub.attach") {
+        const registry = getHubRegistry();
+        const protocol = msg.protocol ?? HUB_PROTOCOL;
+        if (protocol !== HUB_PROTOCOL) {
+          safeWrite({
+            type: "hub.error",
+            protocol: HUB_PROTOCOL,
+            error: serializeHubError(new HubError(HUB_ERROR_CODES.BAD_ARGS, `Unsupported hub protocol: ${protocol}`)),
+          });
+          return;
+        }
+        const marker =
+          msg.profileMarker === undefined || msg.profileMarker === null || msg.profileMarker === ""
+            ? "default"
+            : msg.profileMarker;
+        if (!isValidProfileMarker(marker)) {
+          safeWrite({
+            type: "hub.error",
+            protocol: HUB_PROTOCOL,
+            error: serializeHubError(new HubError(HUB_ERROR_CODES.BAD_ARGS, `Invalid profileMarker: ${String(marker)}`)),
+          });
+          return;
+        }
+        const prevSink = attachedProfiles.get(marker);
+        if (prevSink) {
+          registry.detachTransport(marker, prevSink);
+        }
+        const sink = (evt) => {
+          safeWrite({
+            type: "hub.event",
+            profileMarker: evt.profileMarker || marker,
+            hubId: evt.hubId,
+            seq: evt.seq,
+            event: evt.event,
+          });
+        };
+        registry.attachTransport(marker, sink, { defaultHub: msg.defaultHub, config: msg.config });
+        attachedProfiles.set(marker, sink);
+        activeProfileMarker = marker;
+        try {
+          const listed = await registry.listHubs({ profileMarker: marker });
+          safeWrite({
+            type: "hub.ready",
+            protocol: HUB_PROTOCOL,
+            hostVersion: HOST_VERSION,
+            profileMarker: marker,
+            defaultHub: listed.defaultHub,
+            defaultAvailable: listed.defaultAvailable,
+            fallbackHub: listed.fallbackHub,
+            fallbackReason: listed.fallbackReason,
+            hubs: listed.hubs,
+          });
+        } catch (err) {
+          safeWrite({
+            type: "hub.error",
+            protocol: HUB_PROTOCOL,
+            error: serializeHubError(err),
+          });
+        }
+        return;
+      }
+      if (msg?.type === "hub.reconcile") {
+        const registry = getHubRegistry();
+        const callId = msg.callId ?? null;
+        const marker = msg.profileMarker || activeProfileMarker || "default";
+        try {
+          const result = await registry.reconcile({ profileMarker: marker, cursors: msg.cursors || {} });
+          safeWrite({ type: "hub.result", callId, ok: true, result });
+        } catch (err) {
+          safeWrite({ type: "hub.result", callId, ok: false, error: serializeHubError(err) });
+        }
+        return;
+      }
+      if (msg?.type === "hub.call") {
+        const registry = getHubRegistry();
+        const callId = msg.callId ?? null;
+        const marker = msg.profileMarker || activeProfileMarker || "default";
+        try {
+          const result = await registry.call(msg.method, msg.args || {}, { profileMarker: marker });
+          safeWrite({ type: "hub.result", callId, ok: true, result });
+        } catch (err) {
+          safeWrite({ type: "hub.result", callId, ok: false, error: serializeHubError(err) });
+        }
+        return;
+      }
       if (msg?.type === "broker.start") {
         try {
           const b = await startBroker();
-          write({ type: "broker.ready", socketPath: b.socketPath, version: HOST_VERSION, protocol: SOCKET_PROTOCOL });
+          safeWrite({ type: "broker.ready", socketPath: b.socketPath, version: HOST_VERSION, protocol: SOCKET_PROTOCOL });
         } catch (err) {
-          write({ type: "broker.error", error: err?.message || String(err) });
+          safeWrite({ type: "broker.error", error: err?.message || String(err) });
         }
         return;
       }
       if (typeof msg?.type === "string" && msg.type.startsWith("bridge.")) {
+        if (msg.type === "bridge.result") {
+          const bytes = utf8ByteLength(msg);
+          if (bytes >= MAX_NATIVE_FRAME_BYTES) {
+            broker?.handleExtensionMessage({
+              type: "bridge.result",
+              sessionId: msg.sessionId,
+              callId: msg.callId,
+              response: {
+                v: 1,
+                id: msg.response?.id ?? null,
+                ok: false,
+                error: {
+                  code: HUB_ERROR_CODES.PAYLOAD_TOO_LARGE,
+                  message: `bridge.result exceeds 1 MiB frame limit (${bytes} bytes >= ${MAX_NATIVE_FRAME_BYTES} bytes)`,
+                  retryable: false,
+                  hint: "Use payloadStore by-ref payloadRef or chunked transfer.",
+                  details: { bytes, maxBytes: MAX_NATIVE_FRAME_BYTES },
+                },
+                meta: {},
+              },
+            });
+            return;
+          }
+        }
         broker?.handleExtensionMessage(msg);
         return;
       }
       try {
-        write(await handleRequest(msg));
+        const opts = msg?.op === "hub" ? { hubRegistry: getHubRegistry() } : {};
+        safeWrite(await handleRequest(msg, opts));
       } catch (err) {
-        write({ ok: false, error: err.message || String(err) });
+        safeWrite({ ok: false, error: err.message || String(err) });
       }
     },
     async close() {
       draft.close();
       pendingRead?.reject(Error("Native port closed"));
+      if (registryInstance) {
+        for (const [marker, sink] of attachedProfiles.entries()) {
+          try {
+            registryInstance.detachTransport(marker, sink);
+          } catch {
+            /* ignore */
+          }
+        }
+        if (ownsRegistry) {
+          registryInstance.close();
+        }
+      }
+      attachedProfiles.clear();
       await starting?.catch(() => {});
       await broker?.close();
       broker = null;
     },
     isBroker: () => Boolean(broker),
+    isHubAttached: () => attachedProfiles.size > 0,
   };
 }
 
-export function attachStdio(stdin = process.stdin, stdoutWrite = writeReply, { log = (m) => process.stderr.write(`[pagelens-host] ${m}\n`) } = {}) {
-  const host = createHostMessageHandler({ write: stdoutWrite, log });
+export function attachStdio(
+  stdin = process.stdin,
+  stdoutWrite = writeReply,
+  {
+    log = (m) => process.stderr.write(`[pagelens-host] ${m}\n`),
+    hubRegistry,
+    payloadStore,
+    binResolver,
+    tasksDir,
+    exit = (code) => process.exit(code),
+  } = {},
+) {
+  const host = createHostMessageHandler({ write: stdoutWrite, log, hubRegistry, payloadStore, binResolver, tasksDir });
   let buf = Buffer.alloc(0);
+  const inFlight = new Set();
+  let finishing = false;
   const finish = (code) => {
-    host
-      .close()
+    if (finishing) return;
+    finishing = true;
+    const drain =
+      code === 0 && inFlight.size > 0
+        ? Promise.race([
+            Promise.allSettled([...inFlight]),
+            new Promise((resolve) => setTimeout(resolve, 4_000).unref?.()),
+          ])
+        : Promise.resolve();
+    drain
       .catch(() => {})
-      .finally(() => process.exit(code));
+      .then(() => host.close().catch(() => {}))
+      .finally(() => exit(code));
   };
   stdin.on("data", (chunk) => {
     buf = Buffer.concat([buf, chunk]);
@@ -1062,7 +1407,10 @@ export function attachStdio(stdin = process.stdin, stdoutWrite = writeReply, { l
       }
       if (!parsed) break;
       buf = parsed.rest;
-      host.onMessage(parsed.msg);
+      const p = Promise.resolve(host.onMessage(parsed.msg)).finally(() => {
+        inFlight.delete(p);
+      });
+      inFlight.add(p);
     }
   });
   stdin.on("end", () => finish(0));
