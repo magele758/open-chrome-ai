@@ -371,12 +371,10 @@ export async function extractPage({ fullArticle = false, summarySource = false }
     if ((w * h) < 160 * 90) s -= 450;
     return s;
   };
-  const marked = allVideos.find((el) => el.getAttribute("data-pagelens-player") === "1");
+  const prevPlayer = globalThis.__plSelectedPlayer;
+  const marked = prevPlayer && prevPlayer.isConnected && allVideos.includes(prevPlayer) ? prevPlayer : null;
   const video = marked || allVideos.slice().sort((a, b) => scoreVideo(b) - scoreVideo(a))[0] || null;
-  if (video) {
-    allVideos.forEach((el) => el.removeAttribute("data-pagelens-player"));
-    video.setAttribute("data-pagelens-player", "1");
-  }
+  if (video?.isConnected) globalThis.__plSelectedPlayer = video;
   const snap = (el, i) =>
     el
       ? {
@@ -427,8 +425,10 @@ export function seekVideo(seconds) {
     if (el.tagName === "AUDIO") return Number.isFinite(el.duration) && el.duration > 0;
     return (el.offsetWidth || 0) >= 80 && (el.offsetHeight || 0) >= 45;
   });
+  const prevPlayer = globalThis.__plSelectedPlayer;
+  const marked = prevPlayer && prevPlayer.isConnected && all.includes(prevPlayer) ? prevPlayer : null;
   const el =
-    all.find((n) => n.getAttribute("data-pagelens-player") === "1") ||
+    marked ||
     all.slice().sort((a, b) => {
       const area = (n) => (n.offsetWidth || 0) * (n.offsetHeight || 0);
       const cls = (n) => (/html5-main-video/.test(String(n.className || "")) ? 1000 : 0) + area(n);
@@ -444,12 +444,31 @@ export function seekVideo(seconds) {
 export function highlightQuote(needle) {
   const target = String(needle || "").trim();
   if (target.length < 8) return false;
-  document.querySelectorAll("[data-pagelens-hl]").forEach((n) => {
-    const parent = n.parentNode;
+  const supportsHighlight = typeof CSS !== "undefined" && CSS.highlights && typeof Highlight !== "undefined";
+  const marks = globalThis.__plQuoteMarks || (globalThis.__plQuoteMarks = new WeakSet());
+  const unwrap = (mark) => {
+    const parent = mark.parentNode;
     if (!parent) return;
-    parent.replaceChild(document.createTextNode(n.textContent), n);
+    parent.replaceChild(document.createTextNode(mark.textContent || ""), mark);
     parent.normalize();
-  });
+  };
+  if (document.body) {
+    const stale = [];
+    const scan = document.createTreeWalker(document.body, NodeFilter.SHOW_ELEMENT);
+    while (scan.nextNode()) {
+      const el = scan.currentNode;
+      if (el.tagName === "MARK" && marks.has(el)) stale.push(el);
+    }
+    stale.forEach(unwrap);
+  }
+  if (supportsHighlight) {
+    try { CSS.highlights.delete("pl-quote-hl"); } catch { /* registry may reject the name */ }
+    globalThis.__plQuoteStyle?.remove?.();
+    globalThis.__plQuoteStyle = null;
+    if (globalThis.__plQuoteTimer) clearTimeout(globalThis.__plQuoteTimer);
+    globalThis.__plQuoteTimer = 0;
+  }
+  if (!document.body) return false;
   const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
   while (walker.nextNode()) {
     const node = walker.currentNode;
@@ -459,8 +478,24 @@ export function highlightQuote(needle) {
     const range = document.createRange();
     range.setStart(node, idx);
     range.setEnd(node, Math.min(text.length, idx + Math.min(target.length, 80)));
+    if (supportsHighlight) {
+      CSS.highlights.set("pl-quote-hl", new Highlight(range));
+      const style = document.createElement("style");
+      style.textContent = "::highlight(pl-quote-hl){background-color:#f3d9a4;color:inherit}";
+      (document.head || document.documentElement).appendChild(style);
+      globalThis.__plQuoteStyle = style;
+      (node.parentElement || document.documentElement).scrollIntoView({ block: "center", behavior: "smooth" });
+      globalThis.__plQuoteTimer = setTimeout(() => {
+        if (globalThis.__plQuoteStyle !== style) return;
+        try { CSS.highlights.delete("pl-quote-hl"); } catch { /* already cleared */ }
+        style.remove();
+        globalThis.__plQuoteStyle = null;
+        globalThis.__plQuoteTimer = 0;
+      }, 1600);
+      return true;
+    }
     const mark = document.createElement("mark");
-    mark.dataset.pagelensHl = "1";
+    marks.add(mark);
     mark.style.background = "#f3d9a4";
     mark.style.color = "inherit";
     try {
@@ -469,10 +504,7 @@ export function highlightQuote(needle) {
       return false;
     }
     mark.scrollIntoView({ block: "center", behavior: "smooth" });
-    setTimeout(() => {
-      if (!mark.parentNode) return;
-      mark.parentNode.replaceChild(document.createTextNode(mark.textContent), mark);
-    }, 1600);
+    setTimeout(() => unwrap(mark), 1600);
     return true;
   }
   return false;

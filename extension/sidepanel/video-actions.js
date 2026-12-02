@@ -4,7 +4,8 @@ import { $ } from "./dom.js";
 import { isTranscribing, paintVideoSummary, renderContext } from "./media-chrome.js";
 import { maybeUploadTraceToLangfuse, pushError, renderMessages } from "./messages.js";
 import { messageScroll, settingsPage } from "./panel-refs.js";
-import { persistSession, setView } from "./session.js";
+import { persistSession, persistSessionRecord, setView } from "./session.js";
+import { getActiveSession, isSessionActive, markSessionUnread, notifySessionStore } from "./session-store.js";
 import { renderSettingsForm } from "./settings-form.js";
 import { state } from "./state.js";
 import {
@@ -104,7 +105,8 @@ async function startSummarizeVideo() {
     state.workAbort?.abort();
     return;
   }
-  if (state.busy) return;
+  const session = typeof getActiveSession === "function" ? getActiveSession() : null;
+  if (session ? session.busy : state.busy) return;
   const model = requireModel("text");
   if (!model) {
     pushError(needModelMessage("text"));
@@ -130,27 +132,37 @@ async function startSummarizeVideo() {
   }
   const title = sourcePack?.title || state.mediaTab?.title || state.pack?.title || state.tab?.title;
   const abort = new AbortController();
-  state.busy = true;
-  state.abort = abort;
+  const foreground = () => !session || typeof isSessionActive !== "function" || isSessionActive(session);
+  if (session) {
+    session.busy = true;
+    session.abort = abort;
+    session.stopIntent = null;
+    if (typeof notifySessionStore === "function") notifySessionStore();
+  } else {
+    state.busy = true;
+    state.abort = abort;
+  }
   state.videoSummary = { title, text: "正在阅读完整文稿…", metrics: null, error: false };
   if (typeof paintVideoSummary === "function") paintVideoSummary();
-  if (typeof messageScroll !== "undefined") messageScroll?.reset();
-  state.messages.push({ role: "user", text: "总结视频内容，重点解释核心观点、论据和结论，时间轴仅作为文末补充。" });
+  if (foreground() && typeof messageScroll !== "undefined") messageScroll?.reset();
+  const messages = session ? session.messages : state.messages;
+  messages.push({ role: "user", text: "总结视频内容，重点解释核心观点、论据和结论，时间轴仅作为文末补充。" });
   const botMsg = { role: "bot", text: "正在阅读完整文稿…", trace: [], sourceTitle: title };
-  state.messages.push(botMsg);
-  if ($("btn-send")) {
+  messages.push(botMsg);
+  if (foreground() && $("btn-send")) {
     $("btn-send").textContent = "■";
     $("btn-send").title = "停止";
   }
-  renderMessages();
+  if (foreground()) renderMessages();
   renderContext();
   const sumStart = Date.now();
   let summaryText = "";
+  const traceSessionId = session ? (session.id || state.sessionId) : state.sessionId;
   try {
     botMsg.text = await summarizeTranscript({
       text: caps.text, title, model, language: state.settings.answerLanguage, signal: abort.signal,
-      onProgress: hint => { botMsg.text = hint; paintBot(botMsg); },
-      onDelta: delta => { summaryText += delta; botMsg.text = summaryText; paintBot(botMsg); },
+      onProgress: hint => { botMsg.text = hint; paintBot(botMsg, session ? { session } : undefined); },
+      onDelta: delta => { summaryText += delta; botMsg.text = summaryText; paintBot(botMsg, session ? { session } : undefined); },
     });
     const durMs = Math.max(1, Date.now() - sumStart);
     const inTok = estimateTokens(caps.text + " " + (title || ""));
@@ -165,7 +177,7 @@ async function startSummarizeVideo() {
     };
     botMsg.traceLog = {
       version: "1.0",
-      sessionId: state.sessionId,
+      sessionId: traceSessionId,
       timestamp: new Date().toISOString(),
       model: model?.model || "unknown",
       durationMs: durMs,
@@ -192,7 +204,7 @@ async function startSummarizeVideo() {
     };
     botMsg.traceLog = {
       version: "1.0",
-      sessionId: state.sessionId,
+      sessionId: traceSessionId,
       timestamp: new Date().toISOString(),
       model: model?.model || "unknown",
       durationMs: durMs,
@@ -207,16 +219,27 @@ async function startSummarizeVideo() {
     state.videoSummary = { title, text: botMsg.text, metrics: botMsg.metrics, error: botMsg.error };
     if (typeof paintVideoSummary === "function") paintVideoSummary();
   } finally {
-    state.busy = false;
-    state.abort = null;
-    state.stopIntent = null;
-    if ($("btn-send")) {
+    if (session) {
+      session.busy = false;
+      session.abort = null;
+      session.stopIntent = null;
+      if (typeof notifySessionStore === "function") notifySessionStore();
+    } else {
+      state.busy = false;
+      state.abort = null;
+      state.stopIntent = null;
+    }
+    if (foreground() && $("btn-send")) {
       $("btn-send").textContent = "↑";
       $("btn-send").title = "发送（Enter）";
     }
-    renderMessages();
+    if (foreground()) renderMessages();
+    else if (session && typeof isSessionActive === "function" && !isSessionActive(session) && typeof markSessionUnread === "function") {
+      markSessionUnread(session, { error: Boolean(botMsg.error) });
+    }
     renderContext();
-    await persistSession();
+    if (session && typeof persistSessionRecord === "function") await persistSessionRecord(session);
+    else await persistSession();
   }
 }
 

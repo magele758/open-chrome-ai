@@ -8,6 +8,7 @@ import { prepareSheinSwatch } from "./swatch-image.js";
 import { rememberVerifiedSheinCategory, resolveSheinCategory } from "./category-search.js";
 import { createListingFieldCache, recoverListingFields } from "../../shared/listing/adaptive-fields.js";
 import { createListingAdvisor } from "../../shared/listing/listing-advisor.js";
+import { getTabGate } from "../../../lib/agent/tab-gate.js";
 import { getCdp } from "../../../lib/cdp.js";
 
 const sellerOrigin = "https://sellerhub.shein.com";
@@ -195,7 +196,7 @@ async function replayInventory(api, tab, request, signal, onNativeInput) {
   if (written.ok || !["STOCK_SAVE_UNVERIFIED", "STOCK_READBACK_MISMATCH"].includes(written.code)) return written;
   onNativeInput?.();
   const cdp = getCdp();
-  const alreadyAttached = cdp.isAttached(tab.id);
+  let lease = null;
   let opened = false;
   async function send(method, params) {
     await currentTab(tab.id, tab.url, api, signal);
@@ -207,7 +208,8 @@ async function replayInventory(api, tab, request, signal, onNativeInput) {
   }
   try {
     await currentTab(tab.id, tab.url, api, signal);
-    await cdp.ensure(tab.id);
+    if (typeof cdp.acquire === "function") lease = await cdp.acquire(tab.id, { pageEvents: false, idleMs: cdp.shortIdleMs });
+    else await cdp.ensure(tab.id);
     const ready = await page("open");
     opened = true;
     if (!ready.ok) return ready;
@@ -232,7 +234,7 @@ async function replayInventory(api, tab, request, signal, onNativeInput) {
     return fail(error?.code || "STOCK_NATIVE_INPUT_FAILED", error.message || "未能核对 SHEIN 库存。");
   } finally {
     if (opened) await page("cancel", undefined, true).catch(() => {});
-    if (!alreadyAttached && cdp.isAttached(tab.id)) await cdp.detach(tab.id);
+    await lease?.release?.();
   }
 }
 
@@ -241,8 +243,9 @@ export async function openSheinListingEditor({ tabId, url, signal, useActiveTab 
   if (["category", "editor"].includes(route(tab.url))) {
     return { ok: true, stage: route(tab.url), tabId, url: tab.url };
   }
+  const openCategory = () => api.tabs.create({ url: sheinCategoryUrl, openerTabId: tabId, active: true });
   const created = useActiveTab ? await api.tabs.update(tabId, { url: sheinCategoryUrl }) :
-    await api.tabs.create({ url: sheinCategoryUrl, openerTabId: tabId, active: true });
+    api === globalThis.chrome ? await getTabGate().runFocus(tab.windowId, { signal }, openCategory) : await openCategory();
   const next = await waitForPage(api, created.id, "category", signal, "未能打开 SHEIN 商品发布分类页。");
   return { ok: true, stage: "category", tabId: next.id, url: next.url, message: "已打开 SHEIN 商品发布分类页。" };
 }

@@ -1,3 +1,5 @@
+import { getTabGate } from "../../../../lib/agent/tab-gate.js";
+import { detectThrottleSignal, getOriginPacer } from "../../../../lib/agent/origin-pacer.js";
 import { matchesFlowTarget, runFlow } from "../../../../lib/flow/runtime.js";
 import { shopeeShopId } from "../definition.js";
 import { checkShopeeSubmission, prepareShopeeCreationCheck, reconcileShopeeCreated, submitShopeeListing } from "../submit-listing.mjs";
@@ -10,6 +12,7 @@ const TAB_READY_TIMEOUT = 45000;
 const FORM_READY_TIMEOUT = 30000;
 const EARLY_FORM_ERRORS = new Set(["control-changed", "control-missing", "field-missing", "field-kind-changed", "readback-mismatch"]);
 export const DEFAULT_CONCURRENCY = 5;
+export const DEFAULT_STAGGER_MS = 800;
 export const MAX_CONCURRENCY = 10;
 
 export function isReviewStatus(status) {
@@ -61,6 +64,33 @@ async function isUntouchedForm({ tabs, tabId, expectedUrl, windowId, call, befor
   return (emptyImages || stillLoading) && withinTarget(await tabs.get(tabId).catch(() => null));
 }
 
+function cancellableDelay(ms, signal) {
+  if (!(ms > 0)) return Promise.resolve();
+  return new Promise((resolve) => {
+    if (signal?.aborted) {
+      resolve();
+      return;
+    }
+    let timer;
+    const finish = () => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    };
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    timer = setTimeout(finish, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function receiptText(details) {
+  if (typeof details === "string") return details;
+  if (details && typeof details === "object" && typeof details.text === "string") return details.text;
+  return "";
+}
+
 async function closeWorkerTab(tabs, tabId) {
   try {
     await tabs.remove(tabId);
@@ -80,6 +110,9 @@ export async function runProductBatch({
   submit = submitShopeeListing, reconcile = submit === submitShopeeListing ? reconcileShopeeCreated : null,
   checkPrevious = submit === submitShopeeListing ? checkShopeeSubmission : null,
   prepareCreationCheck = checkPrevious === checkShopeeSubmission ? prepareShopeeCreationCheck : null,
+  pacer = tabs === globalThis.chrome?.tabs ? getOriginPacer() : null,
+  staggerMs = tabs === globalThis.chrome?.tabs ? DEFAULT_STAGGER_MS : 0,
+  random = Math.random,
 }) {
   if (mode !== "create" && mode !== "publish") throw new TypeError("请选择创建商品或创建并上架。");
   if (!Number.isInteger(concurrency) || concurrency < 1 || concurrency > MAX_CONCURRENCY) {
@@ -105,6 +138,23 @@ export async function runProductBatch({
     let tabId = null;
     let receipt;
     let submissionStarted = false;
+    const reported = new WeakSet();
+    async function reportFailure(current) {
+      if (!pacer || !current || typeof current !== "object" || reported.has(current)) return;
+      reported.add(current);
+      if (current.status === "created" || current.status === "published" || current.status === "cancelled" || current.status === "verified") return;
+      if (current.code === "batch-page-timeout" || current.code === "batch-form-timeout") {
+        await pacer.recordSignal(url.href, "timeout", { kind: "seller" });
+        return;
+      }
+      const text = receiptText(current.details);
+      if (/Shopee 登录/u.test(text)) {
+        await pacer.recordSignal(url.href, "login", { kind: "seller" });
+        return;
+      }
+      const detected = detectThrottleSignal(text);
+      if (detected) await pacer.recordSignal(url.href, detected, { kind: "seller" });
+    }
     try {
       signal.throwIfAborted();
       const approvedPaths = new Set(imagePathsFor(input));
@@ -133,6 +183,7 @@ export async function runProductBatch({
         const created = await tabs.create({ windowId: source.windowId, url: url.href, active: false });
         if (!Number.isInteger(created?.id)) throw new Error("Chrome 没有返回已创建标签的编号。");
         tabId = created.id;
+        if (typeof tabs.update === "function") await tabs.update(tabId, { autoDiscardable: false }).catch(() => {});
         onJob(index, { tabId });
         const tab = await waitForTab(tabs, tabId, flow.id, shopId, signal);
         receipt = tab ? await checkPrevious?.({ tabId, shopId, input: prepared, mode, signal, tabs, inventory })
@@ -166,7 +217,9 @@ export async function runProductBatch({
               details: timedOut ? undefined : ready?.error || "没有读到 Shopee 新增商品表单。" };
           }
         }
+        if (pacer) await reportFailure(receipt).catch(() => {});
         if (attempt || !receipt || !canTryNewForm(receipt)) break;
+        if (pacer && !(await pacer.shouldRetry(url.href))) break;
         if (!await isUntouchedForm({ tabs, tabId, expectedUrl: url.href, windowId: source.windowId,
           call: tab ? call : buildCall(), beforeFilling, signal })) break;
         signal.throwIfAborted();
@@ -196,8 +249,19 @@ export async function runProductBatch({
           : { status: "needs-review", code: "batch-product-error", details: error?.message || String(error) };
       }
     }
+    if (pacer) {
+      try {
+        await reportFailure(receipt);
+        if (receipt?.status === "created" || receipt?.status === "published") await pacer.recordSuccess(url.href);
+      } catch {
+        // Pacing state must not replace the product receipt.
+      }
+    }
     // A retained form is available for inspection and no longer counts as an active worker.
     const keepForReview = tabId !== null && isReviewStatus(receipt.status);
+    if (keepForReview && typeof tabs.update === "function") {
+      await tabs.update(tabId, { autoDiscardable: true }).catch(() => {});
+    }
     const released = keepForReview || tabId === null || await closeWorkerTab(tabs, tabId);
     if (!released) receipt = { ...receipt, tabCleanupFailed: true };
     if (released && !keepForReview) tabId = null;
@@ -208,14 +272,30 @@ export async function runProductBatch({
     return released;
   }
 
-  await Promise.all(Array.from({ length: Math.min(products.length, concurrency) }, async () => {
-    while (next < products.length && !signal.aborted) {
+  let batchBlocked = null;
+  await Promise.all(Array.from({ length: Math.min(products.length, concurrency) }, async (_, workerSlot) => {
+    if (staggerMs > 0 && workerSlot > 0) {
+      await cancellableDelay(Math.round(workerSlot * staggerMs * (0.7 + random() * 0.6)), signal);
+    }
+    while (next < products.length && !signal.aborted && !batchBlocked) {
+      if (pacer) {
+        const gate = await pacer.canStart(url.href, { kind: "seller" });
+        if (signal.aborted || batchBlocked) break;
+        if (!gate.ok && (gate.state === "halted" || gate.state === "paused")) {
+          batchBlocked = { state: gate.state, reason: gate.reason };
+          break;
+        }
+      }
       const index = next++;
       if (!(await work(index))) break;
     }
   }));
   for (; next < products.length; next++) {
-    const receipt = signal.aborted ? { status: "cancelled" } : {
+    const receipt = signal.aborted ? { status: "cancelled" } : batchBlocked ? {
+      status: "needs-review",
+      code: batchBlocked.state === "halted" ? "batch-origin-halted" : "batch-origin-paused",
+      details: batchBlocked.reason || "站点已触发冷却或需人工验证，已暂停后续商品。",
+    } : {
       status: "needs-review", code: "batch-tabs-not-closed", details: "工作标签未能自动关闭，暂未开始此商品。",
     };
     onJob(next, { phase: receipt.status, tabId: null, receipt });
@@ -225,7 +305,10 @@ export async function runProductBatch({
     try {
       const list = new URL('/portal/product/mtsku/list', flow.origin);
       list.search = new URLSearchParams({ cnsc_shop_id: shopId, page: '1', size: '48' });
-      verificationTab = await tabs.create({ windowId: source.windowId, url: list.href, active: true });
+      const openVerificationTab = () => tabs.create({ windowId: source.windowId, url: list.href, active: true });
+      verificationTab = source.windowId != null
+        ? await getTabGate().runFocus(source.windowId, { signal }, openVerificationTab)
+        : await openVerificationTab();
       const matches = await reconcile({ tabId: verificationTab.id, shopId, tabs, signal, skus: uncertainCreations.map(job => job.sku) });
       for (const { index, sku, tabId, receipt } of uncertainCreations) {
         const globalItemId = matches.get(sku);

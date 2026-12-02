@@ -69,7 +69,11 @@ const cdp = createCdp({
 await cdp.send(5, "Runtime.evaluate", {});
 await cdp.send(5, "Runtime.evaluate", {});
 assert.equal(names().filter((n) => n === "attach").length, 1, "attach once per tab");
-assert.equal(names().filter((n) => n === "Page.enable").length, 1);
+assert.equal(names().filter((n) => n === "Page.enable").length, 0, "Runtime.evaluate does not enable page events");
+await cdp.ensurePageEvents(5);
+assert.equal(names().filter((n) => n === "Page.enable").length, 1, "page events turn on when requested");
+await cdp.ensurePageEvents(5);
+assert.equal(names().filter((n) => n === "Page.enable").length, 1, "Page.enable is idempotent");
 assert.equal(timers.length, 1, "idle timer is re-armed, not stacked");
 timers[0].fn();
 await Promise.resolve();
@@ -127,6 +131,11 @@ assert.equal(clicked.ok, true);
 assert.deepEqual(mouseTypes().map((e) => e.type), ["mouseMoved", "mousePressed", "mouseReleased"]);
 assert.deepEqual([mouseTypes()[1].x, mouseTypes()[1].y], [120, 80]);
 assert.deepEqual(calls.find((c) => c.method === "Emulation.setFocusEmulationEnabled")?.params, { enabled: true }, "input works without OS focus");
+assert.deepEqual(
+  calls.filter((c) => c.method === "Emulation.setFocusEmulationEnabled").map((c) => c.params.enabled),
+  [true, false],
+  "focus emulation is enabled and restored as a pair",
+);
 
 calls.length = 0;
 await by.trusted_click.execute({ selector: "#go", button: "right" });
@@ -214,6 +223,8 @@ calls.length = 0;
 const direct = JSON.parse(await by.upload_file.execute({ selector: "input[type=file]", paths: ["/tmp/a.pdf"] }));
 assert.equal(direct.via, "input");
 assert.deepEqual(calls.find((c) => c.method === "DOM.setFileInputFiles").params, { files: ["/tmp/a.pdf"], objectId: "obj-1" });
+assert.ok(calls.some((c) => c.method === "Runtime.releaseObject" && c.params?.objectId === "obj-1"), "direct file input releases the remote object");
+assert.equal(calls.filter((c) => c.method === "Emulation.setFocusEmulationEnabled").length, 0, "direct file input does not emulate focus");
 assert.match(await by.upload_file.execute({ selector: "x", paths: ["a.pdf"] }), /绝对路径/);
 
 // 上传：自定义按钮 -> 接管文件选择框

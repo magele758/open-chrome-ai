@@ -28,6 +28,40 @@ const DIALOG_GUARDED = new Set([
   "upload_file",
 ]);
 
+const CDP_INPUT_TOOLS = new Set([
+  "trusted_click",
+  "set_checks",
+  "hover",
+  "trusted_type",
+  "press_keys",
+  "drag_drop",
+  "upload_file",
+]);
+
+function isDebuggerBusy(err) {
+  return err?.code === "DEBUGGER_BUSY" || /already attached|已被 DevTools 或其他调试器占用|Another debugger is already attached/i.test(err?.message || "");
+}
+
+function asToolError(err) {
+  if (isDebuggerBusy(err)) throw err;
+  return toToolText({ ok: false, error: err?.message || String(err) });
+}
+
+function isPurePoint(spec) {
+  return spec?.x != null && spec?.y != null && spec?.index == null && !spec?.selector && !spec?.text;
+}
+
+/** 注入页面，读当前焦点控件的值长度。必须自包含。 */
+function readFocusedField() {
+  const el = document.activeElement;
+  if (!el || el === document.body || el === document.documentElement) {
+    return { focused: false, valueLength: 0, textLength: 0 };
+  }
+  const value = "value" in el ? String(el.value ?? "") : "";
+  const text = String(el.innerText || el.textContent || "");
+  return { focused: true, valueLength: value.length, textLength: text.length };
+}
+
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function obj(properties, required = []) {
@@ -48,28 +82,51 @@ export function dialogNote(dialog) {
 }
 
 /** 给会触发页面行为的工具加上对话框保护：alert/confirm 会卡住注入的脚本，这里抢先返回。 */
-export function withDialogGuard(tools, { cdp, resolveTabId, enabled }) {
+export function withDialogGuard(tools, { cdp, resolveTabId, enabled, eagerAttach = false }) {
   if (!enabled) return tools;
   return tools.map((tool) => {
     if (!DIALOG_GUARDED.has(tool.name)) return tool;
+    const cdpTool = CDP_INPUT_TOOLS.has(tool.name);
     return {
       ...tool,
       async execute(args) {
         let tabId;
         try {
           tabId = await resolveTabId(args);
-          await cdp.ensure(tabId);
         } catch {
           return tool.execute(args);
         }
+        const attached = typeof cdp.isAttached === "function" && Boolean(cdp.isAttached(tabId));
+        const explicit = eagerAttach || args?.expectDialog === true;
+        // 普通 DOM 工具不再预先 ensure。只有可信输入真正执行、会话已经挂着，或调用方点名要听弹窗时才监听。
+        if (!cdpTool && !attached && !explicit) return tool.execute(args);
+        const existing = cdp.pendingDialog?.(tabId);
+        if (existing) return dialogNote(existing);
+        if (explicit || (attached && !cdpTool)) {
+          try {
+            if (typeof cdp.ensurePageEvents === "function") await cdp.ensurePageEvents(tabId);
+            else if (explicit) await cdp.ensure?.(tabId);
+          } catch (err) {
+            if (isDebuggerBusy(err)) throw err;
+            if (!attached) return tool.execute(args);
+          }
+        }
+        if (typeof cdp.watchDialog !== "function") return tool.execute(args);
         const watch = cdp.watchDialog(tabId);
-        const run = tool.execute(args);
-        run.catch(() => {});
-        const first = await Promise.race([run.then((value) => ({ value })), watch.promise.then((dialog) => ({ dialog }))]);
-        watch.cancel();
-        if (first.dialog) return dialogNote(first.dialog);
-        const pending = cdp.pendingDialog(tabId);
-        return pending ? `${first.value}\n\n${dialogNote(pending)}` : first.value;
+        try {
+          const run = Promise.resolve().then(() => tool.execute(args));
+          run.catch(() => {});
+          const first = await Promise.race([
+            run.then((value) => ({ value })),
+            watch.promise.then((dialog) => ({ dialog })),
+          ]);
+          if (first.dialog) return dialogNote(first.dialog);
+          const value = "value" in first ? first.value : await run;
+          const pending = cdp.pendingDialog?.(tabId);
+          return pending ? `${value}\n\n${dialogNote(pending)}` : value;
+        } finally {
+          watch.cancel();
+        }
       },
     };
   });
@@ -78,22 +135,32 @@ export function withDialogGuard(tools, { cdp, resolveTabId, enabled }) {
 export async function cdpScreenshot(cdp, tabId, { fullPage = false, selector = "", quality = 80 } = {}) {
   let clip;
   if (selector) {
-    const hit = await inject(tabId, locateElement, [{ selector }]);
+    const hit = await inject(tabId, locateElement, [{ selector, allowDisabled: true }]);
     if (!hit?.ok && !hit?.covered) throw new Error(hit?.error || "找不到要截图的元素");
     const { x, y, w, h } = hit.page;
     clip = { x, y, width: w, height: Math.min(h, MAX_SHOT_HEIGHT), scale: 1 };
-  } else if (fullPage) {
-    const metrics = await cdp.send(tabId, "Page.getLayoutMetrics");
-    const size = metrics.cssContentSize || metrics.contentSize;
-    clip = { x: 0, y: 0, width: Math.ceil(size.width), height: Math.min(Math.ceil(size.height), MAX_SHOT_HEIGHT), scale: 1 };
   }
-  const shot = await cdp.send(tabId, "Page.captureScreenshot", {
-    format: "jpeg",
-    quality,
-    captureBeyondViewport: Boolean(clip),
-    ...(clip ? { clip } : {}),
-  });
-  return { dataUrl: `data:image/jpeg;base64,${shot.data}`, clip };
+  const capture = async () => {
+    if (!clip && fullPage) {
+      const metrics = await cdp.send(tabId, "Page.getLayoutMetrics");
+      const size = metrics.cssContentSize || metrics.contentSize;
+      clip = { x: 0, y: 0, width: Math.ceil(size.width), height: Math.min(Math.ceil(size.height), MAX_SHOT_HEIGHT), scale: 1 };
+    }
+    const shot = await cdp.send(tabId, "Page.captureScreenshot", {
+      format: "jpeg",
+      quality,
+      captureBeyondViewport: Boolean(clip),
+      ...(clip ? { clip } : {}),
+    });
+    return { dataUrl: `data:image/jpeg;base64,${shot.data}`, clip };
+  };
+  if (typeof cdp.acquire !== "function") return capture();
+  const lease = await cdp.acquire(tabId, { pageEvents: false, idleMs: cdp.shortIdleMs });
+  try {
+    return await capture();
+  } finally {
+    lease?.release?.();
+  }
 }
 
 export function createCdpTools(ctx, { cdp, resolveTabId, getRefItem }) {
@@ -108,24 +175,29 @@ export function createCdpTools(ctx, { cdp, resolveTabId, getRefItem }) {
       throw new Error("嵌套 iframe 暂不支持可信输入，请改用 click / act_element。");
     }
     const rect = await inject(tabId, iframeRect, [info.url]);
-    if (!rect) throw new Error("找不到承载该 iframe 的元素，无法换算坐标。");
+    if (rect?.ambiguous) throw new Error(`存在 ${rect.count || "多个"} 个相同地址的 iframe，无法唯一确定坐标。`);
+    if (!rect || !Number.isFinite(rect.x) || !Number.isFinite(rect.y)) throw new Error("找不到承载该 iframe 的元素，无法换算坐标。");
     return rect;
   }
 
-  async function resolvePoint(tabId, spec) {
+  async function resolvePoint(tabId, spec, { noScroll = false } = {}) {
     if (Number.isFinite(Number(spec?.x)) && Number.isFinite(Number(spec?.y)) && spec.x != null && spec.y != null) {
       return { x: Math.round(Number(spec.x)), y: Math.round(Number(spec.y)), match: "坐标" };
     }
     let frameId = 0;
     let target;
     if (spec?.index != null) {
-      const { item, error } = getRefItem(tabId, spec.index);
-      if (error) throw new Error(error);
+      const found = getRefItem(tabId, spec.index);
+      if (found.error) throw new Error(found.error);
+      const { item } = found;
       frameId = item.frameId || 0;
-      target = { node: item.node };
+      // generation 是引用表序号，不能拿去对页面 __pagelensSnap.generation。页面代次用 item.generation / pageGeneration。
+      const expectedGeneration = item?.generation != null ? item.generation : found.pageGeneration;
+      target = { node: item.node, ...(expectedGeneration != null ? { expectedGeneration } : {}) };
     } else {
       target = { selector: spec?.selector, text: spec?.text, nth: spec?.nth };
     }
+    if (noScroll) target.noScroll = true;
     let hit = await inject(tabId, locateElement, [target], { frameId });
     if (!hit?.ok && hit?.notFound && spec?.index == null) {
       const all = await injectFrames(tabId, locateElement, [target]);
@@ -153,13 +225,81 @@ export function createCdpTools(ctx, { cdp, resolveTabId, getRefItem }) {
   const hasTarget = (a) =>
     a?.index != null || a?.selector || a?.text || (a?.x != null && a?.y != null);
 
-  const prepare = async (args) => {
-    const tabId = await resolveTabId(args);
-    // 多窗口并行时目标窗口通常不在前台；模拟焦点让页面照常接收输入，不必抢系统焦点。
-    // 附加失败由后续的输入命令报出。
-    await cdp.send(tabId, "Emulation.setFocusEmulationEnabled", { enabled: true }).catch(() => {});
-    return tabId;
-  };
+  const dragTabs = new Set();
+  const chooserTabs = new Set();
+
+  function lockDrag(tabId) {
+    if (typeof cdp.tryBeginDragIntercept === "function") return cdp.tryBeginDragIntercept(tabId);
+    if (dragTabs.has(tabId)) return false;
+    dragTabs.add(tabId);
+    return true;
+  }
+  function unlockDrag(tabId) {
+    dragTabs.delete(tabId);
+    cdp.endDragIntercept?.(tabId);
+  }
+  function lockChooser(tabId) {
+    if (typeof cdp.tryBeginChooserIntercept === "function") return cdp.tryBeginChooserIntercept(tabId);
+    if (chooserTabs.has(tabId)) return false;
+    chooserTabs.add(tabId);
+    return true;
+  }
+  function unlockChooser(tabId) {
+    chooserTabs.delete(tabId);
+    cdp.endChooserIntercept?.(tabId);
+  }
+
+  async function cleanupSend(tabId, method, params) {
+    try {
+      if (typeof cdp.sendIfAttached === "function") {
+        await cdp.sendIfAttached(tabId, method, params);
+        return;
+      }
+      if (typeof cdp.isAttached !== "function" || cdp.isAttached(tabId)) {
+        await cdp.send(tabId, method, params);
+      }
+    } catch {
+      /* 清理命令失败也不重新 attach */
+    }
+  }
+
+  async function withInputScope(tabId, { pageEvents = false, emulateFocus = true } = {}, fn) {
+    let lease = null;
+    let focusApplied = false;
+    try {
+      if (typeof cdp.acquire === "function") {
+        lease = await cdp.acquire(tabId, { pageEvents, idleMs: cdp.shortIdleMs });
+      } else {
+        await cdp.ensure?.(tabId, pageEvents ? { pageEvents: true } : undefined);
+        if (pageEvents && typeof cdp.ensurePageEvents === "function") await cdp.ensurePageEvents(tabId);
+      }
+      if (emulateFocus) {
+        try {
+          await cdp.send(tabId, "Emulation.setFocusEmulationEnabled", { enabled: true });
+          focusApplied = true;
+          cdp.setFocusEmulated?.(tabId, true);
+        } catch (err) {
+          if (isDebuggerBusy(err)) throw err;
+        }
+      }
+      return await fn();
+    } finally {
+      if (focusApplied) {
+        const send = typeof cdp.sendIfAttached === "function" ? cdp.sendIfAttached.bind(cdp) : cdp.send.bind(cdp);
+        try {
+          await send(tabId, "Emulation.setFocusEmulationEnabled", { enabled: false });
+          cdp.setFocusEmulated?.(tabId, false);
+        } catch {
+          /* 关掉焦点模拟失败时吞掉，绝不再次 attach */
+        }
+      }
+      try {
+        await lease?.release?.();
+      } catch {
+        /* release 失败不影响工具结果 */
+      }
+    }
+  }
 
   return [
     {
@@ -174,14 +314,21 @@ export function createCdpTools(ctx, { cdp, resolveTabId, getRefItem }) {
       }),
       async execute(args) {
         if (!hasTarget(args)) return "需要 index、selector、text 或 x,y 之一。";
-        const tabId = await prepare(args);
+        const tabId = await resolveTabId(args);
+        let point;
         try {
-          const p = await resolvePoint(tabId, args);
-          await mouse(tabId, mouseClickEvents(p.x, p.y, { button: args.button || "left", clickCount: args.double ? 2 : 1 }));
-          await sleep(60);
-          return toToolText({ ok: true, action: args.double ? "double_click" : `${args.button || "left"}_click`, at: { x: p.x, y: p.y }, match: p.match });
+          point = await resolvePoint(tabId, args);
         } catch (err) {
-          return toToolText({ ok: false, error: err?.message || String(err) });
+          return asToolError(err);
+        }
+        try {
+          return await withInputScope(tabId, { pageEvents: true, emulateFocus: true }, async () => {
+            await mouse(tabId, mouseClickEvents(point.x, point.y, { button: args.button || "left", clickCount: args.double ? 2 : 1 }));
+            await sleep(60);
+            return toToolText({ ok: true, action: args.double ? "double_click" : `${args.button || "left"}_click`, at: { x: point.x, y: point.y }, match: point.match });
+          });
+        } catch (err) {
+          return asToolError(err);
         }
       },
     },
@@ -196,41 +343,48 @@ export function createCdpTools(ctx, { cdp, resolveTabId, getRefItem }) {
         exact: { type: "boolean", description: "true 则标签必须完全相等" },
       }),
       async execute(args) {
-        const tabId = await prepare(args);
         const labels = (Array.isArray(args.labels) ? args.labels : []).map(String).filter(Boolean);
+        const tabId = await resolveTabId(args);
+        const want = args.checked !== false;
+        const read = async (label) =>
+          (await inject(tabId, checkStates, [{ labels: [label], exact: args.exact === true, scroll: true }]))?.results?.[0];
+        const describe = (label, st) => {
+          if (!st?.found) return { label, ok: false, error: "页面上没有匹配的复选项" };
+          if (st.ambiguous) return { label, ok: false, matched: st.label, error: "匹配到多个选项，请写得更完整或设 exact" };
+          if (st.disabled && st.checked !== want) return { label, ok: false, matched: st.label, checked: st.checked, error: "该选项被禁用" };
+          return { label, ok: st.checked === want, matched: st.label, checked: st.checked };
+        };
         try {
           if (!labels.length) {
             const listed = await inject(tabId, checkStates, [{}]);
             return toToolText({ ok: true, items: listed?.items || [] });
           }
-          const want = args.checked !== false;
-          const read = async (label) =>
-            (await inject(tabId, checkStates, [{ labels: [label], exact: args.exact === true, scroll: true }]))?.results?.[0];
-          const results = [];
-          for (const label of labels) {
-            let st = await read(label);
-            if (!st?.found) {
-              results.push({ label, ok: false, error: "页面上没有匹配的复选项" });
-              continue;
-            }
-            if (st.ambiguous) {
-              results.push({ label, ok: false, matched: st.label, error: "匹配到多个选项，请写得更完整或设 exact" });
-              continue;
-            }
-            if (st.disabled && st.checked !== want) {
-              results.push({ label, ok: false, matched: st.label, checked: st.checked, error: "该选项被禁用" });
-              continue;
-            }
-            for (let attempt = 0; attempt < 2 && st.checked !== want; attempt += 1) {
-              await mouse(tabId, mouseClickEvents(st.x, st.y));
-              await sleep(150);
-              st = (await read(label)) || st;
-            }
-            results.push({ label, ok: st.checked === want, matched: st.label, checked: st.checked });
+          const prelim = [];
+          for (const label of labels) prelim.push({ label, st: await read(label) });
+          const needsClick = prelim.some(({ st }) => st?.found && !st.ambiguous && !st.disabled && st.checked !== want);
+          if (!needsClick) {
+            const results = prelim.map(({ label, st }) => describe(label, st));
+            return toToolText({ ok: results.every((r) => r.ok), results });
           }
-          return toToolText({ ok: results.every((r) => r.ok), results });
+          return await withInputScope(tabId, { pageEvents: true, emulateFocus: true }, async () => {
+            const results = [];
+            for (const label of labels) {
+              let st = await read(label);
+              if (!st?.found || st.ambiguous || (st.disabled && st.checked !== want)) {
+                results.push(describe(label, st));
+                continue;
+              }
+              for (let attempt = 0; attempt < 2 && st.checked !== want; attempt += 1) {
+                await mouse(tabId, mouseClickEvents(st.x, st.y));
+                await sleep(150);
+                st = (await read(label)) || st;
+              }
+              results.push(describe(label, st));
+            }
+            return toToolText({ ok: results.every((r) => r.ok), results });
+          });
         } catch (err) {
-          return toToolText({ ok: false, error: err?.message || String(err) });
+          return asToolError(err);
         }
       },
     },
@@ -240,14 +394,21 @@ export function createCdpTools(ctx, { cdp, resolveTabId, getRefItem }) {
       parameters: obj({ tabId: { type: "integer", minimum: 1 }, ...TARGET_PROPS }),
       async execute(args) {
         if (!hasTarget(args)) return "需要 index、selector、text 或 x,y 之一。";
-        const tabId = await prepare(args);
+        const tabId = await resolveTabId(args);
+        let point;
         try {
-          const p = await resolvePoint(tabId, args);
-          await mouse(tabId, [{ type: "mouseMoved", x: p.x, y: p.y, button: "none", buttons: 0 }]);
-          await sleep(200);
-          return toToolText({ ok: true, action: "hover", at: { x: p.x, y: p.y }, match: p.match });
+          point = await resolvePoint(tabId, args);
         } catch (err) {
-          return toToolText({ ok: false, error: err?.message || String(err) });
+          return asToolError(err);
+        }
+        try {
+          return await withInputScope(tabId, { pageEvents: true, emulateFocus: true }, async () => {
+            await mouse(tabId, [{ type: "mouseMoved", x: point.x, y: point.y, button: "none", buttons: 0 }]);
+            await sleep(200);
+            return toToolText({ ok: true, action: "hover", at: { x: point.x, y: point.y }, match: point.match });
+          });
+        } catch (err) {
+          return asToolError(err);
         }
       },
     },
@@ -266,18 +427,40 @@ export function createCdpTools(ctx, { cdp, resolveTabId, getRefItem }) {
         ["value"],
       ),
       async execute(args) {
-        const tabId = await prepare(args);
-        try {
-          if (hasTarget(args)) {
-            const p = await resolvePoint(tabId, args);
-            await mouse(tabId, mouseClickEvents(p.x, p.y));
+        const tabId = await resolveTabId(args);
+        let point = null;
+        if (hasTarget(args)) {
+          try {
+            point = await resolvePoint(tabId, args);
+          } catch (err) {
+            return asToolError(err);
           }
-          if (args.clear) await keys(tabId, ["Control+A", "Delete"]);
-          await cdp.send(tabId, "Input.insertText", { text: String(args.value ?? "") });
-          if (args.submit) await keys(tabId, ["Enter"]);
-          return toToolText({ ok: true, action: "type", length: String(args.value ?? "").length });
+        }
+        try {
+          return await withInputScope(tabId, { pageEvents: true, emulateFocus: true }, async () => {
+            if (point) await mouse(tabId, mouseClickEvents(point.x, point.y));
+            if (args.clear) await keys(tabId, ["Control+A", "Delete"]);
+            await cdp.send(tabId, "Input.insertText", { text: String(args.value ?? "") });
+            if (args.submit) await keys(tabId, ["Enter"]);
+            let verified;
+            if (hasTarget(args) && !isPurePoint(args)) {
+              try {
+                const read = await inject(tabId, readFocusedField, []);
+                if (read && typeof read.focused === "boolean") verified = read;
+              } catch {
+                /* 回读失败不影响已发出的输入 */
+              }
+            }
+            return toToolText({
+              ok: true,
+              action: "type",
+              length: String(args.value ?? "").length,
+              dispatched: true,
+              ...(verified ? { verified } : {}),
+            });
+          });
         } catch (err) {
-          return toToolText({ ok: false, error: err?.message || String(err) });
+          return asToolError(err);
         }
       },
     },
@@ -296,17 +479,28 @@ export function createCdpTools(ctx, { cdp, resolveTabId, getRefItem }) {
       async execute(args) {
         const combos = Array.isArray(args.keys) ? args.keys.map(String) : [String(args.keys || "")];
         if (!combos.length || combos.some((c) => !c.trim())) return "keys 不能为空。";
-        const tabId = await prepare(args);
         try {
           for (const combo of combos) keyEvents(combo);
-          if (hasTarget(args)) {
-            const p = await resolvePoint(tabId, args);
-            await mouse(tabId, mouseClickEvents(p.x, p.y));
-          }
-          await keys(tabId, combos);
-          return toToolText({ ok: true, action: "press_keys", keys: combos });
         } catch (err) {
           return toToolText({ ok: false, error: err?.message || String(err) });
+        }
+        const tabId = await resolveTabId(args);
+        let point = null;
+        if (hasTarget(args)) {
+          try {
+            point = await resolvePoint(tabId, args);
+          } catch (err) {
+            return asToolError(err);
+          }
+        }
+        try {
+          return await withInputScope(tabId, { pageEvents: true, emulateFocus: true }, async () => {
+            if (point) await mouse(tabId, mouseClickEvents(point.x, point.y));
+            await keys(tabId, combos);
+            return toToolText({ ok: true, action: "press_keys", keys: combos });
+          });
+        } catch (err) {
+          return asToolError(err);
         }
       },
     },
@@ -324,25 +518,39 @@ export function createCdpTools(ctx, { cdp, resolveTabId, getRefItem }) {
       ),
       async execute(args) {
         if (!hasTarget(args.from) || !hasTarget(args.to)) return "from 和 to 都需要 index、selector、text 或 x,y 之一。";
-        const tabId = await prepare(args);
+        const tabId = await resolveTabId(args);
+        let from;
+        let to;
         try {
-          const from = await resolvePoint(tabId, args.from);
-          const to = await resolvePoint(tabId, args.to);
-          await cdp.send(tabId, "Input.setInterceptDrags", { enabled: true });
-          try {
-            await mouse(tabId, dragMoveEvents(from, to));
-            const data = cdp.takeDragData?.(tabId);
-            if (data) {
-              for (const type of ["dragEnter", "dragOver", "drop"]) {
-                await cdp.send(tabId, "Input.dispatchDragEvent", { type, x: to.x, y: to.y, data });
-              }
-            }
-            return toToolText({ ok: true, action: "drag_drop", nativeDrag: Boolean(data), from: { x: from.x, y: from.y }, to: { x: to.x, y: to.y } });
-          } finally {
-            await cdp.send(tabId, "Input.setInterceptDrags", { enabled: false }).catch(() => {});
-          }
+          from = await resolvePoint(tabId, args.from);
+          to = await resolvePoint(tabId, args.to);
+          if (!isPurePoint(args.from)) from = await resolvePoint(tabId, args.from, { noScroll: true });
         } catch (err) {
-          return toToolText({ ok: false, error: err?.message || String(err) });
+          return asToolError(err);
+        }
+        let locked = false;
+        try {
+          if (!lockDrag(tabId)) return toToolText({ ok: false, error: "该标签已有拖拽进行中。" });
+          locked = true;
+          return await withInputScope(tabId, { pageEvents: false, emulateFocus: true }, async () => {
+            await cdp.send(tabId, "Input.setInterceptDrags", { enabled: true });
+            try {
+              await mouse(tabId, dragMoveEvents(from, to));
+              const data = cdp.takeDragData?.(tabId);
+              if (data) {
+                for (const type of ["dragEnter", "dragOver", "drop"]) {
+                  await cdp.send(tabId, "Input.dispatchDragEvent", { type, x: to.x, y: to.y, data });
+                }
+              }
+              return toToolText({ ok: true, action: "drag_drop", nativeDrag: Boolean(data), from: { x: from.x, y: from.y }, to: { x: to.x, y: to.y } });
+            } finally {
+              await cleanupSend(tabId, "Input.setInterceptDrags", { enabled: false });
+            }
+          });
+        } catch (err) {
+          return asToolError(err);
+        } finally {
+          if (locked) unlockDrag(tabId);
         }
       },
     },
@@ -363,39 +571,58 @@ export function createCdpTools(ctx, { cdp, resolveTabId, getRefItem }) {
         if (!files.length) return "paths 不能为空。";
         if (files.some((p) => !/^(\/|[A-Za-z]:[\\/]|~\/)/.test(p))) return "paths 必须是绝对路径。";
         if (!hasTarget(args)) return "需要 index、selector 或 text 指出上传控件。";
-        const tabId = await prepare(args);
+        const tabId = await resolveTabId(args);
         try {
           if (args.selector && args.index == null) {
-            const direct = await cdp.send(tabId, "Runtime.evaluate", {
-              expression: `(() => { const el = document.querySelector(${JSON.stringify(String(args.selector))}); return el; })()`,
-            });
-            const objectId = direct?.result?.objectId;
-            if (objectId) {
-              const kind = await cdp.send(tabId, "Runtime.callFunctionOn", {
-                objectId,
-                functionDeclaration: "function(){return this.tagName==='INPUT'&&this.type==='file'}",
-                returnByValue: true,
+            const directResult = await withInputScope(tabId, { pageEvents: false, emulateFocus: false }, async () => {
+              const direct = await cdp.send(tabId, "Runtime.evaluate", {
+                expression: `(() => { const el = document.querySelector(${JSON.stringify(String(args.selector))}); return el; })()`,
               });
-              if (kind?.result?.value) {
+              const objectId = direct?.result?.objectId;
+              if (!objectId) return null;
+              try {
+                const kind = await cdp.send(tabId, "Runtime.callFunctionOn", {
+                  objectId,
+                  functionDeclaration: "function(){return this.tagName==='INPUT'&&this.type==='file'}",
+                  returnByValue: true,
+                });
+                if (!kind?.result?.value) return null;
                 await cdp.send(tabId, "DOM.setFileInputFiles", { files, objectId });
                 return toToolText({ ok: true, action: "upload", via: "input", files: files.length });
+              } finally {
+                await cleanupSend(tabId, "Runtime.releaseObject", { objectId });
               }
-            }
+            });
+            if (directResult) return directResult;
           }
-          await cdp.send(tabId, "Page.setInterceptFileChooserDialog", { enabled: true });
+          let point;
           try {
-            const chooser = cdp.waitFileChooser(tabId);
-            chooser.catch(() => {});
-            const p = await resolvePoint(tabId, args);
-            await mouse(tabId, mouseClickEvents(p.x, p.y));
-            const event = await chooser;
-            await cdp.send(tabId, "DOM.setFileInputFiles", { files, backendNodeId: event.backendNodeId });
-            return toToolText({ ok: true, action: "upload", via: "file_chooser", files: files.length });
+            point = await resolvePoint(tabId, args);
+          } catch (err) {
+            return asToolError(err);
+          }
+          let locked = false;
+          try {
+            if (!lockChooser(tabId)) return toToolText({ ok: false, error: "该标签正在选择文件。" });
+            locked = true;
+            return await withInputScope(tabId, { pageEvents: true, emulateFocus: true }, async () => {
+              await cdp.send(tabId, "Page.setInterceptFileChooserDialog", { enabled: true });
+              try {
+                const chooser = cdp.waitFileChooser(tabId);
+                chooser.catch(() => {});
+                await mouse(tabId, mouseClickEvents(point.x, point.y));
+                const event = await chooser;
+                await cdp.send(tabId, "DOM.setFileInputFiles", { files, backendNodeId: event.backendNodeId });
+                return toToolText({ ok: true, action: "upload", via: "file_chooser", files: files.length });
+              } finally {
+                await cleanupSend(tabId, "Page.setInterceptFileChooserDialog", { enabled: false });
+              }
+            });
           } finally {
-            await cdp.send(tabId, "Page.setInterceptFileChooserDialog", { enabled: false }).catch(() => {});
+            if (locked) unlockChooser(tabId);
           }
         } catch (err) {
-          return toToolText({ ok: false, error: err?.message || String(err) });
+          return asToolError(err);
         }
       },
     },

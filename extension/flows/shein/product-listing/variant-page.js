@@ -316,10 +316,16 @@ export async function sheinVariantPage({ href, categoryPath, kind = "inspect", i
       } else if (onPage() && enabled(target) && one(menus()) === menu) {
         target.scrollIntoView?.({ block: "nearest" });
         // Legacy link options handle selection in the app. Keep default link navigation from changing the editor route.
-        if (target.matches('a')) target.addEventListener("click", event => event.preventDefault(), { once: true });
+        const preventDefault = event => event.preventDefault();
+        if (target.matches('a')) target.addEventListener("click", preventDefault, { once: true });
         const hit = one(scan(target, '.soui-select-option-inner')) || target;
-        if (enabled(hit)) {
-          hit.click();
+        const canHit = enabled(hit);
+        try {
+          if (canHit) hit.click();
+        } finally {
+          target.removeEventListener("click", preventDefault);
+        }
+        if (canHit) {
           const selected = await stable(() => {
             const observed = readValues().filter(value => same(picked, value) || same(value, wanted));
             return observed.length === 1 ? observed[0] : "";

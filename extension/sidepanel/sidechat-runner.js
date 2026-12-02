@@ -1,25 +1,39 @@
 /**
  * Independent streaming runner for SideChat threads.
- * Each sideChatId gets its own AbortController and never blocks or mutates
- * the main conversation loop (`state.busy` / `state.abort`).
+ * Each sideChatId gets its own AbortController on the owning session and never
+ * blocks another session's main loop.
  */
 
-import { currentPageMeta, persistSession } from "./session.js";
+import { currentPageMeta, persistSessionRecord } from "./session.js";
+import { getActiveSession, isSessionActive } from "./session-store.js";
 import { state } from "./state.js";
 import { completeChat, streamTurn } from "../lib/openai.js";
 import { buildDistillMessages, buildForkMessages, deriveSideChatTitle } from "../lib/sidechat-context.js";
 import { isModelReady, resolveModel } from "../lib/storage.js";
 
-function findSideChat(id) {
-  return (state.sideChats || []).find((sc) => sc.id === id) || null;
+function sideChatRuntime(session) {
+  if (!session) return { chats: [], aborts: new Map(), running: new Set() };
+  if (!Array.isArray(session.sideChats)) session.sideChats = [];
+  if (!(session.sideChatAborts instanceof Map)) session.sideChatAborts = new Map();
+  if (!(session.sideChatRunningIds instanceof Set)) session.sideChatRunningIds = new Set();
+  return { chats: session.sideChats, aborts: session.sideChatAborts, running: session.sideChatRunningIds };
+}
+
+function findSideChat(id, session = getActiveSession()) {
+  return sideChatRuntime(session).chats.find((sc) => sc.id === id) || null;
+}
+
+function emitSideChat(session, fn, ...args) {
+  if (!isSessionActive(session)) return;
+  fn?.(...args);
 }
 
 export function isSideChatRunning(id) {
-  return Boolean(id && state.sideChatUi?.runningIds?.has(id));
+  return Boolean(id && sideChatRuntime(getActiveSession()).running.has(id));
 }
 
 export function stopSideChatTurn(sideChatId) {
-  const ctrl = state.sideChatUi?.aborts?.get(sideChatId);
+  const ctrl = sideChatRuntime(getActiveSession()).aborts.get(sideChatId);
   if (ctrl) {
     try {
       ctrl.abort();
@@ -30,12 +44,14 @@ export function stopSideChatTurn(sideChatId) {
 }
 
 export async function sendSideChatTurn(sideChatId, userText, { onUpdate, onDone } = {}) {
+  const session = getActiveSession();
+  const { aborts, running } = sideChatRuntime(session);
   const cleanText = String(userText || "").trim();
-  const sc = findSideChat(sideChatId);
+  const sc = findSideChat(sideChatId, session);
   if (!sc || !cleanText) return;
 
-  if (isSideChatRunning(sideChatId)) {
-    stopSideChatTurn(sideChatId);
+  if (running.has(sideChatId)) {
+    aborts.get(sideChatId)?.abort();
   }
 
   const now = Date.now();
@@ -64,24 +80,24 @@ export async function sendSideChatTurn(sideChatId, userText, { onUpdate, onDone 
   if (!isModelReady(model)) {
     botMsg.text = "未配置文本模型。请先点击右上角设置添加服务商并勾选模型。";
     botMsg.error = true;
-    onUpdate?.(sideChatId);
-    onDone?.(sideChatId);
+    emitSideChat(session, onUpdate, sideChatId);
+    emitSideChat(session, onDone, sideChatId);
     return;
   }
 
   const abort = new AbortController();
-  state.sideChatUi.aborts.set(sideChatId, abort);
-  state.sideChatUi.runningIds.add(sideChatId);
-  onUpdate?.(sideChatId);
+  aborts.set(sideChatId, abort);
+  running.add(sideChatId);
+  emitSideChat(session, onUpdate, sideChatId);
 
   const pageMeta = currentPageMeta();
   const pageExcerpt = state.share
-    ? (state.chatRef?.context || state.pack?.text || "")
+    ? (session.chatRef?.context || state.pack?.text || "")
     : "";
 
   const apiMessages = buildForkMessages({
     settings: state.settings,
-    sessionMessages: state.messages,
+    sessionMessages: session.messages,
     pageMeta,
     pageExcerpt,
     sideChat: sc,
@@ -97,13 +113,13 @@ export async function sendSideChatTurn(sideChatId, userText, { onUpdate, onDone 
         signal: abort.signal,
         onReasoningDelta: (delta) => {
           botMsg.thinking = (botMsg.thinking || "") + delta;
-          onUpdate?.(sideChatId, { streaming: true });
+          emitSideChat(session, onUpdate, sideChatId, { streaming: true });
         },
       },
       (delta) => {
         if (botMsg.text === "…") botMsg.text = "";
         botMsg.text += delta;
-        onUpdate?.(sideChatId, { streaming: true });
+        emitSideChat(session, onUpdate, sideChatId, { streaming: true });
       },
     );
 
@@ -137,18 +153,17 @@ export async function sendSideChatTurn(sideChatId, userText, { onUpdate, onDone 
       endedAt: Date.now(),
     };
   } finally {
-    if (state.sideChatUi.aborts.get(sideChatId) === abort) {
-      state.sideChatUi.aborts.delete(sideChatId);
-    }
-    state.sideChatUi.runningIds.delete(sideChatId);
+    if (aborts.get(sideChatId) === abort) aborts.delete(sideChatId);
+    running.delete(sideChatId);
     sc.updatedAt = Date.now();
-    await persistSession().catch(() => {});
-    onDone?.(sideChatId);
+    await persistSessionRecord(session).catch(() => {});
+    emitSideChat(session, onDone, sideChatId);
   }
 }
 
 export async function distillSideChatNote(sideChatId, { onDone } = {}) {
-  const sc = findSideChat(sideChatId);
+  const session = getActiveSession();
+  const sc = findSideChat(sideChatId, session);
   if (!sc) return "";
   const model = resolveModel(state.settings, "text");
   if (!isModelReady(model)) {
@@ -168,7 +183,7 @@ export async function distillSideChatNote(sideChatId, { onDone } = {}) {
   if (!clean) throw new Error("未能生成有效总结，请重试");
   sc.pinnedNote = clean.slice(0, 300);
   sc.updatedAt = Date.now();
-  await persistSession().catch(() => {});
-  onDone?.(sideChatId);
+  await persistSessionRecord(session).catch(() => {});
+  emitSideChat(session, onDone, sideChatId);
   return sc.pinnedNote;
 }

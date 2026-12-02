@@ -99,17 +99,26 @@ export function createTemuListingToolCaller({
 
   async function selectFiles(selector, paths) {
     signal?.throwIfAborted();
-    const result = await cdp.send(tabId, "Runtime.evaluate", {
-      expression: `(() => { if (location.href !== ${JSON.stringify(href)}) return null; const found = document.querySelectorAll(${JSON.stringify(selector)}); const input = found.length === 1 && found[0]; return input instanceof HTMLInputElement && input.type === "file" && !input.disabled ? input : null; })()`,
-    });
-    const objectId = result?.result?.objectId;
-    if (!objectId) return failure("PAGE_CHANGED", "图片上传控件已切换。");
+    let lease = null;
     try {
-      await cdp.send(tabId, "DOM.setFileInputFiles", { objectId, files: paths });
+      if (typeof cdp.acquire === "function") {
+        lease = await cdp.acquire(tabId, { pageEvents: false, idleMs: cdp.shortIdleMs });
+      }
+      const result = await cdp.send(tabId, "Runtime.evaluate", {
+        expression: `(() => { if (location.href !== ${JSON.stringify(href)}) return null; const found = document.querySelectorAll(${JSON.stringify(selector)}); const input = found.length === 1 && found[0]; return input instanceof HTMLInputElement && input.type === "file" && !input.disabled ? input : null; })()`,
+      });
+      const objectId = result?.result?.objectId;
+      if (!objectId) return failure("PAGE_CHANGED", "图片上传控件已切换。");
+      try {
+        await cdp.send(tabId, "DOM.setFileInputFiles", { objectId, files: paths });
+      } finally {
+        const release = typeof cdp.sendIfAttached === "function" ? cdp.sendIfAttached.bind(cdp) : cdp.send.bind(cdp);
+        await release(tabId, "Runtime.releaseObject", { objectId }).catch(() => {});
+      }
+      return { ok: true };
     } finally {
-      await cdp.send(tabId, "Runtime.releaseObject", { objectId }).catch(() => {});
+      await lease?.release?.();
     }
-    return { ok: true };
   }
 
   async function pointAt(target, click = false) {
@@ -121,12 +130,20 @@ export function createTemuListingToolCaller({
     const stopped = await getConsistentTab();
     if (stopped) return stopped;
     signal?.throwIfAborted();
-    await cdp.send(tabId, "Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
-    if (click) {
-      await cdp.send(tabId, "Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", clickCount: 1 });
-      await cdp.send(tabId, "Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", clickCount: 1 });
+    let lease = null;
+    try {
+      if (typeof cdp.acquire === "function") {
+        lease = await cdp.acquire(tabId, { pageEvents: false, idleMs: cdp.shortIdleMs });
+      }
+      await cdp.send(tabId, "Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
+      if (click) {
+        await cdp.send(tabId, "Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", clickCount: 1 });
+        await cdp.send(tabId, "Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", clickCount: 1 });
+      }
+      return { ok: true };
+    } finally {
+      await lease?.release?.();
     }
-    return { ok: true };
   }
 
   async function apparel(args) {

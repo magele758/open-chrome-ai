@@ -70,8 +70,7 @@ export function plVideo(cmd, arg) {
   };
 
   const mark = (el) => {
-    document.querySelectorAll("[data-pagelens-player]").forEach((n) => n.removeAttribute("data-pagelens-player"));
-    if (el) el.setAttribute("data-pagelens-player", "1");
+    globalThis.__plSelectedPlayer = el || null;
   };
 
   const looksIdle = (el) => Boolean(el.paused || el.ended) && (el.currentTime || 0) < 1;
@@ -88,7 +87,8 @@ export function plVideo(cmd, arg) {
     const best = ranked[0];
     const stored = globalThis[KEY];
     const storedEl = Number.isInteger(stored) && all[stored] ? all[stored] : null;
-    const marked = all.find((el) => el.getAttribute("data-pagelens-player") === "1");
+    const prev = globalThis.__plSelectedPlayer;
+    const marked = prev && prev.isConnected && all.includes(prev) ? prev : null;
     const sticky = storedEl || marked;
     const staleSticky = Boolean(
       sticky &&
@@ -372,7 +372,7 @@ export function plPageAudio(cmd, arg) {
   const g = globalThis;
   const o = arg && typeof arg === "object" ? arg : {};
   const pick = () =>
-    document.querySelector("[data-pagelens-player]") ||
+    (globalThis.__plSelectedPlayer?.isConnected ? globalThis.__plSelectedPlayer : null) ||
     document.querySelector("video.html5-main-video") ||
     document.querySelector("video.video-stream") ||
     [...document.querySelectorAll("video")].sort(

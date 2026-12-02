@@ -28,7 +28,7 @@ export function createPtcToolCaller({ tabId, signal, confirmUpload, completeChar
   let documentId;
   const cdp = getCdp();
   const resolveTabId = async () => tabId;
-  const available = createCdpTools({}, { cdp, resolveTabId, attachTabToTask: async () => {}, getRefItem: () => ({ error: "流程使用当前页面的选择器定位" }) });
+  const available = createCdpTools({}, { cdp, resolveTabId, getRefItem: () => ({ error: "流程使用当前页面的选择器定位" }) });
   const tools = new Map(withDialogGuard(available, { cdp, resolveTabId, enabled: true })
     .filter(({ name }) => CDP_TOOLS.has(name)).map((tool) => [tool.name, tool]));
 

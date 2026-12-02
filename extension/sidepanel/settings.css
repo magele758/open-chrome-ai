@@ -250,7 +250,7 @@
   margin: 10px 0;
 }
 
-#view-settings .field input,
+#view-settings .field input:not([type="checkbox"]):not([type="radio"]),
 #view-settings .field select,
 #view-settings .field textarea {
   display: block;
@@ -267,28 +267,73 @@
   transition: border-color 0.15s ease;
 }
 
-#view-settings .field input:focus,
+#view-settings .field input:not([type="checkbox"]):not([type="radio"]):focus,
 #view-settings .field select:focus,
 #view-settings .field textarea:focus {
   border-color: var(--accent);
 }
 
+#view-settings .field select:disabled,
+#view-settings .field input:not([type="checkbox"]):not([type="radio"]):disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+#view-settings .field-label {
+  display: block;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--muted);
+  margin-bottom: 6px;
+}
+
 .check {
   display: flex;
-  align-items: center;
-  gap: 7px;
+  align-items: flex-start;
+  gap: 8px;
   font-size: 12px;
+  line-height: 1.5;
   margin-top: 10px;
   cursor: pointer;
   color: var(--ink);
 }
 
-.check input {
+.check input,
+#view-settings .check input[type="checkbox"] {
   accent-color: var(--accent);
   width: 15px;
   height: 15px;
-  margin: 0;
+  min-height: 0;
+  padding: 0;
+  margin: 2px 0 0;
+  flex: 0 0 15px;
   cursor: pointer;
+}
+
+#view-settings .irreversible-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  margin-top: 6px;
+  border: 1px solid var(--line, #ddd7cd);
+  border-radius: 8px;
+  background: var(--surface, white);
+  overflow: hidden;
+}
+
+#view-settings .irreversible-list .check {
+  margin: 0;
+  padding: 8px 10px;
+  border-top: 1px solid var(--line, #ddd7cd);
+  transition: background-color 0.12s ease;
+}
+
+#view-settings .irreversible-list .check:first-child {
+  border-top: 0;
+}
+
+#view-settings .irreversible-list .check:hover {
+  background: var(--accent-soft, rgba(139, 96, 50, 0.06));
 }
 
 .hint {

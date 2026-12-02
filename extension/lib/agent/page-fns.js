@@ -8,9 +8,9 @@ export function getPageInfo() {
     if (el.tagName === "AUDIO") return Number.isFinite(el.duration) && el.duration > 0;
     return (el.offsetWidth || 0) >= 80 && (el.offsetHeight || 0) >= 45;
   });
-  const marked = all.find((el) => el.getAttribute("data-pagelens-player") === "1");
+  const marked = globalThis.__plSelectedPlayer?.isConnected ? globalThis.__plSelectedPlayer : null;
   const video =
-    marked ||
+    (marked && all.includes(marked) ? marked : null) ||
     all.slice().sort((a, b) => {
       const cls = (n) => (/html5-main-video/.test(String(n.className || "")) ? 1e6 : 0);
       const area = (n) => (n.offsetWidth || 0) * (n.offsetHeight || 0);
@@ -355,13 +355,32 @@ export async function pageAct(kind, spec) {
     const r = el.getBoundingClientRect();
     return r.width > 0 && r.height > 0;
   };
-  const describe = (el) => ({
-    tag: el.tagName.toLowerCase(),
-    id: el.id || "",
-    text: (el.innerText || el.value || "").trim().replace(/\s+/g, " ").slice(0, 80),
-    href: el.href || el.getAttribute("href") || "",
-    type: el.getAttribute("type") || "",
-  });
+  const describe = (el) => {
+    const secret = el instanceof HTMLInputElement && String(el.type || "").toLowerCase() === "password";
+    return {
+      tag: el.tagName.toLowerCase(),
+      id: el.id || "",
+      text: (el.innerText || (secret ? "" : el.value) || "").trim().replace(/\s+/g, " ").slice(0, 80),
+      href: el.href || el.getAttribute("href") || "",
+      type: el.getAttribute("type") || "",
+    };
+  };
+  const richText = (el) => {
+    if (!el || el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) return false;
+    if (el.isContentEditable) return true;
+    const raw = el.getAttribute("contenteditable");
+    return raw != null && String(raw).toLowerCase() !== "false";
+  };
+  const editable = (el) => {
+    if (!el || el.disabled || el.readOnly) return false;
+    if (el.getAttribute("aria-disabled") === "true" || el.getAttribute("aria-readonly") === "true") return false;
+    if (richText(el)) return true;
+    const field = el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement;
+    if (!field) return false;
+    const type = String(el.getAttribute("type") || el.type || "").toLowerCase();
+    if (["button", "submit", "reset", "checkbox", "radio", "file", "image", "hidden"].includes(type)) return false;
+    return true;
+  };
 
   const CONTROLS =
     "a, button, [role='button'], input, textarea, select, label, summary, [role='link'], [role='tab'], [role='menuitem']";
@@ -379,8 +398,16 @@ export async function pageAct(kind, spec) {
     return out;
   };
 
+  const pickNth = (nodes) => {
+    const provided = o.nth != null && o.nth !== "";
+    const nth = Number(o.nth);
+    if (provided && (!Number.isInteger(nth) || nth < 0 || nth >= nodes.length)) {
+      return { error: `匹配到 ${nodes.length} 个元素，nth=${Number.isInteger(nth) ? nth : o.nth} 超出范围` };
+    }
+    return { el: nodes[provided ? nth : 0], count: nodes.length };
+  };
+
   const find = () => {
-    const nth = Math.max(0, Number(o.nth) || 0);
     if (o.selector) {
       let nodes;
       try {
@@ -390,7 +417,7 @@ export async function pageAct(kind, spec) {
         return { error: err?.message || String(err) };
       }
       if (!nodes.length) return { error: `没有可见元素：${o.selector}`, notFound: true };
-      return { el: nodes[Math.min(nth, nodes.length - 1)], count: nodes.length };
+      return pickNth(nodes);
     }
     const needle = String(o.text || "").trim();
     if (!needle) return { error: "需要 selector 或 text" };
@@ -405,7 +432,7 @@ export async function pageAct(kind, spec) {
     let nodes = collect(CONTROLS, false).filter(visible).filter(matches);
     if (!nodes.length) nodes = collect(CONTROLS, true).filter(visible).filter(matches);
     if (!nodes.length) return { error: `没有匹配「${needle}」的可见控件`, notFound: true };
-    return { el: nodes[Math.min(nth, nodes.length - 1)], count: nodes.length };
+    return pickNth(nodes);
   };
 
   const setValue = (el, value) => {
@@ -415,10 +442,42 @@ export async function pageAct(kind, spec) {
     const desc = Object.getOwnPropertyDescriptor(proto, "value");
     if (desc?.set) desc.set.call(el, value);
     else el.value = value;
-    el.dispatchEvent(new Event("input", { bubbles: true }));
     el.dispatchEvent(new InputEvent("input", { bubbles: true, data: value, inputType: "insertText" }));
     el.dispatchEvent(new Event("change", { bubbles: true }));
   };
+
+  const hasLocator = (o.selector != null && String(o.selector) !== "") || String(o.text || "").trim() !== "";
+  if (kind === "press" || kind === "press_key") {
+    const key = String(o.key || "Enter");
+    let target;
+    let focusSource = "body";
+    let count;
+    let match;
+    if (!hasLocator) {
+      const active = document.activeElement;
+      target = active || document.body;
+      focusSource = active && active !== document.body ? "activeElement" : "body";
+    } else {
+      const located = find();
+      if (located.error) return { ok: false, error: located.error, notFound: located.notFound === true };
+      target = located.el;
+      target.scrollIntoView({ block: "center", behavior: "auto" });
+      target.focus();
+      focusSource = "target";
+      count = located.count;
+      match = describe(target);
+    }
+    if (!target) return { ok: false, error: "页面没有可接收按键的元素" };
+    target.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
+    target.dispatchEvent(new KeyboardEvent("keyup", { key, bubbles: true, cancelable: true }));
+    return {
+      ok: true,
+      action: kind === "press_key" ? "press_key" : "press",
+      key,
+      focusSource,
+      ...(match ? { match, count } : {}),
+    };
+  }
 
   if (kind === "wait") {
     const ms = Math.min(Math.max(Number(o.timeoutMs) || 8000, 200), 20000);
@@ -442,46 +501,81 @@ export async function pageAct(kind, spec) {
   el.scrollIntoView({ block: "center", behavior: "auto" });
 
   if (kind === "click") {
+    const disabled = Boolean(el.disabled) || el.getAttribute("aria-disabled") === "true";
+    if (disabled || !visible(el)) {
+      return {
+        ok: false,
+        disabled: true,
+        error: disabled ? "目标已禁用，拒绝点击" : "目标不可见，拒绝点击",
+      };
+    }
     el.focus();
     el.click();
     return { ok: true, action: "click", match: describe(el), count: hit.count, url: location.href };
   }
 
   if (kind === "fill") {
-    const value = String(o.value ?? o.fill ?? "");
-    if (el instanceof HTMLSelectElement) {
-      el.value = value;
+    if (!editable(el)) return { ok: false, error: "目标不可编辑" };
+    const wanted = String(o.value ?? o.fill ?? "");
+    if (richText(el)) {
+      el.focus();
+      el.textContent = wanted;
+      el.dispatchEvent(new InputEvent("input", { bubbles: true, data: wanted, inputType: "insertText" }));
       el.dispatchEvent(new Event("change", { bubbles: true }));
     } else {
-      setValue(el, value);
+      setValue(el, wanted);
     }
+    const actualValue = richText(el) ? String(el.textContent ?? "") : String(el.value ?? "");
     if (o.submit) {
       const form = el.form || el.closest("form");
       if (form) form.requestSubmit ? form.requestSubmit() : form.submit();
       else el.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
     }
-    return { ok: true, action: "fill", match: describe(el), length: value.length };
+    return {
+      ok: true,
+      action: "fill",
+      match: describe(el),
+      length: wanted.length,
+      verified: actualValue === wanted,
+      valueLength: actualValue.length,
+    };
   }
 
-  if (kind === "select") {
+  if (kind === "select" || kind === "select_option") {
     if (!(el instanceof HTMLSelectElement)) return { ok: false, error: "目标不是 <select>" };
-    const value = String(o.value || "");
-    const opt = [...el.options].find(
-      (x) => x.value === value || x.text.trim() === value || x.text.includes(value),
-    );
+    const value = String(o.value ?? "");
+    const norm = (s) => String(s ?? "").replace(/\s+/g, " ").trim();
+    const want = norm(value);
+    const labelOf = (x) => norm(x.label || x.text);
+    const enabled = (x) => !x.disabled && !x.closest?.("optgroup[disabled]");
+    const options = [...el.options];
+    const pack = (list) => list.map((x) => ({ value: x.value, text: labelOf(x) }));
+    const exact = (x) => x.value === value || x.value === want || labelOf(x) === want;
+    const exactEnabled = options.filter((x) => enabled(x) && exact(x));
+    let opt = null;
+    if (exactEnabled.length === 1) opt = exactEnabled[0];
+    else if (exactEnabled.length > 1) return { ok: false, ambiguous: true, matches: pack(exactEnabled) };
+    else {
+      const exactDisabled = options.filter((x) => !enabled(x) && exact(x));
+      if (exactDisabled.length) return { ok: false, disabled: true, error: `选项已禁用：${value}` };
+      const lower = want.toLowerCase();
+      const ci = want
+        ? options.filter((x) => enabled(x) && (String(x.value).toLowerCase() === lower || labelOf(x).toLowerCase() === lower))
+        : [];
+      if (ci.length === 1) opt = ci[0];
+      else if (ci.length > 1) return { ok: false, ambiguous: true, matches: pack(ci) };
+      else if (want) {
+        const partial = options.filter(
+          (x) => enabled(x) && (String(x.value).toLowerCase().includes(lower) || labelOf(x).toLowerCase().includes(lower)),
+        );
+        if (partial.length === 1) opt = partial[0];
+        else if (partial.length > 1) return { ok: false, ambiguous: true, matches: pack(partial) };
+      }
+    }
     if (!opt) return { ok: false, error: `没有选项 ${value}` };
     el.value = opt.value;
     el.dispatchEvent(new Event("change", { bubbles: true }));
     return { ok: true, action: "select", value: el.value, text: opt.text };
-  }
-
-  if (kind === "press") {
-    const key = String(o.key || "Enter");
-    const target = document.activeElement && document.activeElement !== document.body ? document.activeElement : el;
-    target.focus();
-    target.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
-    target.dispatchEvent(new KeyboardEvent("keyup", { key, bubbles: true, cancelable: true }));
-    return { ok: true, action: "press", key };
   }
 
   return { ok: false, error: `未知动作 ${kind}` };

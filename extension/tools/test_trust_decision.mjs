@@ -225,7 +225,7 @@ assert.equal(
   const send = app.slice(app.indexOf("async function sendPrompt("), app.indexOf("async function resumeInterruptedRun("));
   assert.ok(send.indexOf("extractCapsule(text)") > 0, "capsule extracted from the raw user text");
   assert.ok(send.indexOf("extractCapsule(text)") < send.indexOf("packToContext"), "capsule is built before page content is read into context");
-  assert.match(app, /capsule: state\.capsule,\s*taint: state\.taint,\s*attended: true/);
+  assert.match(app, /capsule: session\.capsule,\s*taint: session\.taint,\s*attended: true/);
 }
 
 console.log("PASS test_trust_decision.mjs");

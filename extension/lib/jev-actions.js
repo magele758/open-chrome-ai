@@ -34,21 +34,21 @@ export function mergeFrameSnapshots(frames) {
   const items = [];
   let text = top.text || "";
   let omitted = top.omitted || 0;
-  const push = (frameId, item) => {
+  const push = (frameId, item, generation) => {
     if (items.length >= MAX_ITEMS) {
       omitted += 1;
       return;
     }
-    items.push({ ...item, index: items.length + 1, frameId });
+    items.push({ ...item, index: items.length + 1, frameId, ...(generation != null ? { generation } : {}) });
   };
-  for (const item of top.items || []) push(topEntry.frameId, item);
+  for (const item of top.items || []) push(topEntry.frameId, item, top.generation);
   let subframes = 0;
   for (const f of list) {
     const r = f.result;
     if (f === topEntry || r.w < 40 || r.h < 40) continue;
     if (!r.items?.length && !r.text) continue;
     subframes += 1;
-    for (const item of r.items || []) push(f.frameId, item);
+    for (const item of r.items || []) push(f.frameId, item, r.generation);
     if (r.text) text += `\n[iframe ${f.frameId}] ${r.text.slice(0, SUBFRAME_TEXT)}`;
   }
   return {

@@ -492,7 +492,7 @@ export function createDelegateManager({
      * @param {{ agentName?: string, sessionId?: string, tokenId?: string, egress?: string[], skipIrreversible?: boolean }} [p.session]
      * @param {(capsule: object) => object} [p.restrictCapsule] 按调用方 origin 范围收窄胶囊
      */
-    async start({ prompt, capsule, tabId = null, windowId = null, requesterWindowId = null, peerRequestKey = "", sourceUrl = "", maxSteps, model = "", session = null, restrictCapsule } = {}) {
+    async start({ prompt, capsule, tabId = null, windowId = null, requesterWindowId = null, peerRequestKey = "", sourceUrl = "", maxSteps, model = "", session = null, restrictCapsule, ephemeral = false, blankTabId = null } = {}) {
       await ensureLoaded();
       const text = String(prompt || "").trim();
       if (!text) throw new DelegateError("BAD_ARGS", "prompt 不能为空。");
@@ -536,6 +536,8 @@ export function createDelegateManager({
         ...(Number.isInteger(requesterWindowId) ? { requesterWindowId, peerRequestKey } : {}),
         windowId: lockWindow,
         sourceUrl: String(sourceUrl || ""),
+        ephemeral: Boolean(ephemeral),
+        blankTabId: blankTabId ?? null,
         maxSteps: clampMaxSteps(maxSteps),
         model: String(model || "").slice(0, 120),
         taint: "clean",

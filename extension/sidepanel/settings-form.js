@@ -61,6 +61,11 @@ function renderSettingsForm() {
   if ($("agent-bridge")) $("agent-bridge").checked = state.settings.agentBridgeEnabled === true;
   if ($("agent-inbox")) $("agent-inbox").checked = state.settings.agentInboxEnabled === true;
   if ($("hitl-mode")) $("hitl-mode").value = state.settings.hitlMode || "balanced";
+  if ($("research-window-enabled")) $("research-window-enabled").checked = state.settings.researchWindowEnabled !== false;
+  if ($("research-window-cleanup")) {
+    $("research-window-cleanup").value = state.settings.researchWindowCleanup === "keep" ? "keep" : "auto";
+    $("research-window-cleanup").disabled = state.settings.researchWindowEnabled === false;
+  }
   renderIrreversibleList();
   if ($("loop-engine-label")) $("loop-engine-label").textContent = LOOP_ENGINE_ID;
   if ($("skills-enabled")) $("skills-enabled").checked = skillsOn();
@@ -274,6 +279,21 @@ function bindSettingFields() {
     btn.dataset.settingBound = "true";
     btn.addEventListener("click", () => runTest(btn.dataset.test));
   });
+  const researchEnabled = $("research-window-enabled");
+  const researchCleanup = $("research-window-cleanup");
+  if (researchEnabled && !researchEnabled.dataset.settingBound) {
+    researchEnabled.dataset.settingBound = "true";
+    researchEnabled.addEventListener("change", () => {
+      state.settings.researchWindowEnabled = researchEnabled.checked;
+      if (researchCleanup) researchCleanup.disabled = researchEnabled.checked === false;
+    });
+  }
+  if (researchCleanup && !researchCleanup.dataset.settingBound) {
+    researchCleanup.dataset.settingBound = "true";
+    researchCleanup.addEventListener("change", () => {
+      state.settings.researchWindowCleanup = researchCleanup.value === "keep" ? "keep" : "auto";
+    });
+  }
 }
 
 function writeField(el) {

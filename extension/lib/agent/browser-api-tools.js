@@ -254,13 +254,24 @@ export function createBrowserApiTools(ctx, { resolveTabId, api = globalThis.chro
         if (!api.search?.query) return missing("search");
         const text = String(args?.text || "").trim();
         if (!text) return "搜索词不能为空。";
+        const newTab = args?.newTab !== false;
+        if (ctx.researchWindow) {
+          const res = await ctx.researchWindow.searchTab({ text, newTab });
+          return toToolText({
+            text,
+            tabId: res.tabId,
+            researchWindowId: res.windowId,
+            autoCleanup: ctx.researchWindow.mode === "ephemeral",
+          });
+        }
         const windowId = ctx.getWindowId?.();
         if (windowId != null) {
-          const tabId = args?.newTab === false ? await resolveTabId({}) : (await api.tabs.create({ windowId, active: false })).id;
+          const tabId = newTab ? (await api.tabs.create({ windowId, active: false })).id : await resolveTabId({});
+          if (newTab && tabId != null) await ctx.onOwnedTabCreated?.(tabId);
           await api.search.query({ text, tabId });
           return toToolText({ text, tabId });
         }
-        await api.search.query({ text, disposition: args?.newTab === false ? "CURRENT_TAB" : "NEW_TAB" });
+        await api.search.query({ text, disposition: newTab ? "NEW_TAB" : "CURRENT_TAB" });
         return `已用默认搜索引擎搜索「${text.slice(0, 60)}」。`;
       },
     },

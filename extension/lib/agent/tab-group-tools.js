@@ -7,6 +7,7 @@
 import { compactTab, restrictedUrl, toToolText } from "../chrome.js";
 import { requireOptionalFeature } from "../optional-permissions.js";
 import { groupInWindow, tabGroupQuery, tabInWindow, tabQuery } from "../window-scope.js";
+import { getTabGate } from "./tab-gate.js";
 
 export const TAB_GROUP_COLORS = Object.freeze([
   "grey",
@@ -134,6 +135,19 @@ export async function acquireTabGroupsApi(api = globalThis.chrome, deps = {}) {
 
 export function createTabGroupTools(ctx = {}, { api } = {}) {
   const getApi = () => api || globalThis.chrome;
+  const foreignOwnerError = (tabIds) => {
+    const sid = ctx.getSessionId?.();
+    if (sid == null || sid === "") return "";
+    const gate = ctx.tabGate || getTabGate();
+    for (const id of tabIds || []) {
+      const own = gate.checkTabOwnership(id, sid);
+      if (!own.owned) {
+        const who = own.owner?.title || own.owner?.sessionId || "其他会话";
+        return `无法操作标签 ${id}：该标签正被会话「${who}」占用。`;
+      }
+    }
+    return "";
+  };
   return [
     {
       name: "list_tab_groups",
@@ -253,6 +267,8 @@ export function createTabGroupTools(ctx = {}, { api } = {}) {
             if (!firstTab) firstTab = tab;
           }
           if (targetGroupId != null) await groupInWindow(targetGroupId, windowId, chromeApi);
+          const blocked = foreignOwnerError(parsedIds.ids);
+          if (blocked) return blocked;
           const createWin = windowId ?? firstTab?.windowId;
           const groupOpts =
             targetGroupId != null
@@ -369,6 +385,8 @@ export function createTabGroupTools(ctx = {}, { api } = {}) {
             const q = { ...(windowId != null ? { windowId } : {}), groupId: parsedGroup.groupId };
             const rows = ((await tabs.query(q)) || []).filter((t) => t.groupId === parsedGroup.groupId);
             const ids = rows.map((t) => t.id).filter((id) => Number.isInteger(id));
+            const blocked = foreignOwnerError(ids);
+            if (blocked) return blocked;
             if (ids.length) await tabs.ungroup(ids);
             if (ctx.getTaskGroupId?.() === parsedGroup.groupId) ctx.setTaskGroupId?.(null);
             await ctx.onTabsMutated?.();
@@ -377,6 +395,8 @@ export function createTabGroupTools(ctx = {}, { api } = {}) {
           const parsedIds = parseTabIds(args.tabIds);
           if (parsedIds.error) return parsedIds.error;
           for (const id of parsedIds.ids) await tabInWindow(id, windowId, chromeApi);
+          const blocked = foreignOwnerError(parsedIds.ids);
+          if (blocked) return blocked;
           await tabs.ungroup(parsedIds.ids);
           await ctx.onTabsMutated?.();
           return toToolText({ ok: true, ungrouped: parsedIds.ids });
@@ -408,6 +428,8 @@ export function createTabGroupTools(ctx = {}, { api } = {}) {
           const q = { ...(windowId != null ? { windowId } : {}), groupId: parsedGroup.groupId };
           const rows = ((await tabs.query(q)) || []).filter((t) => t.groupId === parsedGroup.groupId);
           const ids = rows.map((t) => t.id).filter((id) => Number.isInteger(id));
+          const blocked = foreignOwnerError(ids);
+          if (blocked) return blocked;
           if (ids.length) await ungroupAndRemoveTabs(tabs, ids, group);
           if (ctx.getTaskGroupId?.() === parsedGroup.groupId) ctx.setTaskGroupId?.(null);
           await ctx.onTabsMutated?.();

@@ -6,6 +6,7 @@
 import { scopeChromeCall, tabInWindow } from "./window-scope.js";
 import { permissionForChromeMethod, requireHostUrl, requireOptionalFeature } from "./optional-permissions.js";
 import { plPageAudio, plVideo } from "./video-pick.js";
+import { getTabGate } from "./agent/tab-gate.js";
 
 const BLOCKED_PROTOCOLS = new Set([
   "chrome:",
@@ -375,7 +376,33 @@ export async function ensureTaskGroup(tabIds, { groupId, title, windowId, signal
   }
 }
 
-export async function captureTab(tabId, windowId) {
+const captureFocusOwners = new Map();
+
+function hasFocusSession(owner) {
+  return owner?.sessionId != null && owner.sessionId !== "";
+}
+
+/**
+ * 按窗口记下截图所属会话，供 captureTab 重入同一把 focus 锁。
+ * 旧签名 withCaptureFocusOwner(owner, fn) 仍可用，窗口号取 owner.windowId。
+ */
+export function withCaptureFocusOwner(windowId, owner, fn) {
+  if (windowId != null && typeof windowId === "object") {
+    fn = owner;
+    owner = windowId;
+    windowId = owner.windowId;
+  }
+  if (!(windowId != null && hasFocusSession(owner))) return Promise.resolve().then(fn);
+  const hadPrevious = captureFocusOwners.has(windowId);
+  const previous = captureFocusOwners.get(windowId);
+  captureFocusOwners.set(windowId, owner);
+  return Promise.resolve().then(fn).finally(() => {
+    if (hadPrevious) captureFocusOwners.set(windowId, previous);
+    else captureFocusOwners.delete(windowId);
+  });
+}
+
+export async function captureTab(tabId, windowId, focusOptions = null) {
   const tabsDenied = await requireOptionalFeature("tabs");
   if (tabsDenied) throw new Error(tabsDenied);
   let targetTab = null;
@@ -405,24 +432,34 @@ export async function captureTab(tabId, windowId) {
     }
     const hostDenied = await requireHostUrl(targetTab.url || "");
     if (hostDenied) throw new Error(hostDenied);
-    if (!targetTab.active && targetTab.id) {
-      await chrome.tabs.update(targetTab.id, { active: true });
-      await sleep(280);
-    }
   }
 
   const win = targetTab?.windowId ?? windowId;
   if (win == null) throw new Error("没有可截取的窗口");
 
-  try {
-    return await chrome.tabs.captureVisibleTab(win, { format: "jpeg", quality: 80 });
-  } catch (err) {
-    const msg = err?.message || String(err);
-    if (/activeTab|permission|cannot access/i.test(msg)) {
-      throw new Error("当前页面受系统安全策略保护无法截图，请切换到常规网页后重试。若刚更新插件，请在扩展管理页重新加载插件。");
+  const owner = hasFocusSession(focusOptions) ? focusOptions : captureFocusOwners.get(win);
+  const gateOptions = hasFocusSession(owner) ? { sessionId: owner.sessionId, sessionTitle: owner.sessionTitle || "" } : {};
+  return getTabGate().runFocus(win, gateOptions, async () => {
+    if (targetTab && !targetTab.active && targetTab.id) {
+      await chrome.tabs.update(targetTab.id, { active: true });
+      await sleep(280);
+      if (typeof chrome.tabs?.get === "function") {
+        const latest = await chrome.tabs.get(targetTab.id).catch(() => null);
+        if (latest && latest.active === false) {
+          throw new Error("截图前目标标签被切换，请重试。");
+        }
+      }
     }
-    throw err;
-  }
+    try {
+      return await chrome.tabs.captureVisibleTab(win, { format: "jpeg", quality: 80 });
+    } catch (err) {
+      const msg = err?.message || String(err);
+      if (/activeTab|permission|cannot access/i.test(msg)) {
+        throw new Error("当前页面受系统安全策略保护无法截图，请切换到常规网页后重试。若刚更新插件，请在扩展管理页重新加载插件。");
+      }
+      throw err;
+    }
+  });
 }
 
 function extractWriteUrls(method, args) {

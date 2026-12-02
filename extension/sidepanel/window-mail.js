@@ -1,7 +1,18 @@
 import { DELEGATE_STORAGE_KEY, MAX_CONCURRENT_TASKS } from "../lib/agent/delegate.js";
+import { originGroupOf } from "../lib/agent/origin-pacer.js";
 import { listPeerWindows, mailKey, readWindowMail, sendWindowMail, waitForWindowResult, WORK_STATUS } from "../lib/window-mail.js";
 
-export function windowMailTools(from, getCapsule, userMessageId) {
+export const MAX_SAME_ORIGIN_PARALLEL = 2;
+
+const TASK_URL_RE = /https?:\/\/[^\s"'<>）)】,，。;；]+/;
+
+export function extractTaskOrigin(text) {
+  const match = String(text ?? "").match(TASK_URL_RE);
+  if (!match) return "";
+  return originGroupOf(match[0]) || "";
+}
+
+export function windowMailTools(from, getCapsule, userMessageId, options = {}) {
   const requestKey = callId => userMessageId && callId ? `${userMessageId}/${callId}` : undefined;
   async function cancelDispatched(taskId) {
     await chrome.runtime.sendMessage({ type: "pl.windowMail.cancel", from, id: taskId });
@@ -34,13 +45,70 @@ export function windowMailTools(from, getCapsule, userMessageId) {
         signal?.throwIfAborted();
         const batch = requestKey(callId) || crypto.randomUUID();
         const capsule = getCapsule() || {};
+        const policy = options?.getParallelPolicy?.() || {};
+        const originInFlight = new Map();
+        const originWaiters = new Map();
+        function acquireOrigin(origin) {
+          if (!origin) return Promise.resolve();
+          const inflight = originInFlight.get(origin) || 0;
+          if (inflight < MAX_SAME_ORIGIN_PARALLEL) {
+            originInFlight.set(origin, inflight + 1);
+            return Promise.resolve();
+          }
+          return new Promise((resolve, reject) => {
+            let settled = false;
+            const waiter = {
+              grant() {
+                if (settled) return false;
+                settled = true;
+                signal?.removeEventListener("abort", onAbort);
+                resolve();
+                return true;
+              },
+            };
+            function onAbort() {
+              if (settled) return;
+              settled = true;
+              const queue = originWaiters.get(origin);
+              const at = queue?.indexOf(waiter) ?? -1;
+              if (at >= 0) queue.splice(at, 1);
+              const reason = signal?.reason;
+              reject(reason instanceof Error ? reason : new DOMException("The operation was aborted.", "AbortError"));
+            }
+            const waiters = originWaiters.get(origin) || [];
+            waiters.push(waiter);
+            originWaiters.set(origin, waiters);
+            if (signal?.aborted) {
+              onAbort();
+              return;
+            }
+            signal?.addEventListener("abort", onAbort, { once: true });
+          });
+        }
+        function releaseOrigin(origin) {
+          if (!origin) return;
+          const waiters = originWaiters.get(origin);
+          while (waiters?.length) {
+            const next = waiters.shift();
+            if (next.grant()) return;
+          }
+          originInFlight.set(origin, Math.max(0, (originInFlight.get(origin) || 0) - 1));
+        }
         const results = await Promise.all(tasks.map(async (text, index) => {
+          const origin = extractTaskOrigin(text);
+          let held = false;
           try {
-            const entry = await sendWindowMail(from, null, "auto_task", text, capsule, `auto/${batch}/${index}`);
+            await acquireOrigin(origin);
+            held = true;
+            signal?.throwIfAborted();
+            const entry = await sendWindowMail(from, null, "auto_task", text, capsule, `auto/${batch}/${index}`,
+              policy.ephemeral === true ? { ephemeral: true, parentLeaseId: policy.parentLeaseId || null } : undefined);
             return await waitForWindowResult(from, entry.id, signal);
           } catch (err) {
             signal?.throwIfAborted();
             return { text, status: "failed", result: err.message };
+          } finally {
+            if (held) releaseOrigin(origin);
           }
         }));
         return JSON.stringify(results);

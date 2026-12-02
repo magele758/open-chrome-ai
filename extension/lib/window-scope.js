@@ -7,6 +7,42 @@ export function withWindowTask(windowId, run) {
   });
 }
 
+const heldSessionLocks = new Set();
+
+function windowBusyError() {
+  return Object.assign(new Error("此窗口已有外部任务运行。请在新窗口开始，或等当前外部任务结束。"), { code: "WINDOW_BUSY" });
+}
+
+function sessionBusyError() {
+  return Object.assign(new Error("当前会话正在执行中，请点击「+」新建并行会话或等待本会话完成。"), { code: "SESSION_BUSY" });
+}
+
+// Shared window lock lets side-panel sessions run in parallel. An exclusive
+// withWindowTask (delegate / inbox) still blocks the whole window. Each session
+// then takes its own exclusive lock so the same chat cannot run twice.
+export async function withSessionTask(windowId, sessionId, run) {
+  if (!Number.isInteger(windowId) || windowId < 0) throw new Error("无法确定任务所属窗口。");
+  if (typeof sessionId !== "string" || !sessionId.trim()) throw new Error("无法确定会话标识。");
+  const locks = globalThis.navigator?.locks;
+  if (!locks?.request) {
+    const key = `${windowId}:${sessionId}`;
+    if (heldSessionLocks.has(key)) throw sessionBusyError();
+    heldSessionLocks.add(key);
+    try {
+      return await run();
+    } finally {
+      heldSessionLocks.delete(key);
+    }
+  }
+  return locks.request(`pagelens-agent-window-${windowId}`, { mode: "shared", ifAvailable: true }, async (windowLock) => {
+    if (!windowLock) throw windowBusyError();
+    return locks.request(`pagelens-agent-session-${windowId}-${sessionId}`, { mode: "exclusive", ifAvailable: true }, async (sessionLock) => {
+      if (!sessionLock) throw sessionBusyError();
+      return run();
+    });
+  });
+}
+
 // Window-bound browser operations always use the window captured by the caller.
 export async function tabInWindow(tabId, windowId, api = globalThis.chrome) {
   const tab = await api.tabs.get(tabId);

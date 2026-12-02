@@ -11,14 +11,21 @@ export function snapshotControls(opts) {
   const textLimit = Math.min(Math.max(Number(o.textLimit) || 3000, 0), 6000);
   const viewportOnly = o.viewportOnly !== false;
 
-  const cache = (window.__pagelensSnap ||= { ids: new WeakMap(), nodes: new Map(), next: 1 });
+  const cache = (window.__pagelensSnap ||= { ids: new WeakMap(), nodes: new Map(), meta: new Map(), next: 1, generation: 0 });
+  cache.meta ||= new Map();
+  cache.generation = (Number(cache.generation) || 0) + 1;
   const identity = (el) => {
     if (!cache.ids.has(el)) cache.ids.set(el, cache.next++);
     const id = cache.ids.get(el);
     cache.nodes.set(id, el);
     return id;
   };
-  for (const [id, el] of cache.nodes) if (!el.isConnected) cache.nodes.delete(id);
+  for (const [id, el] of cache.nodes) {
+    if (!el.isConnected) {
+      cache.nodes.delete(id);
+      cache.meta.delete(id);
+    }
+  }
 
   const visible = (el) => {
     if (el.closest?.('[aria-hidden="true"],[inert]')) return false;
@@ -76,7 +83,8 @@ export function snapshotControls(opts) {
     if (tag === "BUTTON" || tag === "SUMMARY") return "button";
     if (tag === "A") return "link";
     if (tag === "SELECT") return "combobox";
-    if (tag === "TEXTAREA" || el.isContentEditable) return "textbox";
+    const editableAttr = el.getAttribute?.("contenteditable");
+    if (tag === "TEXTAREA" || el.isContentEditable || (editableAttr != null && String(editableAttr).toLowerCase() !== "false")) return "textbox";
     if (tag === "INPUT") {
       const t = el.type;
       if (t === "checkbox" || t === "radio") return t;
@@ -117,10 +125,19 @@ export function snapshotControls(opts) {
     if (r0 === "gridcell" && el.querySelector("button,[role='button']")) continue;
     const tag = el.tagName;
     const isSecret = el.type === "password";
-    const item = {
-      node: identity(el),
+    const label = name(el).slice(0, 80) || r0;
+    const nodeId = identity(el);
+    cache.meta.set(nodeId, {
+      generation: cache.generation,
+      tag: tag.toLowerCase(),
       role: r0,
-      label: name(el).slice(0, 80) || r0,
+      type: el.getAttribute("type") || "",
+      name: label,
+    });
+    const item = {
+      node: nodeId,
+      role: r0,
+      label,
       rect: { x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.width), h: Math.round(r.height) },
     };
     for (const key of ["checked", "selected", "expanded"]) {
@@ -171,6 +188,7 @@ export function snapshotControls(opts) {
   }
 
   return {
+    generation: cache.generation,
     url: location.href,
     title: document.title || "",
     isTop: window === window.top,
@@ -195,12 +213,29 @@ export async function actOnRef(kind, spec) {
   const cache = window.__pagelensSnap;
   const stale = (why) => ({ ok: false, stale: true, error: `${why}，请重新 snapshot_controls 后再操作` });
 
+  if (o.expectedGeneration != null && Number(o.expectedGeneration) !== Number(cache?.generation)) {
+    return stale(`快照代次不匹配（当前 ${cache?.generation ?? "无"}，期望 ${o.expectedGeneration}）`);
+  }
   const el = cache?.nodes.get(Number(o.node));
   if (!el || !el.isConnected) return stale("目标元素已不在页面上");
+  const meta = cache.meta?.get(Number(o.node));
+  if (meta) {
+    const tag = el.tagName.toLowerCase();
+    const type = el.getAttribute("type") || "";
+    if (meta.tag !== tag || (meta.type || "") !== type) {
+      return stale(`目标标签或类型已变化（${meta.tag}/${meta.type || "-"} → ${tag}/${type || "-"}）`);
+    }
+    if (meta.role && cache.role && meta.role !== cache.role(el)) {
+      return stale(`目标角色已变化（${meta.role} → ${cache.role(el)}）`);
+    }
+  }
   if (!cache.visible(el)) return stale("目标元素已不可见");
   if (o.label != null) {
     const now = clean(cache.name(el)).slice(0, 80) || cache.role(el);
     if (now !== clean(o.label).slice(0, 80)) return stale(`目标名称已变化（现为「${now}」）`);
+  }
+  if (el.disabled || el.matches?.(":disabled") || el.getAttribute("aria-disabled") === "true" || el.closest?.('[aria-disabled="true"]')) {
+    return { ok: false, disabled: true, error: "目标已禁用" };
   }
 
   const describe = (n) => ({
@@ -231,7 +266,7 @@ export async function actOnRef(kind, spec) {
     return { ok: false, error: "目标元素在视口外，无法操作（可能在内部滚动容器里）" };
   }
   const hit = deepFromPoint(cx, cy);
-  if (hit && !composedContains(el, hit) && !composedContains(hit, el)) {
+  if (hit && !composedContains(el, hit)) {
     return {
       ok: false,
       covered: true,
@@ -268,25 +303,44 @@ export async function actOnRef(kind, spec) {
     return { ok: true, action: "click", match: describe(el), url: location.href };
   }
 
+  const richText = (node) => {
+    if (!node || node instanceof HTMLInputElement || node instanceof HTMLTextAreaElement) return false;
+    if (node.isContentEditable) return true;
+    const raw = node.getAttribute?.("contenteditable");
+    return raw != null && String(raw).toLowerCase() !== "false";
+  };
+  const canFill = (node) => {
+    if (!node || node.disabled || node.readOnly) return false;
+    if (node.getAttribute?.("aria-disabled") === "true" || node.getAttribute?.("aria-readonly") === "true") return false;
+    if (richText(node)) return true;
+    const field = node instanceof HTMLInputElement || node instanceof HTMLTextAreaElement;
+    if (!field) return false;
+    const type = String(node.getAttribute?.("type") || node.type || "").toLowerCase();
+    if (["button", "submit", "reset", "checkbox", "radio", "file", "image", "hidden"].includes(type)) return false;
+    return true;
+  };
+
   if (kind === "fill") {
+    if (!canFill(el)) return { ok: false, error: "目标不可编辑" };
     const value = String(o.value ?? "");
     el.focus?.();
-    if (el.isContentEditable && !("value" in el)) {
+    const rich = richText(el);
+    if (rich) {
       let done = false;
       if (typeof document.execCommand === "function") {
         document.execCommand("selectAll", false);
-        done = document.execCommand("insertText", false, value);
+        done = document.execCommand("insertText", false, value) === true && String(el.textContent ?? "") === value;
       }
       if (!done) {
         el.textContent = value;
         el.dispatchEvent(new InputEvent("input", { bubbles: true, data: value, inputType: "insertText" }));
       }
+      el.dispatchEvent(new Event("change", { bubbles: true }));
     } else {
       const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
       const desc = Object.getOwnPropertyDescriptor(proto, "value");
       if (desc?.set) desc.set.call(el, value);
       else el.value = value;
-      el.dispatchEvent(new Event("input", { bubbles: true }));
       el.dispatchEvent(new InputEvent("input", { bubbles: true, data: value, inputType: "insertText" }));
       el.dispatchEvent(new Event("change", { bubbles: true }));
     }
@@ -300,17 +354,44 @@ export async function actOnRef(kind, spec) {
       }
     }
     await settle(cache.role(el) === "combobox" || cache.role(el) === "searchbox");
-    return { ok: true, action: "fill", match: describe(el), length: value.length };
+    const actual = rich ? String(el.textContent ?? "") : String(el.value ?? "");
+    const secret = String(el.type || "").toLowerCase() === "password";
+    const match = describe(el);
+    if (secret) match.text = "";
+    return { ok: true, action: "fill", match, length: value.length, verified: actual === value, valueLength: actual.length };
   }
 
   if (kind === "select") {
     if (!(el instanceof HTMLSelectElement)) return { ok: false, error: "目标不是 <select>，请改用 click" };
-    const want = String(o.value ?? "");
-    const opt =
-      [...el.options].find((x) => x.value === want) ||
-      [...el.options].find((x) => clean(x.label || x.text) === clean(want)) ||
-      [...el.options].find((x) => clean(x.label || x.text).includes(clean(want)));
-    if (!opt || opt.disabled) return { ok: false, error: `没有可选项：${want}` };
+    const wantRaw = String(o.value ?? "");
+    const want = clean(wantRaw);
+    const labelOf = (x) => clean(x.label || x.text);
+    const enabled = (x) => !x.disabled && !x.closest?.("optgroup[disabled]");
+    const options = [...el.options];
+    const pack = (list) => list.map((x) => ({ value: x.value, text: labelOf(x) }));
+    const exact = (x) => x.value === wantRaw || x.value === want || labelOf(x) === want;
+    const exactEnabled = options.filter((x) => enabled(x) && exact(x));
+    let opt = null;
+    if (exactEnabled.length === 1) opt = exactEnabled[0];
+    else if (exactEnabled.length > 1) return { ok: false, ambiguous: true, matches: pack(exactEnabled) };
+    else {
+      const exactDisabled = options.filter((x) => !enabled(x) && exact(x));
+      if (exactDisabled.length) return { ok: false, disabled: true, error: `选项已禁用：${wantRaw}` };
+      const lower = want.toLowerCase();
+      const ci = want
+        ? options.filter((x) => enabled(x) && (String(x.value).toLowerCase() === lower || labelOf(x).toLowerCase() === lower))
+        : [];
+      if (ci.length === 1) opt = ci[0];
+      else if (ci.length > 1) return { ok: false, ambiguous: true, matches: pack(ci) };
+      else if (want) {
+        const partial = options.filter(
+          (x) => enabled(x) && (String(x.value).toLowerCase().includes(lower) || labelOf(x).toLowerCase().includes(lower)),
+        );
+        if (partial.length === 1) opt = partial[0];
+        else if (partial.length > 1) return { ok: false, ambiguous: true, matches: pack(partial) };
+      }
+    }
+    if (!opt) return { ok: false, error: `没有可选项：${wantRaw}` };
     el.value = opt.value;
     el.dispatchEvent(new Event("input", { bubbles: true }));
     el.dispatchEvent(new Event("change", { bubbles: true }));
@@ -362,13 +443,37 @@ export function locateElement(spec) {
     return out;
   };
 
+  if (o.expectedGeneration != null) {
+    const gen = window.__pagelensSnap?.generation;
+    if (Number(o.expectedGeneration) !== Number(gen)) {
+      return {
+        ok: false,
+        stale: true,
+        error: `快照代次不匹配（当前 ${gen ?? "无"}，期望 ${o.expectedGeneration}），请重新 snapshot_controls`,
+      };
+    }
+  }
+
   let el = null;
   let count = 1;
   if (o.node != null) {
-    el = window.__pagelensSnap?.nodes.get(Number(o.node)) || null;
+    const cache = window.__pagelensSnap;
+    el = cache?.nodes.get(Number(o.node)) || null;
     if (!el || !el.isConnected) return { ok: false, stale: true, error: "目标元素已不在页面上，请重新 snapshot_controls" };
+    const meta = cache.meta?.get(Number(o.node));
+    if (meta) {
+      const tag = el.tagName.toLowerCase();
+      const type = el.getAttribute("type") || "";
+      if (meta.tag !== tag || (meta.type || "") !== type) {
+        return { ok: false, stale: true, error: `目标标签或类型已变化（${meta.tag} → ${tag}），请重新 snapshot_controls` };
+      }
+      if (meta.role && cache.role && meta.role !== cache.role(el)) {
+        return { ok: false, stale: true, error: `目标角色已变化（${meta.role} → ${cache.role(el)}），请重新 snapshot_controls` };
+      }
+    }
   } else {
-    const nth = Math.max(0, Number(o.nth) || 0);
+    const provided = o.nth != null && o.nth !== "";
+    const nth = Number(o.nth);
     let nodes;
     if (o.selector) {
       try {
@@ -388,8 +493,19 @@ export function locateElement(spec) {
         });
       if (!nodes.length) return { ok: false, notFound: true, error: `没有匹配「${o.text}」的可见控件` };
     }
+    if (provided && (!Number.isInteger(nth) || nth < 0 || nth >= nodes.length)) {
+      return { ok: false, error: `匹配到 ${nodes.length} 个元素，nth=${Number.isInteger(nth) ? nth : o.nth} 超出范围` };
+    }
     count = nodes.length;
-    el = nodes[Math.min(nth, nodes.length - 1)];
+    el = nodes[provided ? nth : 0];
+  }
+
+  if (
+    !o.labelOnly &&
+    !o.allowDisabled &&
+    (el.disabled || el.matches?.(":disabled") || el.getAttribute("aria-disabled") === "true" || el.closest?.('[aria-disabled="true"]'))
+  ) {
+    return { ok: false, disabled: true, error: "目标已禁用" };
   }
 
   // 只取可见文字，不滚动、不点。给不可逆清单用，避免选择器点击看不到按钮文案。
@@ -406,7 +522,7 @@ export function locateElement(spec) {
     return { ok: true, tag: el.tagName.toLowerCase(), text: clean(bits.join(" ")).slice(0, 200) };
   }
 
-  el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+  if (!o.noScroll) el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
   const r = el.getBoundingClientRect();
   if (r.width <= 0 || r.height <= 0) return { ok: false, error: "目标没有可点击区域" };
   const x = Math.round(r.x + r.width / 2);
@@ -424,7 +540,7 @@ export function locateElement(spec) {
     if (!inner || inner === hit) break;
     hit = inner;
   }
-  if (hit && !composedContains(el, hit) && !composedContains(hit, el)) {
+  if (hit && !composedContains(el, hit)) {
     return {
       ok: false,
       covered: true,
@@ -455,6 +571,7 @@ export function iframeRect(url) {
     return r.width > 0 && r.height > 0;
   });
   const exact = frames.filter((f) => f.src === url || f.getAttribute("src") === url);
+  if (exact.length > 1) return { ambiguous: true, count: exact.length };
   const pick = exact[0] || (frames.length === 1 ? frames[0] : null);
   if (!pick) return null;
   const r = pick.getBoundingClientRect();

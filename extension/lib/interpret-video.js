@@ -7,7 +7,7 @@ export function plInterpretVideo(command, options = {}) {
   let state = g[key];
   if (command === 'start') {
     state?.dispose?.();
-    const video = document.querySelector('[data-pagelens-player]') || document.querySelector('video.html5-main-video') || document.querySelector('video');
+    const video = (globalThis.__plSelectedPlayer?.isConnected ? globalThis.__plSelectedPlayer : null) || document.querySelector('video.html5-main-video') || document.querySelector('video');
     if (!video) return { ok: false, error: '找不到播放器' };
     state = {
       token: options.token, video, revision: 0, desiredPlaying: true,

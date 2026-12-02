@@ -4,6 +4,7 @@ import { $, on } from "./dom.js";
 import { pushError } from "./messages.js";
 import { fitInput, renderModelLine, setModelLineMeta } from "./model-line.js";
 import { setView } from "./session.js";
+import { getActiveSession, isSessionActive } from "./session-store.js";
 import { handleSlashKey, hideSlashMenu, updateSlashMenu } from "./slash-menu.js";
 import { state } from "./state.js";
 import { syncTextCatalog } from "./text-providers-ui.js";
@@ -45,7 +46,7 @@ function bindComposer() {
         console.info("[pagelens] sendPrompt busy-stop");
         state.stopIntent = "user";
         state.abort?.abort();
-        setModelLineMeta("已请求停止上一轮");
+        setModelLineMeta("已请求停止当前会话");
         return;
       }
       const text = $("input")?.value?.trim();
@@ -54,12 +55,17 @@ function bindComposer() {
         return;
       }
       if ($("input")) $("input").value = "";
+      const targetSession = getActiveSession();
+      targetSession.draft = "";
       hideSlashMenu();
       fitInput();
       sendPrompt(text, { clearImage: true }).catch((err) => {
-        if (err?.code === "WINDOW_BUSY") {
-          if (!$("input").value) $("input").value = text;
-          fitInput();
+        if (err?.code === "WINDOW_BUSY" || err?.code === "SESSION_BUSY") {
+          if (!targetSession.draft) targetSession.draft = text;
+          if (isSessionActive(targetSession)) {
+            if ($("input") && !$("input").value) $("input").value = text;
+            fitInput();
+          }
           setModelLineMeta(err.message);
           return;
         }
@@ -81,6 +87,7 @@ function bindComposer() {
   on("input", "input", () => {
     fitInput();
     updateSlashMenu();
+    getActiveSession().draft = $("input")?.value || "";
   });
   on("input", "click", updateSlashMenu);
   on("input", "keyup", (e) => {

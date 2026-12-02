@@ -3,7 +3,19 @@ import { $ } from "./dom.js";
 import { paintLibraryStatus } from "./library-ui.js";
 import { renderMessages } from "./messages.js";
 import { renderModelLine, setModelLineMeta } from "./model-line.js";
-import { abortAllSideChats, applySession, downloadText, notifySideChatSync, persistSession, resolveWindowId, setView, settleBusy } from "./session.js";
+import {
+  abortAllSideChats,
+  downloadText,
+  notifySideChatSync,
+  openSessionRecord,
+  persistSession,
+  resolveWindowId,
+  setView,
+  settleBusy,
+  switchToSlot,
+  syncActiveSessionUi,
+} from "./session.js";
+import { getActiveSession, getSessionById, isSessionActive, isSessionRunning, removeSessionSlot } from "./session-store.js";
 import { state } from "./state.js";
 import { deleteSessionArtifacts } from "../lib/agent/artifact-store.js";
 import { libraryStatus, pickLibraryFolder, writeSessionNote, writeSessionNotes } from "../lib/library.js";
@@ -170,7 +182,8 @@ function revealHistGroup(root, name) {
 
 function historyRow(item, mode = DEFAULT_HISTORY_SORT) {
   const row = document.createElement("div");
-  row.className = "hist-item" + (item.id === state.sessionId ? " active" : "");
+  const running = isSessionRunning(item.id);
+  row.className = "hist-item" + (item.id === state.sessionId ? " active" : "") + (running ? " running" : "");
   row.dataset.sessionId = item.id;
   row.dataset.updatedAt = String(sessionSortTime(item));
   const main = document.createElement("button");
@@ -181,7 +194,16 @@ function historyRow(item, mode = DEFAULT_HISTORY_SORT) {
   const hostLabel = hosts.length === 1 ? hosts[0] : hosts.length ? `${hosts[0]} 等 ${hosts.length} 站` : "未分享页面";
   const title = document.createElement("div");
   title.className = "t";
-  title.textContent = item.title || "未命名对话";
+  const titleText = document.createElement("span");
+  titleText.className = "hist-title-text";
+  titleText.textContent = item.title || "未命名对话";
+  title.append(titleText);
+  if (running) {
+    const runningBadge = document.createElement("span");
+    runningBadge.className = "hist-running-badge";
+    runningBadge.textContent = "运行中";
+    title.appendChild(runningBadge);
+  }
   if (item.sideChatCount > 0) {
     const scBadge = document.createElement("span");
     scBadge.className = "hist-sidechat-badge";
@@ -372,15 +394,60 @@ async function renderHistory() {
   root.append(list);
 }
 
+function foregroundBusy() {
+  return Boolean(getActiveSession()?.busy) || Boolean(state.busy);
+}
+
+function persistForegroundQuietly() {
+  if (foregroundBusy()) {
+    void persistSession({ ifDirty: true }).catch(() => {});
+    return Promise.resolve();
+  }
+  return persistSession({ ifDirty: true });
+}
+
+function dropForegroundTranscript() {
+  abortAllSideChats();
+  state.sessionId = null;
+  state.sessionCreatedAt = null;
+  state.sessionPages = [];
+  state.messages = [];
+  state.sideChats = [];
+  if (state.sideChatUi) {
+    state.sideChatUi.activeId = "";
+    state.sideChatUi.open = false;
+  }
+  state.image = null;
+  state.run = null;
+  state.taskGroupId = null;
+  state.activeToolDomains = new Set();
+  renderAttach();
+  renderMessages();
+  notifySideChatSync();
+}
+
 async function openHistoryItem(id) {
-  await settleBusy();
-  await persistSession({ ifDirty: true });
+  const existing = getSessionById(id);
+  if (existing?.slotId) {
+    await switchToSlot(existing.slotId);
+    setView("chat");
+    return;
+  }
+  await persistForegroundQuietly();
   const session = await openSessionInWindow(id, await resolveWindowId());
   if (!session) {
     histStatus("找不到这条对话", false);
     return;
   }
-  applySession(session);
+  try {
+    await openSessionRecord(session);
+  } catch (err) {
+    if (err?.code === "MAX_SESSIONS_BUSY") {
+      histStatus(err.message, false);
+      return;
+    }
+    throw err;
+  }
   setView("chat");
 }
 
@@ -483,34 +550,27 @@ async function importCurrentToLibrary() {
 
 async function removeHistoryItem(id) {
   if (!confirm("删除这条对话？不可恢复。")) return;
-  if (id === state.sessionId) await settleBusy();
-  await deleteSession(id);
-  await deleteSessionArtifacts(id);
-  if (state.sessionId === id) {
-    abortAllSideChats();
-    state.sessionId = null;
-    state.sessionCreatedAt = null;
-    state.sessionPages = [];
-    state.messages = [];
-    state.sideChats = [];
-    if (state.sideChatUi) {
-      state.sideChatUi.activeId = "";
-      state.sideChatUi.open = false;
-    }
-    state.image = null;
-    state.run = null;
-    state.taskGroupId = null;
-    state.activeToolDomains = new Set();
-    renderAttach();
-    renderMessages();
-    notifySideChatSync();
+  const openSlot = getSessionById(id);
+  if (openSlot) {
+    const wasActive = isSessionActive(openSlot);
+    await settleBusy(openSlot);
+    abortAllSideChats(openSlot);
+    await deleteSession(id);
+    await deleteSessionArtifacts(id);
+    if (openSlot.slotId) removeSessionSlot(openSlot.slotId);
+    if (wasActive) await syncActiveSessionUi();
+  } else {
+    if (id === state.sessionId) await settleBusy();
+    await deleteSession(id);
+    await deleteSessionArtifacts(id);
+    if (state.sessionId === id) dropForegroundTranscript();
   }
   await renderHistory();
   histStatus("已删除", true);
 }
 
 async function openHistoryView() {
-  await persistSession({ ifDirty: true });
+  await persistForegroundQuietly();
   $("hist-q").value = state.histQuery;
   state.histSort = readHistorySortMode();
   syncHistSortControls(state.histSort);

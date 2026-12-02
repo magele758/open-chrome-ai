@@ -69,14 +69,15 @@ assert(cleanTranslation("<think>plan</think>\n你好世界", "x") === "你好世
     isConnected: true,
     closest: () => ({}),
     getAttribute: () => "",
-    setAttribute() {},
+    setAttribute(key) { if (key === "data-pagelens-player") branded.push(key); },
   });
   const first = makeEl();
   const second = makeEl();
   let current = first;
   const gains = [];
+  const branded = [];
   globalThis.document = {
-    querySelectorAll: (sel) => (sel.includes("data-pagelens-player") ? [] : [current]),
+    querySelectorAll: () => [current],
   };
   globalThis.getComputedStyle = () => ({ display: "block", visibility: "visible", opacity: "1" });
   globalThis.window = globalThis;
@@ -125,12 +126,14 @@ assert(cleanTranslation("<think>plan</think>\n你好世界", "x") === "你好世
   plVideo('restore');
   assert(!listeners.size, 'restore releases the mute guard');
   assert(!second.muted && second.volume === 1, 'restore recovers original settings');
+  assert(branded.length === 0, "plVideo must not set data-pagelens-player");
   delete globalThis.__plAudioTap;
   delete globalThis.__plSiMute;
+  delete globalThis.__plSelectedPlayer;
 }
 
 {
-  const attr = new Map();
+  const branded = [];
   const makeEl = (info) => ({
     tagName: "VIDEO",
     className: info.className,
@@ -148,25 +151,25 @@ assert(cleanTranslation("<think>plan</think>\n你好世界", "x") === "你好世
     playbackRate: 1,
     isConnected: true,
     closest: (sel) => (sel.includes("html5-video-player") && info.inPlayer ? {} : null),
-    getAttribute: (key) => (key === "data-pagelens-player" && attr.get(info.id) ? "1" : ""),
-    setAttribute(key) { if (key === "data-pagelens-player") attr.set(info.id, true); },
-    removeAttribute(key) { if (key === "data-pagelens-player") attr.delete(info.id); },
+    getAttribute: () => "",
+    setAttribute(key) { if (key === "data-pagelens-player") branded.push(key); },
+    removeAttribute() {},
   });
   const preview = makeEl({ id: "preview", className: "", w: 160, h: 90, duration: 8, currentTime: 0, paused: true, inPlayer: false });
   const main = makeEl({ id: "main", className: "html5-main-video", w: 1280, h: 720, duration: 660, currentTime: 40, paused: true, inPlayer: true });
   globalThis.document = {
-    querySelectorAll: (sel) => {
-      if (sel.includes("data-pagelens-player")) return [preview, main].filter((el) => el.getAttribute("data-pagelens-player") === "1");
-      return [preview, main];
-    },
+    querySelectorAll: () => [preview, main],
   };
   globalThis.getComputedStyle = () => ({ display: "block", visibility: "visible", opacity: "1" });
   delete globalThis.__plVideoIndex;
+  delete globalThis.__plSelectedPlayer;
   globalThis.__plVideoIndex = 0;
-  attr.set("preview", true);
+  globalThis.__plSelectedPlayer = preview;
   const st = plVideo("state");
   assert(Math.abs(st.currentTime - 40) < 0.01, `stale preview must not win over mid-video main, got ${st.currentTime}`);
+  assert(branded.length === 0, "plVideo must not set data-pagelens-player");
   delete globalThis.__plVideoIndex;
+  delete globalThis.__plSelectedPlayer;
 }
 
 console.log("ok video-pick");

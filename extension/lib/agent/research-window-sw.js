@@ -1,0 +1,208 @@
+/**
+ * Service Worker host for isolated research window RPCs, browser event tracking,
+ * parallel auto-task window registration, and SW-restart orphan reconciliation.
+ *
+ * A fresh instance is created unless `options.singleton === true` (the extension
+ * service worker). Tests keep the default so listeners and reconcile stay isolated.
+ */
+
+import { createResearchWindowManager } from "./research-window.js";
+
+export const RESEARCH_WINDOW_MSG_PREFIX = "pl.researchWindow.";
+
+const SIDE_PANEL_ERROR = "仅侧栏可操作研究窗口。";
+const CROSS_WINDOW_ERROR = "无权访问其他窗口的研究会话。";
+
+let singletonService = null;
+
+function watch(work) {
+  try {
+    Promise.resolve(work()).catch(() => {});
+  } catch {
+    // Listener must not take down the service worker.
+  }
+}
+
+function envelope(result) {
+  if (result && typeof result === "object" && !Array.isArray(result)) {
+    if (Object.prototype.hasOwnProperty.call(result, "ok")) return result;
+    return { ok: true, ...result };
+  }
+  if (result == null) return { ok: true };
+  return { ok: true, result };
+}
+
+/**
+ * Install the Service Worker research window service.
+ * @param {object} [options]
+ * @param {object} [options.manager]
+ * @param {object} [options.delegateManager]
+ * @param {object} [options.chromeApi]
+ * @param {object} [options.storage]
+ * @param {object} [options.locks]
+ * @param {object} [options.cdp]
+ * @param {boolean} [options.singleton]
+ */
+export function installResearchWindowService(options = {}) {
+  if (options.singleton === true && singletonService) return singletonService;
+
+  const chromeApi = options.chromeApi || globalThis.chrome;
+  const manager = options.manager || createResearchWindowManager({
+    chromeApi,
+    storage: options.storage,
+    locks: options.locks,
+    cdp: options.cdp,
+  });
+  let delegateManager = options.delegateManager || null;
+
+  const panelUrl = () => chromeApi.runtime.getURL("sidepanel/index.html");
+
+  function isSidePanelSender(sender) {
+    if (!sender || sender.id !== chromeApi.runtime.id) return false;
+    if (sender.tab) return false;
+    return sender.url === panelUrl();
+  }
+
+  async function boundWindowId(sender) {
+    if (!sender?.documentId) return null;
+    const url = panelUrl();
+    const panels = await chromeApi.runtime.getContexts({
+      contextTypes: ["SIDE_PANEL"],
+      documentUrls: [url],
+      documentIds: [sender.documentId],
+    });
+    const mine = (panels || []).find((row) => row.documentId === sender.documentId);
+    if (!mine || !Number.isInteger(mine.windowId) || mine.windowId < 0) return null;
+    return mine.windowId;
+  }
+
+  async function runReconcile() {
+    const listed = delegateManager;
+    let isTaskRunning;
+    if (typeof listed?.list === "function") {
+      try {
+        const tasks = await listed.list();
+        if (!Array.isArray(tasks)) {
+          isTaskRunning = async () => true;
+        } else {
+          const running = new Set(
+            tasks.filter((task) => task && task.status === "running" && task.id != null).map((task) => task.id),
+          );
+          isTaskRunning = async (taskId) => running.has(taskId);
+        }
+      } catch {
+        // List is what marks leftover RUNNING tasks INTERRUPTED. If it fails, keep windows.
+        isTaskRunning = async () => true;
+      }
+    }
+    return manager.reconcile(isTaskRunning ? { isTaskRunning } : {});
+  }
+
+  const reconciled = new Promise((resolve) => {
+    queueMicrotask(() => {
+      runReconcile().then(resolve, () => resolve(null));
+    });
+  });
+
+  const service = {
+    manager,
+    reconciled,
+    setDelegateManager(dm) {
+      delegateManager = dm || null;
+    },
+    reconcile() {
+      return runReconcile();
+    },
+    async registerParallelWindow(params) {
+      return manager.registerWindow({ ...params, purpose: "parallel_research" });
+    },
+    async registerParallelTab(taskId, tabId) {
+      const lease = await manager.getLeaseByTaskId(taskId);
+      if (!lease) return false;
+      return manager.registerTab(lease.leaseId, tabId);
+    },
+    async cleanupTaskWindow(taskId, opts = {}) {
+      const lease = await manager.getLeaseByTaskId(taskId);
+      if (!lease) return { cleaned: false, skipped: true };
+      return manager.cleanupLease(lease.leaseId, opts);
+    },
+    isDisposingWindow(windowId) {
+      return manager.isDisposingWindow(windowId);
+    },
+    getLeaseByTaskId(taskId) {
+      return manager.getLeaseByTaskId(taskId);
+    },
+  };
+
+  chromeApi.tabs?.onDetached?.addListener((tabId, info) => {
+    watch(() => manager.handleTabDetached(tabId, info));
+  });
+  chromeApi.tabs?.onRemoved?.addListener((tabId) => {
+    watch(() => manager.handleTabRemoved(tabId));
+  });
+  chromeApi.windows?.onRemoved?.addListener((windowId) => {
+    watch(() => manager.handleWindowRemoved(windowId));
+  });
+
+  chromeApi.runtime?.onMessage?.addListener((msg, sender, sendResponse) => {
+    if (typeof msg?.type !== "string" || !msg.type.startsWith(RESEARCH_WINDOW_MSG_PREFIX)) return;
+    handleMessage(msg, sender).then(sendResponse, (err) => {
+      sendResponse({ ok: false, error: err?.message || String(err) });
+    });
+    return true;
+  });
+
+  if (options.singleton === true) singletonService = service;
+  return service;
+
+  async function handleMessage(msg, sender) {
+    if (!isSidePanelSender(sender)) return { ok: false, error: SIDE_PANEL_ERROR };
+    const bound = await boundWindowId(sender);
+    if (bound == null || msg.ownerWindowId !== bound) return { ok: false, error: CROSS_WINDOW_ERROR };
+    if (msg.leaseId != null) {
+      const lease = await manager.getLease(msg.leaseId);
+      if (lease && lease.ownerWindowId !== bound) return { ok: false, error: CROSS_WINDOW_ERROR };
+    }
+    const action = msg.type.slice(RESEARCH_WINDOW_MSG_PREFIX.length);
+    switch (action) {
+      case "openTab":
+        return envelope(await manager.openTab({
+          leaseId: msg.leaseId,
+          ownerWindowId: bound,
+          sessionId: msg.sessionId,
+          runId: msg.runId,
+          mode: msg.mode,
+          url: msg.url,
+          active: msg.active ?? false,
+          muted: msg.muted ?? true,
+        }));
+      case "searchTab":
+        return envelope(await manager.searchTab({
+          leaseId: msg.leaseId,
+          ownerWindowId: bound,
+          sessionId: msg.sessionId,
+          runId: msg.runId,
+          mode: msg.mode,
+          text: msg.text,
+          newTab: msg.newTab ?? true,
+          currentTabId: msg.currentTabId ?? null,
+        }));
+      case "closeTab":
+      case "closeOwnedTab":
+        return envelope(await manager.closeOwnedTab(msg.leaseId, msg.tabId));
+      case "touchTab":
+        return envelope(await manager.touchTab(msg.leaseId, msg.tabId));
+      case "markKeep":
+        return envelope(await manager.markKeep(msg.leaseId, { tabIds: msg.tabIds }));
+      case "dispose":
+        return envelope(await manager.cleanupLease(msg.leaseId, {
+          reason: msg.reason || "done",
+          force: Boolean(msg.force),
+        }));
+      case "status":
+        return { ok: true, lease: (await manager.getLease(msg.leaseId)) ?? null };
+      default:
+        return { ok: false, error: "未知研究窗口操作。" };
+    }
+  }
+}

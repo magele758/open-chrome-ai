@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { createOriginPacer } from "../../../../lib/agent/origin-pacer.js";
 import { listFlows } from "../../../../lib/flow/runtime.js";
 import { imagePathsFor, runProductBatch } from "../sidepanel/batch-run.js";
 
@@ -20,7 +21,7 @@ const products = ["alpha", "beta"].map((key) => ({
 }));
 
 function makeRun({ anchor = sourceTab, data = products, redirect = false, uploadApproved = true, prepareInput,
-  concurrency, mode, remove, submit, reconcile, waitForForm, readForm, observeTab } = {}) {
+  concurrency, mode, remove, submit, reconcile, waitForForm, readForm, observeTab, pacer, onUpdate, createdUrl } = {}) {
   const records = new Map([[anchor.id, anchor]]);
   const created = [];
   const events = [];
@@ -33,9 +34,9 @@ function makeRun({ anchor = sourceTab, data = products, redirect = false, upload
     create: async (args) => {
       const id = 40 + created.length;
       created.push(args);
-      records.set(id, {
-        id, windowId: args.windowId, url: id === 41 && redirect ? flow.origin + "/login" : args.url, status: "complete",
-      });
+      const url = typeof createdUrl === "function" ? createdUrl(id, args)
+        : id === 41 && redirect ? flow.origin + "/login" : args.url;
+      records.set(id, { id, windowId: args.windowId, url, status: "complete" });
       peak = Math.max(peak, records.size - 1);
       return { id };
     },
@@ -46,6 +47,7 @@ function makeRun({ anchor = sourceTab, data = products, redirect = false, upload
       records.delete(id);
       closed.push(id);
     },
+    ...(onUpdate ? { update: async (id, change) => { onUpdate(id, change); return records.get(id); } } : {}),
   };
   const controller = new AbortController();
   const run = (replay) => runProductBatch({
@@ -71,6 +73,7 @@ function makeRun({ anchor = sourceTab, data = products, redirect = false, upload
       args.onStep({ step: "sales", tool: "upload_file" });
       return replay ? replay(args) : { status: "verified" };
     },
+    ...(pacer ? { pacer } : {}),
     submit: async (args) => {
       assert.equal(args.replayReceipt.status, "verified");
       assert.equal(args.shopId, shopId);
@@ -398,4 +401,78 @@ test("a failed tab cleanup does not free a slot or discard the creation receipt"
   assert.equal(outcome.tabId, 40);
   assert.deepEqual(events.filter(({ phase }) => phase === "needs-review").map(({ receipt }) => receipt.code),
     ["batch-tabs-not-closed", "batch-tabs-not-closed"]);
+});
+
+function isolatedPacer() {
+  const bag = new Map();
+  const storage = {
+    async get(key) {
+      const out = {};
+      for (const item of [key].flat()) if (bag.has(item)) out[item] = structuredClone(bag.get(item));
+      return out;
+    },
+    async set(items) {
+      for (const [key, value] of Object.entries(items || {})) bag.set(key, structuredClone(value));
+    },
+  };
+  return createOriginPacer({ storage });
+}
+
+const sellerFormUrl = `${flow.origin}${flow.path}?cnsc_shop_id=${shopId}`;
+
+test("marks worker tabs non-discardable and restores discard when a tab stays for review", async () => {
+  const updates = [];
+  const { run, created, closed } = makeRun({
+    data: jobs(2), concurrency: 1,
+    onUpdate: (id, change) => updates.push([id, change.autoDiscardable]),
+  });
+  await run(({ tabId }) => tabId === 40
+    ? { status: "needs-review", details: "仍有必填项" }
+    : { status: "verified" });
+  assert.equal(created.length, 2);
+  assert.deepEqual(updates, [
+    [40, false],
+    [40, true],
+    [41, false],
+  ]);
+  assert.deepEqual(closed, [41]);
+});
+
+test("stops queued products after a seller throttle or login signal without opening new tabs", async () => {
+  const loginPacer = isolatedPacer();
+  const login = makeRun({
+    data: jobs(3), concurrency: 1, pacer: loginPacer,
+    createdUrl: (id, args) => id === 40 ? `${flow.origin}/login` : args.url,
+  });
+  await login.run();
+  assert.equal(login.created.length, 1);
+  assert.equal((await loginPacer.getStatus(sellerFormUrl)).state, "halted");
+  assert.deepEqual(login.events.filter(({ receipt }) => receipt?.code === "batch-origin-halted").map(({ index }) => index), [1, 2]);
+
+  const throttlePacer = isolatedPacer();
+  await throttlePacer.recordSignal(sellerFormUrl, "timeout", { kind: "seller" });
+  await throttlePacer.recordSignal(sellerFormUrl, "timeout", { kind: "seller" });
+  assert.equal((await throttlePacer.getStatus(sellerFormUrl)).state, "slowed");
+  const throttle = makeRun({
+    data: jobs(2), concurrency: 1, pacer: throttlePacer,
+  });
+  await throttle.run(() => ({ status: "needs-review", details: "操作过于频繁，请稍后再试。" }));
+  assert.equal(throttle.created.length, 1);
+  assert.equal((await throttlePacer.getStatus(sellerFormUrl)).state, "paused");
+  assert.equal(throttle.events.find(({ index }) => index === 1).receipt.code, "batch-origin-paused");
+});
+
+test("does not reopen a timed-out blank form while the seller origin is slowed", async () => {
+  const pacer = isolatedPacer();
+  await pacer.recordSignal(sellerFormUrl, "timeout", { kind: "seller" });
+  await pacer.recordSignal(sellerFormUrl, "timeout", { kind: "seller" });
+  assert.equal((await pacer.getStatus(sellerFormUrl)).state, "slowed");
+  const { run, created, events } = makeRun({
+    data: jobs(1), concurrency: 1, pacer,
+    waitForForm: () => ({ ok: false, error: "等待超时" }),
+  });
+  await run();
+  assert.equal(created.length, 1);
+  assert.equal(events.some(({ phase }) => phase === "reopening"), false);
+  assert.equal(events.findLast(({ receipt }) => receipt)?.receipt.code, "batch-form-timeout");
 });

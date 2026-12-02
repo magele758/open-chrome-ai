@@ -156,9 +156,30 @@ async function categorySearchOperation() {
         field.input.focus({ preventScroll: true });
         if (document.activeElement === field.input) {
           if (field.input.value) field.input.setSelectionRange?.(0, field.input.value.length);
-          document.querySelectorAll("[data-pagelens-category-search]").forEach(node => node.removeAttribute("data-pagelens-category-search"));
-          field.input.setAttribute("data-pagelens-category-search", "1");
-          return { selector: '[data-pagelens-category-search="1"]', current };
+          const cssEscape = value => window.CSS?.escape ? CSS.escape(String(value)) : String(value).replace(/[^a-zA-Z0-9_-]/g, ch => "\\" + ch);
+          const selectorFor = input => {
+            if (input.id) return "#" + cssEscape(input.id);
+            if (control.querySelector("input") === input) return "#product-cascader-select-view input";
+            for (const name of ["placeholder", "role", "aria-controls"]) {
+              const value = input.getAttribute(name);
+              if (!value) continue;
+              const probe = `#product-cascader-select-view input[${name}="${cssEscape(value)}"]`;
+              if (document.querySelector(probe) === input) return probe;
+            }
+            const parts = [];
+            let node = input;
+            while (node && node !== control) {
+              const parent = node.parentElement;
+              if (!parent) break;
+              const nth = [...parent.children].filter(child => child.tagName === node.tagName).indexOf(node) + 1;
+              parts.unshift(`${node.tagName.toLowerCase()}:nth-of-type(${nth})`);
+              node = parent;
+            }
+            const probe = "#product-cascader-select-view > " + parts.join(" > ");
+            if (node === control && document.querySelector(probe) === input) return probe;
+            throw Error("Draft category search input is not addressable");
+          };
+          return { selector: selectorFor(field.input), current };
         }
       }
       await new Promise(resolve => setTimeout(resolve, 80));

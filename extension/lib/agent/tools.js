@@ -31,6 +31,7 @@ import {
   sleep,
   toToolText,
   waitForTabNavigation,
+  withCaptureFocusOwner,
 } from "../chrome.js";
 import {
   findInPage,
@@ -55,6 +56,8 @@ import { createSettingsTools } from "./settings-tools.js";
 import { createSavedTabGroupTools } from "./saved-tab-group-tools.js";
 import { isSavedGroupsHelperEnabled } from "../saved-tab-groups.js";
 import { createTabGroupTools } from "./tab-group-tools.js";
+import { getTabGate } from "./tab-gate.js";
+import { getOriginPacer } from "./origin-pacer.js";
 import { askJev, isJevActive } from "../jev.js";
 import { readClipboardRich, writeClipboardRich } from "../clipboard.js";
 import { buildJevRequest, formatSnapshot, interpretJevAnswers, mergeFrameSnapshots } from "../jev-actions.js";
@@ -84,6 +87,8 @@ import {
 import { searchArtifacts, readArtifactPage } from "./artifact-store.js";
 
 const NOTES_KEY = "pagelensNotes";
+// Tie host approval to this call so a detached research tab cannot fall back to tabs.remove.
+const approvedResearchCloses = new WeakMap();
 
 function obj(properties, required = []) {
   return { type: "object", properties, additionalProperties: false, required };
@@ -120,7 +125,7 @@ function formatPack(pack) {
 async function extractOneTab(ctx, tabId, textLimit = 9000) {
   if (!tabId) return { tabId: tabId || 0, error: "没有可操作的标签。" };
   try {
-    const tab = await tabInWindow(tabId, ctx.getWindowId?.());
+    const { tab } = await resolveTabTarget(ctx, { tabId }, true);
     if (restrictedUrl(tab.url)) {
       return { tabId, title: tab.title || "", url: tab.url || "", error: `受限页：${tab.url}` };
     }
@@ -158,12 +163,23 @@ async function requireNativeShell(ctx) {
   return "";
 }
 
-async function resolveTabId(ctx, args) {
+async function resolveTabTarget(ctx, args, readTab = false) {
+  const researchWindow = ctx.researchWindow;
+  const researchWindowId = researchWindow?.getWindowId();
   const raw = args?.tabId;
-  const id = raw != null && raw !== "" ? Number(raw) : ctx.getTabId?.();
-  if (!id) throw new Error("没有可操作的标签。");
-  if (ctx.getWindowId?.() != null) await tabInWindow(id, ctx.getWindowId());
-  return id;
+  const explicit = raw != null && (researchWindow != null || raw !== "");
+  const candidate = explicit ? Number(raw) : researchWindow?.getActiveTabId?.();
+  const research = candidate != null && researchWindowId != null && researchWindow.isOwnedTab(candidate);
+  const tabId = explicit || research ? candidate : ctx.getTabId?.();
+  if (!tabId) throw new Error("没有可操作的标签。");
+  const windowId = research ? researchWindowId : ctx.getWindowId?.();
+  const tab = readTab || windowId != null ? await tabInWindow(tabId, windowId) : undefined;
+  if (research) void researchWindow.touchTab?.(tabId).catch(() => {});
+  return { tabId, windowId, research, tab };
+}
+
+async function resolveTabId(ctx, args) {
+  return (await resolveTabTarget(ctx, args)).tabId;
 }
 
 const CHROME_DOM_BLOCKED = /cannot access (?:contents of (?:the page|url)|a chrome)|cannot be scripted|extensions gallery|frame with id .* is showing error page/i;
@@ -366,6 +382,32 @@ export function createTaskTabGroups({ getWindowId, getTitle } = {}) {
 export function createAgentTools(ctx) {
   const cdp = ctx.cdp || (cdpAvailable() ? getCdp() : null);
   const cdpEnabled = Boolean(cdp) && ctx.settings?.cdpInput !== false;
+  const tabGate = ctx.tabGate || getTabGate();
+  const originPacer = ctx.originPacer || getOriginPacer();
+  // 未绑定会话时，普通工具仍不占会话身份；screenshot 必须有稳定 id，内层 runFocus 才能重入外层焦点锁。
+  const focusSessionFallback = `pl-shot-${Math.random().toString(36).slice(2)}`;
+  const gateSessionId = (toolName) => {
+    const sid = ctx.getSessionId?.();
+    if (sid != null && sid !== "") return sid;
+    return toolName === "screenshot" ? focusSessionFallback : sid;
+  };
+  async function runPacedNav(url, fn) {
+    if (!isHttpUrl(url)) return fn();
+    try {
+      return await originPacer.run(url, fn, { signal: ctx.getAbortSignal?.() });
+    } catch (err) {
+      if (err?.code === "ORIGIN_HALTED" || err?.code === "ORIGIN_COOLDOWN") {
+        const origin = err.origin || "该站点";
+        const halted = err.code === "ORIGIN_HALTED";
+        const status = halted ? "已停机" : "冷却中";
+        const reason = err.message || (halted ? "需要人工处理" : "请稍后再试");
+        return {
+          pacedError: `站点 ${origin} 当前${status}：${reason}。请先处理验证或登录，或稍后再试。本次导航已停止，不会绕过，也不会自动重试。`,
+        };
+      }
+      throw err;
+    }
+  }
   const snapshots = new Map();
   // HITL 需要按编号操作的控件文字来匹配不可逆清单（「发布」「删除」类按钮）
   ctx.exposeRefLabel?.((tabId, index) => {
@@ -393,7 +435,9 @@ export function createAgentTools(ctx) {
       return inject(tabId, scrollViewport, [dir]);
     }
     const kind = action === "select" ? "select" : action;
-    return inject(tabId, actOnRef, [kind, { node: item.node, label: item.label, value, submit }], {
+    const spec = { node: item.node, label: item.label, value, submit };
+    if (item?.generation != null) spec.expectedGeneration = item.generation;
+    return inject(tabId, actOnRef, [kind, spec], {
       frameId: item.frameId,
     });
   };
@@ -405,14 +449,13 @@ export function createAgentTools(ctx) {
         "抽取标签页干净正文（去导航/侧栏）。PDF、arXiv、alphaXiv 等论文页会拉取 PDF 文字层。阅读或总结页面前应先调用。可传 tabId 读其他已打开的标签。",
       parameters: obj({ tabId: tabIdProp() }),
       async execute(args) {
-        const tabId = await resolveTabId(ctx, args);
-        if (!tabId) return "没有可操作的标签。";
+        const { tabId, windowId, research } = await resolveTabTarget(ctx, args);
         const current = ctx.getTabId?.();
-        if (!args?.tabId || tabId === current) {
+        if (!research && (!args?.tabId || tabId === current)) {
           const pack = await ctx.refreshPack(tabId);
           return formatPack(pack);
         }
-        const tab = await tabInWindow(tabId, ctx.getWindowId?.());
+        const tab = await tabInWindow(tabId, windowId);
         if (restrictedUrl(tab.url)) return `受限页，无法抽取：${tab.url}`;
         const pack = await loadTabPack(tabId);
         return formatPack(pack || { title: tab.title, url: tab.url, text: "" });
@@ -460,7 +503,8 @@ export function createAgentTools(ctx) {
       description: "轻量页信息：标题、URL、标题层级、选区、链接/图片数、视频进度。Chrome 暂时无法读取页面时，只返回标签页标题和 URL，并标记 domAvailable=false。",
       parameters: obj({ tabId: tabIdProp() }),
       async execute(args) {
-        return toToolText(await readPageInfo(await resolveTabId(ctx, args), ctx.getWindowId?.()));
+        const { tabId, windowId } = await resolveTabTarget(ctx, args);
+        return toToolText(await readPageInfo(tabId, windowId));
       },
     },
     {
@@ -473,7 +517,7 @@ export function createAgentTools(ctx) {
         selector: { type: "string", description: "只截这个元素" },
       }),
       async execute(args) {
-        const tabId = await resolveTabId(ctx, args);
+        const { tabId, windowId, research } = await resolveTabTarget(ctx, args);
         try {
           if ((args?.fullPage || args?.selector) && cdpEnabled) {
             const { dataUrl, clip } = await cdpScreenshot(cdp, tabId, { fullPage: args.fullPage, selector: args.selector });
@@ -481,11 +525,15 @@ export function createAgentTools(ctx) {
             return `已截取${args.selector ? "元素" : "整页"}画面（${clip?.width}×${clip?.height}），已附加到本轮对话。请描述关键信息，或继续回答用户。`;
           }
           const background = cdpEnabled ? await backgroundShot(cdp, tabId) : null;
+          const focusOwner = {
+            sessionId: gateSessionId("screenshot"),
+            sessionTitle: ctx.getSessionTitle?.() || "",
+          };
           const dataUrl = background
             ? background
-            : ctx.capture
-            ? await ctx.capture(tabId)
-            : await captureTab(tabId, ctx.getWindowId?.());
+            : ctx.capture && !research
+              ? await withCaptureFocusOwner(windowId, focusOwner, () => ctx.capture(tabId))
+              : await captureTab(tabId, windowId, focusOwner);
           if (!dataUrl) return "截图失败：未获取到页面画面。";
           ctx.setImage?.(dataUrl);
           return "已截取当前画面，已附加到本轮对话。请用文字描述你看到的关键信息，或继续回答用户。";
@@ -750,8 +798,7 @@ export function createAgentTools(ctx) {
         "读取已有音频转写缓存，不读取站点字幕。没有文稿时调用 transcribe_video。",
       parameters: obj({ tabId: tabIdProp() }),
       async execute(args) {
-        const tabId = await resolveTabId(ctx, args);
-        const tab = await tabInWindow(tabId, ctx.getWindowId?.());
+        const { tabId, tab } = await resolveTabTarget(ctx, args, true);
         const caps = await loadPageCaptions(tabId, tab.url);
         if (caps.status === "ready" && caps.text) {
           ctx.setCaptions?.(caps);
@@ -859,14 +906,17 @@ export function createAgentTools(ctx) {
         if (denied) return denied;
         const currentWindow = args?.currentWindow !== false;
         const tabs = await chrome.tabs.query(tabQuery(ctx.getWindowId?.(), currentWindow));
+        const researchWindowId = ctx.researchWindow?.getWindowId();
+        const isResearchWindow = (tab) => researchWindowId != null && tab.windowId === researchWindowId;
+        const researchTabs = researchWindowId == null ? [] : (await chrome.tabs.query({ windowId: researchWindowId }))
+          .filter((tab) => isResearchWindow(tab) && ctx.researchWindow.isOwnedTab(tab.id));
         const needle = String(args?.query || "").trim().toLowerCase();
-        const rows = tabs
-          .filter((tab) => !restrictedUrl(tab.url) || tab.active)
+        const rows = [...tabs.filter((tab) => !isResearchWindow(tab) && (!restrictedUrl(tab.url) || tab.active)), ...researchTabs]
           .filter((tab) => {
             if (!needle) return true;
             return `${tab.title || ""} ${tab.url || ""}`.toLowerCase().includes(needle);
           })
-          .map(compactTab);
+          .map((tab) => isResearchWindow(tab) ? { ...compactTab(tab), research: true } : compactTab(tab));
         return toToolText({ count: rows.length, tabs: rows });
       },
     },
@@ -893,12 +943,15 @@ export function createAgentTools(ctx) {
         }
         if (!parent || typeof parent !== "object") return "无法读取当前窗口。";
         try {
-          const win = await chrome.windows.create({
+          const createWin = () => chrome.windows.create({
             type: "normal",
             focused: args.focused === true,
             incognito: parent.incognito,
             ...(url ? { url } : {}),
           });
+          const created = url ? await runPacedNav(url, createWin) : await createWin();
+          if (created?.pacedError) return created.pacedError;
+          const win = created;
           if (win?.id == null) return "无法创建窗口。";
           return toToolText({ windowId: win.id });
         } catch (err) {
@@ -922,7 +975,24 @@ export function createAgentTools(ctx) {
         if (!isHttpUrl(url)) return `只能打开 http(s) URL，收到：${url}`;
         const hostDenied = await requireHostUrl(url);
         if (hostDenied) return hostDenied;
-        const tab = await chrome.tabs.create({ ...tabQuery(ctx.getWindowId?.(), false), url, active: Boolean(args.active) });
+        if (ctx.researchWindow) {
+          const res = await runPacedNav(url, () => ctx.researchWindow.openTab({ url, active: Boolean(args.active) }));
+          if (res?.pacedError) return res.pacedError;
+          return toToolText({
+            opened: compactTab(res.tab),
+            groupId: null,
+            researchWindowId: res.windowId,
+            autoCleanup: ctx.researchWindow.mode === "ephemeral",
+          });
+        }
+        const created = await runPacedNav(url, () => chrome.tabs.create({ ...tabQuery(ctx.getWindowId?.(), false), url, active: Boolean(args.active) }));
+        if (created?.pacedError) return created.pacedError;
+        const tab = created;
+        if (tab?.id != null) {
+          await ctx.onOwnedTabCreated?.(tab.id);
+          const sid = ctx.getSessionId?.();
+          if (sid) tabGate.claimTab(tab.id, { sessionId: sid, title: ctx.getSessionTitle?.() || "" });
+        }
         const groupId = args.taskGroup === true ? (await ctx.taskTabGroups?.add(tab).catch(() => null)) ?? null : null;
         await ctx.onTabsMutated?.(args.active ? tab.id : undefined);
         return toToolText({ opened: compactTab(groupId == null ? tab : { ...tab, groupId }), groupId });
@@ -930,22 +1000,46 @@ export function createAgentTools(ctx) {
     },
     {
       name: "switch_tab",
-      description: "切到指定标签，并让侧栏绑定它。",
+      description: ctx.researchWindow ? "切到指定标签。侧栏绑定普通标签，研究标签只在研究窗口内切换。" : "切到指定标签，并让侧栏绑定它。",
       parameters: obj({ tabId: { type: "integer", description: "目标标签 id" } }, ["tabId"]),
       async execute(args) {
-        const tabId = await resolveTabId(ctx, args);
+        const { tabId, research } = await resolveTabTarget(ctx, args);
         const tab = await chrome.tabs.update(tabId, { active: true });
-        await ctx.onTabsMutated?.(tabId);
+        if (research) ctx.researchWindow.setActiveTabId(tabId);
+        else await ctx.onTabsMutated?.(tabId);
         return toToolText({ active: compactTab(tab) });
       },
     },
     {
       name: "close_tab",
-      description: "关闭指定标签。只在用户明确要求时调用。",
+      description: ctx.researchWindow
+        ? "关闭指定标签。可关闭本轮打开的研究标签以释放内存，其他标签只在用户明确要求时关闭。"
+        : "关闭指定标签。只在用户明确要求时调用。",
       parameters: obj({ tabId: { type: "integer", description: "要关闭的标签 id" } }, ["tabId"]),
       async execute(args) {
+        const researchWindow = ctx.researchWindow;
+        const requestedTabId = args?.tabId == null ? null : Number(args.tabId);
+        const approvedTabId = approvedResearchCloses.get(args);
+        const owned = requestedTabId != null && researchWindow?.isOwnedTab(requestedTabId);
+        if (approvedTabId != null && (!owned || requestedTabId !== approvedTabId)) {
+          throw new Error("研究标签已不属于当前任务，无法关闭。");
+        }
+        if (researchWindow && requestedTabId == null) throw new Error("请指定要关闭的标签 id。");
+        if (owned) {
+          const res = await researchWindow.closeOwnedTab(requestedTabId);
+          if (!res?.ok) throw new Error(res?.reason || "无法关闭研究标签。");
+          return `已关闭研究标签 ${requestedTabId}。`;
+        }
         const tabId = await resolveTabId(ctx, args);
+        const sid = ctx.getSessionId?.();
+        if (sid) {
+          const own = tabGate.checkTabOwnership(tabId, sid);
+          if (!own.owned) {
+            return `无法关闭标签 ${tabId}：该标签正被会话「${own.owner?.title || own.owner?.sessionId}」占用。`;
+          }
+        }
         await chrome.tabs.remove(tabId);
+        if (sid) tabGate.releaseTab(tabId, sid);
         await ctx.onTabsMutated?.();
         return `已关闭标签 ${tabId}。`;
       },
@@ -981,7 +1075,14 @@ export function createAgentTools(ctx) {
       parameters: obj({ tabId: tabIdProp() }),
       async execute(args) {
         const tabId = await resolveTabId(ctx, args);
-        await chrome.tabs.reload(tabId);
+        let pageUrl = "";
+        if (typeof chrome.tabs?.get === "function") {
+          const tab = await chrome.tabs.get(tabId).catch(() => null);
+          pageUrl = tab?.url || "";
+        }
+        const reload = () => chrome.tabs.reload(tabId);
+        const reloaded = isHttpUrl(pageUrl) ? await runPacedNav(pageUrl, reload) : await reload();
+        if (reloaded?.pacedError) return reloaded.pacedError;
         await ctx.onTabsMutated?.();
         return `已刷新标签 ${tabId}。`;
       },
@@ -1002,7 +1103,9 @@ export function createAgentTools(ctx) {
         const hostDenied = await requireHostUrl(url);
         if (hostDenied) return hostDenied;
         const tabId = await resolveTabId(ctx, args);
-        const tab = await chrome.tabs.update(tabId, { url });
+        const updated = await runPacedNav(url, () => chrome.tabs.update(tabId, { url }));
+        if (updated?.pacedError) return updated.pacedError;
+        const tab = updated;
         await ctx.onTabsMutated?.();
         return toToolText({ navigated: compactTab(tab), groupId: tab.groupId >= 0 ? tab.groupId : null });
       },
@@ -1481,8 +1584,7 @@ export function createAgentTools(ctx) {
       description: "把当前视频字幕/转写稿写入本机缓存 ~/.cache/pagelens-docs（original.vtt、transcript.md、meta.json），不写入 Obsidian 文稿文件夹。需 Native Host。",
       parameters: obj({ tabId: tabIdProp() }),
       async execute(args) {
-        const tabId = await resolveTabId(ctx, args);
-        const tab = await tabInWindow(tabId, ctx.getWindowId?.());
+        const { tabId, tab } = await resolveTabTarget(ctx, args, true);
         const caps = await loadPageCaptions(tabId, tab.url);
         if (caps.status !== "ready" || !caps.text) {
           return "当前视频没有音频文稿可保存。先 get_captions 或 transcribe_video。";
@@ -1740,15 +1842,29 @@ export function createAgentTools(ctx) {
       return !policy || policy.isAllowed(url);
     },
   }));
-  tools.push(...createTabGroupTools(ctx));
+  tools.push(...createTabGroupTools({ ...ctx, tabGate }));
   tools.push(...createSavedTabGroupTools({ ...ctx, isHelperEnabled: isSavedGroupsHelperEnabled }));
   tools.push(...createCookieTools(ctx));
   tools.push(...createSettingsTools(ctx));
   const guarded = withDialogGuard(tools, { cdp, resolveTabId: resolveForGuard, enabled: cdpEnabled });
+  const gated = tabGate.wrapTools(guarded, {
+    getWindowId: async (args) => {
+      try {
+        return (await resolveTabTarget(ctx, args)).windowId;
+      } catch {
+        return ctx.getWindowId?.();
+      }
+    },
+    resolveTabId: resolveForGuard,
+    getSessionId: (args, tool) => gateSessionId(tool?.name),
+    getSessionTitle: () => ctx.getSessionTitle?.() || "",
+    getAbortSignal: () => ctx.getAbortSignal?.(),
+    onWaitState: ctx.onTabWaitState,
+  });
   if (ctx.enableSkills === false || ctx.settings?.skillsEnabled === false) {
-    return guarded.filter((t) => t.name !== "load_skill");
+    return gated.filter((t) => t.name !== "load_skill");
   }
-  return guarded;
+  return gated;
 
   function createJevTools() {
     const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -1759,8 +1875,8 @@ export function createAgentTools(ctx) {
       if (!item) return { error: `快照里没有编号 ${index}，重新调用 snapshot_controls。` };
       return { item };
     };
-    const perform = async (tabId, item, action, value, submit) => {
-      if (ctx.getWindowId?.() != null) await tabInWindow(tabId, ctx.getWindowId());
+    const perform = async (tabId, windowId, item, action, value, submit) => {
+      if (windowId != null) await tabInWindow(tabId, windowId);
       const res = await runRefAction(tabId, item, action, value, submit);
       if (res?.stale) snapshots.delete(tabId);
       noteAction(tabId, { action, text: item?.label || "", ok: res?.ok !== false });
@@ -1796,20 +1912,20 @@ export function createAgentTools(ctx) {
           ["action"],
         ),
         async execute(args) {
-          const tabId = await resolveTabId(ctx, args);
+          const { tabId, windowId } = await resolveTabTarget(ctx, args);
           const action = String(args.action);
           if (action === "scroll_down" || action === "scroll_up") {
-            if (args.index == null) return toToolText(await perform(tabId, null, action));
+            if (args.index == null) return toToolText(await perform(tabId, windowId, null, action));
             const found = findItem(tabId, args.index);
             if (found.error) return found.error;
-            return toToolText(await perform(tabId, found.item, action));
+            return toToolText(await perform(tabId, windowId, found.item, action));
           }
           const { item, error } = findItem(tabId, args.index);
           if (error) return error;
           if (action === "fill" && item.kind !== "fill") return `[${item.index}] 不是可输入控件，请用 click。`;
           if (action === "select" && item.kind !== "select") return `[${item.index}] 不是下拉框，请用 click。`;
           if ((action === "fill" || action === "select") && args.value == null) return `${action} 需要 value。`;
-          return toToolText(await perform(tabId, item, action, args.value, args.submit));
+          return toToolText(await perform(tabId, windowId, item, action, args.value, args.submit));
         },
       },
       {
@@ -1827,7 +1943,7 @@ export function createAgentTools(ctx) {
           ["goal"],
         ),
         async execute(args) {
-          const tabId = await resolveTabId(ctx, args);
+          const { tabId, windowId } = await resolveTabTarget(ctx, args);
           const snap = await takeSnapshot(tabId, {});
           if (!snap) return "页面没有可读内容。";
           const history = jevHistory.get(tabId) || [];
@@ -1874,7 +1990,7 @@ export function createAgentTools(ctx) {
               d.operation
             ];
             const value = d.operation === "SELECT" ? d.option?.value : args.value;
-            result = await perform(tabId, d.item || null, action, value);
+            result = await perform(tabId, windowId, d.item || null, action, value);
           }
           out.executed = result?.ok !== false;
           out.result = result;
@@ -2037,7 +2153,7 @@ async function closedSessionHttpUrl(sessionId, windowId) {
   }
 }
 
-/** 拿到 HITL 判断所需的目标 URL；解析不出时返回空串（按跨源处理） */
+/** 通过宿主提供的标签解析器获取 HITL 目标 URL；解析不出时返回空串（按跨源处理）。 */
 export async function resolveHitlTargetUrl(toolName, args = {}, { getTabId, getTabUrl, getWindowId } = {}) {
   if (toolName === "restore_closed_tab") {
     if (args && typeof args === "object") delete args.url;
@@ -2060,8 +2176,12 @@ export async function resolveHitlTargetUrl(toolName, args = {}, { getTabId, getT
 }
 
 /** HITL 判定：按来源授权（胶囊 / 污点 / 出站 / 不可逆清单），见 trust/decide.js */
-export function checkHitlRequirement(params) {
-  return decideToolCall(params);
+export function checkHitlRequirement(opts = {}) {
+  const decision = decideToolCall({ ...opts, ownedResearchTab: Boolean(opts.ownedResearchTab) });
+  if (decision.why === "owned_research_tab" && opts.args?.tabId != null) {
+    approvedResearchCloses.set(opts.args, Number(opts.args.tabId));
+  }
+  return decision;
 }
 
 /** 动态工具路由器：按意图裁剪工具集 */

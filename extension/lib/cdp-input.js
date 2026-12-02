@@ -88,21 +88,181 @@ export function mouseClickEvents(x, y, { button = "left", clickCount = 1 } = {})
   return events;
 }
 
-export function dragMoveEvents(from, to, steps = 8) {
+function dragStepCount(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) return 8;
+  return Math.max(1, Math.floor(n));
+}
+
+function normalizeDrag(stepsOrOptions) {
+  if (stepsOrOptions && typeof stepsOrOptions === "object") {
+    return { steps: dragStepCount(stepsOrOptions.steps ?? 8), ease: stepsOrOptions.ease === true };
+  }
+  return { steps: dragStepCount(stepsOrOptions ?? 8), ease: false };
+}
+
+/** ease-in-out cubic。t=0/1 时为 0/1，终点仍落在目标上。 */
+function easeInOutCubic(t) {
+  return t < 0.5 ? 4 * t * t * t : 1 - ((-2 * t + 2) ** 3) / 2;
+}
+
+function dragDelayMs(t, ease) {
+  if (!ease) return 16;
+  const edge = Math.sin(Math.PI * Math.min(1, Math.max(0, t)));
+  return Math.round(12 + (1 - edge) * 28);
+}
+
+/**
+ * 规划拖拽。事件对象只含 CDP Input.dispatchMouseEvent 接受的字段；
+ * 建议停顿放在并行的 delays 里，避免 Chrome 拒绝未知参数。
+ */
+function planDragMove(from, to, stepsOrOptions) {
+  const { steps, ease } = normalizeDrag(stepsOrOptions);
+  const raw = [];
+  for (let i = 1; i <= steps; i += 1) {
+    const t = i / steps;
+    const p = ease ? easeInOutCubic(t) : t;
+    raw.push({
+      x: Math.round(from.x + (to.x - from.x) * p),
+      y: Math.round(from.y + (to.y - from.y) * p),
+      t,
+    });
+  }
+  if (raw.length) raw[raw.length - 1] = { x: to.x, y: to.y, t: 1 };
+  else raw.push({ x: to.x, y: to.y, t: 1 });
+
+  const moves = [];
+  for (const sample of raw) {
+    const prev = moves[moves.length - 1];
+    const same =
+      prev && Math.round(prev.x) === Math.round(sample.x) && Math.round(prev.y) === Math.round(sample.y);
+    if (same) {
+      if (sample.x === to.x && sample.y === to.y) moves[moves.length - 1] = sample;
+      continue;
+    }
+    moves.push(sample);
+  }
+  if (!moves.length || moves[moves.length - 1].x !== to.x || moves[moves.length - 1].y !== to.y) {
+    moves.push({ x: to.x, y: to.y, t: 1 });
+  }
+
   const events = [
     { type: "mouseMoved", x: from.x, y: from.y, button: "none", buttons: 0 },
     { type: "mousePressed", x: from.x, y: from.y, button: "left", buttons: 1, clickCount: 1 },
   ];
-  for (let i = 1; i <= steps; i += 1) {
-    const t = i / steps;
-    events.push({
-      type: "mouseMoved",
-      x: Math.round(from.x + (to.x - from.x) * t),
-      y: Math.round(from.y + (to.y - from.y) * t),
-      button: "left",
-      buttons: 1,
-    });
+  const delays = [0, 0];
+  for (const move of moves) {
+    events.push({ type: "mouseMoved", x: move.x, y: move.y, button: "left", buttons: 1 });
+    delays.push(dragDelayMs(move.t, ease));
   }
   events.push({ type: "mouseReleased", x: to.x, y: to.y, button: "left", buttons: 0, clickCount: 1 });
+  delays.push(0);
+  return { events, delays };
+}
+
+export function dragMoveEvents(from, to, stepsOrOptions = 8) {
+  return planDragMove(from, to, stepsOrOptions).events;
+}
+
+/** 与 dragMoveEvents 等长的建议间隔（毫秒）。按下/松开为 0，缓动时两端更慢。不是 CDP 字段。 */
+export function dragMoveDelays(from, to, stepsOrOptions = 8) {
+  return planDragMove(from, to, stepsOrOptions).delays;
+}
+
+function eventsFromKey(key) {
+  const base = {
+    modifiers: 0,
+    key: key.key,
+    code: key.code,
+    windowsVirtualKeyCode: key.vk,
+    nativeVirtualKeyCode: key.vk,
+  };
+  const down = { ...base, type: "keyDown" };
+  if (key.text) down.text = key.text;
+  return [down, { ...base, type: "keyUp" }];
+}
+
+/**
+ * 短文本 → 逐字符 Input.dispatchKeyEvent。
+ * ASCII 走 keyEvents（keyDown + keyUp）；空格与 "+" 不能交给 parseCombo；换行收成 Enter。
+ */
+export function typeKeyEvents(text) {
+  const src = String(text ?? "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  const events = [];
+  for (const ch of src) {
+    if (ch === "\n") {
+      events.push(...keyEvents("Enter"));
+      continue;
+    }
+    if (ch === "\t") {
+      events.push(...keyEvents("Tab"));
+      continue;
+    }
+    const cp = ch.codePointAt(0);
+    if (cp < 32 || cp === 127) continue;
+    if (cp <= 126) {
+      if (ch === " ") events.push(...keyEvents("space"));
+      else if (ch === "+") events.push(...eventsFromKey(parseKey(ch)));
+      else events.push(...keyEvents(ch));
+      continue;
+    }
+    const down = {
+      type: "keyDown",
+      modifiers: 0,
+      key: ch,
+      code: "",
+      windowsVirtualKeyCode: 0,
+      nativeVirtualKeyCode: 0,
+      text: ch,
+    };
+    events.push(down, {
+      type: "keyUp",
+      modifiers: 0,
+      key: ch,
+      code: "",
+      windowsVirtualKeyCode: 0,
+      nativeVirtualKeyCode: 0,
+    });
+  }
   return events;
+}
+
+/**
+ * 在目标安全内框（距边至少 2px）里偏离 point，避免每次都打在几何中心。
+ * 没有 rect 或内框放不下 2px 边距时原样返回 point。
+ */
+export function jitterPoint(point, rect, { random = Math.random, maxOffsetRatio = 0.2 } = {}) {
+  if (!point || typeof point !== "object") return point;
+  const baseX = Number(point.x);
+  const baseY = Number(point.y);
+  if (!Number.isFinite(baseX) || !Number.isFinite(baseY)) return point;
+  if (!rect || typeof rect !== "object") return point;
+  const w = Number(rect.w ?? rect.width);
+  const h = Number(rect.h ?? rect.height);
+  const left = Number(rect.x ?? rect.left);
+  const top = Number(rect.y ?? rect.top);
+  if (![w, h, left, top].every(Number.isFinite)) return point;
+  const margin = 2;
+  if (w <= margin * 2 || h <= margin * 2) return point;
+  const minX = left + margin;
+  const maxX = left + w - margin;
+  const minY = top + margin;
+  const maxY = top + h - margin;
+  const ratio = Number(maxOffsetRatio);
+  const span = Number.isFinite(ratio) && ratio > 0 ? ratio : 0;
+  const maxDx = Math.min((maxX - minX) / 2, w * span);
+  const maxDy = Math.min((maxY - minY) / 2, h * span);
+  const rnd = typeof random === "function" ? random : Math.random;
+  const unit = (value) => {
+    const n = Number(value);
+    if (!Number.isFinite(n)) return 0.5;
+    return Math.min(1, Math.max(0, n));
+  };
+  const dx = (unit(rnd()) * 2 - 1) * maxDx;
+  const dy = (unit(rnd()) * 2 - 1) * maxDy;
+  return {
+    ...point,
+    x: Math.round(Math.min(maxX, Math.max(minX, baseX + dx))),
+    y: Math.round(Math.min(maxY, Math.max(minY, baseY + dy))),
+  };
 }

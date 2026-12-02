@@ -16,14 +16,26 @@ import { confirmDevelopmentUpdate } from "./lib/agent/inbox-development.js";
 import { AGENT_TASK_EVENTS, onAgentTaskEvent } from "./lib/agent/delegate.js";
 import { installWindowMail } from "./lib/window-mail.js";
 import { installDelegate } from "./lib/agent/delegate-sw.js";
+import { installResearchWindowService } from "./lib/agent/research-window-sw.js";
+import { getCdp } from "./lib/cdp.js";
 import { installAgentGateway } from "./lib/bridge/gateway.js";
 import { createTemporaryMarkerWindow, focusOpenSavedGroup } from "./lib/agent/saved-group-focus.js";
 import { chooseNativeProductDirectory, nativeSend } from "./lib/native-host.js";
 
 applyOptionalLocalSettings().catch(() => {});
-installWindowMail(installDelegate());
+const delegateManager = installDelegate();
+const researchWindows = installResearchWindowService({
+  delegateManager,
+  cdp: getCdp(),
+  singleton: true,
+});
+installDelegate({ researchWindows });
+installWindowMail(delegateManager, researchWindows);
 onAgentTaskEvent((ev) => {
-  if (ev.type === AGENT_TASK_EVENTS.FINISHED) completeHeadlessAgentPrompt().catch(() => {});
+  if (ev.type === AGENT_TASK_EVENTS.FINISHED) {
+    completeHeadlessAgentPrompt().catch(() => {});
+    researchWindows.cleanupTaskWindow(ev.taskId, { reason: ev.status || "finished" }).catch(() => {});
+  }
 });
 installAgentGateway(installBridge());
 installInboxConfirm();

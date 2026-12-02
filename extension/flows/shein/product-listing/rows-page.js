@@ -171,8 +171,13 @@ export async function sheinRowsPage({ href, categoryPath, kind = "inspect", rows
         if (candidate !== target) { target = candidate; since = Date.now(); }
         return candidate && Date.now() - since >= 240;
       }, 1600)) {
-        if (target.matches('a[href]')) target.addEventListener("click", event => event.preventDefault(), { once: true });
-        target.click();
+        const preventDefault = event => event.preventDefault();
+        if (target.matches('a[href]')) target.addEventListener("click", preventDefault, { once: true });
+        try {
+          target.click();
+        } finally {
+          target.removeEventListener("click", preventDefault);
+        }
         if (await waitUntil(() => /^cm$/iu.test(chosen()) && !active().length, 1300)) {
           items.push({ label, status: "verified" });
           return true;

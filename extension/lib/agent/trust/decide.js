@@ -5,6 +5,7 @@
  *  1. 敏感文件上传 → 硬拒绝
  *  2. 出站守卫 / 敏感本机路径 / 不可逆清单 → 必须确认（全自动、本场免确认、胶囊都跳不过）；
  *     无人值守：出站 EGRESS_NOT_ALLOWED、敏感路径 SENSITIVE_PATH、不可逆 CONFIRMATION_REQUIRED（进待批准队列）
+ *     宿主已验明归属的单个研究标签 → close_tab 可直接放行
  *  3. 本场免确认 → 放行
  *  4. 胶囊内 → 放行（严格模式下特权操作仍确认）
  *  5. 只读 → 放行
@@ -69,6 +70,7 @@ function injectionReason(injection, toolName) {
  * @param {string[]} [p.tokenEgress] token 出站白名单（P1）
  * @param {boolean} [p.skipIrreversible] token 显式免清单确认（P1）
  * @param {string} [p.elementText] 按编号点击时控件文字
+ * @param {boolean} [p.ownedResearchTab] 仅由宿主根据本轮研究标签所有权集合设置，禁止从模型参数读取
  */
 export function decideToolCall({
   toolName,
@@ -86,6 +88,7 @@ export function decideToolCall({
   tokenEgress = [],
   skipIrreversible = false,
   elementText = "",
+  ownedResearchTab = false,
 } = {}) {
   if (!targetUrl && (ORIGIN_SCOPED_NAV_TOOLS.has(toolName) || toolName === "download_file")) targetUrl = String(args?.url || "").trim();
   let level = taintLevel(taint);
@@ -124,6 +127,11 @@ export function decideToolCall({
         approveOrigin: !egress.ok && egress.origin ? egress.origin : undefined,
       });
     }
+  }
+
+  // 只允许释放本轮自有研究标签，普通标签、原始 Chrome 调用和批量关组各自走原有授权。
+  if (toolName === "close_tab" && ownedResearchTab === true) {
+    return allow({ ...base, why: "owned_research_tab" });
   }
 
   // 3. 本场免确认

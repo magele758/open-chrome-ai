@@ -45,6 +45,8 @@ export const AGENT_SETTINGS_SCHEMA = [
   { key: "langfuse.publicKey", label: "Langfuse Public Key", type: "string", secret: true, sensitive: true },
   { key: "langfuse.secretKey", label: "Langfuse Secret Key", type: "string", secret: true, sensitive: true },
   { key: "hitlMode", label: "特权操作确认模式", type: "enum", values: ["strict", "balanced", "autonomous"], sensitive: true },
+  { key: "researchWindowEnabled", label: "调研和搜索使用独立临时窗口", type: "boolean", sensitive: true },
+  { key: "researchWindowCleanup", label: "调研完成后窗口处理（auto 自动清理 / keep 保留）", type: "enum", values: ["auto", "keep"], sensitive: true },
   { key: "hitlTimeoutSeconds", label: "确认弹窗超时（秒）", type: "number", min: 5, max: 300, integer: true, sensitive: true },
   { key: "nativeShell", label: "允许执行本机命令", type: "boolean", sensitive: true },
   { key: "cdpInput", label: "允许真实输入（CDP）", type: "boolean", sensitive: true },

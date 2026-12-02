@@ -53,14 +53,24 @@ export function isSensitiveUploadPath(p) {
 /** 每个标签最近一次 snapshot_controls 的结果；trusted_* 与 act_element 用 index/ref 定位时查这里。 */
 export function createSnapshotRefs() {
   const byTab = new Map();
+  let generation = 0;
   return {
-    set: (tabId, snap) => byTab.set(tabId, snap),
+    set(tabId, snap) {
+      generation += 1;
+      byTab.set(tabId, { snap, generation });
+      return generation;
+    },
     drop: (tabId) => byTab.delete(tabId),
-    get(tabId, index) {
-      const snap = byTab.get(tabId);
-      if (!snap) return { error: "该标签还没有控件快照；先调用 snapshot_controls。" };
-      const item = snap.items.find((x) => x.index === Number(index));
-      return item ? { item } : { error: `快照里没有 ref ${index}；重新调用 snapshot_controls。` };
+    get(tabId, index, expectedGen) {
+      const entry = byTab.get(tabId);
+      if (!entry) return { error: "该标签还没有控件快照；先调用 snapshot_controls。" };
+      if (expectedGen != null && Number(expectedGen) !== entry.generation) {
+        return { error: "控件快照已过期，请重新调用 snapshot_controls。", stale: true, generation: entry.generation };
+      }
+      const item = entry.snap.items.find((x) => x.index === Number(index));
+      if (!item) return { error: `快照里没有 ref ${index}；重新调用 snapshot_controls。` };
+      const pageGeneration = entry.snap.generation;
+      return { item, generation: entry.generation, ...(pageGeneration != null ? { pageGeneration } : {}) };
     },
   };
 }
@@ -92,30 +102,54 @@ export function createBrowserTools(env, { obj, TAB_ID, refs, trusted, wrapCdpToo
   const allowed = (url, ctx) => Boolean(url) && !restrictedUrl(url) && isUrlAllowed(url, ctx.settings.agentBridgeOrigins);
   const compact = (t) => ({ id: t.id, windowId: t.windowId, active: Boolean(t.active), title: t.title || "", url: t.url || t.pendingUrl || "" });
 
-  /** 动作可能弹出 alert/confirm，注入的脚本会被卡住；先返回对话框信息，让调用方用 handle_dialog。 */
-  async function guardDialog(tabId, run) {
+  /**
+   * 动作可能弹出 alert/confirm，注入的脚本会被卡住；先返回对话框信息，让调用方用 handle_dialog。
+   * 普通 DOM 动作不再无条件 ensure。真实 CDP 只在已经挂载时监听；没有 isAttached 的测试 mock 仍监听，但不调用 ensure。
+   * drag / upload 传 alwaysWatch，在执行过程中按需挂载。
+   */
+  async function guardDialog(tabId, run, { alwaysWatch = false } = {}) {
     const cdp = env.cdp;
     if (!cdp?.watchDialog) return run();
-    try {
-      await cdp.ensure(tabId);
-    } catch {
-      return run();
+    const knowsAttachment = typeof cdp.isAttached === "function";
+    const attached = knowsAttachment && Boolean(cdp.isAttached(tabId));
+    const shouldWatch = alwaysWatch || attached || !knowsAttachment;
+    if (!shouldWatch) return run();
+    if (attached && typeof cdp.ensurePageEvents === "function") {
+      try {
+        await cdp.ensurePageEvents(tabId);
+      } catch {
+        /* 事件域开启失败时仍监听已有会话 */
+      }
+    }
+    const existing = cdp.pendingDialog?.(tabId);
+    if (existing) {
+      return { dialog: existing, hint: "页面弹出了对话框，用 handle_dialog 处理后再继续。" };
     }
     const watch = cdp.watchDialog(tabId);
-    const pending = run();
-    pending.catch(() => {});
     try {
-      const first = await Promise.race([pending.then((value) => ({ value })), watch.promise.then((dialog) => ({ dialog }))]);
-      const dialog = first.dialog || cdp.pendingDialog?.(tabId);
-      if (!dialog) return first.value;
-      return { ...(first.value && typeof first.value === "object" ? first.value : {}), dialog, hint: "页面弹出了对话框，用 handle_dialog 处理后再继续。" };
+      const pending = Promise.resolve().then(run);
+      pending.catch(() => {});
+      const first = await Promise.race([
+        pending.then((value) => ({ value })),
+        watch.promise.then((dialog) => ({ dialog })),
+      ]);
+      if (first.dialog) {
+        return { ...(first.value && typeof first.value === "object" ? first.value : {}), dialog: first.dialog, hint: "页面弹出了对话框，用 handle_dialog 处理后再继续。" };
+      }
+      const value = "value" in first ? first.value : await pending;
+      const dialog = cdp.pendingDialog?.(tabId);
+      if (!dialog) return value;
+      return { ...(value && typeof value === "object" ? value : {}), dialog, hint: "页面弹出了对话框，用 handle_dialog 处理后再继续。" };
     } finally {
       watch.cancel();
     }
   }
 
   function checkResult(res, fallback) {
-    if (res?.ok === false) {
+    if (!res || typeof res !== "object") {
+      throw new BridgeError(ERROR_CODES.TOOL_FAILED, fallback, { details: res ?? null });
+    }
+    if (res.ok === false) {
       throw new BridgeError(ERROR_CODES.TOOL_FAILED, res.error || fallback, {
         details: res,
         ...(res.stale ? { hint: "页面已变化，重新 snapshot_controls 后再操作。" } : {}),
@@ -1058,6 +1092,8 @@ export function createBrowserTools(env, { obj, TAB_ID, refs, trusted, wrapCdpToo
       const frames = await env.injectFrames(ctx.tab.id, snapshotControls, [{ limit: args.limit, textLimit: args.textLimit }]);
       const snap = mergeFrameSnapshots(frames);
       if (!snap) throw new BridgeError(ERROR_CODES.TOOL_FAILED, "页面还没有可读内容（可能未加载完）。");
+      const pageGeneration = (frames || []).map((frame) => frame?.result?.generation).find((value) => value != null);
+      if (pageGeneration != null) snap.generation = pageGeneration;
       refs.set(ctx.tab.id, snap);
       return {
         url: snap.url,
@@ -1218,7 +1254,7 @@ export function createBrowserTools(env, { obj, TAB_ID, refs, trusted, wrapCdpToo
   const dragInner = trusted.get("drag_drop");
   if (dragInner) {
     const def = wrapCdpTool(dragInner);
-    add({ ...def, scope: "page:act", execute: (args, ctx) => guardDialog(ctx.tab.id, () => def.execute(args, ctx)) });
+    add({ ...def, scope: "page:act", execute: (args, ctx) => guardDialog(ctx.tab.id, () => def.execute(args, ctx), { alwaysWatch: true }) });
   }
 
   add({
@@ -1337,7 +1373,7 @@ export function createBrowserTools(env, { obj, TAB_ID, refs, trusted, wrapCdpToo
         if (blocked.length) {
           throw new BridgeError(ERROR_CODES.PATH_NOT_ALLOWED, "拒绝上传敏感本机文件。", { details: { paths: blocked } });
         }
-        return guardDialog(ctx.tab.id, () => def.execute(args, ctx));
+        return guardDialog(ctx.tab.id, () => def.execute(args, ctx), { alwaysWatch: true });
       },
     });
   }

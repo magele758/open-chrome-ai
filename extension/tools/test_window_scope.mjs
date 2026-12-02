@@ -1,6 +1,6 @@
 import "./fixtures/web-locks.mjs";
 import assert from "node:assert/strict";
-import { withWindowTask } from "../lib/window-scope.js";
+import { withSessionTask, withWindowTask } from "../lib/window-scope.js";
 import { createAgentTools } from "../lib/agent/tools.js";
 
 const tabs = [
@@ -138,3 +138,75 @@ assert.equal(second.windowId, 30);
 await assert.rejects(withWindowTask(10, () => { throw new Error("cancelled run"); }), /cancelled run/);
 assert.equal(await withWindowTask(10, () => "available"), "available");
 console.log("PASS independent window creation, exclusive tasks and scoped tab operations");
+
+{
+  const release = Promise.withResolvers();
+  const enteredA = Promise.withResolvers();
+  const enteredB = Promise.withResolvers();
+  let overlapped = false;
+  const taskA = withSessionTask(10, "sess-a", async () => {
+    enteredA.resolve();
+    await enteredB.promise;
+    overlapped = true;
+    await release.promise;
+    return "a";
+  });
+  const taskB = withSessionTask(10, "sess-b", async () => {
+    await enteredA.promise;
+    enteredB.resolve();
+    await release.promise;
+    return "b";
+  });
+  taskB.catch((err) => enteredB.reject(err));
+  let timer;
+  try {
+    await Promise.race([
+      enteredB.promise,
+      new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("sessions did not overlap")), 3000); }),
+    ]);
+    await Promise.resolve();
+    assert.equal(overlapped, true, "two sessions in one window overlap");
+  } finally {
+    clearTimeout(timer);
+    enteredB.resolve();
+    release.resolve();
+  }
+  assert.deepEqual(await Promise.all([taskA, taskB]), ["a", "b"]);
+}
+
+{
+  const hold = Promise.withResolvers();
+  const running = withSessionTask(10, "sess-a", () => hold.promise);
+  try {
+    await assert.rejects(withSessionTask(10, "sess-a", () => assert.fail("reentered one session")), { code: "SESSION_BUSY" });
+  } finally {
+    hold.resolve("held");
+  }
+  assert.equal(await running, "held");
+}
+
+{
+  const release = Promise.withResolvers();
+  const running = withSessionTask(10, "sess-a", () => release.promise);
+  try {
+    await assert.rejects(withWindowTask(10, () => assert.fail("exclusive task overlapped a session")), { code: "WINDOW_BUSY" });
+  } finally {
+    release.resolve("session");
+  }
+  assert.equal(await running, "session");
+}
+
+{
+  const release = Promise.withResolvers();
+  const running = withWindowTask(10, () => release.promise);
+  try {
+    await assert.rejects(withSessionTask(10, "sess-a", () => assert.fail("session overlapped an exclusive task")), { code: "WINDOW_BUSY" });
+  } finally {
+    release.resolve("window");
+  }
+  assert.equal(await running, "window");
+}
+
+assert.equal(await withWindowTask(10, () => "window-free"), "window-free");
+assert.equal(await withSessionTask(10, "sess-a", () => "session-free"), "session-free");
+console.log("PASS shared window sessions and exclusive window tasks");

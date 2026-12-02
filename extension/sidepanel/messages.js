@@ -640,6 +640,7 @@ function describeLive(msg, now = Date.now()) {
     elapsedMs: Math.max(0, now - liveStarts.get(msg)),
     tokens,
     showDots: phase === "waiting" && tokens === 0,
+    research: msg.research || null,
   });
 }
 
@@ -685,6 +686,35 @@ function syncLiveStatus(wrap, msg, { streaming }) {
     tool.hidden = !lines.showTool;
     tool.textContent = lines.toolName;
   }
+  const badgeText = typeof lines.researchBadge === "string" ? lines.researchBadge.trim() : "";
+  const badge = el.querySelector(".live-research-badge");
+  if (badgeText) {
+    const node = badge || document.createElement("span");
+    node.className = "live-research-badge";
+    node.textContent = badgeText;
+    if (!badge) el.querySelector(".stream-live__summary")?.appendChild(node);
+  } else {
+    badge?.remove();
+  }
+}
+
+function cssAttrEscape(value) {
+  const text = String(value ?? "");
+  if (typeof CSS !== "undefined" && typeof CSS.escape === "function") return CSS.escape(text);
+  return text.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+}
+
+function streamingBotWrap(msg) {
+  const id = msg?.id;
+  if (id != null && id !== "") {
+    try {
+      const exact = document.querySelector(`#msgs .msg.bot[data-msg-id="${cssAttrEscape(id)}"]`);
+      if (exact) return exact;
+    } catch {
+      /* malformed id falls through to the last bot bubble */
+    }
+  }
+  return document.querySelector("#msgs .msg.bot:last-of-type");
 }
 
 function ensureLiveTick(on) {
@@ -700,8 +730,9 @@ function ensureLiveTick(on) {
       return;
     }
     const msg = state.messages.at(-1);
-    const wrap = document.querySelector("#msgs .msg.bot:last-of-type");
-    if (!msg || msg.role !== "bot" || msg.error || msg.metrics || !wrap) return;
+    if (!msg || msg.role !== "bot" || msg.error || msg.metrics) return;
+    const wrap = streamingBotWrap(msg);
+    if (!wrap) return;
     syncLiveStatus(wrap, msg, { streaming: true });
   }, 400);
 }

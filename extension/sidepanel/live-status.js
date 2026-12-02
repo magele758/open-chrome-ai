@@ -130,7 +130,13 @@ function formatRate(rate, estimated) {
   return `${estimated ? "≈" : ""}${Number(rate.toFixed(1))} Token/秒`;
 }
 
-export function liveLines({ phase, toolName, elapsedMs, tokens, tokensPerSec, lastRate, estimated = true, showDots }) {
+function researchBadge(research) {
+  if (!(research?.active && (research.openTabs > 0 || research.windowId != null))) return "";
+  if (research.mode === "keep") return `独立研究窗口 · ${research.openTabs} 页（结束后保留）`;
+  return `独立研究窗口 · ${research.openTabs} 页（结束后自动清理）`;
+}
+
+export function liveLines({ phase, toolName, elapsedMs, tokens, tokensPerSec, lastRate, estimated = true, showDots, research = null }) {
   const key = phase === "tool" || Object.hasOwn(PHASE_LABEL, phase) ? phase : "waiting";
   const active = key === "thinking" || key === "writing" || key === "calling";
   const speed = active ? formatRate(tokensPerSec, true) : "";
@@ -148,5 +154,6 @@ export function liveLines({ phase, toolName, elapsedMs, tokens, tokensPerSec, la
     toolName: toolName || "",
     showTool: key === "tool",
     showDots: Boolean(showDots),
+    researchBadge: researchBadge(research),
   };
 }

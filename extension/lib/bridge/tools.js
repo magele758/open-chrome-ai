@@ -102,12 +102,30 @@ export function createBridgeTools(env) {
   }
 
   async function prepareInput(tabId, activate) {
+    let focusApplied = false;
     if (activate) await env.tabs.update(tabId, { active: true });
-    try {
-      await env.cdp.send(tabId, "Emulation.setFocusEmulationEnabled", { enabled: true });
-    } catch (err) {
-      if (toBridgeError(err).code === ERROR_CODES.DEBUGGER_BUSY) throw err;
+    if (!activate) {
+      try {
+        await env.cdp.send(tabId, "Emulation.setFocusEmulationEnabled", { enabled: true });
+        focusApplied = true;
+      } catch (err) {
+        if (toBridgeError(err).code === ERROR_CODES.DEBUGGER_BUSY) throw err;
+      }
     }
+    let released = false;
+    return {
+      focusApplied,
+      async release() {
+        if (released || !focusApplied) return;
+        released = true;
+        const send = typeof env.cdp.sendIfAttached === "function" ? env.cdp.sendIfAttached.bind(env.cdp) : env.cdp.send.bind(env.cdp);
+        try {
+          await send(tabId, "Emulation.setFocusEmulationEnabled", { enabled: false });
+        } catch {
+          /* DEBUGGER_BUSY 时 focusApplied 仍为 false，这里不会再发 enabled:false */
+        }
+      },
+    };
   }
 
   async function pressCombos(tabId, combos) {
@@ -149,7 +167,7 @@ export function createBridgeTools(env) {
       async execute(args, ctx) {
         const { activate, ...rest } = args;
         const run = async () => {
-          await prepareInput(ctx.tab.id, activate === true);
+          if (activate === true) await env.tabs.update(ctx.tab.id, { active: true });
           const text = await inner.execute({ ...rest, tabId: ctx.tab.id });
           let parsed;
           try {
@@ -470,12 +488,16 @@ export function createBridgeTools(env) {
     async execute(args, ctx) {
       const tabId = ctx.tab.id;
       return withBusyRetry(async () => {
-        await prepareInput(tabId, args.activate === true);
-        const sel = await page(tabId, plSelectContents, [{ selector: args.selector }]);
-        if (!sel?.ok) throw new BridgeError(ERROR_CODES.TOOL_FAILED, sel?.error || "选取失败（选区为空）", { details: sel });
-        await pressCombos(tabId, [`${modKey()}+C`]);
-        await sleep(150);
-        return { selected: sel, copied: true };
+        const focus = await prepareInput(tabId, args.activate === true);
+        try {
+          const sel = await page(tabId, plSelectContents, [{ selector: args.selector }]);
+          if (!sel?.ok) throw new BridgeError(ERROR_CODES.TOOL_FAILED, sel?.error || "选取失败（选区为空）", { details: sel });
+          await pressCombos(tabId, [`${modKey()}+C`]);
+          await sleep(150);
+          return { selected: sel, copied: true };
+        } finally {
+          await focus.release();
+        }
       });
     },
   });
@@ -556,14 +578,18 @@ export function createBridgeTools(env) {
             attempt.clipboard = clipboard.via;
           }
           await withBusyRetry(async () => {
-            await prepareInput(tabId, args.activate === true);
-            const prep = await page(tabId, plEditor, ["prepare", pinned]);
-            if (!prep?.ok || !prep.point) {
-              throw new BridgeError(ERROR_CODES.NO_EDITOR, prep?.error || "无法聚焦编辑器", { details: prep });
+            const focus = await prepareInput(tabId, args.activate === true);
+            try {
+              const prep = await page(tabId, plEditor, ["prepare", pinned]);
+              if (!prep?.ok || !prep.point) {
+                throw new BridgeError(ERROR_CODES.NO_EDITOR, prep?.error || "无法聚焦编辑器", { details: prep });
+              }
+              await clickAt(tabId, prep.point);
+              if (args.replace !== false) await pressCombos(tabId, [`${modKey()}+A`, "Backspace"]);
+              await pressCombos(tabId, [`${modKey()}+V`]);
+            } finally {
+              await focus.release();
             }
-            await clickAt(tabId, prep.point);
-            if (args.replace !== false) await pressCombos(tabId, [`${modKey()}+A`, "Backspace"]);
-            await pressCombos(tabId, [`${modKey()}+V`]);
           });
           const started = Date.now();
           do {

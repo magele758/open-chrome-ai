@@ -734,6 +734,16 @@ async function removeSession(id) {
   return index;
 }
 
+export async function setActiveId(id, windowId) {
+  const next = typeof id === "string" ? id : "";
+  const storeKey = activeWindowStorageKey(windowId);
+  if (storeKey) {
+    await withSessionIndexLock(() => localSet({ [storeKey]: next, ...(next ? { [ACTIVE_KEY]: next } : {}) }));
+    return;
+  }
+  await localSet({ [ACTIVE_KEY]: next });
+}
+
 export async function clearActiveId(windowId) {
   const storeKey = activeWindowStorageKey(windowId);
   if (storeKey) {

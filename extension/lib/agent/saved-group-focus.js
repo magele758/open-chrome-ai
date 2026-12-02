@@ -1,4 +1,5 @@
 import { nativeSavedTabGroups } from "../native-host.js";
+import { getTabGate } from "./tab-gate.js";
 
 const MARKER_TITLE = /^PageLens-[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
 
@@ -37,7 +38,10 @@ export async function requestFocusedNativeOpen(chromeApi, callNative, payload, m
     };
   }
   if (marker && panel && marker !== panel && typeof send !== "function" && typeof chromeApi?.windows?.update === "function") {
-    await chromeApi.windows.update(marker, { focused: true }).catch(() => {});
+    return getTabGate().runFocus(marker, {}, async () => {
+      await chromeApi.windows.update(marker, { focused: true }).catch(() => {});
+      return callNative(payload);
+    });
   }
   return callNative(payload);
 }
@@ -49,17 +53,19 @@ export async function focusOpenSavedGroup(msg, { chromeApi = globalThis.chrome, 
     return { ok: false, code: "OPEN_FAILED", error: "缺少用于聚焦打开的窗口。" };
   }
   const call = nativeCall || nativeSavedTabGroups;
-  try {
-    await chromeApi.windows.update(marker, { focused: true });
-    const result = await call(msg.payload);
-    return { ok: true, result };
-  } catch (err) {
-    return { ok: false, code: "OPEN_FAILED", error: err?.message || String(err) };
-  } finally {
-    // Refocus before this promise settles. A reply delivered while the marker
-    // window is still focused never reaches the frozen side panel.
-    await refocusPanel(chromeApi, panel);
-  }
+  return getTabGate().runFocus(marker, {}, async () => {
+    try {
+      await chromeApi.windows.update(marker, { focused: true });
+      const result = await call(msg.payload);
+      return { ok: true, result };
+    } catch (err) {
+      return { ok: false, code: "OPEN_FAILED", error: err?.message || String(err) };
+    } finally {
+      // Refocus before this promise settles. A reply delivered while the marker
+      // window is still focused never reaches the frozen side panel.
+      await refocusPanel(chromeApi, panel);
+    }
+  });
 }
 
 export async function requestTemporaryMarker(chromeApi, { title, url, panelWindowId }) {

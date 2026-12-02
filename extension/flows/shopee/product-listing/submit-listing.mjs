@@ -1,3 +1,6 @@
+import { detectThrottleSignal, getOriginPacer } from '../../../lib/agent/origin-pacer.js';
+import { getTabGate } from '../../../lib/agent/tab-gate.js';
+
 const ORIGIN = 'https://seller.shopee.cn';
 const NEW = '/portal/mtsku/new';
 const GLOBAL_LIST = '/portal/product/mtsku/list';
@@ -229,8 +232,7 @@ const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 export async function withShopeeTabFocus(tabs, tabId, callback, signal) {
   const tab = await tabs.get(tabId);
-  const locks = globalThis.navigator?.locks;
-  return locks ? locks.request(`pl.shopee.foreground.${tab?.windowId ?? tabId}`, { signal }, callback) : callback();
+  return getTabGate().runFocus(tab?.windowId ?? tabId, { signal }, callback);
 }
 
 async function scanGlobalInventory({ tabId, shopId, signal, tabs, scripting, timeout = 10000 }) {
@@ -350,7 +352,8 @@ export function checkShopeeSubmission(args) {
 }
 
 export async function submitShopeeListing({ tabId, shopId, input, mode, replayReceipt, signal, call, onStep, preflight = false, inventory,
-  recoverForm, tabs = chrome.tabs, scripting = chrome.scripting, storage = chrome.storage.local }) {
+  recoverForm, tabs = chrome.tabs, scripting = chrome.scripting, storage = chrome.storage.local,
+  pacer = tabs === globalThis.chrome?.tabs ? getOriginPacer() : null }) {
   if (!['create', 'publish'].includes(mode) || !preflight && replayReceipt?.status !== 'verified') {
     return { status: 'needs-review', details: '商品表单尚未核对。' };
   }
@@ -360,9 +363,24 @@ export async function submitShopeeListing({ tabId, shopId, input, mode, replayRe
     let globalItemId;
     let clicked = false;
     let repairAttempted = false;
-    const result = (status, details, extra = {}) => ({
-      ...replayReceipt, ...extra, status, ...(globalItemId && { globalItemId }), ...(details && { details }),
-    });
+    const noteSiteSignal = details => {
+      if (!pacer) return;
+      const text = typeof details === 'string' ? details : details?.text;
+      if (typeof text !== 'string' || !text) return;
+      const detected = detectThrottleSignal(text);
+      if (!detected) return;
+      try {
+        Promise.resolve(pacer.recordSignal(ORIGIN, detected, { kind: 'seller' })).catch(() => {});
+      } catch {
+        // Site signals are shared state only; they must not change the receipt.
+      }
+    };
+    const result = (status, details, extra = {}) => {
+      if (status === 'needs-review' || status === 'submission-unknown' || status === 'deferred') noteSiteSignal(details);
+      return {
+        ...replayReceipt, ...extra, status, ...(globalItemId && { globalItemId }), ...(details && { details }),
+      };
+    };
     const readTab = async (requireComplete = false, requireActive = false) => {
       const tab = await tabs.get(tabId);
       if (requireActive && tab?.active !== true) return null;

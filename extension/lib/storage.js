@@ -107,6 +107,8 @@ export function defaultSettings() {
     ...normalizeBridgeSettings(),
     agentGatewayEnabled: false,
     hitlMode: "balanced",
+    researchWindowEnabled: true,
+    researchWindowCleanup: "auto", // "auto" | "keep"
     irreversibleActions: defaultIrreversibleActions(),
     loopEngine: "kernel",
     hitlTimeoutSeconds: 30,
@@ -163,6 +165,8 @@ export function normalizeSettings(raw) {
   Object.assign(merged, normalizeBridgeSettings(raw));
   merged.agentGatewayEnabled = raw?.agentGatewayEnabled === true;
   merged.hitlMode = ["strict", "balanced", "autonomous"].includes(raw?.hitlMode) ? raw.hitlMode : "balanced";
+  merged.researchWindowEnabled = raw?.researchWindowEnabled !== false;
+  merged.researchWindowCleanup = ["auto", "keep"].includes(raw?.researchWindowCleanup) ? raw.researchWindowCleanup : "auto";
   merged.irreversibleActions = normalizeIrreversibleActions(raw?.irreversibleActions);
   merged.loopEngine = "kernel";
   const timeout = Number(raw?.hitlTimeoutSeconds);

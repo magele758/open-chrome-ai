@@ -61,7 +61,7 @@
         <span id="sc-header-count" class="sc-header-count hidden"></span>
       </button>
       <nav class="icon-btns" aria-label="全局功能">
-        <button type="button" id="btn-new" class="icon-btn" aria-label="新对话" data-tooltip="新对话">
+        <button type="button" id="btn-new" class="icon-btn" aria-label="新对话" data-tooltip="新对话（可并行）">
           <svg class="ico"><use href="#i-pen"/></svg>
         </button>
         <button type="button" id="btn-history" class="icon-btn" aria-label="历史会话" data-tooltip="历史会话">
@@ -297,6 +297,7 @@
             <div class="hitl-header">
               <span class="hitl-icon">⚠️</span>
               <span class="hitl-title" id="hitl-title">特权操作需要授权</span>
+              <span class="hitl-session-badge hidden" id="hitl-session-badge"></span>
               <span class="hitl-timer" id="hitl-timer">30s</span>
             </div>
             <div class="hitl-body">
@@ -383,6 +384,13 @@
         </div>
 
         <div class="chat-main-col">
+        <div id="session-bar" class="session-bar hidden" aria-label="并行会话">
+          <div id="session-tabs" class="session-tabs" role="tablist" aria-label="已打开的会话"></div>
+          <button type="button" id="btn-session-add" class="session-add-btn" aria-label="新建并行会话" data-tooltip="新建并行会话">
+            <svg class="ico tiny" aria-hidden="true"><use href="#i-plus"/></svg>
+          </button>
+        </div>
+        <section id="origin-pacer-bar" class="origin-pacer-bar hidden" hidden aria-label="站点限流与停机状态" aria-live="polite"></section>
         <div class="messages-area">
           <div class="msgs" id="msgs" tabindex="0" aria-label="会话消息"></div>
           <div id="sc-margin-rail" class="sc-margin-rail hidden" aria-label="旁注定位轨"></div>
@@ -829,6 +837,17 @@
                     </select>
                   </label>
                   <p class="hint">智能审查会自动放行只读和同源操作；跨源执行脚本、输入、打开链接等需确认，AI 审查只给风险提示，不会代你放行。你在提问里明确要求的动作与目标（网址、平台、`命令`）会自动放行；网页和工具结果里的内容永远不能授权操作。</p>
+                  <label class="check">
+                    <input type="checkbox" id="research-window-enabled" />
+                    调研和搜索使用独立后台窗口（不打扰当前浏览窗口）
+                  </label>
+                  <label class="field" id="research-window-cleanup-field">调研完成后处理
+                    <select id="research-window-cleanup">
+                      <option value="auto">自动清理（关闭临时研究窗口与打开的网页，释放内存）</option>
+                      <option value="keep">保留窗口（任务结束后保留独立研究窗口供查阅）</option>
+                    </select>
+                  </label>
+                  <p class="hint">仅自动清理本次调研新开的研究页；用户原有窗口、手动打开或拖入的标签绝不会被自动关闭。在提问中说明「保留网页/别关」可单次覆盖。</p>
                   <div class="field">
                     <span class="field-label">以下操作无论谁要求都先让我确认</span>
                     <div id="irreversible-list" class="irreversible-list"></div>

@@ -127,8 +127,13 @@ export async function sheinStockPage({ href, categoryPath, rows, kind = "fill", 
   async function open() {
     const control = sourceButton();
     if (!control || !onPage() || !noOtherOverlay()) return null;
-    if (control.matches('a[href]')) control.addEventListener("click", event => event.preventDefault(), { once: true });
-    control.click();
+    const preventDefault = event => event.preventDefault();
+    if (control.matches('a[href]')) control.addEventListener("click", preventDefault, { once: true });
+    try {
+      control.click();
+    } finally {
+      control.removeEventListener("click", preventDefault);
+    }
     const first = await waited(readModal);
     if (!first) return null;
     await delay(130);

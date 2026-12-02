@@ -39,6 +39,7 @@ import { readOpenMxApprovalStatus } from "./mx-approval-read.js";
 import { mxManageUrl } from "../../skills/tiktok-mx-draft/tiktok-mx-seller-request.mjs";
 import { developmentInboxJob } from "./inbox-development.js";
 import { cancelAgentPrompt, settleHeadless, startAgentPrompt, takeCompletion, takeExpired } from "./inbox-agent.js";
+import { detectThrottleSignal, getOriginPacer } from "./origin-pacer.js";
 
 export const INBOX_ROOT = "~/.pagelens/agent-inbox";
 export const OUTBOX_ROOT = "~/.pagelens/agent-outbox";
@@ -147,8 +148,22 @@ async function deleteRel(root, rel) {
   if (!res?.ok) throw new Error(res?.error || `delete failed: ${rel}`);
 }
 
+function noteOriginThrottle(job, result) {
+  if (result?.ok !== false) return;
+  const joined = [result?.code, result?.error, result?.failCriteria].filter(Boolean).join(" ");
+  const signal = result?.code === "SELLER_LOGIN_REQUIRED"
+    ? { kind: "login", code: "SELLER_LOGIN_REQUIRED" }
+    : detectThrottleSignal(joined);
+  if (!signal) return;
+  const origin = result?.tabUrl || job?.url
+    || (String(job?.action || "").includes("mx") ? "https://seller.tiktokshopglobalselling.com" : "");
+  if (!origin) return;
+  try { getOriginPacer().recordSignal(origin, signal).catch(() => {}); } catch { /* ignore */ }
+}
+
 /** Move job to processed/ then write outbox result. */
 async function finishJob(root, jobName, job, result, claimedRel) {
+  noteOriginThrottle(job, result);
   const id = String(job?.id || jobName.replace(/\.json$/i, ""));
   const out = {
     id,
@@ -374,7 +389,11 @@ async function runPasteHtml(job, tab, { html, text }, settings) {
 
   let used = null;
   if (preferTrusted && settings.cdpInput !== false) {
+    let lease = null;
     try {
+      lease = typeof cdp.acquire === "function"
+        ? await cdp.acquire(tab.id, { pageEvents: false, idleMs: cdp.shortIdleMs })
+        : null;
       const combo = await pasteKeyCombo();
       await pressKeys(tab.id, [combo]);
       await sleep(400);
@@ -383,6 +402,8 @@ async function runPasteHtml(job, tab, { html, text }, settings) {
       return { ok: true, method: used, methods, tabId: tab.id, tabUrl: tab.url };
     } catch (err) {
       methods.push(`trusted_paste_failed:${err?.message || err}`);
+    } finally {
+      await lease?.release?.();
     }
   }
 
@@ -425,54 +446,63 @@ async function runWechatFillDraft(job, tab, { html, text }, settings) {
   const preferTrusted = job.preferTrustedPaste !== false;
   const minBody = Number(job.minBodyLength) || 500;
 
-  // Trusted click on body center before paste (helps editors that ignore focus-only).
-  try {
-    const point = await inject(tab.id, () => {
-      const titleWrap = document.querySelector(".title-editor__input");
-      const body = [...document.querySelectorAll(".ProseMirror")].find((el) => {
-        if (titleWrap && (titleWrap === el || titleWrap.contains(el) || el.closest?.(".title-editor__input"))) {
-          return false;
-        }
-        return true;
-      });
-      if (!body) return null;
-      const r = body.getBoundingClientRect();
-      return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + Math.min(80, r.height / 3)) };
-    });
-    if (point && settings.cdpInput !== false) {
-      await cdp.send(tab.id, "Input.dispatchMouseEvent", { type: "mouseMoved", x: point.x, y: point.y, button: "none", buttons: 0 });
-      await cdp.send(tab.id, "Input.dispatchMouseEvent", { type: "mousePressed", x: point.x, y: point.y, button: "left", buttons: 1, clickCount: 1 });
-      await cdp.send(tab.id, "Input.dispatchMouseEvent", { type: "mouseReleased", x: point.x, y: point.y, button: "left", buttons: 0, clickCount: 1 });
-      methods.push("cdp_click_body");
-    }
-  } catch (err) {
-    methods.push(`cdp_click_failed:${err?.message || err}`);
-  }
-
   let method = null;
+  // preferTrustedPaste:false skips CDP entirely so this path never attaches the debugger.
   if (preferTrusted && settings.cdpInput !== false) {
+    let lease = null;
     try {
-      const combo = await pasteKeyCombo();
-      await pressKeys(tab.id, [combo]);
-      await sleep(900);
-      methods.push("trusted_paste");
-      const v1 = await inject(tab.id, wechatVerify, [{ title, minBodyLength: minBody }]);
-      if (v1?.ok) {
-        method = "trusted_paste";
-        return {
-          ok: true,
-          method,
-          methods,
-          verify: v1,
-          titleSet: titleRes,
-          tabId: tab.id,
-          tabUrl: tab.url,
-          note: "did not click 发表",
-        };
+      lease = typeof cdp.acquire === "function"
+        ? await cdp.acquire(tab.id, { pageEvents: false, idleMs: cdp.shortIdleMs })
+        : null;
+      try {
+        const point = await inject(tab.id, () => {
+          const titleWrap = document.querySelector(".title-editor__input");
+          const body = [...document.querySelectorAll(".ProseMirror")].find((el) => {
+            if (titleWrap && (titleWrap === el || titleWrap.contains(el) || el.closest?.(".title-editor__input"))) {
+              return false;
+            }
+            return true;
+          });
+          if (!body) return null;
+          const r = body.getBoundingClientRect();
+          return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + Math.min(80, r.height / 3)) };
+        });
+        if (point) {
+          await cdp.send(tab.id, "Input.dispatchMouseEvent", { type: "mouseMoved", x: point.x, y: point.y, button: "none", buttons: 0 });
+          await cdp.send(tab.id, "Input.dispatchMouseEvent", { type: "mousePressed", x: point.x, y: point.y, button: "left", buttons: 1, clickCount: 1 });
+          await cdp.send(tab.id, "Input.dispatchMouseEvent", { type: "mouseReleased", x: point.x, y: point.y, button: "left", buttons: 0, clickCount: 1 });
+          methods.push("cdp_click_body");
+        }
+      } catch (err) {
+        methods.push(`cdp_click_failed:${err?.message || err}`);
       }
-      methods.push(`trusted_paste_verify_failed:body=${v1?.bodyLength ?? "?"}`);
+      try {
+        const combo = await pasteKeyCombo();
+        await pressKeys(tab.id, [combo]);
+        await sleep(900);
+        methods.push("trusted_paste");
+        const v1 = await inject(tab.id, wechatVerify, [{ title, minBodyLength: minBody }]);
+        if (v1?.ok) {
+          method = "trusted_paste";
+          return {
+            ok: true,
+            method,
+            methods,
+            verify: v1,
+            titleSet: titleRes,
+            tabId: tab.id,
+            tabUrl: tab.url,
+            note: "did not click 发表",
+          };
+        }
+        methods.push(`trusted_paste_verify_failed:body=${v1?.bodyLength ?? "?"}`);
+      } catch (err) {
+        methods.push(`trusted_paste_failed:${err?.message || err}`);
+      }
     } catch (err) {
       methods.push(`trusted_paste_failed:${err?.message || err}`);
+    } finally {
+      await lease?.release?.();
     }
   }
 

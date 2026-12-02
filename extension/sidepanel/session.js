@@ -3,15 +3,28 @@ import { $ } from "./dom.js";
 import { capsuleFromMessages, updateHitlBadge } from "./hitl-ui.js";
 import { renderComposerChip } from "./media-chrome.js";
 import { hostOf, renderMessages } from "./messages.js";
+import { fitInput, setSendButton } from "./model-line.js";
 import { messageScroll } from "./panel-refs.js";
 import { refreshReviewView } from "./review-view.js";
+import {
+  activateSessionSlot,
+  createSessionSlot,
+  getActiveSession,
+  getActiveSlotId,
+  getSessionById,
+  getSessionBySlot,
+  isSessionActive,
+  isSessionBlank,
+  listOpenSessions,
+  notifySessionStore,
+  removeSessionSlot,
+} from "./session-store.js";
 import { hideSlashMenu } from "./slash-menu.js";
 import { state } from "./state.js";
 import { trustPanel } from "./trust-runtime.js";
 import { createTaintState } from "../lib/agent/trust/taint.js";
 import { restrictedUrl } from "../lib/chrome.js";
-import { clearActiveId, mergePage, saveSession } from "../lib/sessions.js";
-import { abortRecording } from "../lib/tab-audio.js";
+import { clearActiveId, mergePage, saveSession, setActiveId } from "../lib/sessions.js";
 
 function setView(view) {
   state.view = view;
@@ -41,13 +54,12 @@ function currentPageMeta() {
 }
 
 let persistChain = Promise.resolve();
-let lastPersistedFingerprint = "";
 
-function sessionStateFingerprint() {
+function sessionStateFingerprint(session = getActiveSession()) {
   return JSON.stringify({
-    id: state.sessionId || "",
-    pages: state.sessionPages || [],
-    messages: (state.messages || []).map((m) => ({
+    id: session?.id || "",
+    pages: session?.pages || [],
+    messages: (session?.messages || []).map((m) => ({
       id: m.id || "",
       role: m.role,
       text: m.text || "",
@@ -57,24 +69,20 @@ function sessionStateFingerprint() {
       metrics: m.metrics || null,
       traceLog: m.traceLog || null,
     })),
-    sideChats: state.sideChats || [],
-    run: state.run || null,
-    taskGroupId: state.taskGroupId ?? null,
+    sideChats: session?.sideChats || [],
+    run: session?.run || null,
+    taskGroupId: session?.taskGroupId ?? null,
   });
 }
 
-function persistSession(options = {}) {
-  const run = () => persistSessionNow(options);
-  persistChain = persistChain.then(run, run);
-  return persistChain;
-}
-
-function ensureSessionId() {
-  if (!state.sessionId) {
-    state.sessionId = crypto.randomUUID();
-    state.sessionCreatedAt = state.sessionCreatedAt || Date.now();
+function ensureSessionId(session = getActiveSession()) {
+  if (!session) return null;
+  if (!session.id) {
+    session.id = crypto.randomUUID();
+    session.createdAt = session.createdAt || Date.now();
+    notifySessionStore();
   }
-  return state.sessionId;
+  return session.id;
 }
 
 async function resolveWindowId() {
@@ -85,49 +93,86 @@ async function resolveWindowId() {
   return state.windowId;
 }
 
-async function settleBusy() {
-  if (!state.busy) return;
-  state.stopIntent = "user";
-  state.abort?.abort();
+async function settleBusy(session = getActiveSession()) {
+  if (!session?.busy) return;
+  session.stopIntent = "user";
+  session.abort?.abort();
   const t0 = Date.now();
-  while (state.busy && Date.now() - t0 < 4000) {
+  while (session.busy && Date.now() - t0 < 4000) {
     await new Promise((r) => setTimeout(r, 30));
   }
 }
 
-async function persistSessionNow(options = {}) {
-  if (!state.messages.some((m) => m.role === "user" && String(m.text || "").trim())) return;
-  if (options.ifDirty && state.sessionId && sessionStateFingerprint() === lastPersistedFingerprint) return;
-  ensureSessionId();
-  const page = currentPageMeta();
-  if (page) state.sessionPages = mergePage(state.sessionPages, page);
+async function writeSessionRecord(session, options = {}) {
+  if (!session) return;
+  const messages = session.messages || [];
+  if (!messages.some((m) => m.role === "user" && String(m.text || "").trim())) return;
+  if (options.ifDirty && session.id && sessionStateFingerprint(session) === session.lastPersistedFingerprint) return;
+  ensureSessionId(session);
+  const windowId = await resolveWindowId();
+  const foreground = isSessionActive(session);
+  const page = Object.hasOwn(options, "page") ? options.page : (foreground ? currentPageMeta() : null);
+  if (page) session.pages = mergePage(session.pages, page);
   const saved = await saveSession({
-    id: state.sessionId,
-    createdAt: state.sessionCreatedAt || Date.now(),
-    pages: state.sessionPages,
-    messages: state.messages,
-    sideChats: state.sideChats,
-    run: state.run,
-    taskGroupId: state.taskGroupId,
-  }, { windowId: await resolveWindowId() });
-  state.sessionPages = saved.pages;
-  for (let i = 0; i < state.messages.length; i += 1) {
-    if (!state.messages[i].id && saved.messages[i]?.id) {
-      state.messages[i].id = saved.messages[i].id;
-    }
+    id: session.id,
+    createdAt: session.createdAt || Date.now(),
+    pages: session.pages,
+    messages: session.messages,
+    sideChats: session.sideChats,
+    run: session.run,
+    taskGroupId: session.taskGroupId,
+  }, {
+    windowId,
+    keepActive: options.keepActive ?? !isSessionActive(session),
+  });
+  session.pages = saved.pages;
+  const savedMessages = saved.messages || [];
+  for (let i = 0; i < session.messages.length; i += 1) {
+    if (!session.messages[i].id && savedMessages[i]?.id) session.messages[i].id = savedMessages[i].id;
   }
-  lastPersistedFingerprint = sessionStateFingerprint();
+  session.lastPersistedFingerprint = sessionStateFingerprint(session);
+  notifySessionStore();
 }
 
-function abortAllSideChats() {
-  const aborts = state.sideChatUi?.aborts;
+function persistSessionRecord(session, options = {}) {
+  if (!session) return Promise.resolve();
+  const run = () => writeSessionRecord(session, options);
+  const next = Promise.resolve(session.persistChain || Promise.resolve()).then(run, run);
+  session.persistChain = next;
+  return next;
+}
+
+function persistSession(options = {}) {
+  const pending = persistSessionRecord(getActiveSession(), options);
+  persistChain = pending;
+  return pending;
+}
+
+function persistSessionNow(options = {}) {
+  return writeSessionRecord(getActiveSession(), options);
+}
+
+function persistAllSessions(options = {}) {
+  return Promise.all(listOpenSessions().map((session) => persistSessionRecord(session, {
+    ...options,
+    keepActive: !isSessionActive(session),
+  })));
+}
+
+function abortAllSideChats(session = getActiveSession()) {
+  if (!session) return;
+  const aborts = session.sideChatAborts;
   if (aborts && typeof aborts.forEach === "function") {
     aborts.forEach((ctrl) => {
       try { ctrl.abort(); } catch { /* ignore */ }
     });
-    aborts.clear();
+    aborts.clear?.();
   }
-  state.sideChatUi?.runningIds?.clear?.();
+  session.sideChatRunningIds?.clear?.();
+}
+
+function abortAllSessionsSideChats() {
+  for (const session of listOpenSessions()) abortAllSideChats(session);
 }
 
 function notifySideChatSync() {
@@ -136,14 +181,76 @@ function notifySideChatSync() {
   }
 }
 
-function applySession(session) {
-  if (!session) return;
-  abortAllSideChats();
+function saveActiveComposerDraft() {
+  const active = getActiveSession();
+  if (!active) return;
+  const input = $("input");
+  if (input && typeof input.value === "string") active.draft = input.value;
+  const ui = state.sideChatUi;
+  if (!ui) return;
+  active.sideChatUiState = {
+    activeId: ui.activeId || "",
+    view: ui.view || "list",
+    open: Boolean(ui.open),
+  };
+}
+
+function syncActiveSessionUi({ focusInput = false } = {}) {
+  const active = getActiveSession();
+  const ui = active?.sideChatUiState || { activeId: "", view: "list", open: false };
+  if (state.sideChatUi) {
+    state.sideChatUi.activeId = ui.activeId || "";
+    state.sideChatUi.view = ui.view || "list";
+    state.sideChatUi.open = Boolean(ui.open);
+    state.sideChatUi.pendingSelection = null;
+  }
+  const input = $("input");
+  if (input) input.value = active?.draft || "";
+  fitInput();
+  hideSlashMenu();
+  setSendButton(Boolean(active?.busy));
+  updateHitlBadge();
+  renderAttach();
+  renderComposerChip();
   messageScroll?.reset();
-  state.sessionId = session.id;
-  state.sessionCreatedAt = session.createdAt;
-  state.sessionPages = session.pages || [];
-  state.messages = (session.messages || []).map((m, idx) => ({
+  renderMessages();
+  trustPanel.render();
+  notifySideChatSync();
+  if (focusInput) $("input")?.focus?.();
+}
+
+async function syncWindowActivePointer(session) {
+  try {
+    const windowId = await resolveWindowId();
+    if (session?.id) await setActiveId(session.id, windowId);
+    else await clearActiveId(windowId);
+  } catch {
+    /* 窗口 id 解析失败时不中断切页签 */
+  }
+}
+
+async function switchToSlot(slotId, { focusInput = false } = {}) {
+  if (slotId === getActiveSlotId()) {
+    setView("chat");
+    if (focusInput) $("input")?.focus?.();
+    return getActiveSession();
+  }
+  const target = getSessionBySlot(slotId);
+  if (!target) return getActiveSession();
+  saveActiveComposerDraft();
+  const prev = getActiveSession();
+  if (prev && prev !== target && !prev.busy) {
+    void persistSessionRecord(prev, { ifDirty: true, keepActive: true }).catch(() => {});
+  }
+  activateSessionSlot(slotId);
+  syncActiveSessionUi({ focusInput });
+  setView("chat");
+  await syncWindowActivePointer(target);
+  return target;
+}
+
+function hydrateRecord(target, sessionData) {
+  const messages = (sessionData?.messages || []).map((m, idx) => ({
     id: m.id || `m-${idx}`,
     role: m.role,
     text: m.text || "",
@@ -154,73 +261,131 @@ function applySession(session) {
     traceLog: m.traceLog,
     image: null,
   }));
-  state.sideChats = Array.isArray(session.sideChats)
-    ? session.sideChats.map((sc) => ({
-        ...sc,
-        anchor: sc.anchor ? { ...sc.anchor } : { quoteText: "", status: "attached" },
-        messages: Array.isArray(sc.messages) ? sc.messages.map((m) => ({ ...m })) : [],
-      }))
+  target.id = sessionData?.id ?? null;
+  target.createdAt = sessionData?.createdAt ?? null;
+  target.updatedAt = Number(sessionData?.updatedAt) || target.updatedAt || Date.now();
+  target.pages = Array.isArray(sessionData?.pages) ? sessionData.pages.map((p) => ({ ...p })) : [];
+  target.messages = messages;
+  target.sideChats = Array.isArray(sessionData?.sideChats)
+    ? sessionData.sideChats.map((sc) => ({
+      ...sc,
+      anchor: sc.anchor ? { ...sc.anchor } : { quoteText: "", status: "attached" },
+      messages: Array.isArray(sc.messages) ? sc.messages.map((m) => ({ ...m })) : [],
+    }))
     : [];
-  if (state.sideChatUi) {
-    state.sideChatUi.activeId = state.sideChats[0]?.id || "";
-    state.sideChatUi.view = state.sideChats.length ? "thread" : "list";
-    state.sideChatUi.open = Boolean(state.sideChatUi.wide && state.sideChats.length);
-    state.sideChatUi.pendingSelection = null;
-  }
-  state.image = null;
-  state.run = session.run || null;
-  state.taskGroupId = Number.isInteger(session.taskGroupId) ? session.taskGroupId : null;
-  state.capsule = capsuleFromMessages(state.messages);
-  state.taint = createTaintState();
-  state.injectionSuspected = null;
-  state.hitlApprovedOrigins = new Set();
-  renderAttach();
-  renderMessages();
-  trustPanel.render();
-  notifySideChatSync();
-  lastPersistedFingerprint = sessionStateFingerprint();
+  target.run = sessionData?.run || null;
+  target.taskGroupId = Number.isInteger(sessionData?.taskGroupId) ? sessionData.taskGroupId : null;
+  target.capsule = capsuleFromMessages(messages);
+  target.taint = createTaintState();
+  target.injectionSuspected = null;
+  target.hitlApprovedOrigins = new Set();
+  target.sessionHitlOverride = null;
+  target.image = null;
+  target.chatRef = null;
+  target.draft = "";
+  target.activeToolDomains = new Set();
+  target.sideChatUiState = {
+    activeId: target.sideChats[0]?.id || "",
+    view: target.sideChats.length ? "thread" : "list",
+    open: Boolean(state.sideChatUi?.wide && target.sideChats.length),
+  };
+  target.lastPersistedFingerprint = sessionStateFingerprint(target);
 }
 
-async function startNewSession() {
-  await settleBusy();
-  await persistSession({ ifDirty: true });
-  lastPersistedFingerprint = "";
-  abortAllSideChats();
-  state.sessionId = null;
-  state.sessionCreatedAt = null;
-  state.sessionPages = [];
-  state.messages = [];
-  state.sideChats = [];
-  if (state.sideChatUi) {
-    state.sideChatUi.activeId = "";
-    state.sideChatUi.open = false;
-    state.sideChatUi.view = "list";
-    state.sideChatUi.pendingSelection = null;
+async function openSessionRecord(sessionData) {
+  if (!sessionData) return;
+  if (sessionData.id) {
+    const existing = getSessionById(sessionData.id);
+    if (existing) return switchToSlot(existing.slotId);
   }
-  state.image = null;
-  state.run = null;
-  state.taskGroupId = null;
-  state.transcribe = null;
-  state.activeToolDomains = new Set();
-  state.sessionHitlOverride = null;
-  state.hitlApprovedOrigins = new Set();
-  state.injectionSuspected = null;
-  state.capsule = null;
-  state.taint = createTaintState();
-  updateHitlBadge();
-  trustPanel.render();
-  state.recordAbort?.abort();
-  state.workAbort?.abort();
-  abortRecording();
-  await clearActiveId(await resolveWindowId());
-  state.chatRef = null;
-  if ($("input")) $("input").value = "";
-  renderAttach();
-  renderComposerChip();
-  messageScroll?.reset();
-  renderMessages();
-  notifySideChatSync();
+  saveActiveComposerDraft();
+  const active = getActiveSession();
+  let target = active;
+  if (isSessionBlank(active)) {
+    hydrateRecord(active, sessionData);
+  } else {
+    target = createSessionSlot({}, { activate: true });
+    hydrateRecord(target, sessionData);
+  }
+  notifySessionStore();
+  syncActiveSessionUi();
+  return target;
+}
+
+function applySession(sessionData) {
+  if (!sessionData) return;
+  const existing = sessionData.id ? getSessionById(sessionData.id) : null;
+  if (existing) {
+    activateSessionSlot(existing.slotId);
+    if (!existing.busy) {
+      abortAllSideChats(existing);
+      hydrateRecord(existing, sessionData);
+    }
+    syncActiveSessionUi();
+    notifySessionStore();
+    return;
+  }
+  const active = getActiveSession();
+  if (isSessionBlank(active)) {
+    abortAllSideChats(active);
+    hydrateRecord(active, sessionData);
+  } else {
+    const blank = listOpenSessions().find((s) => s !== active && isSessionBlank(s));
+    if (blank) {
+      activateSessionSlot(blank.slotId);
+      abortAllSideChats(blank);
+      hydrateRecord(blank, sessionData);
+    } else {
+      const created = createSessionSlot({}, { activate: true });
+      hydrateRecord(created, sessionData);
+    }
+  }
+  syncActiveSessionUi();
+  notifySessionStore();
+}
+
+async function startNewSession({ forceNew = false } = {}) {
+  saveActiveComposerDraft();
+  const active = getActiveSession();
+  if (active && !active.busy) await persistSessionRecord(active, { ifDirty: true, keepActive: true });
+  else if (active?.busy) void persistSessionRecord(active, { ifDirty: true, keepActive: true }).catch(() => {});
+  if (!forceNew && isSessionBlank(active)) {
+    if ($("input")) $("input").value = "";
+    active.draft = "";
+    active.image = null;
+    active.chatRef = null;
+    renderAttach();
+    renderComposerChip();
+    setView("chat");
+    $("input")?.focus?.();
+    return active;
+  }
+  if (!forceNew) {
+    const blank = listOpenSessions().find((s) => isSessionBlank(s));
+    if (blank) return switchToSlot(blank.slotId, { focusInput: true });
+  }
+  const created = createSessionSlot({}, { activate: true });
+  syncActiveSessionUi({ focusInput: true });
   setView("chat");
+  try {
+    await clearActiveId(await resolveWindowId());
+  } catch { /* ignore */ }
+  return created;
+}
+
+async function closeSlot(slotId) {
+  const slot = getSessionBySlot(slotId);
+  if (!slot) return;
+  if (slot.busy) await settleBusy(slot);
+  abortAllSideChats(slot);
+  await persistSessionRecord(slot, { ifDirty: true, keepActive: true }).catch(() => {});
+  const wasActive = isSessionActive(slot);
+  const next = removeSessionSlot(slotId);
+  if (wasActive) {
+    syncActiveSessionUi();
+    await syncWindowActivePointer(next);
+  }
+  return next;
 }
 
 function downloadText(filename, text, mime) {
@@ -236,7 +401,6 @@ function downloadText(filename, text, mime) {
   setTimeout(() => URL.revokeObjectURL(url), 800);
 }
 
-
 export {
   setView,
   currentPageMeta,
@@ -251,4 +415,12 @@ export {
   applySession,
   startNewSession,
   downloadText,
+  persistSessionRecord,
+  persistAllSessions,
+  abortAllSessionsSideChats,
+  saveActiveComposerDraft,
+  syncActiveSessionUi,
+  switchToSlot,
+  closeSlot,
+  openSessionRecord,
 };

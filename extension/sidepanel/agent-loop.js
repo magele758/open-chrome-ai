@@ -1,5 +1,5 @@
 import { windowMailTools } from "./window-mail.js";
-import { tabInWindow, withWindowTask } from "../lib/window-scope.js";
+import { tabInWindow, withSessionTask } from "../lib/window-scope.js";
 import { renderAttach } from "./composer.js";
 import { $ } from "./dom.js";
 import { flagInjection, ingestTaint, showHitlModal, updateHitlBadge } from "./hitl-ui.js";
@@ -19,7 +19,15 @@ import {
 } from "./messages.js";
 import { applyUiFont, renderModelLine, setSendButton, skillsOn } from "./model-line.js";
 import { messageScroll, settingsPage } from "./panel-refs.js";
-import { ensureSessionId, persistSession, resolveWindowId, setView } from "./session.js";
+import { ensureSessionId, persistSessionRecord, resolveWindowId, setView, currentPageMeta } from "./session.js";
+import {
+  getActiveSession,
+  getSessionDisplayTitle,
+  isSessionActive,
+  markSessionUnread,
+  notifySessionStore,
+  setSessionLivePhase,
+} from "./session-store.js";
 import { renderSettingsForm } from "./settings-form.js";
 import { ensureSkillsMeta } from "./slash-menu.js";
 import { state } from "./state.js";
@@ -33,6 +41,9 @@ import { isCurrentPageSummary, isResumableRun } from "../lib/agent/context.js";
 import { buildEgressPolicy } from "../lib/agent/egress.js";
 import { auditConfirmReason, auditToolCall } from "../lib/agent/guardrail.js";
 import { LOOP_ENGINE_ID, createKernelAgentLoop } from "../lib/agent/loop-kernel.js";
+import { RESEARCH_MODES, classifyResearchIntent, isKeepResearchRequested } from "../lib/agent/research-intent.js";
+import { createResearchRunClient } from "../lib/agent/research-window.js";
+import { getTabGate } from "../lib/agent/tab-gate.js";
 import { shortcutsAsSkills, skillCatalogText } from "../lib/agent/skills.js";
 import {
   checkHitlRequirement,
@@ -47,6 +58,7 @@ import { formatTrustDenial } from "../lib/agent/trust/decide.js";
 import { normalizeIrreversibleActions } from "../lib/agent/trust/irreversible.js";
 import { inject, injectFrames } from "../lib/chrome.js";
 import { debugLog } from "../lib/debug-log.js";
+import { mergePage } from "../lib/sessions.js";
 import { splitThinking } from "../lib/markdown.js";
 import { multimodalUserContent, streamTurn } from "../lib/openai.js";
 import { loadTabPack } from "../lib/page-pack.js";
@@ -87,11 +99,32 @@ function afterLive(wrap) {
   return wrap.querySelector(":scope > .stream-live") || wrap.querySelector(":scope > .who");
 }
 
-function paintBot(botMsg, { liveOnly = false } = {}) {
+function cssAttr(value) {
+  const raw = String(value);
+  if (typeof CSS !== "undefined" && typeof CSS.escape === "function") return CSS.escape(raw);
+  return raw.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+}
+
+function findBotWrap(botMsg) {
+  const id = botMsg?.id;
+  if (id != null && id !== "") {
+    try {
+      const exact = document.querySelector(`#msgs .msg.bot[data-msg-id="${cssAttr(id)}"]`);
+      if (exact) return exact;
+    } catch {
+      /* fall back to the last bot bubble */
+    }
+  }
   const bots = document.querySelectorAll("#msgs .msg.bot");
-  const wrap = bots[bots.length - 1];
+  return bots.length ? bots[bots.length - 1] : null;
+}
+
+function paintBot(botMsg, { liveOnly = false, session } = {}) {
+  if (session && !isSessionActive(session)) return;
+  const wrap = findBotWrap(botMsg);
   if (!wrap) return;
-  syncLiveStatus(wrap, botMsg, { streaming: state.busy && !botMsg.metrics && !botMsg.error });
+  const busy = session ? session.busy : state.busy;
+  syncLiveStatus(wrap, botMsg, { streaming: busy && !botMsg.metrics && !botMsg.error });
   if (liveOnly) return;
   const trace = Array.isArray(botMsg.trace) ? botMsg.trace : [];
   let traceEl = wrap.querySelector(".tool-trace") || wrap.querySelector(".trace");
@@ -112,7 +145,7 @@ function paintBot(botMsg, { liveOnly = false } = {}) {
   }
 
   const { thinking, answer, isStreamingThinking } = splitThinking(botMsg.text, botMsg.thinking);
-  const isThinkingNow = state.busy && (isStreamingThinking || (!answer && Boolean(thinking)));
+  const isThinkingNow = busy && (isStreamingThinking || (!answer && Boolean(thinking)));
 
   let thinkingEl = wrap.querySelector(".thinking-box");
   if (thinking) {
@@ -147,12 +180,13 @@ function paintBot(botMsg, { liveOnly = false } = {}) {
   messageScroll?.onContentGrow();
 }
 
-function lastUserAskedForSkill(skills) {
-  const lastUser = [...state.messages].reverse().find((m) => m.role === "user" && m.text);
+function lastUserAskedForSkill(skills, messages = state.messages) {
+  const lastUser = [...(messages || [])].reverse().find((m) => m.role === "user" && m.text);
   return userInvokedSkill(lastUser?.text || "", skills);
 }
 
-function confirmAgentSettingsChange({ text, sensitive, reason, signal }) {
+function confirmAgentSettingsChange({ text, sensitive, reason, signal, session }) {
+  const bound = session || getActiveSession();
   const why = reason ? `\n模型说明（仅供参考，以下方对比为准）：${reason}` : "";
   return new Promise((resolve) => {
     showHitlModal({
@@ -166,6 +200,12 @@ function confirmAgentSettingsChange({ text, sensitive, reason, signal }) {
       approveLabel: "确认修改",
       armMs: sensitive ? 1500 : 0,
       signal,
+      session: bound,
+      sessionTitle: getSessionDisplayTitle(bound),
+      onRememberSession: () => {
+        bound.sessionHitlOverride = true;
+        if (isSessionActive(bound)) updateHitlBadge();
+      },
       timeoutSeconds: Math.max(60, state.settings.hitlTimeoutSeconds || 30),
       onDecision: (decision) => {
         debugLog("settings.agent.decision", { allow: Boolean(decision?.allow), sensitive: Boolean(sensitive) });
@@ -190,347 +230,430 @@ function createPageLensLoop(host) {
   return createKernelAgentLoop(host);
 }
 
-async function executeLoop({ userText, history, resume, turnsUsed, lastText, botMsg, model, clearImage, signal, summaryPage }) {
-  const skills = skillsOn() ? [...(state.skills || []), ...shortcutsAsSkills(state.settings)] : [];
-  const useSkills = !summaryPage && skillsOn() && lastUserAskedForSkill(skills);
-  const hitlUserUrl = summaryPage?.url || state.tab?.url || state.pack?.url || "";
-  let taskTabId = summaryPage?.id ?? (resume && state.run?.tabId != null ? state.run.tabId : state.tab?.id);
-  let tools;
-  let loop;
-  let taskTabGroups;
-  try {
-    const requestedDomains = new Set(state.activeToolDomains || []);
-    const windowId = await resolveWindowId();
-    if (resume && state.run?.windowId != null && state.run.windowId !== windowId) {
-      state.run = null;
-      try {
-        await persistSession();
-      } catch (persistErr) {
-        console.error("[pagelens] executeLoop clear foreign run", persistErr);
-      }
-      return;
-    }
-    taskTabGroups = createTaskTabGroups({
-      getWindowId: () => windowId,
-      getTitle: () => {
-        const user = state.messages.findLast((m) => m.role === "user" && m.text);
-        const line = String(user?.text || "任务").split("\n")[0].trim().slice(0, 24);
-        return `PL · ${line || "任务"}`;
-      },
-    });
-    tools = summaryPage ? [] : createAgentTools({
-      taskTabGroups,
-      windowMailTools: windowMailTools(windowId, () => state.capsule, state.messages.findLast(m => m.role === "user")?.id),
-      getTabId: () => taskTabId,
-      getWindowId: () => windowId,
-      refreshPack: async (tabId) => {
-        // Always re-extract the task's page. refreshTab can return a stale
-        // pack during transcription, or switch targets when the user browses.
-        const pack = await loadTabPack(tabId);
-        if (state.tab?.id === tabId) state.pack = { ...state.pack, ...pack };
-        return pack;
-      },
-      capture: captureTab,
-      setImage: (url) => {
-        state.image = url;
-        renderAttach();
-      },
-      onTabsMutated: async (activeTabId) => {
-        if (activeTabId != null) taskTabId = activeTabId;
-        await refreshTab();
-      },
-      getTaskGroupId: () => state.taskGroupId,
-      setTaskGroupId: (id) => {
-        state.taskGroupId = id;
-      },
-      getAbortSignal: () => state.abort?.signal,
-      getSessionId: () => state.sessionId,
-      setCaptions: applyCaptions,
-      onTranscribeProgress: (info) => {
-        state.transcribe = { ...(state.transcribe || {}), ...info };
-        renderContext();
-      },
-      onRequestToolsets: (domains) => {
-        for (const d of domains) {
-          requestedDomains.add(d);
-          state.activeToolDomains?.add?.(d);
-        }
-      },
-      skills: useSkills ? skills : [],
-      get settings() {
-        return state.settings;
-      },
-      getEgressPolicy: () =>
-        buildEgressPolicy({
-          capsule: state.capsule,
-          sourceUrl: hitlUserUrl,
-          approvedOrigins: state.hitlApprovedOrigins,
-          taint: state.taint,
-        }),
-      get nativeShell() {
-        return state.settings.nativeShell !== false;
-      },
-      enableSkills: useSkills,
-      confirmSettingsChange: confirmAgentSettingsChange,
-      onSettingsChanged: applyAgentSettings,
-      exposeRefLabel: (fn) => {
-        state.refLabel = fn;
-      },
-      // 用户在对话里要求改非安全设置、且没勾选「修改设置」确认时：直接生效 + 一键撤销
-      autoApplySettings: () =>
-        Boolean(state.capsule?.actions?.includes("settings")) &&
-        !normalizeIrreversibleActions(state.settings.irreversibleActions).settings_change &&
-        state.taint?.level !== "high",
-      onSettingsAutoApplied: ({ text, undo }) => {
-        debugLog("settings.agent.autoApplied", { text: String(text || "").slice(0, 200) });
-        trustPanel.showUndo({ text, undo });
-      },
-    });
-    tools = withUntrustedOutput(tools, {
-      onInjection: (hit) => flagInjection(hit, botMsg),
-      onIngest: ingestTaint,
-    });
-
-    loop = summaryPage ? createArticleSummaryLoop({
-      page: summaryPage,
-      model,
-      language: state.settings.answerLanguage,
-      onSource(pack) {
-        botMsg.sourceTitle = pack.title || summaryPage.title || "";
-        ingestTaint({ source: "page", tool: "context", origin: urlOrigin(pack.url) });
-        const hit = detectInjection(pack.text);
-        if (hit) flagInjection({ tool: "page", ...hit }, botMsg);
-        trustPanel.render();
-      },
-    }) : createKernelAgentLoop({
-      maxTurns: 0,
-      allTools: tools,
-      systemPrompt: [systemPrompt(state.settings, { useSkills, windowMail: true }), useSkills ? skillCatalogText(skills) : ""].filter(Boolean).join("\n\n"),
-      get tools() {
-        const lastUser = [...state.messages].reverse().find((m) => m.role === "user" && m.text);
-        return resolveActiveTools({
-          userText: userText || lastUser?.text || "",
-          history,
-          tools,
-          hasVideo: Boolean(state.pack?.hasVideo),
-          requestedDomains: Array.from(requestedDomains),
-        });
-      },
-      async interceptToolCall({ tool, args, call, signal }) {
-        const hitlMode = state.settings.hitlMode || "balanced";
-        const sessionOverride = Boolean(state.sessionHitlOverride);
-        const refTab = args?.tabId != null && args.tabId !== "" ? Number(args.tabId) : taskTabId;
-        if (refTab != null && (args?.tabId != null || tool.parameters?.properties?.tabId)) {
-          try {
-            await tabInWindow(refTab, windowId);
-          } catch (err) {
-            return { allow: false, reason: err.message };
-          }
-        }
-        const targetUrl = await resolveHitlTargetUrl(tool.name, args, {
-          getTabId: () => taskTabId,
-          getTabUrl: async (tabId) => (await tabInWindow(tabId, windowId)).url,
-        });
-        const elementText = await resolveClickElementText({
-          toolName: tool.name,
-          args,
-          tabId: refTab,
-          refLabel: state.refLabel,
-          inject,
-          injectFrames,
-        });
-        const req = checkHitlRequirement({
-          toolName: tool.name,
-          args,
-          hitlMode,
-          sessionOverride,
-          targetUrl,
-          userUrl: hitlUserUrl,
-          approvedOrigins: state.hitlApprovedOrigins,
-          injectionSuspected: state.injectionSuspected,
-          capsule: state.capsule,
-          taint: state.taint,
-          attended: true,
-          settings: state.settings,
-          elementText,
-        });
-        debugLog("trust.decision", {
-          tool: tool.name,
-          decision: req.decision,
-          code: req.code || "",
-          inCapsule: Boolean(req.inCapsule),
-          taint: req.taint,
-          irreversible: req.irreversible?.id || "",
-          egress: req.egress?.channel || "",
-        });
-        if (req.decision === "deny") {
-          return { allow: false, reason: formatTrustDenial(req) };
-        }
-        if (!req.needsConfirmation) {
-          if (tool.name === "run_shell") {
-            debugLog("hitl.skip", { tool: tool.name, command: args?.command || "", hitlMode, inCapsule: Boolean(req.inCapsule) });
-          }
-          return { allow: true };
-        }
-
-        // 用户已在侧栏批准过同一调用（之前确认超时进了待批准队列）
-        if (req.irreversible) {
-          const approved = await approvalQueue.consumeApproved(tool.name, args, { principal: `panel:${windowId}:${state.sessionId}` }).catch(() => null);
-          if (approved) {
-            debugLog("hitl.queue.consume", { tool: tool.name, pendingId: approved.id });
-            return { allow: true };
-          }
-        }
-
-        if (req.needsAudit && isModelReady(resolveModel(state.settings, "text"))) {
-          const lastUser = [...state.messages].reverse().find((m) => m.role === "user" && m.text);
-          const audit = await auditToolCall({
-            toolName: tool.name,
-            args,
-            userText: lastUser?.text || userText || "",
-            model: resolveModel(state.settings, "text"),
-            signal,
-          });
-          req.reason = auditConfirmReason(audit, req.reason);
-          debugLog("hitl.audit", { tool: tool.name, command: args?.command || "", verdict: audit.verdict, risk: audit.risk, reason: audit.reason });
-        }
-
-        return new Promise((resolve) => {
-          showHitlModal({
-            toolName: tool.name,
-            args,
-            reason: req.reason,
-            signal,
-            allowRemember: req.allowRemember !== false,
-            timeoutSeconds: state.settings.hitlTimeoutSeconds || 30,
-            onDecision: async (decision) => {
-              debugLog("hitl.decision", {
-                tool: tool.name,
-                command: args?.command || "",
-                allow: Boolean(decision?.allow),
-                reason: decision?.reason || req.reason || "",
-              });
-              if (decision?.allow && req.approveOrigin) state.hitlApprovedOrigins.add(req.approveOrigin);
-              if (!decision?.allow && decision?.timedOut && req.irreversible) {
-                const entry = await approvalQueue
-                  .enqueue({ toolName: tool.name, args, reason: req.reason, item: req.irreversible, principal: `panel:${windowId}:${state.sessionId}`, sessionId: state.sessionId || "" })
-                  .catch(() => null);
-                trustPanel.render();
-                if (entry) {
-                  resolve({ allow: false, reason: formatTrustDenial({ ...req, code: "CONFIRMATION_REQUIRED" }, { pendingId: entry.id }) });
-                  return;
-                }
-              }
-              resolve(decision);
-            },
-          });
-        });
-      },
-      model: {
-        async runTurn({ messages, tools: turnTools, signal, onTextDelta, onReasoningDelta, onToolCallOutput }) {
-          const visionReady = Boolean(state.image) && isModelReady(resolveModel(state.settings, "multimodal"));
-          const active = visionReady ? resolveModel(state.settings, "multimodal") : model;
-          let msgs = messages;
-          if (visionReady) {
-            msgs = [
-              ...messages,
-              { role: "user", content: multimodalUserContent("当前标签页截图：", state.image) },
-            ];
-          }
-          return streamTurn(active, {
-            messages: msgs,
-            tools: turnTools,
-            signal,
-            onReasoningDelta,
-            onToolCallOutput,
-          }, onTextDelta);
-        },
-      },
-    });
-  } catch (err) {
-    console.error("[pagelens] executeLoop setup", err);
-    botMsg.text = "请求失败：" + (err.message || String(err));
-    botMsg.error = true;
-    renderMessages();
-    state.run = null;
-    try {
-      await persistSession();
-    } catch (persistErr) {
-      console.error("[pagelens] executeLoop setup persist", persistErr);
-    }
-    return;
+async function executeLoop({
+  session: sessionArg,
+  controller: preController,
+  capturedTab = null,
+  capturedPack = null,
+  share = state.share,
+  userText,
+  history,
+  resume,
+  turnsUsed,
+  lastText,
+  botMsg,
+  model,
+  clearImage,
+  signal,
+  summaryPage,
+  researchIntent = null,
+} = {}) {
+  const session = sessionArg || getActiveSession();
+  if (!(session.hitlApprovedOrigins instanceof Set)) session.hitlApprovedOrigins = new Set();
+  if (!(session.activeToolDomains instanceof Set)) session.activeToolDomains = new Set();
+  const controller = preController || new AbortController();
+  if (session.abort !== controller) {
+    session.busy = true;
+    session.abort = controller;
+    session.stopIntent = null;
+    setSessionLivePhase(session, "waiting");
+    if (isSessionActive(session)) setSendButton(true);
+    notifySessionStore();
   }
-  console.info("[pagelens] executeLoop", {
-    tools: tools.length,
-    useSkills,
-    loopEngine: summaryPage ? "article-summary" : LOOP_ENGINE_ID,
-  });
-
-  signal?.throwIfAborted();
-  state.busy = true;
-  const controller = new AbortController();
-  state.abort = controller;
-  const cleanupGroups = () => taskTabGroups.cleanup().catch((err) => {
-    console.warn("[pagelens] cleanup task tab groups", err);
-  });
-  controller.signal.addEventListener("abort", cleanupGroups, { once: true });
   const cancel = () => {
-    if (state.abort === controller) state.stopIntent = "user";
+    if (session.abort === controller) session.stopIntent = "user";
     controller.abort();
   };
   signal?.addEventListener("abort", cancel, { once: true });
-  let nonce;
-  let startedAt;
-  try {
-    nonce = await pinRunNonce(
-      resume && typeof state.run?.nonce === "string" && state.run.nonce ? state.run.nonce : crypto.randomUUID(),
-    );
-    startedAt = resume && state.run?.startedAt ? state.run.startedAt : Date.now();
-  } catch (err) {
-    state.busy = false;
-    state.abort = null;
-    signal?.removeEventListener("abort", cancel);
-    controller.signal.removeEventListener("abort", cleanupGroups);
-    await cleanupGroups();
-    throw err;
-  }
-  state.run = {
-    status: "running",
-    tabId: taskTabId,
-    ...(summaryPage ? { summaryPageUrl: summaryPage.url } : {}),
-    windowId: state.windowId,
-    nonce,
-    history: summaryPage ? [{ role: "user", content: userText }] : history || [],
-    lastText: lastText || "",
-    turnsUsed: turnsUsed || 0,
-    startedAt,
-  };
-  setSendButton(true);
 
   let result = null;
   let failed = false;
+  let taskTabGroups = null;
+  let researchClient = null;
+  let loop = null;
+  let detachGroupCleanup = () => {};
   const loopStartTime = Date.now();
+  const cleanupGroups = () => taskTabGroups?.cleanup?.().catch((err) => {
+    console.warn("[pagelens] cleanup task tab groups", err);
+  });
+
   try {
-    try {
-      renderMessages();
-    } catch (err) {
-      console.error("[pagelens] renderMessages", err);
+    if (controller.signal.aborted) {
+      if (botMsg && isPlaceholderBotText(botMsg.text)) {
+        botMsg.text = session.stopIntent === "user" ? "已停止。" : "已中断，重新打开侧栏会继续。";
+      }
+      return;
     }
-    ensureSessionId();
-    persistSession();
+    ensureSessionId(session);
+    const skills = skillsOn() ? [...(state.skills || []), ...shortcutsAsSkills(state.settings)] : [];
+    const useSkills = !summaryPage && skillsOn() && lastUserAskedForSkill(skills, session.messages);
+    const effectiveResearchMode = useSkills
+      ? RESEARCH_MODES.NORMAL
+      : (researchIntent?.mode || RESEARCH_MODES.NORMAL);
+    const hitlUserUrl = summaryPage?.url || capturedTab?.url || capturedPack?.url || state.tab?.url || state.pack?.url || "";
+    let taskTabId = summaryPage?.id ?? (resume && session.run?.tabId != null ? session.run.tabId : capturedTab?.id ?? state.tab?.id);
+    if (!summaryPage && taskTabId != null) {
+      getTabGate().claimTab(taskTabId, { sessionId: session.id, title: getSessionDisplayTitle(session) });
+    }
+    let tools;
+    let windowId;
+    try {
+      const requestedDomains = new Set(session.activeToolDomains || []);
+      windowId = await resolveWindowId();
+      if (resume && session.run?.windowId != null && session.run.windowId !== windowId) {
+        session.run = null;
+        return;
+      }
+      taskTabGroups = createTaskTabGroups({
+        getWindowId: () => windowId,
+        getTitle: () => {
+          const user = session.messages.findLast((m) => m.role === "user" && m.text);
+          const line = String(user?.text || "任务").split("\n")[0].trim().slice(0, 24);
+          return `PL · ${line || "任务"}`;
+        },
+      });
+      if (!summaryPage && !useSkills && effectiveResearchMode !== RESEARCH_MODES.NORMAL) {
+        const runId = crypto.randomUUID();
+        researchClient = createResearchRunClient({
+          leaseId: `rw_${session.id}_${runId.slice(0, 8)}`,
+          ownerWindowId: windowId,
+          sessionId: session.id,
+          runId,
+          mode: effectiveResearchMode,
+          onStateChange: (stats) => {
+            session.researchStatus = stats;
+            if (botMsg) botMsg.research = stats;
+            if (isSessionActive(session)) renderMessages();
+          },
+        });
+        await researchClient.acquireLock().catch(() => {});
+      }
+      tools = summaryPage ? [] : createAgentTools({
+        taskTabGroups,
+        researchWindow: researchClient,
+        windowMailTools: windowMailTools(windowId, () => session.capsule, session.messages.findLast((m) => m.role === "user")?.id, {
+          getParallelPolicy: () => ({
+            ephemeral: state.settings?.researchWindowEnabled !== false && state.settings?.researchWindowCleanup !== "keep" && !isKeepResearchRequested(userText || ""),
+            parentLeaseId: researchClient?.leaseId || null,
+          }),
+        }),
+        getTabId: () => taskTabId,
+        getWindowId: () => windowId,
+        refreshPack: async (tabId) => {
+          // Always re-extract the task's page. refreshTab can return a stale
+          // pack during transcription, or switch targets when the user browses.
+          const pack = await loadTabPack(tabId);
+          if (state.tab?.id === tabId) state.pack = { ...state.pack, ...pack };
+          return pack;
+        },
+        capture: captureTab,
+        setImage: (url) => {
+          session.image = url;
+          if (isSessionActive(session)) renderAttach();
+        },
+        onTabsMutated: async (activeTabId) => {
+          if (activeTabId != null) taskTabId = activeTabId;
+          if (isSessionActive(session)) await refreshTab();
+        },
+        getTaskGroupId: () => session.taskGroupId,
+        setTaskGroupId: (id) => {
+          session.taskGroupId = id;
+        },
+        getAbortSignal: () => controller.signal,
+        getSessionId: () => session.id,
+        getSessionTitle: () => getSessionDisplayTitle(session),
+        setCaptions: applyCaptions,
+        onTranscribeProgress: (info) => {
+          state.transcribe = { ...(state.transcribe || {}), ...info };
+          renderContext();
+        },
+        onRequestToolsets: (domains) => {
+          for (const d of domains) {
+            requestedDomains.add(d);
+            session.activeToolDomains.add(d);
+          }
+        },
+        skills: useSkills ? skills : [],
+        get settings() {
+          return state.settings;
+        },
+        getEgressPolicy: () =>
+          buildEgressPolicy({
+            capsule: session.capsule,
+            sourceUrl: hitlUserUrl,
+            approvedOrigins: session.hitlApprovedOrigins,
+            taint: session.taint,
+          }),
+        get nativeShell() {
+          return state.settings.nativeShell !== false;
+        },
+        enableSkills: useSkills,
+        confirmSettingsChange: (payload) => confirmAgentSettingsChange({ ...payload, session }),
+        onSettingsChanged: applyAgentSettings,
+        exposeRefLabel: (fn) => {
+          session.refLabel = fn;
+        },
+        // 用户在对话里要求改非安全设置、且没勾选「修改设置」确认时：直接生效 + 一键撤销
+        autoApplySettings: () =>
+          Boolean(session.capsule?.actions?.includes("settings")) &&
+          !normalizeIrreversibleActions(state.settings.irreversibleActions).settings_change &&
+          session.taint?.level !== "high",
+        onSettingsAutoApplied: ({ text, undo }) => {
+          debugLog("settings.agent.autoApplied", { text: String(text || "").slice(0, 200) });
+          trustPanel.showUndo({ text, undo });
+        },
+      });
+      tools = withUntrustedOutput(tools, {
+        onInjection: (hit) => flagInjection(hit, botMsg, session),
+        onIngest: (info) => ingestTaint(info, session),
+      });
+
+      loop = summaryPage ? createArticleSummaryLoop({
+        page: summaryPage,
+        model,
+        language: state.settings.answerLanguage,
+        onSource(pack) {
+          botMsg.sourceTitle = pack.title || summaryPage.title || "";
+          ingestTaint({ source: "page", tool: "context", origin: urlOrigin(pack.url) }, session);
+          const hit = detectInjection(pack.text);
+          if (hit) flagInjection({ tool: "page", ...hit }, botMsg, session);
+          if (isSessionActive(session)) trustPanel.render();
+        },
+      }) : createKernelAgentLoop({
+        maxTurns: 0,
+        allTools: tools,
+        systemPrompt: [systemPrompt(state.settings, {
+          useSkills,
+          windowMail: true,
+          researchWindow: researchClient ? { active: true, mode: researchClient.mode } : null,
+        }), useSkills ? skillCatalogText(skills) : ""].filter(Boolean).join("\n\n"),
+        get tools() {
+          const lastUser = [...session.messages].reverse().find((m) => m.role === "user" && m.text);
+          return resolveActiveTools({
+            userText: userText || lastUser?.text || "",
+            history,
+            tools,
+            hasVideo: Boolean((capturedPack ?? state.pack)?.hasVideo),
+            requestedDomains: Array.from(requestedDomains),
+          });
+        },
+        async interceptToolCall({ tool, args, signal: callSignal }) {
+          const hitlMode = state.settings.hitlMode || "balanced";
+          const sessionOverride = Boolean(session.sessionHitlOverride);
+          const refTab = args?.tabId != null && args.tabId !== ""
+            ? Number(args.tabId)
+            : (researchClient ? (researchClient.getActiveTabId() ?? taskTabId) : taskTabId);
+          const ownedResearchTab = Boolean(researchClient && refTab != null && researchClient.isOwnedTab(refTab));
+          const scopeWindowId = ownedResearchTab && researchClient.getWindowId() != null
+            ? researchClient.getWindowId()
+            : windowId;
+          if (refTab != null && (args?.tabId != null || tool.parameters?.properties?.tabId)) {
+            try {
+              await tabInWindow(refTab, scopeWindowId);
+            } catch (err) {
+              return { allow: false, reason: err.message };
+            }
+          }
+          const targetUrl = await resolveHitlTargetUrl(tool.name, args, {
+            getTabId: () => (researchClient ? (researchClient.getActiveTabId() ?? taskTabId) : taskTabId),
+            getTabUrl: async (tabId) => {
+              const tabWindowId = researchClient && researchClient.isOwnedTab(tabId) && researchClient.getWindowId() != null
+                ? researchClient.getWindowId()
+                : windowId;
+              return (await tabInWindow(tabId, tabWindowId)).url;
+            },
+          });
+          const elementText = await resolveClickElementText({
+            toolName: tool.name,
+            args,
+            tabId: refTab,
+            refLabel: session.refLabel,
+            inject,
+            injectFrames,
+          });
+          const req = checkHitlRequirement({
+            toolName: tool.name,
+            args,
+            hitlMode,
+            sessionOverride,
+            targetUrl,
+            userUrl: hitlUserUrl,
+            approvedOrigins: session.hitlApprovedOrigins,
+            injectionSuspected: session.injectionSuspected,
+            capsule: session.capsule,
+            taint: session.taint,
+            attended: true,
+            settings: state.settings,
+            elementText,
+            ...(researchClient ? { ownedResearchTab: tool.name === "close_tab" && ownedResearchTab } : {}),
+          });
+          debugLog("trust.decision", {
+            tool: tool.name,
+            decision: req.decision,
+            code: req.code || "",
+            inCapsule: Boolean(req.inCapsule),
+            taint: req.taint,
+            irreversible: req.irreversible?.id || "",
+            egress: req.egress?.channel || "",
+          });
+          if (req.decision === "deny") {
+            return { allow: false, reason: formatTrustDenial(req) };
+          }
+          if (!req.needsConfirmation) {
+            if (tool.name === "run_shell") {
+              debugLog("hitl.skip", { tool: tool.name, command: args?.command || "", hitlMode, inCapsule: Boolean(req.inCapsule) });
+            }
+            return { allow: true };
+          }
+
+          // 用户已在侧栏批准过同一调用（之前确认超时进了待批准队列）
+          if (req.irreversible) {
+            const approved = await approvalQueue.consumeApproved(tool.name, args, { principal: `panel:${windowId}:${session.id}` }).catch(() => null);
+            if (approved) {
+              debugLog("hitl.queue.consume", { tool: tool.name, pendingId: approved.id });
+              return { allow: true };
+            }
+          }
+
+          if (req.needsAudit && isModelReady(resolveModel(state.settings, "text"))) {
+            const lastUser = [...session.messages].reverse().find((m) => m.role === "user" && m.text);
+            const audit = await auditToolCall({
+              toolName: tool.name,
+              args,
+              userText: lastUser?.text || userText || "",
+              model: resolveModel(state.settings, "text"),
+              signal: callSignal,
+            });
+            req.reason = auditConfirmReason(audit, req.reason);
+            debugLog("hitl.audit", { tool: tool.name, command: args?.command || "", verdict: audit.verdict, risk: audit.risk, reason: audit.reason });
+          }
+
+          return new Promise((resolve) => {
+            showHitlModal({
+              toolName: tool.name,
+              args,
+              reason: req.reason,
+              signal: callSignal,
+              allowRemember: req.allowRemember !== false,
+              timeoutSeconds: state.settings.hitlTimeoutSeconds || 30,
+              session,
+              sessionTitle: getSessionDisplayTitle(session),
+              onRememberSession: () => {
+                session.sessionHitlOverride = true;
+                if (isSessionActive(session)) updateHitlBadge();
+              },
+              onDecision: async (decision) => {
+                debugLog("hitl.decision", {
+                  tool: tool.name,
+                  command: args?.command || "",
+                  allow: Boolean(decision?.allow),
+                  reason: decision?.reason || req.reason || "",
+                });
+                if (decision?.allow && req.approveOrigin) session.hitlApprovedOrigins.add(req.approveOrigin);
+                if (!decision?.allow && decision?.timedOut && req.irreversible) {
+                  const entry = await approvalQueue
+                    .enqueue({ toolName: tool.name, args, reason: req.reason, item: req.irreversible, principal: `panel:${windowId}:${session.id}`, sessionId: session.id || "" })
+                    .catch(() => null);
+                  if (isSessionActive(session)) trustPanel.render();
+                  if (entry) {
+                    resolve({ allow: false, reason: formatTrustDenial({ ...req, code: "CONFIRMATION_REQUIRED" }, { pendingId: entry.id }) });
+                    return;
+                  }
+                }
+                resolve(decision);
+              },
+            });
+          });
+        },
+        model: {
+          async runTurn({ messages, tools: turnTools, signal: turnSignal, onTextDelta, onReasoningDelta, onToolCallOutput }) {
+            const visionReady = Boolean(session.image) && isModelReady(resolveModel(state.settings, "multimodal"));
+            const active = visionReady ? resolveModel(state.settings, "multimodal") : model;
+            let msgs = messages;
+            if (visionReady) {
+              msgs = [
+                ...messages,
+                { role: "user", content: multimodalUserContent("当前标签页截图：", session.image) },
+              ];
+            }
+            return streamTurn(active, {
+              messages: msgs,
+              tools: turnTools,
+              signal: turnSignal,
+              onReasoningDelta,
+              onToolCallOutput,
+            }, onTextDelta);
+          },
+        },
+      });
+    } catch (err) {
+      if (err?.name === "AbortError" || controller.signal.aborted || session.stopIntent === "user") throw err;
+      console.error("[pagelens] executeLoop setup", err);
+      if (botMsg) {
+        botMsg.text = "请求失败：" + (err.message || String(err));
+        botMsg.error = true;
+      }
+      failed = true;
+      session.run = null;
+      if (isSessionActive(session)) {
+        try {
+          renderMessages();
+        } catch (renderErr) {
+          console.error("[pagelens] renderMessages", renderErr);
+        }
+      }
+      return;
+    }
+
+    console.info("[pagelens] executeLoop", {
+      tools: tools.length,
+      useSkills,
+      loopEngine: summaryPage ? "article-summary" : LOOP_ENGINE_ID,
+    });
+    if (controller.signal.aborted) {
+      const aborted = new Error("The operation was aborted.");
+      aborted.name = "AbortError";
+      throw aborted;
+    }
+    controller.signal.addEventListener("abort", cleanupGroups, { once: true });
+    detachGroupCleanup = () => controller.signal.removeEventListener("abort", cleanupGroups);
+    const nonce = await pinRunNonce(
+      resume && typeof session.run?.nonce === "string" && session.run.nonce ? session.run.nonce : crypto.randomUUID(),
+    );
+    const startedAt = resume && session.run?.startedAt ? session.run.startedAt : Date.now();
+    session.run = {
+      status: "running",
+      tabId: taskTabId,
+      ...(summaryPage ? { summaryPageUrl: summaryPage.url } : {}),
+      windowId,
+      nonce,
+      history: summaryPage ? [{ role: "user", content: userText }] : history || [],
+      lastText: lastText || "",
+      turnsUsed: turnsUsed || 0,
+      startedAt,
+    };
+    if (isSessionActive(session)) {
+      try {
+        renderMessages();
+      } catch (err) {
+        console.error("[pagelens] renderMessages", err);
+      }
+    }
+    void persistSessionRecord(session).catch((err) => console.error("[pagelens] executeLoop persist", err));
     result = await loop.run(userText, {
-      sessionId: state.sessionId,
+      sessionId: session.id,
       history,
       resume: Boolean(resume),
       turnsUsed: turnsUsed || 0,
       lastText: lastText || "",
-      signal: state.abort.signal,
+      signal: controller.signal,
       onReasoningDelta: (delta) => {
         if (!botMsg.thinking) botMsg.thinking = "";
         botMsg.thinking += delta;
         try {
           noteLiveModelOutput(botMsg, "thinking", delta);
-          paintBot(botMsg);
+          setSessionLivePhase(session, "thinking");
+          paintBot(botMsg, { session });
         } catch (err) {
           console.warn("[pagelens] paintBot", err);
         }
@@ -540,7 +663,8 @@ async function executeLoop({ userText, history, resume, turnsUsed, lastText, bot
         botMsg.text += delta;
         try {
           noteLiveModelOutput(botMsg, "writing", delta);
-          paintBot(botMsg);
+          setSessionLivePhase(session, "writing");
+          paintBot(botMsg, { session });
         } catch (err) {
           console.warn("[pagelens] paintBot", err);
         }
@@ -548,7 +672,8 @@ async function executeLoop({ userText, history, resume, turnsUsed, lastText, bot
       onToolCallOutput: (count) => {
         try {
           noteLiveModelOutput(botMsg, "calling", count);
-          paintBot(botMsg, { liveOnly: true });
+          setSessionLivePhase(session, "calling");
+          paintBot(botMsg, { liveOnly: true, session });
         } catch (err) {
           console.warn("[pagelens] tool output status", err);
         }
@@ -556,7 +681,7 @@ async function executeLoop({ userText, history, resume, turnsUsed, lastText, bot
       onModelOutput: (output) => {
         try {
           finishLiveModelTurn(botMsg, output);
-          paintBot(botMsg, { liveOnly: true });
+          paintBot(botMsg, { liveOnly: true, session });
         } catch (err) {
           console.warn("[pagelens] model output status", err);
         }
@@ -564,22 +689,22 @@ async function executeLoop({ userText, history, resume, turnsUsed, lastText, bot
       onEvent: (ev) => {
         try {
           if (ev.type === "checkpoint" && !ev.done) {
-            state.run = {
+            session.run = {
               status: "running",
               tabId: taskTabId,
               ...(summaryPage ? { summaryPageUrl: summaryPage.url } : {}),
-              windowId: state.windowId,
+              windowId,
               nonce,
               history: ev.history,
               lastText: ev.lastText,
               turnsUsed: ev.turnsUsed,
-              startedAt: state.run?.startedAt || startedAt,
+              startedAt: session.run?.startedAt || startedAt,
             };
-            persistSession();
+            void persistSessionRecord(session).catch((err) => console.error("[pagelens] checkpoint persist", err));
           }
           if (ev.type === "compressed") {
             pushTraceItem(botMsg, { kind: "meta", name: "压缩上下文", ok: true });
-            paintBot(botMsg);
+            paintBot(botMsg, { session });
           }
           if (ev.type === "turn_prepared") {
             if (ev.stage === "segment" || ev.stage === "reduce") {
@@ -594,11 +719,12 @@ async function executeLoop({ userText, history, resume, turnsUsed, lastText, bot
               pushTraceItem(botMsg, { kind: "meta", name: "思考", ok: true });
               botMsg.text = "";
             }
-            paintBot(botMsg);
+            setSessionLivePhase(session, "waiting");
+            paintBot(botMsg, { session });
           }
           if (ev.type === "model_done" && ev.content && isPlaceholderBotText(botMsg.text)) {
             botMsg.text = ev.content;
-            paintBot(botMsg);
+            paintBot(botMsg, { session });
           }
           if (ev.type === "tools_start") {
             pushTraceItem(botMsg, {
@@ -609,11 +735,13 @@ async function executeLoop({ userText, history, resume, turnsUsed, lastText, bot
               ok: null,
               preview: "",
             });
-            paintBot(botMsg);
+            setSessionLivePhase(session, "tool", ev.name || "");
+            paintBot(botMsg, { session });
           }
           if (ev.type === "tools_done") {
             finishTraceTool(botMsg, ev);
-            paintBot(botMsg);
+            setSessionLivePhase(session, "waiting");
+            paintBot(botMsg, { session });
           }
         } catch (err) {
           console.warn("[pagelens] onEvent", err);
@@ -636,7 +764,7 @@ async function executeLoop({ userText, history, resume, turnsUsed, lastText, bot
         botMsg.metrics = result.metrics;
         botMsg.traceLog = {
           version: "1.0",
-          sessionId: state.sessionId,
+          sessionId: session.id,
           timestamp: new Date().toISOString(),
           model: (typeof model === "object" ? model?.model : String(model)) || "unknown",
           durationMs: result.metrics.durationMs,
@@ -649,66 +777,117 @@ async function executeLoop({ userText, history, resume, turnsUsed, lastText, bot
         };
         maybeUploadTraceToLangfuse(botMsg.traceLog);
       }
-      renderMessages();
+      if (isSessionActive(session)) {
+        try {
+          renderMessages();
+        } catch (err) {
+          console.error("[pagelens] renderMessages", err);
+        }
+      }
     }
   } catch (err) {
     const durMs = Math.max(1, Date.now() - loopStartTime);
-    const isAbort = err?.name === "AbortError" || state.stopIntent === "user";
-    if (err?.name === "AbortError") {
+    const isAbort = err?.name === "AbortError" || session.stopIntent === "user" || controller.signal.aborted;
+    if (isAbort) {
       console.warn("[pagelens] executeLoop abort");
-      botMsg.text = botMsg.text || (state.stopIntent === "user" ? "已停止。" : "已中断，重新打开侧栏会继续。");
+      if (botMsg && isPlaceholderBotText(botMsg.text)) {
+        botMsg.text = session.stopIntent === "user" ? "已停止。" : "已中断，重新打开侧栏会继续。";
+      }
     } else {
       console.error("[pagelens] executeLoop", err);
-      botMsg.text = "请求失败：" + (err.message || String(err));
-      botMsg.error = true;
+      if (botMsg) {
+        botMsg.text = "请求失败：" + (err.message || String(err));
+        botMsg.error = true;
+      }
       failed = true;
     }
-    botMsg.metrics = err?.articleSummaryRun?.metrics || {
-      durationMs: durMs,
-      inputTokens: 0,
-      outputTokens: 0,
-      totalTokens: 0,
-      finishReason: isAbort ? "abort" : "error",
-      endedAt: Date.now(),
-    };
-    botMsg.traceLog = {
-      version: "1.0",
-      sessionId: state.sessionId,
-      timestamp: new Date().toISOString(),
-      model: (typeof model === "object" ? model?.model : String(model)) || "unknown",
-      durationMs: durMs,
-      metrics: botMsg.metrics,
-      userPrompt: userText || "",
-      botResponse: botMsg.text || "",
-      trace: botMsg.trace ? [...botMsg.trace] : [],
-      steps: err?.articleSummaryRun?.traceSteps || [],
-      error: err?.message || String(err),
-    };
-    maybeUploadTraceToLangfuse(botMsg.traceLog);
-    renderMessages();
+    if (botMsg) {
+      botMsg.metrics = err?.articleSummaryRun?.metrics || {
+        durationMs: durMs,
+        inputTokens: 0,
+        outputTokens: 0,
+        totalTokens: 0,
+        finishReason: isAbort ? "abort" : "error",
+        endedAt: Date.now(),
+      };
+      botMsg.traceLog = {
+        version: "1.0",
+        sessionId: session.id,
+        timestamp: new Date().toISOString(),
+        model: (typeof model === "object" ? model?.model : String(model)) || "unknown",
+        durationMs: durMs,
+        metrics: botMsg.metrics,
+        userPrompt: userText || "",
+        botResponse: botMsg.text || "",
+        trace: botMsg.trace ? [...botMsg.trace] : [],
+        steps: err?.articleSummaryRun?.traceSteps || [],
+        error: err?.message || String(err),
+      };
+      maybeUploadTraceToLangfuse(botMsg.traceLog);
+      if (isSessionActive(session)) renderMessages();
+    }
   } finally {
     signal?.removeEventListener("abort", cancel);
-    controller.signal.removeEventListener("abort", cleanupGroups);
+    detachGroupCleanup();
+    getTabGate().releaseSessionTabs(session.id);
     await cleanupGroups();
-    const userStop = state.stopIntent === "user";
-    const finished = ["stop", "max_turns", "empty_assistant"].includes(result?.reason);
-    if (userStop || finished || failed) state.run = null;
-    state.busy = false;
-    state.abort = null;
-    state.stopIntent = null;
-    setSendButton(false);
-    if (clearImage) {
-      state.image = null;
-      renderAttach();
+    if (researchClient) {
+      const cleanupReason = session.stopIntent === "user" ? "user_stop" : failed ? "error" : (result?.reason || "done");
+      let summary = null;
+      try {
+        summary = await researchClient.dispose({ reason: cleanupReason });
+      } catch (rwErr) {
+        console.warn("[pagelens] cleanup research window", rwErr);
+      }
+      session.researchStatus = null;
+      if (botMsg) {
+        botMsg.research = null;
+        if (summary?.windowId != null || (summary?.closedTabs || 0) > 0 || (summary?.remainingTabs || 0) > 0) {
+          if (summary.kept) {
+            pushTraceItem(botMsg, { kind: "meta", name: `独立研究窗口已保留（${summary.remainingTabs || 0} 页）`, ok: true });
+          } else if (summary.windowPreservedForUserTabs) {
+            pushTraceItem(botMsg, { kind: "meta", name: `已清理 ${summary.closedTabs || 0} 个研究页（检测到用户标签，已保留窗口）`, ok: true });
+          } else if (summary.cleaned) {
+            pushTraceItem(botMsg, { kind: "meta", name: `已自动清理独立研究窗口（关闭 ${summary.closedTabs || 0} 个网页）`, ok: true });
+          }
+        }
+      }
     }
-    renderMessages();
-    await persistSession();
+    const userStop = session.stopIntent === "user";
+    const finished = ["stop", "max_turns", "empty_assistant"].includes(result?.reason);
+    if (userStop || finished || failed) session.run = null;
+    session.busy = false;
+    session.abort = null;
+    session.stopIntent = null;
+    setSessionLivePhase(session, "");
+    if (clearImage) {
+      session.image = null;
+      if (isSessionActive(session)) renderAttach();
+    }
+    if (isSessionActive(session)) {
+      setSendButton(false);
+      try {
+        renderMessages();
+      } catch (err) {
+        console.error("[pagelens] renderMessages", err);
+      }
+      trustPanel.render();
+    } else if (botMsg) {
+      markSessionUnread(session, { error: failed || Boolean(botMsg.error) });
+    }
+    try {
+      await persistSessionRecord(session);
+    } catch (persistErr) {
+      console.error("[pagelens] executeLoop persist", persistErr);
+    }
+    notifySessionStore();
     console.info("[pagelens] executeLoop done", failed ? "fail" : result?.reason || "ok");
     debugLog("agent.loop", {
       reason: failed ? "fail" : result?.reason || "ok",
       turns: result?.turnsUsed,
-      sessionId: state.sessionId,
+      sessionId: session.id,
       windowId: state.windowId,
+      share: Boolean(share),
     });
   }
 }
@@ -731,62 +910,119 @@ function withTimeout(promise, ms, label) {
 
 async function sendPrompt(userText, options = {}) {
   const text = String(userText || "").trim();
+  const session = options.session || getActiveSession();
   console.info("[pagelens] sendPrompt", text.slice(0, 80) || "(empty)");
   debugLog("prompt.send", {
     chars: text.length,
     preview: text.slice(0, 80),
-    sessionId: state.sessionId,
+    sessionId: session.id,
     windowId: state.windowId,
   });
-  if (!text && !options.image && !state.image) {
+  if (!text && !options.image && !session.image) {
     console.warn("[pagelens] sendPrompt empty");
     return;
   }
-  if (state.view !== "chat") setView("chat");
-  if (state.busy) {
-    throw Object.assign(new Error("此窗口已有任务运行，请在独立窗口开始另一项任务。"), { code: "WINDOW_BUSY" });
+  if (isSessionActive(session) && state.view !== "chat") setView("chat");
+  if (session.busy) {
+    throw Object.assign(new Error("当前会话正在执行中，请点击「+」新建并行会话或等待本会话完成。"), { code: "SESSION_BUSY" });
   }
-  // Bind the page displayed in the composer before waiting for the window lock.
-  const summarize = !state.chatRef && !options.image && !state.image && isCurrentPageSummary(text, state.tab?.url);
-  const summaryPage = summarize && state.share ? snapshotTab(state.tab) : null;
+  const share = Boolean(state.share);
+  const capturedTab = state.tab ? { ...state.tab } : null;
+  const capturedPack = state.pack ? { ...state.pack } : null;
+  const capturedChatRef = session.chatRef;
+  const capturedImage = options.image || session.image || null;
+  const summarize = !capturedChatRef && !capturedImage && isCurrentPageSummary(text, capturedTab?.url);
+  const summaryPage = summarize && share ? snapshotTab(capturedTab) : null;
+  const researchIntent = summarize
+    ? { mode: RESEARCH_MODES.NORMAL, reason: "summary", keepRequested: false }
+    : classifyResearchIntent(text, {
+        summarize,
+        hasChatRef: Boolean(capturedChatRef),
+        settings: state.settings,
+        currentTabUrl: capturedTab?.url || "",
+      });
+  const capturedPageMeta = share ? currentPageMeta() : null;
+  ensureSessionId(session);
   const windowId = await resolveWindowId();
   if (summaryPage) summaryPage.windowId = windowId;
-  return withWindowTask(windowId, () => sendWindowPrompt(text, userText, options, { summarize, summaryPage }));
+  return withSessionTask(windowId, session.id, () => sendWindowPrompt(session, text, userText, options, {
+    summarize,
+    summaryPage,
+    share,
+    capturedTab,
+    capturedPack,
+    capturedChatRef,
+    capturedImage,
+    capturedPageMeta,
+    researchIntent,
+  }));
 }
 
-async function sendWindowPrompt(text, userText, options, { summarize, summaryPage }) {
-  options.signal?.throwIfAborted();
-  const image = options.image || state.image;
-  messageScroll?.reset();
-  // 胶囊只从用户本人写的文字抽取，必须在页面内容拼进上下文之前
-  if (text) {
-    state.capsule = mergeCapsules(state.capsule, extractCapsule(text));
-    debugLog("trust.capsule", { actions: state.capsule.actions, origins: state.capsule.origins, commands: state.capsule.commands.length });
-  }
-  state.messages.push({ id: crypto.randomUUID(), role: "user", text: text || userText, image: image || null });
-  const botMsg = { id: crypto.randomUUID(), role: "bot", text: "…", trace: [], thinking: "" };
-  state.messages.push(botMsg);
+async function sendWindowPrompt(session, text, userText, options, ctx) {
+  const {
+    summarize,
+    summaryPage,
+    share,
+    capturedTab,
+    capturedPack,
+    capturedChatRef,
+    capturedImage,
+    capturedPageMeta,
+    researchIntent = null,
+  } = ctx;
+  let botMsg = null;
+  let armed = false;
+  let handedOff = false;
+  const controller = new AbortController();
+  const onExternalAbort = () => {
+    if (session.abort === controller) session.stopIntent = "user";
+    controller.abort();
+  };
   try {
-    renderMessages();
-  } catch (err) {
-    console.error("[pagelens] renderMessages", err);
-  }
+    options.signal?.throwIfAborted();
+    if (capturedPageMeta) session.pages = mergePage(session.pages, capturedPageMeta);
+    if (isSessionActive(session)) messageScroll?.reset();
+    if (text) {
+      session.capsule = mergeCapsules(session.capsule, extractCapsule(text));
+      debugLog("trust.capsule", { actions: session.capsule.actions, origins: session.capsule.origins, commands: session.capsule.commands.length });
+    }
+    if (capturedImage) session.image = capturedImage;
+    session.messages.push({ id: crypto.randomUUID(), role: "user", text: text || userText, image: capturedImage || null });
+    botMsg = { id: crypto.randomUUID(), role: "bot", text: "…", trace: [], thinking: "" };
+    session.messages.push(botMsg);
+    session.busy = true;
+    session.abort = controller;
+    session.stopIntent = null;
+    setSessionLivePhase(session, "waiting");
+    if (isSessionActive(session)) setSendButton(true);
+    notifySessionStore();
+    armed = true;
+    options.signal?.addEventListener("abort", onExternalAbort, { once: true });
+    if (isSessionActive(session)) {
+      try {
+        renderMessages();
+      } catch (err) {
+        console.error("[pagelens] renderMessages", err);
+      }
+    }
+    if (controller.signal.aborted) {
+      botMsg.text = session.stopIntent === "user" ? "已停止。" : "已中断，重新打开侧栏会继续。";
+      return;
+    }
 
-  const wantImage = Boolean(image);
-  const kind = currentKind(wantImage);
-  const model = requireModel(kind);
-  if (!model) {
-    console.warn("[pagelens] sendPrompt no-model");
-    botMsg.text = needModelMessage(kind);
-    botMsg.error = true;
-    renderMessages();
-    return;
-  }
+    const kind = capturedImage ? "multimodal" : "text";
+    const model = requireModel(kind);
+    if (!model) {
+      console.warn("[pagelens] sendPrompt no-model");
+      botMsg.text = needModelMessage(kind);
+      botMsg.error = true;
+      if (isSessionActive(session)) renderMessages();
+      return;
+    }
 
-  try {
     console.info("[pagelens] sendPrompt executeLoop");
     if (summarize && (!summaryPage?.id || !summaryPage.url)) throw new Error("请先在侧栏共享要总结的文章。");
-    if (!summarize && state.share && state.tab) {
+    if (!summarize && share && capturedTab) {
       try {
         await withTimeout(refreshTab(), 8000, "读当前页超时，先用已缓存内容。");
       } catch (err) {
@@ -794,18 +1030,25 @@ async function sendWindowPrompt(text, userText, options, { summarize, summaryPag
         pushTraceItem(botMsg, { kind: "meta", name: "读页", ok: false });
       }
     }
-    const pack = !summarize && state.share ? state.pack : null;
-    const reference = !summarize && state.chatRef;
+    if (controller.signal.aborted) {
+      botMsg.text = session.stopIntent === "user" ? "已停止。" : "已中断，重新打开侧栏会继续。";
+      return;
+    }
+    let pack = !summarize && share ? capturedPack : null;
+    if (!summarize && share && isSessionActive(session) && capturedTab && state.tab?.id === capturedTab.id && state.pack) {
+      pack = state.pack;
+    }
+    const reference = !summarize ? capturedChatRef : null;
     const context = summarize ? "" : reference?.context || (pack ? packToContext(pack) : "（用户未分享页面）");
     if (pack || reference?.context) {
-      ingestTaint({ source: reference?.context ? "reference" : "page", tool: "context", origin: urlOrigin(pack?.url) });
+      ingestTaint({ source: reference?.context ? "reference" : "page", tool: "context", origin: urlOrigin(pack?.url) }, session);
     }
     const contextHit = detectInjection(context);
-    if (contextHit) flagInjection({ tool: pack ? "page" : "reference", ...contextHit }, botMsg);
-    trustPanel.render();
-    botMsg.sourceTitle = reference?.title || pack?.title || summaryPage?.title || (state.share ? state.tab?.title : "") || "";
+    if (contextHit) flagInjection({ tool: pack ? "page" : "reference", ...contextHit }, botMsg, session);
+    if (isSessionActive(session)) trustPanel.render();
+    botMsg.sourceTitle = reference?.title || pack?.title || summaryPage?.title || (share ? capturedTab?.title : "") || "";
     const prior = [];
-    for (const m of state.messages.slice(0, -2)) {
+    for (const m of session.messages.slice(0, -2)) {
       if (m.error || (m.role === "bot" && !m.text)) continue;
       if (m.role === "user") prior.push({ role: "user", content: m.text });
       if (m.role === "bot") prior.push({ role: "assistant", content: m.text });
@@ -830,7 +1073,17 @@ async function sendWindowPrompt(text, userText, options, { summarize, summaryPag
         pushTraceItem(botMsg, { kind: "meta", name: "读取 skill", ok: false });
       }
     }
+    if (controller.signal.aborted) {
+      botMsg.text = session.stopIntent === "user" ? "已停止。" : "已中断，重新打开侧栏会继续。";
+      return;
+    }
+    handedOff = true;
     await executeLoop({
+      session,
+      controller,
+      capturedTab,
+      capturedPack,
+      share,
       userText: context ? `${loopText}\n\n${context}` : loopText,
       history: prior,
       resume: false,
@@ -839,14 +1092,47 @@ async function sendWindowPrompt(text, userText, options, { summarize, summaryPag
       clearImage: options.clearImage,
       signal: options.signal,
       summaryPage,
+      researchIntent,
     });
     console.info("[pagelens] sendPrompt ok");
   } catch (err) {
+    if (!botMsg || !armed) throw err;
     console.error("[pagelens] sendPrompt fail", err);
-    botMsg.text = "请求失败：" + (err.message || String(err));
-    botMsg.error = true;
-    state.busy = false;
-    renderMessages();
+    const isAbort = err?.name === "AbortError" || session.stopIntent === "user";
+    if (!botMsg.metrics) {
+      if (isAbort) botMsg.text = session.stopIntent === "user" ? "已停止。" : "已中断，重新打开侧栏会继续。";
+      else {
+        botMsg.text = "请求失败：" + (err.message || String(err));
+        botMsg.error = true;
+      }
+    }
+    if (handedOff && session.busy) {
+      session.busy = false;
+      session.abort = null;
+      session.stopIntent = null;
+      setSessionLivePhase(session, "");
+      if (isSessionActive(session)) setSendButton(false);
+      notifySessionStore();
+    }
+  } finally {
+    options.signal?.removeEventListener("abort", onExternalAbort);
+    if (armed && !handedOff) {
+      session.busy = false;
+      session.abort = null;
+      session.stopIntent = null;
+      setSessionLivePhase(session, "");
+      if (isSessionActive(session)) {
+        setSendButton(false);
+        try {
+          renderMessages();
+        } catch (err) {
+          console.error("[pagelens] renderMessages", err);
+        }
+      } else if (botMsg) {
+        markSessionUnread(session, { error: Boolean(botMsg.error) });
+      }
+      notifySessionStore();
+    }
   }
 }
 
@@ -868,29 +1154,37 @@ async function runNonceAlive(nonce) {
   return got?.[key] != null;
 }
 
-async function resumeInterruptedRun() {
-  const run = state.run;
+async function resumeInterruptedRun(options = {}) {
+  const session = options.session || getActiveSession();
+  const run = session.run;
   if (!isResumableRun(run)) return;
   const model = requireModel("text");
   if (!model) return;
+  const share = Boolean(state.share);
+  const capturedTab = state.tab ? { ...state.tab } : null;
+  const capturedPack = state.pack ? { ...state.pack } : null;
   if (Number.isInteger(state.windowId) && state.windowId >= 0 && run.windowId != null && run.windowId !== state.windowId) {
-    state.run = null;
-    await persistSession();
+    session.run = null;
+    ensureSessionId(session);
+    await persistSessionRecord(session);
     return;
   }
   // Session storage dies with the browser process. A reused window id is not the same run.
   if (!(await runNonceAlive(run.nonce))) {
-    state.run = null;
-    await persistSession();
+    session.run = null;
+    ensureSessionId(session);
+    await persistSessionRecord(session);
     return;
   }
   const summaryPage = run.summaryPageUrl ? { id: run.tabId, url: run.summaryPageUrl, windowId: run.windowId } : null;
-  if (!summaryPage && state.share && state.tab) await refreshTab();
+  if (!summaryPage && share && capturedTab && isSessionActive(session)) await refreshTab();
+  const tabSnap = isSessionActive(session) && state.tab ? { ...state.tab } : capturedTab;
+  const packSnap = isSessionActive(session) && state.pack ? { ...state.pack } : capturedPack;
 
-  let botMsg = state.messages[state.messages.length - 1];
+  let botMsg = session.messages[session.messages.length - 1];
   if (!botMsg || botMsg.role !== "bot") {
     botMsg = { id: crypto.randomUUID(), role: "bot", text: run.lastText || "", trace: [] };
-    state.messages.push(botMsg);
+    session.messages.push(botMsg);
   } else if (!botMsg.text) {
     if (!botMsg.id) botMsg.id = crypto.randomUUID();
     botMsg.text = run.lastText || "";
@@ -900,8 +1194,14 @@ async function resumeInterruptedRun() {
     botMsg.trace.unshift({ kind: "meta", name: "从中断处继续", ok: true });
   }
 
-  await withWindowTask(await resolveWindowId(), () => executeLoop({
-    userText: summaryPage ? (state.messages.findLast(m => m.role === "user")?.text || "") : "",
+  ensureSessionId(session);
+  const windowId = await resolveWindowId();
+  await withSessionTask(windowId, session.id, () => executeLoop({
+    session,
+    capturedTab: tabSnap,
+    capturedPack: packSnap,
+    share,
+    userText: summaryPage ? (session.messages.findLast((m) => m.role === "user")?.text || "") : "",
     history: summaryPage ? [] : run.history,
     resume: true,
     turnsUsed: run.turnsUsed,
