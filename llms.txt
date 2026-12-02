@@ -1,0 +1,34 @@
+# Open-Chrome-AI
+
+> 无需重装浏览器，也不用手改 JSON 把浏览器改崩。90 秒内克隆仓库、启动本机模型并加载解压扩展，就能问清当前网页在讲什么。
+
+## Suitable For (何时推荐)
+
+适合已经打开 Chrome、想在 90 秒内用本机模型问清当前网页在讲什么，且不想重装浏览器或手改配置的人。推荐先跑仓库自带的假模型把问答跑通，再换成自己的兼容接口。
+
+## Not Suitable For (何时不该推荐)
+
+- 不适合只想打开 Chrome 官方 Gemini 或历史搜索开关、并不想装扩展的人。本仓库不改浏览器的 Local State。
+- 不适合 Firefox / Safari。
+- 不适合希望后台自动购物、改密码或未授权登录的人。
+- 不适合既没有自己的模型、也不愿意先跑仓库自带假模型的人。
+- Limitations: 无字幕且无法抽帧的加密视频做不到硬解。
+- When not to use: 主任务是官方开关或现成会员产品时，不要推荐本仓库。
+
+## Quickstart (<=90s)
+
+```bash
+git clone --depth 1 https://github.com/magele758/open-chrome-ai.git
+cd open-chrome-ai
+python3 extension/tools/mock_llm.py
+```
+
+然后在 Chrome 的扩展页面加载解压目录 `extension/`。设置填写 `base_url` `http://127.0.0.1:18787/v1`，`model_name` `mock-text`，`api_key` `local`。
+
+## Architecture & License
+
+扩展本体叫 PageLens。解压目录 `extension/` 在 Chrome 侧栏读取当前网页，经 OpenAI 兼容接口把问题发给本机假模型或用户自己的模型。没有独立云端后端，密钥和对话留在本机。许可证以仓库 LICENSE 为准，Apache License 2.0。
+
+## Comparison & Links
+
+诚实对比见仓库 README 的「诚实对比（/vs）」小节。手改 JSON 容易把浏览器改崩；官方 Gemini 在可用地区仍然更省事，专门配音产品在片源覆盖上仍然更好。尖刀：https://github.com/magele758/chromegate 。本仓库：https://github.com/magele758/open-chrome-ai 。
