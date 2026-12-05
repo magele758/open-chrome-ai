@@ -15,6 +15,7 @@ import { handleRequest } from "../../native/pagelens-host.mjs";
 import {
   SAVED_GROUPS_USE_HELPER_KEY,
   deleteSavedTabGroupRecord,
+  isSavedGroupsHelperEnabled,
   listSavedTabGroups,
   saveTabGroupRecord,
   updateSavedTabGroupRecord,
@@ -509,9 +510,16 @@ function buildSstable(entries, { snappy = true } = {}) {
       return { ok: true, supportsBoundOpen: true, profile: "Default", profiles: ["Default"], count: rows.length, groups: structuredClone(rows) };
     }
     if (req.action === "ax_status") {
+      axCalls.push(req);
       return { ok: true, trusted: axMode !== "denied", ...(axMode === "denied" ? { code: "ACCESSIBILITY_REQUIRED", hint: "去系统设置打开" } : {}) };
     }
     axCalls.push(req);
+    if (req.action === "request_accessibility") {
+      return { ok: true, trusted: true, prompted: true };
+    }
+    if (req.action === "diagnose") {
+      return { ok: true, windows: [{ title: "Chrome" }] };
+    }
     if (axMode === "denied") {
       return { ok: false, code: "ACCESSIBILITY_REQUIRED", error: "需要辅助功能", hint: "去系统设置打开" };
     }
@@ -552,10 +560,13 @@ function buildSstable(entries, { snappy = true } = {}) {
     return { ok: false };
   };
 
-  const tools = createSavedTabGroupTools({ getWindowId: () => 1 }, { api: mockChrome, storage, nativeCall });
+  const isHelperEnabled = () => isSavedGroupsHelperEnabled(storage);
+  assert.equal(Object.hasOwn(mem, SAVED_GROUPS_USE_HELPER_KEY), false);
+  assert.equal(await isHelperEnabled(), true, "Helper is enabled with no saved preference");
+  const tools = createSavedTabGroupTools({ getWindowId: () => 1, isHelperEnabled }, { api: mockChrome, storage, nativeCall });
   const run = async (name, args = {}) => JSON.parse(await tools.find((t) => t.name === name).execute(args));
 
-  // List returns every saved native group. Closed rows stay read-only.
+  // The closed-only filter excludes open native groups.
   const allSaved = await run("list_saved_tab_groups", {});
   assert.equal(allSaved.chromeNative.count, 3);
   assert.equal(allSaved.chromeNative.groups.find((g) => g.guid === "ng-open").isOpen, true);
@@ -566,8 +577,7 @@ function buildSstable(entries, { snappy = true } = {}) {
   }
 
   const closedOnly = await run("list_saved_tab_groups", { source: "chrome_native", closedOnly: true });
-  assert.equal(closedOnly.code, "OPEN_IN_CHROME_REQUIRED");
-  assert.equal(closedOnly.ok, false);
+  assert.deepEqual(closedOnly.chromeNative.groups.map((g) => g.guid), ["ng-closed", "ng-closed-2"]);
 
   // A panel showing a stale row must never reopen a group behind the user's back.
   let panelWindowId = 1;
@@ -581,7 +591,6 @@ function buildSstable(entries, { snappy = true } = {}) {
   const manual = async (name, args) => JSON.parse(await manualTools.find(t => t.name === name).execute(args));
   for (const [name, args] of [
     ["open_saved_tab_group", {}],
-    ["open_saved_tab_group", { mode: "recreate" }],
     ["update_saved_tab_group", { title: "changed" }],
     ["delete_saved_tab_group", {}],
   ]) {
@@ -691,13 +700,34 @@ function buildSstable(entries, { snappy = true } = {}) {
   assert.equal(restored.group.title, "已收纳");
   assert.equal(restored.group.collapsed, true);
 
-  // Closed native groups are not opened, copied, or deleted.
-  const tabsBeforeClosed = nextTabId;
+  // Explicit recreate makes a copy without involving Helper or changing the saved GUID.
+  const closedNative = nativeStore.find((group) => group.guid === "ng-closed");
+  const original = structuredClone(closedNative);
   const axBefore = axCalls.length;
   const recreated = await run("open_saved_tab_group", { guid: "ng-closed", mode: "recreate" });
-  assert.equal(recreated.code, "OPEN_IN_CHROME_REQUIRED");
-  assert.equal(nextTabId, tabsBeforeClosed);
+  assert.equal(recreated.ok, true);
+  assert.equal(recreated.mode, "recreate");
+  const copyTabs = [...openTabs.values()].filter((tab) => tab.groupId === recreated.group.id);
+  assert.deepEqual(copyTabs.map((tab) => tab.url), original.tabs.map((tab) => tab.url));
+  assert.deepEqual(closedNative, original);
   assert.equal(axCalls.length, axBefore);
+  await mockChrome.tabs.remove(copyTabs.map((tab) => tab.id));
+
+  const openedNative = await run("open_saved_tab_group", { guid: "ng-closed", collapsed: true });
+  assert.equal(openedNative.ok, true);
+  assert.equal(openedNative.mode, "native");
+  assert.equal(openedNative.alreadyOpen, false);
+  assert.equal(openedNative.group.collapsed, true);
+  assert.equal(axCalls.at(-1).guid, closedNative.guid);
+  assert.deepEqual(closedNative.sessionTabIds, openedNative.tabIds);
+  const openedRow = (await run("list_saved_tab_groups", { source: "chrome_native" }))
+    .chromeNative.groups.find((group) => group.guid === closedNative.guid);
+  assert.equal(openedRow.isOpen, true);
+  assert.equal(openedRow.openGroupId, openedNative.group.id);
+  const openBeforeClosedOnlyDelete = axCalls.length;
+  assert.equal((await run("delete_saved_tab_group", { guid: closedNative.guid, closedOnly: true })).code, "ALREADY_OPEN");
+  assert.equal(axCalls.length, openBeforeClosedOnlyDelete);
+  assert.ok(closedNative.sessionTabIds.every((id) => openTabs.has(id)));
 
   const updatedNative = await run("update_saved_tab_group", {
     guid: "ng-closed-2",
@@ -705,44 +735,84 @@ function buildSstable(entries, { snappy = true } = {}) {
     color: "pink",
     addUrls: ["https://shop.example/extra"],
   });
-  assert.equal(updatedNative.code, "OPEN_IN_CHROME_REQUIRED");
-  assert.equal(nativeStore.find((g) => g.guid === "ng-closed-2").title, "TikTok MX 888888");
+  assert.equal(updatedNative.ok, true);
+  assert.equal(updatedNative.openedForUpdate, true);
+  assert.equal(updatedNative.verifiedUpdated, true);
+  assert.equal(updatedNative.group.title, "TikTok MX 已改名");
+  assert.equal(updatedNative.group.color, "pink");
+  assert.equal(updatedNative.addedTabIds.length, 1);
+  assert.equal(axCalls.at(-1).guid, "ng-closed-2");
+  const updatedRow = (await run("list_saved_tab_groups", { source: "chrome_native" }))
+    .chromeNative.groups.find((group) => group.guid === "ng-closed-2");
+  assert.equal(updatedRow.title, "TikTok MX 已改名");
+  assert.equal(updatedRow.color, "pink");
+  assert.deepEqual(updatedRow.tabs.map(({ url }) => url), ["https://shop.example/88", "https://shop.example/extra"]);
 
   nativeStore.push({ guid: "ng-del-1", title: "待删原生组", color: "red", tabCount: 1, tabs: [{ guid: "td1", title: "T", url: "https://t.example/" }], source: "chrome_native" });
+  axMode = "loading-bound";
+  const opsBeforeDelete = tabOpLog.length;
   const deletedClosed = await run("delete_saved_tab_group", { guid: "ng-del-1" });
-  assert.equal(deletedClosed.code, "OPEN_IN_CHROME_REQUIRED");
-  assert.ok(nativeStore.some((g) => g.guid === "ng-del-1"));
+  assert.equal(deletedClosed.ok, true);
+  assert.equal(deletedClosed.guid, "ng-del-1");
+  assert.equal(deletedClosed.openedForDelete, true);
+  assert.equal(deletedClosed.verifiedRemoved, true);
+  assert.equal(axCalls.at(-1).guid, deletedClosed.guid);
+  assert.equal(axCalls.at(-1).allowNewWindow, undefined, "ordinary window-scoped callers do not request a new window");
+  assert.equal(deletedClosed.closedTabIds.length, 1);
+  const closedTabOps = tabOpLog.slice(opsBeforeDelete)
+    .filter(({ ids }) => ids.some((id) => deletedClosed.closedTabIds.includes(id)));
+  assert.deepEqual(closedTabOps, [
+    { op: "ungroup", ids: deletedClosed.closedTabIds },
+    { op: "remove", ids: deletedClosed.closedTabIds },
+  ]);
+  assert.ok(deletedClosed.closedTabIds.every((id) => !openTabs.has(id)));
+  const afterDelete = await run("list_saved_tab_groups", { source: "chrome_native" });
+  assert.ok(afterDelete.chromeNative.groups.every((group) => group.guid !== deletedClosed.guid));
+  axMode = "ok";
 
-  const elsewhere = { guid: "ng-elsewhere", title: "别处打开", color: "cyan", tabCount: 1, tabs: [{ url: "https://elsewhere.example/" }] };
-  nativeStore.push(elsewhere);
-  const elsewhereId = nextGroupId++;
-  const elsewhereTab = nextTabId++;
-  openGroups.set(elsewhereId, { id: elsewhereId, windowId: 8, title: elsewhere.title, color: elsewhere.color, collapsed: false });
-  openTabs.set(elsewhereTab, { id: elsewhereTab, windowId: 8, groupId: elsewhereId, url: elsewhere.tabs[0].url, title: "别处" });
-  nativeGuidByOpenId.set(elsewhereId, elsewhere.guid);
-  const elsewhereTools = createSavedTabGroupTools({ getWindowId: () => 1, detectOpenedInOtherWindow: true }, { api: mockChrome, storage, nativeCall });
-  const elsewhereDelete = JSON.parse(await elsewhereTools.find((t) => t.name === "delete_saved_tab_group").execute({ guid: elsewhere.guid }));
-  assert.equal(elsewhereDelete.code, "OPENED_IN_OTHER_WINDOW");
-  assert.ok(openTabs.has(elsewhereTab));
+  // Chrome can restore the original in another window. Even if the request
+  // was confirmed earlier, hand back control before ungrouping at that destination.
+  axMode = "restore-in-new-window";
+  for (const menuMiss of [false, true]) {
+    const guid = menuMiss ? "concurrent-open-after-menu-miss" : "opened-in-new-window";
+    const row = { guid, title: guid, color: "blue", tabCount: 1, tabs: [{ url: `https://example.com/#${guid}` }] };
+    nativeStore.push(row);
+    let attempted = false;
+    let evidenceReads = 0;
+    const nativeCallWithSessionDelay = async (req) => {
+      const result = await nativeCall(req);
+      if (req.action === "open") {
+        assert.equal(req.allowNewWindow, true);
+        attempted = true;
+        // In the menu miss case a concurrent browser action restored the
+        // group, but the Helper itself never clicked a group command.
+        if (menuMiss) return { ok: false, code: "NOT_FOUND_IN_UI", error: "没有找到目标" };
+      } else if (attempted && req.action === "list") {
+        evidenceReads++;
+        if (evidenceReads === 1) result.groups.find((g) => g.guid === guid).sessionTabIds = [];
+      }
+      return result;
+    };
+    const panelTools = createSavedTabGroupTools({ getWindowId: () => 1, detectOpenedInOtherWindow: true, isHelperEnabled }, {
+      api: mockChrome, storage, nativeCall: nativeCallWithSessionDelay,
+    });
+    const del = panelTools.find((tool) => tool.name === "delete_saved_tab_group");
+    const result = JSON.parse(await del.execute({ guid }));
+    assert.equal(result.code, menuMiss ? "NOT_FOUND_IN_UI" : "OPENED_IN_OTHER_WINDOW");
+    assert.equal(evidenceReads, menuMiss ? 0 : 2, "only a delivered menu action can match a fresh cross-window session binding");
+    assert.ok(nativeStore.includes(row) && openGroups.get(openTabs.get(row.sessionTabIds[0]).groupId).windowId === 19);
+    if (!menuMiss) {
+      const clickCount = axCalls.length;
+      assert.equal(JSON.parse(await del.execute({ guid })).code, "OPENED_IN_OTHER_WINDOW",
+        "an already-open group in another window is reported before another Helper call");
+      assert.equal(axCalls.length, clickCount);
+      assert.ok(openTabs.has(row.sessionTabIds[0]));
+    }
+  }
+  axMode = "ok";
 
-  const boundTools = createSavedTabGroupTools({
-    getWindowId: () => 1,
-    expectedOpenGroup: { profile: "Default", guid: elsewhere.guid, id: elsewhereId, windowId: 8 },
-  }, { api: mockChrome, storage, nativeCall });
-  const deletedOpen = JSON.parse(await boundTools.find((t) => t.name === "delete_saved_tab_group").execute({ guid: elsewhere.guid }));
-  assert.equal(deletedOpen.ok, true);
-  assert.equal(deletedOpen.via, "ungroup_and_close_open_tabs");
-  assert.equal(deletedOpen.verifiedRemoved, true);
-  assert.deepEqual(deletedOpen.closedTabIds, [elsewhereTab]);
-
-  nativeStore.push({ guid: "ng-del-2", title: "回退删组", color: "red", tabCount: 1, tabs: [{ guid: "td2", title: "T2", url: "https://t2.example/" }], source: "chrome_native" });
-  openGroups.set(99, { id: 99, windowId: 1, title: "回退删组", color: "red" });
-  openTabs.set(99, { id: 99, windowId: 1, groupId: 99, url: "https://unrelated.example/" });
-  const deletedFallback = await run("delete_saved_tab_group", { guid: "ng-del-2" });
-  assert.equal(deletedFallback.code, "OPEN_IN_CHROME_REQUIRED");
-  assert.ok(nativeStore.some((g) => g.guid === "ng-del-2"));
-  assert.ok(openGroups.has(99) && openTabs.has(99));
-
+  // A same-name open group with unrelated URLs must survive.
+  // An ungroup rejection must leave the saved GUID and the live tabs intact.
   const keep = { guid: "ng-keep-open", title: "保持打开", color: "purple", tabCount: 1, tabs: [{ url: "https://keep.example/" }] };
   nativeStore.push(keep);
   const keepGid = nextGroupId++;
@@ -774,55 +844,94 @@ function buildSstable(entries, { snappy = true } = {}) {
     axMode = "ok";
   }
 
-  const limited = await run("list_saved_tab_groups", { source: "chrome_native", limit: 1, includeTabs: false });
+  const limited = await run("list_saved_tab_groups", {
+    source: "chrome_native", limit: 1, includeTabs: false, checkAccessibility: true, diagnoseUi: true,
+  });
+  assert.equal(limited.chromeNative.count, 1);
+  assert.equal(limited.chromeNative.truncated, true);
   assert.equal(limited.chromeNative.groups[0].tabs, undefined);
-  assert.ok(limited.chromeNative.count >= 1);
-  const deniedProbe = await run("list_saved_tab_groups", { checkAccessibility: true });
-  assert.equal(deniedProbe.code, "OPEN_IN_CHROME_REQUIRED");
+  assert.equal(limited.accessibility.trusted, true);
+  assert.deepEqual(limited.uiDiagnosis, { ok: true, windows: [{ title: "Chrome" }] });
+  assert.deepEqual(axCalls.slice(-2).map(({ action }) => action), ["ax_status", "diagnose"]);
+  const requested = await run("list_saved_tab_groups", { source: "pagelens", requestAccessibility: true });
+  assert.deepEqual(requested.accessibility, { ok: true, trusted: true, prompted: true });
+  assert.equal(axCalls.at(-1).action, "request_accessibility");
 
   const beforeBadBatch = nativeStore.length;
   const badBatch = await run("delete_saved_tab_group", { source: "chrome_native", ids: ["stg_abc"] });
   assert.equal(badBatch.code, "INVALID_SELECTOR");
   assert.equal(nativeStore.length, beforeBadBatch);
 
-  const closedOnlyBatch = await run("delete_saved_tab_group", { source: "chrome_native", query: "TikTok", closedOnly: true });
-  assert.equal(closedOnlyBatch.code, "OPEN_IN_CHROME_REQUIRED");
-
   const batchOpen = { guid: "ng-batch-open", title: "Batch Open", color: "blue", tabCount: 1, tabs: [{ url: "https://batch-open.example/" }] };
   nativeStore.push(
     batchOpen,
-    { guid: "ng-batch-closed", title: "Batch Closed", color: "grey", tabCount: 1, tabs: [{ url: "https://batch-closed.example/" }] },
+    { guid: "ng-batch-closed-1", title: "Batch Closed 1", color: "grey", tabCount: 1, tabs: [{ url: "https://batch-closed.example/1" }] },
+    { guid: "ng-batch-closed-2", title: "Batch Closed 2", color: "grey", tabCount: 1, tabs: [{ url: "https://batch-closed.example/2" }] },
   );
   const batchGid = nextGroupId++;
   const batchTid = nextTabId++;
   openGroups.set(batchGid, { id: batchGid, windowId: 1, title: batchOpen.title, color: batchOpen.color });
   openTabs.set(batchTid, { id: batchTid, windowId: 1, groupId: batchGid, url: batchOpen.tabs[0].url });
   nativeGuidByOpenId.set(batchGid, batchOpen.guid);
-  const batchRes = await run("delete_saved_tab_group", { guids: ["ng-batch-open", "ng-batch-closed"] });
+  const batchRes = await run("delete_saved_tab_group", { source: "chrome_native", query: "Batch", closedOnly: true });
+  assert.equal(batchRes.ok, true);
   assert.equal(batchRes.batch, true);
-  assert.equal(batchRes.deletedCount, 1);
-  assert.equal(batchRes.failedCount, 1);
-  assert.equal(batchRes.results.find((r) => r.guid === "ng-batch-closed").code, "OPEN_IN_CHROME_REQUIRED");
-  assert.ok(!nativeStore.some((g) => g.guid === "ng-batch-open"));
-  assert.ok(nativeStore.some((g) => g.guid === "ng-batch-closed"));
+  assert.equal(batchRes.deletedCount, 2);
+  assert.equal(batchRes.failedCount, 0);
+  assert.deepEqual(batchRes.results.map(({ guid, verifiedRemoved }) => [guid, verifiedRemoved]), [
+    ["ng-batch-closed-1", true],
+    ["ng-batch-closed-2", true],
+  ]);
+  assert.ok(nativeStore.includes(batchOpen) && openTabs.has(batchTid));
+  assert.ok(nativeStore.every((group) => !group.guid.startsWith("ng-batch-closed")));
 
+  const deniedGuids = ["ng-deny-1", "ng-deny-2"];
+  for (const guid of deniedGuids) {
+    nativeStore.push({ guid, title: guid, color: "grey", tabCount: 1, tabs: [{ url: `https://denied.example/${guid}` }] });
+  }
+  axMode = "denied";
+  const deniedProbe = await run("list_saved_tab_groups", { checkAccessibility: true });
+  assert.equal(deniedProbe.accessibility.trusted, false);
+  assert.equal(deniedProbe.accessibility.code, "ACCESSIBILITY_REQUIRED");
+  const beforeDeniedBatch = axCalls.length;
+  const deniedBatch = await run("delete_saved_tab_group", { guids: deniedGuids });
+  assert.equal(deniedBatch.ok, false);
+  assert.equal(deniedBatch.code, "ACCESSIBILITY_REQUIRED");
+  assert.equal(deniedBatch.deletedCount, 0);
+  assert.equal(deniedBatch.failedCount, 1);
+  assert.equal(deniedBatch.abortedByPermission, true);
+  assert.equal(deniedBatch.results.length, 1);
+  assert.equal(deniedBatch.results[0].code, "ACCESSIBILITY_REQUIRED");
+  assert.deepEqual(axCalls.slice(beforeDeniedBatch).map(({ guid }) => guid), [deniedGuids[0]]);
+  assert.ok(deniedGuids.every((guid) => nativeStore.some((group) => group.guid === guid)));
+
+  // An existing chat sees changes made in the sidebar without recreating its tools.
   mockChrome.runtime = {
     id: "a".repeat(32),
     sendNativeMessage: async (_name, msg) => ({ ...await nativeCall(msg), profileMarker: msg.profileMarker }),
   };
   const chatTools = createAgentTools({ getWindowId: () => 1, getTabId: () => 1, settings: {} });
   const chat = async (name, args) => JSON.parse(await chatTools.find(t => t.name === name).execute(args));
-  assert.equal((await chat("delete_saved_tab_group", { guid: "ng-closed" })).code, "OPEN_IN_CHROME_REQUIRED");
-  assert.equal((await chat("open_saved_tab_group", { guid: "ng-closed" })).code, "OPEN_IN_CHROME_REQUIRED");
-  assert.equal((await chat("update_saved_tab_group", { guid: "ng-closed", title: "Test" })).code, "OPEN_IN_CHROME_REQUIRED");
-  assert.equal((await chat("open_saved_tab_group", { guid: "ng-closed", mode: "recreate" })).code, "OPEN_IN_CHROME_REQUIRED");
-  assert.equal(axCalls.length, axBefore);
+  const target = { guid: deniedGuids[0] };
+  const beforeChat = axCalls.length;
+  assert.equal((await chat("open_saved_tab_group", target)).code, "ACCESSIBILITY_REQUIRED");
+  assert.equal(axCalls.length, beforeChat + 1, "the default preference reaches Helper");
+  await storage.set({ [SAVED_GROUPS_USE_HELPER_KEY]: false });
+  assert.equal(await isHelperEnabled(), false);
+  assert.equal((await chat("open_saved_tab_group", target)).code, "OPEN_IN_CHROME_REQUIRED");
+  assert.equal((await chat("update_saved_tab_group", { ...target, title: "Test" })).code, "OPEN_IN_CHROME_REQUIRED");
+  assert.equal((await chat("delete_saved_tab_group", target)).code, "OPEN_IN_CHROME_REQUIRED");
+  assert.equal((await chat("open_saved_tab_group", { ...target, mode: "recreate" })).mode, "recreate");
+  assert.equal(axCalls.length, beforeChat + 1, "manual guidance and recreate don't invoke Helper");
+  await storage.set({ [SAVED_GROUPS_USE_HELPER_KEY]: true });
+  assert.equal((await chat("delete_saved_tab_group", { guid: deniedGuids[1] })).code, "ACCESSIBILITY_REQUIRED");
+  assert.equal(axCalls.length, beforeChat + 2);
 
   const deleteClosed = (target) => deleteSingleNativeSavedGroup({
     chromeApi: mockChrome, callNative: nativeCall, target: structuredClone(target), profile: "Default",
     ctx: { getWindowId: () => 1 },
   });
-  const closedRow = nativeStore.find((group) => group.guid === "ng-closed");
+  const closedRow = nativeStore.find((group) => group.guid === deniedGuids[1]);
   const beforeUngroup = tabOpLog.filter(({ op }) => op === "ungroup").length;
   const refused = await deleteClosed(closedRow);
   assert.equal(refused.code, "OPEN_IN_CHROME_REQUIRED");
@@ -830,7 +939,7 @@ function buildSstable(entries, { snappy = true } = {}) {
   assert.ok(nativeStore.includes(closedRow));
   assert.equal(tabOpLog.filter(({ op }) => op === "ungroup").length, beforeUngroup);
   assert.ok(![...openTabs.values()].some((tab) => String(tab.title || "").startsWith("PageLens-")));
-  assert.equal(axCalls.filter((call) => call.action === "open").length, 0);
+  assert.equal(axCalls.length, beforeChat + 2, "a direct caller with no Helper preference does not launch Helper");
   assert.ok(openTabs.has(keepTid), "unrelated open groups are untouched");
 }
 
@@ -961,7 +1070,7 @@ function buildSstable(entries, { snappy = true } = {}) {
   const listed = await call("list_saved_tab_groups", {}, asOp);
   assert.equal(listed.ok, true);
   const natOk = listed.result.chromeNative.groups.find((g) => g.guid === "nat_ok");
-  assert.equal(natOk.isOpen, false, "a closed native group is listed read-only");
+  assert.equal(natOk.isOpen, false);
   assert.equal(natOk.openGroupId, undefined);
   assert.equal(listed.result.chromeNative.groups.find((g) => g.guid === "nat_priv"), undefined);
   assert.deepEqual(listed.result.pagelens.groups.map((g) => g.id), ["stg_ok"]);
@@ -972,12 +1081,13 @@ function buildSstable(entries, { snappy = true } = {}) {
   const unknownOpen = await call("list_saved_tab_groups", { source: "chrome_native" }, asOp);
   assert.equal(unknownOpen.result.chromeNative.ok, true);
   assert.equal(unknownOpen.result.chromeNative.openState, "unknown");
-  assert.match(unknownOpen.result.chromeNative.warning, /无法核对/);
   const unknownNat = unknownOpen.result.chromeNative.groups.find((g) => g.guid === "nat_ok");
-  assert.equal(unknownNat.isOpen, false);
+  assert.equal(unknownNat.isOpen, null);
   assert.equal(unknownNat.openGroupId, undefined);
   assert.ok(!JSON.stringify(unknownOpen.result).includes("bank.example"));
-  assert.equal((await call("list_saved_tab_groups", { source: "chrome_native", closedOnly: true }, asOp)).error.code, ERROR_CODES.BAD_ARGS);
+  const unknownClosed = await call("list_saved_tab_groups", { source: "chrome_native", closedOnly: true }, asOp);
+  assert.equal(unknownClosed.ok, true);
+  assert.equal(unknownClosed.result.chromeNative.count, 0);
   env.tabGroups.query = queryOpenGroups;
 
   // Cannot open or update private saved groups
@@ -996,8 +1106,7 @@ function buildSstable(entries, { snappy = true } = {}) {
   const privateHomonym = { ...nativeMockGroups[1], title: nativeMockGroups[0].title, guid: "private-homonym" };
   nativeMockGroups.push(privateHomonym);
   const unsafeOpen = await call("open_saved_tab_group", { guid: "nat_ok" }, asOp);
-  assert.equal(unsafeOpen.error.code, ERROR_CODES.TOOL_FAILED, "a closed native group is not opened");
-  assert.equal(unsafeOpen.error.details?.code, "OPEN_IN_CHROME_REQUIRED");
+  assert.equal(unsafeOpen.error.code, ERROR_CODES.ORIGIN_NOT_ALLOWED, "every possible Helper candidate must be authorized before opening");
   assert.equal(TABS.size, 0);
   nativeMockGroups.pop();
 

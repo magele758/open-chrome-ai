@@ -15,7 +15,7 @@ import { formatDuration, formatTokenCount, hostOf, pushError, renderSkills } fro
 import { syncComposerHints } from "./model-line.js";
 import { setView } from "./session.js";
 import { state } from "./state.js";
-import { isMediaPlaybackActive, isVideoUrl, packForMedia, refreshTab, snapshotTab } from "./tab-context.js";
+import { clearPinnedTab, isMediaPlaybackActive, isVideoUrl, packForMedia, refreshTab, snapshotTab } from "./tab-context.js";
 import { applyCaptions, canStartInterpret, startInterpret } from "./video-actions.js";
 import { formatTime } from "../lib/prompts.js";
 import { getSharedAudioContext } from "../lib/streaming-audio-player.js";
@@ -47,6 +47,8 @@ function applyMediaLayout() {
   if (!zone) return;
   const show = mediaShouldShow();
   zone.classList.toggle("hidden", !show);
+  $("media-empty-state")?.classList.toggle("hidden", show);
+  zone.dataset.mediaAvailable = show ? "true" : "false";
   zone.classList.toggle("collapsed", !state.mediaExpanded);
   if (body) body.classList.toggle("hidden", !state.mediaExpanded);
   $("media-collapsed-title")?.classList.toggle("hidden", state.mediaExpanded);
@@ -177,6 +179,7 @@ function renderComposerChip() {
   const note = $("compose-note");
   const input = $("input");
   const ref = state.chatRef;
+  const focusMode = state.surfaceMode === "tab";
   const pageTitle = state.pack?.title || state.tab?.title || "当前网页";
   chip?.classList.toggle("is-ref", Boolean(ref));
   chip?.classList.toggle("is-off", !ref && !state.share);
@@ -189,12 +192,17 @@ function renderComposerChip() {
     return;
   }
   if (state.share) {
-    if (label) label.textContent = `当前网页：${pageTitle}`;
-    setChipAction(clear, "×", "去掉网页上下文");
+    const associated = focusMode && state.tab;
+    if (label) label.textContent = associated ? `已关联：${pageTitle}` : `当前网页：${pageTitle}`;
+    setChipAction(clear, "×", associated ? "取消关联网页，回到纯对话" : "去掉网页上下文");
     if (note) {
       const bits = pageContextBits();
       note.textContent = bits.length ? bits.join(" · ") : "当前网页";
     }
+  } else if (focusMode) {
+    if (label) label.textContent = "纯专注对话";
+    clear?.classList.add("hidden");
+    if (note) note.textContent = "纯对话模式 · 点击「关联网页」可随时绑定任意标签";
   } else {
     if (label) label.textContent = "未带网页";
     setChipAction(clear, "带上", "带上当前网页");
@@ -241,6 +249,7 @@ function clearChatRef() {
 }
 
 function dismissPageContext() {
+  if (state.surfaceMode === "tab") return clearPinnedTab();
   state.share = false;
   state.dismissedPage = snapshotTab(state.tab);
   state.pack = null;
@@ -267,6 +276,7 @@ function onComposerChipAction() {
     return;
   }
   if (state.share) dismissPageContext();
+  else if (state.surfaceMode === "tab") document.dispatchEvent(new CustomEvent("pagelens:open-page-picker"));
   else restorePageContext();
 }
 
@@ -289,6 +299,29 @@ function renderMediaChrome() {
   const running = interpretController.getRunningTasks?.() || [];
   const progress = videoContextBits();
   const status = interpreting ? "同传中" : compactPendingAutoplay ? "纯享准备中" : compactPlaying ? "纯享播放中" : running.length ? "后台处理中" : "就绪";
+  const zone = $("media-zone");
+  if (zone) {
+    const show = mediaShouldShow();
+    const mediaState = interpreting
+      ? "interpreting"
+      : compactPendingAutoplay
+        ? "preparing"
+        : compactPlaying
+          ? "playing"
+          : running.length
+            ? "running"
+            : show
+              ? "ready"
+              : "idle";
+    const playbackOpen = Boolean(interpreting || compactActive || compactSessionOpen);
+    const paused = Boolean(!interpreting && !compactActive && compactSessionOpen);
+    zone.dataset.mediaAvailable = show ? "true" : "false";
+    zone.dataset.mediaState = mediaState;
+    zone.dataset.mediaActive = (interpreting || compactActive || running.length > 0) ? "true" : "false";
+    zone.dataset.mediaPlayback = playbackOpen ? "true" : "false";
+    zone.dataset.mediaPaused = paused ? "true" : "false";
+    zone.dataset.mediaStatusText = show ? status : "";
+  }
   if ($("media-status-label")) {
     $("media-status-label").textContent = !state.mediaExpanded && progress.length
       ? `${status} · ${progress.slice(0, 2).join(" · ")}`

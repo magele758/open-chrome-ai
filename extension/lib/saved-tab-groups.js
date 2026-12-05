@@ -41,9 +41,9 @@ function defaultStorage() {
 export async function isSavedGroupsHelperEnabled(storage = defaultStorage()) {
   try {
     const prefs = await storage?.get(SAVED_GROUPS_USE_HELPER_KEY);
-    return prefs?.[SAVED_GROUPS_USE_HELPER_KEY] === true;
+    return prefs?.[SAVED_GROUPS_USE_HELPER_KEY] !== false;
   } catch {
-    return false;
+    return true;
   }
 }
 

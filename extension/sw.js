@@ -22,6 +22,7 @@ import { installAgentGateway } from "./lib/bridge/gateway.js";
 import { installHubService } from "./lib/hub/client.js";
 import { createTemporaryMarkerWindow, focusOpenSavedGroup } from "./lib/agent/saved-group-focus.js";
 import { chooseNativeProductDirectory, nativeSend } from "./lib/native-host.js";
+import { OPEN_FULL_TAB_MENU_ID, OPEN_FULL_TAB_MSG, isExtensionPanelSender, openOrFocusFullTab } from "./lib/panel-sender.js";
 
 applyOptionalLocalSettings().catch(() => {});
 const delegateManager = installDelegate();
@@ -73,6 +74,11 @@ chrome.runtime.onInstalled.addListener((details) => {
       title: "剪藏到 PageLens 智库",
       contexts: ["page", "selection"],
     });
+    chrome.contextMenus.create({
+      id: OPEN_FULL_TAB_MENU_ID,
+      title: "在独立标签页打开 PageLens",
+      contexts: ["action"],
+    });
   });
 });
 
@@ -86,20 +92,37 @@ chrome.runtime.onStartup.addListener(() => {
 });
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  if (msg?.type === OPEN_FULL_TAB_MSG) {
+    if (!isExtensionPanelSender(_sender)) return false;
+    openOrFocusFullTab({
+      sessionId: msg.sessionId,
+      sourceWindowId: msg.sourceWindowId,
+      sourceTabId: msg.sourceTabId,
+      newTab: Boolean(msg.newTab),
+    })
+      .then(({ tab, reused }) => sendResponse({
+        ok: true,
+        tabId: tab?.id ?? null,
+        windowId: tab?.windowId ?? null,
+        reused,
+      }))
+      .catch(error => sendResponse({ ok: false, error: error?.message || String(error) }));
+    return true;
+  }
   if (typeof msg?.type === "string" && msg.type.startsWith("pl.mxApproval.")) {
-    if (_sender?.id !== chrome.runtime.id || _sender?.url !== chrome.runtime.getURL("sidepanel/index.html")) return false;
+    if (!isExtensionPanelSender(_sender)) return false;
     manageMxApproval(msg)
       .then(state => sendResponse({ ok: true, state }))
       .catch(error => sendResponse({ ok: false, error: error?.message || String(error) }));
     return true;
   }
   if (msg?.type === "pl.ptc.chooseDirectory") {
-    if (_sender?.id !== chrome.runtime.id || _sender?.url !== chrome.runtime.getURL("sidepanel/index.html")) return false;
+    if (!isExtensionPanelSender(_sender)) return false;
     chooseNativeProductDirectory().then(sendResponse, error => sendResponse({ ok: false, error: error.message }));
     return true;
   }
   if (msg?.type === "pl.ptc.readDirectory" || msg?.type === "pl.ptc.readSizeChartChunk") {
-    if (_sender?.id !== chrome.runtime.id || _sender?.url !== chrome.runtime.getURL("sidepanel/index.html")) return false;
+    if (!isExtensionPanelSender(_sender)) return false;
     const { path, root, folder, expectedPath, offset, revision, asset } = msg;
     const request = msg.type === "pl.ptc.readDirectory"
       ? { op: "fs", action: "loadProductDirectory", path }
@@ -152,6 +175,13 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 });
 
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {
+  if (info.menuItemId === OPEN_FULL_TAB_MENU_ID) {
+    await openOrFocusFullTab({
+      sourceWindowId: tab?.windowId ?? null,
+      sourceTabId: tab?.id ?? null,
+    });
+    return;
+  }
   if (!tab?.id) return;
   const text = (info.selectionText || "").trim();
   let pending;

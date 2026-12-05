@@ -1,6 +1,7 @@
-#dub-queue {padding: 6px 12px; border-bottom: 1px solid var(--line); max-height: 44vh; overflow: auto; flex: none}
-#dub-queue summary {cursor: pointer; color: var(--ink); font-weight: 600}
-#dub-queue[open] summary {margin-bottom: 8px}
+#dub-queue {flex: none; min-width: 0}
+html:not(:has(#utility-dock)) #dub-queue {padding: 6px 12px; border-bottom: 1px solid var(--line); max-height: 44vh; overflow: auto}
+html:not(:has(#utility-dock)) #dub-queue summary {cursor: pointer; color: var(--ink); font-weight: 600}
+html:not(:has(#utility-dock)) #dub-queue[open] summary {margin-bottom: 8px}
 #queue-add {max-width: 100%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis}
 #queue-items {list-style: none; margin: 6px 0 0; padding: 0}
 #queue-items li {display: grid; grid-template-columns: clamp(54px, 20%, 94px) minmax(0, 1fr); align-items: start; gap: 10px; padding: 10px 0}

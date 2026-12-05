@@ -21,6 +21,25 @@ import { syncPackToLibrary, videoIdentity } from "../lib/library.js";
 import { loadTabPack } from "../lib/page-pack.js";
 
 async function pickTargetTab() {
+  if (state.surfaceMode === "tab") {
+    const pinnedTabId = state.pinnedTabId;
+    const revision = state.pageRevision;
+    if (Number.isInteger(pinnedTabId)) {
+      const pinned = await chrome.tabs.get(pinnedTabId).catch(() => null);
+      if (state.pinnedTabId !== pinnedTabId) return null;
+      if (pinned && !restrictedUrl(pinned.url)) return pinned;
+      if (revision === state.pageRevision) {
+        state.pinnedTabId = null;
+        state.share = false;
+      }
+      return null;
+    }
+    if (!state.share) return null;
+    const windowId = await resolveWindowId();
+    const tabs = await chrome.tabs.query({ windowId });
+    if (!state.share || state.pinnedTabId !== pinnedTabId) return null;
+    return tabs.find((tab) => tab.id !== state.surfaceTabId && !restrictedUrl(tab.url)) || null;
+  }
   const windowId = await resolveWindowId();
   const [active] = await chrome.tabs.query({ active: true, windowId });
   if (active && !restrictedUrl(active.url)) return active;
@@ -29,11 +48,13 @@ async function pickTargetTab() {
 }
 
 async function refreshTab() {
+  const focusRevision = state.surfaceMode === "tab" ? ++state.pageRevision : null;
   ensureMediaSourceFromPlayback(state.tab);
 
   const mediaId = state.mediaTab?.id;
   const mediaUrl = state.mediaTab?.url;
   const sourceTab = mediaId ? await chrome.tabs.get(mediaId).catch(() => null) : null;
+  if (focusRevision !== null && focusRevision !== state.pageRevision) return;
   const sourceStillSame = Boolean(sourceTab && sourceTab.url === mediaUrl);
   const mediaAlive = Boolean(mediaId && isMediaPlaybackActive(mediaId));
 
@@ -48,7 +69,8 @@ async function refreshTab() {
   }
 
   const tab = await pickTargetTab();
-  if (!state.share && state.dismissedPage && tab && (tab.id !== state.dismissedPage.id || tab.url !== state.dismissedPage.url)) {
+  if (focusRevision !== null && focusRevision !== state.pageRevision) return;
+  if (state.surfaceMode !== "tab" && !state.share && state.dismissedPage && tab && (tab.id !== state.dismissedPage.id || tab.url !== state.dismissedPage.url)) {
     state.share = true;
     state.dismissedPage = null;
   }
@@ -70,7 +92,7 @@ async function refreshTab() {
     clearCompactSegments();
   }
 
-  const revision = ++state.pageRevision;
+  const revision = focusRevision ?? ++state.pageRevision;
   state.tab = tab || null;
   if (keepMedia) {
     state.interpret = interpretController.getState(state.mediaTab.id);
@@ -84,7 +106,7 @@ async function refreshTab() {
     state.pack = state.mediaPack;
     renderContext();
     renderSkills();
-    if (tab?.url) checkSmartRecall(tab.url).catch(() => {});
+    if (tab?.url) refreshPageRecall(tab.url);
     return;
   }
 
@@ -171,10 +193,35 @@ async function refreshTab() {
   renderContext();
   renderSkills();
   if (tab?.url) {
-    checkSmartRecall(tab.url).catch(() => {});
+    refreshPageRecall(tab.url);
   } else {
     $("recall-banner")?.classList.add("hidden");
   }
+}
+
+function refreshPageRecall(url) {
+  checkSmartRecall(url).catch(() => {}).then(() => {
+    if (state.surfaceMode === "tab" && !state.share) $("recall-banner")?.classList.add("hidden");
+  });
+}
+
+async function bindPinnedTab(tabId) {
+  state.pinnedTabId = Number(tabId);
+  state.share = true;
+  state.dismissedPage = null;
+  await refreshTab();
+}
+
+async function clearPinnedTab() {
+  state.pageRevision++;
+  state.pinnedTabId = null;
+  state.share = false;
+  state.dismissedPage = null;
+  state.tab = null;
+  state.pack = null;
+  $("recall-banner")?.classList.add("hidden");
+  renderContext();
+  renderSkills();
 }
 
 function snapshotTab(tab) {
@@ -275,6 +322,8 @@ function releaseMediaSourceIfIdle() {
 export {
   pickTargetTab,
   refreshTab,
+  bindPinnedTab,
+  clearPinnedTab,
   snapshotTab,
   isVideoUrl,
   isVideoPack,

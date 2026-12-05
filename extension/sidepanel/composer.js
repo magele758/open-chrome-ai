@@ -31,6 +31,7 @@ function renderAttach() {
 }
 
 async function consumePending() {
+  if (state.surfaceCoordinator && !(await state.surfaceCoordinator.shouldConsumeContextMenu(state.windowId))) return;
   const key = `pl.contextMenu.${state.windowId}`;
   const { [key]: pending } = await chrome.storage.session.get(key);
   if (!pending) return;
