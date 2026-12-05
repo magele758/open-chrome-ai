@@ -6,6 +6,8 @@
   <title>PageLens</title>
   <link rel="stylesheet" href="styles.css" />
   <link rel="stylesheet" href="dub-queue.css" />
+  <link rel="stylesheet" href="focus-mode.css" />
+  <link rel="stylesheet" href="utility-dock.css" />
   <link rel="stylesheet" href="themes.css" />
   <link rel="stylesheet" href="workflow-catalog.css" />
   <link rel="stylesheet" href="product-capture.css" />
@@ -28,6 +30,7 @@
     <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
     <symbol id="i-chevron-up" viewBox="0 0 24 24"><path d="m18 15-6-6-6 6"/></symbol>
     <symbol id="i-pause" viewBox="0 0 24 24"><path d="M8 5v14M16 5v14"/></symbol>
+    <symbol id="i-pin" viewBox="0 0 24 24"><path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16h14v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/></symbol>
     <symbol id="i-play" viewBox="0 0 24 24"><path d="m7 4 12 8-12 8V4z"/></symbol>
     <symbol id="i-lang" viewBox="0 0 24 24"><path d="m5 8 6 6"/><path d="m4 14 6-6 2-3"/><path d="M2 5h12"/><path d="M7 2h1"/><path d="m22 22-5-12-5 12"/><path d="M14 18h6"/></symbol>
     <symbol id="i-headphone" viewBox="0 0 24 24"><path d="M3 14v-3a9 9 0 0 1 18 0v3"/><path d="M21 16a2 2 0 0 1-2 2h-1v-8h1a2 2 0 0 1 2 2zM3 16a2 2 0 0 0 2 2h1v-8H5a2 2 0 0 0-2 2z"/></symbol>
@@ -49,12 +52,18 @@
     <symbol id="i-terminal" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3m6 0h4"/></symbol>
     <symbol id="i-palette" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><circle cx="9" cy="8" r="1"/><circle cx="15" cy="8" r="1"/><circle cx="7" cy="13" r="1"/><path d="M14 21v-6h7"/></symbol>
     <symbol id="i-activity" viewBox="0 0 24 24"><path d="M3 12h4l3-7 4 14 3-7h4"/></symbol>
+    <symbol id="i-windows" viewBox="0 0 24 24"><rect x="3" y="4" width="12" height="10" rx="2"/><path d="M9 14v4a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2v-8a2 2 0 0 0-2-2h-4"/></symbol>
+    <symbol id="i-layers" viewBox="0 0 24 24"><polygon points="12 3 3 8 12 13 21 8 12 3"/><polyline points="3 13 12 18 21 13"/><polyline points="3 18 12 23 21 18"/></symbol>
   </svg>
 
   <div id="app">
     <header class="header">
+      <button type="button" id="btn-focus-rail-toggle" class="icon-btn focus-only-btn" aria-expanded="true" aria-controls="focus-sidebar" aria-label="收起对话列表" data-tooltip="收起对话列表">
+        <svg class="ico"><use href="#i-log"/></svg>
+      </button>
       <div class="brand">
         <span class="mark"></span> PageLens
+        <span class="focus-mode-badge" id="focus-mode-badge">专注</span>
         <span class="hitl-badge hidden" id="hitl-badge" title="当前处于全自动模式">⚡️全自动</span>
       </div>
       <button type="button" id="btn-sidechat-header" class="sc-header-btn" aria-expanded="false" aria-label="SideChat 旁注分支" data-tooltip="SideChat 旁注分支">
@@ -80,218 +89,338 @@
         <button type="button" id="btn-ptc-flow" class="icon-btn" aria-label="工作流" aria-haspopup="dialog" aria-controls="workflow-catalog-dialog" data-tooltip="工作流">
           <svg class="ico"><use href="#i-activity"/></svg>
         </button>
+        <button type="button" id="btn-open-tab" class="icon-btn sidepanel-only-btn" aria-label="在独立标签页打开" data-tooltip="在独立标签页打开">
+          <svg class="ico"><use href="#i-link"/></svg>
+        </button>
         <button type="button" id="btn-settings" class="icon-btn" aria-label="设置" data-tooltip="设置">
           <svg class="ico"><use href="#i-gear"/></svg>
         </button>
       </nav>
     </header>
 
-    <details id="window-mail">
-      <summary aria-live="polite">窗口协作</summary>
-      <div class="window-mail-compose">
-        <select id="window-peer" aria-label="接收窗口"></select>
-        <textarea id="window-mail-text" aria-label="消息或任务内容" placeholder="给对方发消息，或描述要委派的任务" rows="2" maxlength="8000"></textarea>
-        <div class="row-btns">
-          <button type="button" class="secondary mini" data-kind="message">发消息</button>
-          <button type="button" class="secondary mini" data-kind="task">委派任务</button>
-          <span id="window-mail-status" role="status"></span>
-        </div>
-        <ol id="window-mail-log" aria-label="窗口通信记录"></ol>
+    <div id="utility-dock" class="utility-dock" role="region" aria-label="快捷工具面板">
+      <div id="utility-dock-bar" class="utility-dock-bar" role="toolbar" aria-label="快捷工具">
+        <button type="button" id="btn-dock-window-mail" class="dock-pill" data-dock-target="window-mail" aria-expanded="false" aria-controls="window-mail">
+          <svg class="ico dock-ico" aria-hidden="true"><use href="#i-windows"/></svg>
+          <span class="dock-label">窗口协作</span>
+          <span class="dock-badge" id="dock-badge-window-mail"></span>
+        </button>
+        <button type="button" id="btn-dock-dub-queue" class="dock-pill" data-dock-target="dub-queue" aria-expanded="false" aria-controls="dub-queue">
+          <svg class="ico dock-ico" aria-hidden="true"><use href="#i-headphone"/></svg>
+          <span class="dock-label">同传</span>
+          <span class="dock-badge" id="dock-badge-dub-queue"></span>
+        </button>
+        <button type="button" id="btn-dock-media-pause" class="dock-mini-btn hidden" hidden aria-label="暂停同传播放" title="暂停 / 继续">
+          <svg class="ico dock-ico" aria-hidden="true"><use href="#i-pause"/></svg>
+        </button>
+        <button type="button" id="btn-dock-saved-groups" class="dock-pill" data-dock-target="saved-groups-panel" aria-expanded="false" aria-controls="saved-groups-panel">
+          <svg class="ico dock-ico" aria-hidden="true"><use href="#i-layers"/></svg>
+          <span class="dock-label">标签组</span>
+          <span class="dock-badge" id="dock-badge-saved-groups"></span>
+        </button>
       </div>
-    </details>
+      <div id="utility-dock-panels" class="utility-dock-panels">
+        <details id="window-mail" class="dock-panel">
+          <summary aria-live="polite">窗口协作</summary>
+          <div class="dock-panel-head">
+            <div class="dock-panel-title-group">
+              <span class="dock-panel-title">窗口协作</span>
+              <span id="dock-window-mail-meta" class="dock-panel-meta"></span>
+            </div>
+            <div class="dock-panel-actions">
+              <button type="button" class="dock-panel-pin" data-dock-pin="window-mail" aria-pressed="false" aria-label="固定窗口协作面板" title="固定悬浮面板（点击外部不自动收起）">
+                <svg class="ico dock-ico" aria-hidden="true"><use href="#i-pin"/></svg>
+              </button>
+              <button type="button" class="dock-panel-close" data-dock-close="window-mail" aria-label="收起窗口协作" title="收起">×</button>
+            </div>
+          </div>
+          <div class="window-mail-compose">
+            <select id="window-peer" aria-label="接收窗口"></select>
+            <textarea id="window-mail-text" aria-label="消息或任务内容" placeholder="给对方发消息，或描述要委派的任务" rows="2" maxlength="8000"></textarea>
+            <div class="row-btns">
+              <button type="button" class="secondary mini" data-kind="message">发消息</button>
+              <button type="button" class="secondary mini" data-kind="task">委派任务</button>
+              <span id="window-mail-status" role="status"></span>
+            </div>
+            <ol id="window-mail-log" aria-label="窗口通信记录"></ol>
+          </div>
+        </details>
+
+        <details id="dub-queue" class="dock-panel">
+          <summary>同传</summary>
+          <div class="dock-panel-head">
+            <div class="dock-panel-title-group">
+              <span class="dock-panel-title">同传</span>
+              <span id="dock-media-meta" class="dock-panel-meta"></span>
+            </div>
+            <div class="dock-panel-actions">
+              <button type="button" class="dock-panel-pin" data-dock-pin="dub-queue" aria-pressed="false" aria-label="固定同传面板" title="固定悬浮面板（点击外部不自动收起）">
+                <svg class="ico dock-ico" aria-hidden="true"><use href="#i-pin"/></svg>
+              </button>
+              <button type="button" class="dock-panel-close" data-dock-close="dub-queue" aria-label="收起同传预处理队列" title="收起">×</button>
+            </div>
+          </div>
+          <div class="dock-subtabs" role="tablist" aria-label="同传功能切换">
+            <button type="button" id="btn-dub-tab-live" class="dock-subtab is-active" role="tab" data-dub-tab="live" aria-selected="true" aria-controls="dub-pane-live">当前视频</button>
+            <button type="button" id="btn-dub-tab-queue" class="dock-subtab" role="tab" data-dub-tab="queue" aria-selected="false" aria-controls="dub-pane-queue">预处理队列 <span id="dub-tab-queue-count" class="dock-subtab-count"></span></button>
+          </div>
+          <div id="dub-pane-live" class="dock-subpane" role="tabpanel" aria-labelledby="btn-dub-tab-live">
+            <div id="media-empty-state" class="media-empty-state">
+              <p class="media-empty-title">当前页面未检测到音视频</p>
+              <p class="media-empty-desc">切到 YouTube、Bilibili、Vimeo 等视频页，或在独立标签页「关联网页」绑定视频标签后，即可开启同声传译、纯享音频或一键总结。</p>
+              <div class="media-empty-actions">
+                <button type="button" class="secondary mini" id="btn-media-empty-pick">关联网页标签</button>
+                <button type="button" class="secondary mini" id="btn-media-empty-queue">查看预处理队列</button>
+              </div>
+            </div>
+            <section id="media-zone" class="media-zone hidden" aria-label="音视频工具">
+              <div class="media-bar">
+                <button type="button" id="btn-media-toggle" class="icon-btn" aria-expanded="true" aria-controls="media-body" aria-label="收起音视频工具" data-tooltip="收起音视频工具">
+                  <svg class="ico" id="media-toggle-ico"><use href="#i-chevron-up"/></svg>
+                </button>
+                <div class="media-bar-label">
+                  <span class="media-kicker" id="media-heading">音视频工具</span>
+                  <strong id="media-collapsed-title" class="media-collapsed-title hidden"></strong>
+                </div>
+                <div class="media-status" id="media-status">
+                  <span class="media-dot"></span>
+                  <span id="media-status-label">就绪</span>
+                </div>
+                <button type="button" id="btn-media-mini-pause" class="media-mini-pause hidden" aria-label="暂停播放" data-tooltip="暂停播放">
+                  <svg class="ico"><use href="#i-pause"/></svg>
+                </button>
+              </div>
+
+              <div id="media-body" class="media-body">
+                <div class="media-title-row">
+                  <strong id="media-active-title" class="media-active-title">尚未选择视频</strong>
+                  <button type="button" id="btn-back-video" class="icon-btn" aria-label="返回此视频" data-tooltip="返回此视频">
+                    <svg class="ico"><use href="#i-link"/></svg>
+                  </button>
+                </div>
+
+                <div class="media-mode-row">
+                  <div class="mode-seg" role="group" aria-label="播放模式">
+                    <button type="button" class="ctx-action" id="btn-interpret" title="边看边出中文，按声音约 5 秒一切。">
+                      <svg class="ico"><use href="#i-lang"/></svg>同声传译
+                    </button>
+                    <button type="button" class="ctx-action" id="btn-compact-player" title="只听拼接好的中文配音（无缝连续播放，像听播客一样）">
+                      <svg class="ico"><use href="#i-headphone"/></svg>纯享音频
+                    </button>
+                  </div>
+                  <button type="button" class="ctx-action hidden" id="btn-original-audio" title="开启或关闭原视频声音">
+                    <svg class="ico"><use href="#i-mute"/></svg>原音：关
+                  </button>
+                </div>
+
+                <div class="compact-player-bar hidden" id="compact-player-bar">
+                  <div class="cp-header">
+                    <span class="cp-title">纯享中文音频</span>
+                    <span class="cp-time" id="cp-time">00:00 / 00:00</span>
+                    <button type="button" class="cp-rate-btn" id="cp-rate-btn" title="切换播放倍速">1.0x</button>
+                    <button type="button" class="cp-icon-btn" id="cp-regen-btn" title="清除该视频配音缓存并重新生成">🔄</button>
+                    <button type="button" class="cp-icon-btn" id="cp-download-btn" title="下载完整中文配音 (WAV)">⬇</button>
+                    <button type="button" class="cp-icon-btn" id="cp-close-btn" title="关闭纯享播放器">×</button>
+                  </div>
+                  <div class="cp-controls">
+                    <button type="button" class="cp-play-btn" id="cp-play-btn" title="播放 / 暂停">▶</button>
+                    <input type="range" class="cp-slider" id="cp-slider" aria-label="纯享音频进度" min="0" max="1000" value="0" step="1" />
+                  </div>
+                  <div id="cp-generation-status" role="status"></div>
+                  <div id="cp-caption" class="hidden" aria-live="off"><div id="cp-zh"></div><div id="cp-src"></div></div>
+                </div>
+
+                <div class="media-video-actions">
+                  <button type="button" class="ctx-action primary" id="btn-summarize-video" title="字幕优先快速总结；无字幕时下载音轨并转写，可与同声传译同时进行。">
+                    <svg class="ico"><use href="#i-spark"/></svg>一键总结视频
+                  </button>
+                  <button type="button" class="ctx-action" id="btn-media-tools" aria-expanded="false" aria-controls="media-tools">
+                    文稿与工具 <svg class="ico tiny"><use href="#i-chevron"/></svg>
+                  </button>
+                </div>
+
+                <div id="video-summary-result" class="video-summary hidden">
+                  <div class="video-summary-head">
+                    <strong>视频摘要</strong>
+                    <button type="button" id="btn-video-summary-close" class="icon-btn" aria-label="收起视频摘要" title="收起">×</button>
+                  </div>
+                  <span class="media-tiny" id="video-summary-source"></span>
+                  <div class="video-summary-body" id="video-summary-body"></div>
+                  <details class="usage-details" id="video-summary-usage-wrap">
+                    <summary id="video-summary-usage">—</summary>
+                    <div id="video-summary-usage-detail"></div>
+                  </details>
+                  <div class="video-summary-ops">
+                    <button type="button" class="link-btn" id="btn-video-summary-cite">引用到对话</button>
+                    <button type="button" class="link-btn" id="btn-video-summary-clip">收藏</button>
+                  </div>
+                </div>
+
+                <div id="media-tools" class="media-tools hidden">
+                  <div class="si-live hidden" id="si-live">
+                    <div class="si-meta">
+                      <span class="media-tiny">当前译文</span>
+                      <button class="secondary hidden" id="btn-si-edit" type="button">修改本句配音</button>
+                    </div>
+                    <div class="si-zh" id="si-zh"></div>
+                    <div class="si-src" id="si-src"></div>
+                  </div>
+                  <div class="media-tool-row" id="ctx-actions">
+                    <button type="button" class="ctx-action" id="btn-cite-transcript" title="把当前视频文稿作为下一次提问的引用">引用文稿</button>
+                    <button type="button" class="ctx-action" id="btn-transcribe" title="只取出带时间戳的台词，不自动总结">只要文稿</button>
+                    <button type="button" class="ctx-action" id="btn-generate-full" title="完整生成整段纯享音频，无需保持播放，完成后可下载 WAV">完整生成</button>
+                    <button type="button" class="ctx-action" id="btn-download-audio" title="下载完整中文配音">下载音频</button>
+                  </div>
+                  <details class="media-more">
+                    <summary>更多视频操作</summary>
+                    <div class="media-tool-row">
+                      <button type="button" class="ctx-action hidden" id="btn-play-archive" title="画面时间轴同步配音（与视频进度对齐）">对齐配音</button>
+                      <button type="button" class="ctx-action hidden" id="btn-regen-dub" title="清除该视频的历史配音与文稿缓存，重新生成">重新配音</button>
+                      <button type="button" class="ctx-action" id="btn-clear-dub-cache" title="只清除当前视频的翻译、配音和完整音频缓存">清空本视频缓存</button>
+                      <button type="button" class="ctx-action hidden" id="btn-video-switch" title="页面里有多个视频时，切换要总结/同传的那一个">画面</button>
+                    </div>
+                  </details>
+                </div>
+
+                <p class="media-tiny" id="media-note" role="status"></p>
+                <p class="media-tiny" id="media-progress" hidden></p>
+                <details class="usage-details" id="media-usage-wrap">
+                  <summary><span id="media-usage">用量与耗时会在处理后显示</span><span>用量明细</span></summary>
+                  <div id="media-usage-detail"></div>
+                </details>
+
+                <button type="button" id="btn-tasks-toggle" class="tasks-toggle" aria-expanded="true" aria-controls="media-tasks">
+                  视频任务 <span id="task-count">0</span>
+                  <svg class="ico tiny"><use href="#i-chevron"/></svg>
+                </button>
+                <div id="media-tasks" class="media-tasks">
+                  <div class="task-heading">
+                    <span id="media-task-heading">没有后台任务</span>
+                    <button type="button" id="btn-add-video" class="link-btn" title="从已打开的视频标签添加后台任务">
+                      <svg class="ico tiny"><use href="#i-plus"/></svg>添加视频
+                    </button>
+                  </div>
+                  <div class="ctx-bg-tasks hidden" id="ctx-bg-tasks"></div>
+                  <div id="media-task-picker" class="task-picker hidden">
+                    <strong>从已打开的标签页添加</strong>
+                    <div id="media-task-picker-list"></div>
+                    <span class="media-tiny">后台准备需源视频保持打开；不会自动切换当前网页对话。</span>
+                  </div>
+                </div>
+              </div>
+            </section>
+          </div>
+          <div id="dub-pane-queue" class="dock-subpane" role="tabpanel" aria-labelledby="btn-dub-tab-queue" hidden>
+            <div class="queue-toolbar">
+              <button type="button" class="secondary mini" id="queue-add">将当前视频加入队列</button>
+              <button type="button" class="secondary mini" id="queue-folder" title="打开音频目录" aria-label="打开音频目录"></button>
+            </div>
+            <div id="queue-status" role="status"></div>
+            <ol id="queue-items"></ol>
+            <audio id="queue-player" controls hidden></audio>
+          </div>
+        </details>
+
+        <details id="saved-groups-panel" class="dock-panel">
+          <summary>已保存标签组 <span id="saved-groups-badge" class="sg-badge"></span></summary>
+          <div class="dock-panel-head">
+            <div class="dock-panel-title-group">
+              <span class="dock-panel-title">已保存标签组</span>
+            </div>
+            <div class="dock-panel-actions">
+              <button type="button" class="dock-panel-pin" data-dock-pin="saved-groups-panel" aria-pressed="false" aria-label="固定已保存标签组面板" title="固定悬浮面板（点击外部不自动收起）">
+                <svg class="ico dock-ico" aria-hidden="true"><use href="#i-pin"/></svg>
+              </button>
+              <button type="button" class="dock-panel-close" data-dock-close="saved-groups-panel" aria-label="收起已保存标签组" title="收起">×</button>
+            </div>
+          </div>
+          <div class="sg-body">
+            <div id="sg-ax-banner" class="sg-ax-banner hidden">
+              <div class="sg-ax-text" id="sg-ax-manual">未打开的 Chrome 保存组默认由 PageLens Helper 自动打开后操作；若关闭自动打开或权限未就绪，也可从 Chrome 书签栏分组菜单手动打开原组再继续。</div>
+              <div class="sg-ax-text hidden" id="sg-manual-target" role="status"></div>
+              <div class="sg-ax-ops">
+                <button type="button" class="secondary mini" id="btn-sg-manual-refresh">刷新已打开的组</button>
+                <button type="button" class="secondary mini hidden" id="btn-sg-manual-cancel">取消</button>
+              </div>
+              <label class="sg-select-all"><input id="sg-use-helper" type="checkbox" checked />使用 PageLens Helper 自动打开未打开的组（macOS）</label>
+              <div class="sg-ax-text hidden" id="sg-ax-text" role="status"></div>
+              <div class="sg-ax-text hidden" id="sg-ax-prepare">在系统终端进入 PageLens 项目根目录，执行 <code>node native/install-native-host.mjs --prepare-helper</code> 准备 Helper，再点「重新检测」。</div>
+              <div class="sg-ax-ops">
+                <button type="button" class="secondary mini hidden" id="btn-sg-ax-open">打开辅助功能设置</button>
+                <button type="button" class="secondary mini hidden" id="btn-sg-ax-reveal" title="在访达中定位 PageLens Helper.app，可直接拖入辅助功能列表">定位 Helper</button>
+                <button type="button" class="secondary mini hidden" id="btn-sg-ax-recheck">重新检测</button>
+              </div>
+            </div>
+            <div class="sg-toolbar">
+              <input id="sg-search" class="sg-search" type="search" placeholder="筛选标题或网址…" aria-label="筛选已保存标签组" />
+              <button type="button" class="secondary mini" id="btn-sg-refresh" title="刷新已保存标签组列表">刷新</button>
+              <button type="button" class="secondary mini" id="btn-sg-ax-diagnose" title="检测 PageLens Helper 辅助功能权限与 Chrome 分组菜单">助手</button>
+            </div>
+            <div class="sg-filter-row">
+              <div class="sg-filter-group" role="group" aria-label="标签组来源筛选">
+                <button type="button" class="sg-filter-btn is-active" data-sg-filter="all" aria-pressed="true">全部</button>
+                <button type="button" class="sg-filter-btn" data-sg-filter="closed" aria-pressed="false">未打开</button>
+                <button type="button" class="sg-filter-btn" data-sg-filter="open" aria-pressed="false">已打开</button>
+                <button type="button" class="sg-filter-btn" data-sg-filter="pagelens" aria-pressed="false">插件库</button>
+              </div>
+              <button type="button" class="secondary mini" id="btn-sg-stash-open" title="把当前窗口已打开的 Chrome 标签组快照到插件库">收纳打开组</button>
+            </div>
+            <div class="sg-batch-bar">
+              <label class="sg-select-all">
+                <input type="checkbox" id="sg-select-all" />
+                <span>全选当前</span>
+              </label>
+              <span class="sg-selected-count" id="sg-selected-count"></span>
+              <button type="button" class="secondary mini sg-danger-btn hidden" id="btn-sg-batch-delete">删除已选</button>
+              <button type="button" class="secondary mini hidden" id="btn-sg-stop">停止</button>
+            </div>
+            <div id="sg-selection-hint" class="status sg-status" role="status"></div>
+            <div id="sg-load-error" class="status bad sg-status" role="status"></div>
+            <div id="sg-status" class="status sg-status" role="status" aria-live="polite"></div>
+            <div id="sg-list" class="sg-list" aria-label="已保存标签组列表"></div>
+            <dialog id="sg-dialog" aria-labelledby="sg-dialog-message">
+              <form id="sg-dialog-form" method="dialog">
+                <p id="sg-dialog-message"></p>
+                <input id="sg-dialog-name" type="text" aria-label="新的标签组名称" maxlength="64" hidden />
+                <div class="row-btns">
+                  <button type="button" class="secondary mini" id="sg-dialog-cancel">取消</button>
+                  <button type="submit" class="mini" id="sg-dialog-accept" value="accept"></button>
+                </div>
+              </form>
+            </dialog>
+          </div>
+        </details>
+      </div>
+    </div>
 
     <button type="button" class="secondary mini" id="btn-allow-current-site" hidden></button>
 
-    <details id="dub-queue">
-      <summary>同传预处理队列</summary>
-      <div class="queue-toolbar">
-        <button type="button" class="secondary mini" id="queue-add">将当前视频加入队列</button>
-        <button type="button" class="secondary mini" id="queue-folder" title="打开音频目录" aria-label="打开音频目录"></button>
-      </div>
-      <div id="queue-status" role="status"></div>
-      <ol id="queue-items"></ol>
-      <audio id="queue-player" controls hidden></audio>
-    </details>
-
-    <details id="saved-groups-panel">
-      <summary>已保存标签组 <span id="saved-groups-badge" class="sg-badge"></span></summary>
-      <div class="sg-body">
-        <div class="sg-toolbar">
-          <input id="sg-search" class="sg-search" type="search" placeholder="筛选标题或网址…" aria-label="筛选已保存标签组" />
-          <button type="button" class="secondary mini" id="btn-sg-refresh" title="刷新已保存标签组列表">刷新</button>
-        </div>
-        <div class="sg-filter-row">
-          <div class="sg-filter-group" role="group" aria-label="标签组来源筛选">
-            <button type="button" class="sg-filter-btn is-active" data-sg-filter="all" aria-pressed="true">全部</button>
-            <button type="button" class="sg-filter-btn" data-sg-filter="open" aria-pressed="false">已打开</button>
-            <button type="button" class="sg-filter-btn" data-sg-filter="pagelens" aria-pressed="false">插件库</button>
-          </div>
-          <button type="button" class="secondary mini" id="btn-sg-stash-open" title="把当前窗口已打开的 Chrome 标签组快照到插件库">收纳打开组</button>
-        </div>
-        <div class="sg-batch-bar">
-          <label class="sg-select-all">
-            <input type="checkbox" id="sg-select-all" />
-            <span>全选当前</span>
-          </label>
-          <span class="sg-selected-count" id="sg-selected-count"></span>
-          <button type="button" class="secondary mini sg-danger-btn hidden" id="btn-sg-batch-delete">删除已选</button>
-          <button type="button" class="secondary mini hidden" id="btn-sg-stop">停止</button>
-        </div>
-        <div id="sg-selection-hint" class="status sg-status" role="status"></div>
-        <div id="sg-load-error" class="status bad sg-status" role="status"></div>
-        <div id="sg-status" class="status sg-status" role="status" aria-live="polite"></div>
-        <div id="sg-list" class="sg-list" aria-label="已保存标签组列表"></div>
-        <dialog id="sg-dialog" aria-labelledby="sg-dialog-message">
-          <form id="sg-dialog-form" method="dialog">
-            <p id="sg-dialog-message"></p>
-            <input id="sg-dialog-name" type="text" aria-label="新的标签组名称" maxlength="64" hidden />
-            <div class="row-btns">
-              <button type="button" class="secondary mini" id="sg-dialog-cancel">取消</button>
-              <button type="submit" class="mini" id="sg-dialog-accept" value="accept"></button>
-            </div>
-          </form>
-        </dialog>
-      </div>
-    </details>
-
-    <section id="media-zone" class="media-zone hidden" aria-label="音视频工具">
-      <div class="media-bar">
-        <button type="button" id="btn-media-toggle" class="icon-btn" aria-expanded="true" aria-controls="media-body" aria-label="收起音视频工具" data-tooltip="收起音视频工具">
-          <svg class="ico" id="media-toggle-ico"><use href="#i-chevron-up"/></svg>
-        </button>
-        <div class="media-bar-label">
-          <span class="media-kicker" id="media-heading">音视频工具</span>
-          <strong id="media-collapsed-title" class="media-collapsed-title hidden"></strong>
-        </div>
-        <div class="media-status" id="media-status">
-          <span class="media-dot"></span>
-          <span id="media-status-label">就绪</span>
-        </div>
-        <button type="button" id="btn-media-mini-pause" class="media-mini-pause hidden" aria-label="暂停播放" data-tooltip="暂停播放">
-          <svg class="ico"><use href="#i-pause"/></svg>
-        </button>
-      </div>
-
-      <div id="media-body" class="media-body">
-        <div class="media-title-row">
-          <strong id="media-active-title" class="media-active-title">尚未选择视频</strong>
-          <button type="button" id="btn-back-video" class="icon-btn" aria-label="返回此视频" data-tooltip="返回此视频">
-            <svg class="ico"><use href="#i-link"/></svg>
-          </button>
-        </div>
-
-        <div class="media-mode-row">
-          <div class="mode-seg" role="group" aria-label="播放模式">
-            <button type="button" class="ctx-action" id="btn-interpret" title="边看边出中文，按声音约 5 秒一切。">
-              <svg class="ico"><use href="#i-lang"/></svg>同声传译
-            </button>
-            <button type="button" class="ctx-action" id="btn-compact-player" title="只听拼接好的中文配音（无缝连续播放，像听播客一样）">
-              <svg class="ico"><use href="#i-headphone"/></svg>纯享音频
-            </button>
-          </div>
-          <button type="button" class="ctx-action hidden" id="btn-original-audio" title="开启或关闭原视频声音">
-            <svg class="ico"><use href="#i-mute"/></svg>原音：关
-          </button>
-        </div>
-
-        <div class="compact-player-bar hidden" id="compact-player-bar">
-          <div class="cp-header">
-            <span class="cp-title">纯享中文音频</span>
-            <span class="cp-time" id="cp-time">00:00 / 00:00</span>
-            <button type="button" class="cp-rate-btn" id="cp-rate-btn" title="切换播放倍速">1.0x</button>
-            <button type="button" class="cp-icon-btn" id="cp-regen-btn" title="清除该视频配音缓存并重新生成">🔄</button>
-            <button type="button" class="cp-icon-btn" id="cp-download-btn" title="下载完整中文配音 (WAV)">⬇</button>
-            <button type="button" class="cp-icon-btn" id="cp-close-btn" title="关闭纯享播放器">×</button>
-          </div>
-          <div class="cp-controls">
-            <button type="button" class="cp-play-btn" id="cp-play-btn" title="播放 / 暂停">▶</button>
-            <input type="range" class="cp-slider" id="cp-slider" aria-label="纯享音频进度" min="0" max="1000" value="0" step="1" />
-          </div>
-          <div id="cp-generation-status" role="status"></div>
-          <div id="cp-caption" class="hidden" aria-live="off"><div id="cp-zh"></div><div id="cp-src"></div></div>
-        </div>
-
-        <div class="media-video-actions">
-          <button type="button" class="ctx-action primary" id="btn-summarize-video" title="字幕优先快速总结；无字幕时下载音轨并转写，可与同声传译同时进行。">
-            <svg class="ico"><use href="#i-spark"/></svg>一键总结视频
-          </button>
-          <button type="button" class="ctx-action" id="btn-media-tools" aria-expanded="false" aria-controls="media-tools">
-            文稿与工具 <svg class="ico tiny"><use href="#i-chevron"/></svg>
-          </button>
-        </div>
-
-        <div id="video-summary-result" class="video-summary hidden">
-          <div class="video-summary-head">
-            <strong>视频摘要</strong>
-            <button type="button" id="btn-video-summary-close" class="icon-btn" aria-label="收起视频摘要" title="收起">×</button>
-          </div>
-          <span class="media-tiny" id="video-summary-source"></span>
-          <div class="video-summary-body" id="video-summary-body"></div>
-          <details class="usage-details" id="video-summary-usage-wrap">
-            <summary id="video-summary-usage">—</summary>
-            <div id="video-summary-usage-detail"></div>
-          </details>
-          <div class="video-summary-ops">
-            <button type="button" class="link-btn" id="btn-video-summary-cite">引用到对话</button>
-            <button type="button" class="link-btn" id="btn-video-summary-clip">收藏</button>
-          </div>
-        </div>
-
-        <div id="media-tools" class="media-tools hidden">
-          <div class="si-live hidden" id="si-live">
-            <div class="si-meta">
-              <span class="media-tiny">当前译文</span>
-              <button class="secondary hidden" id="btn-si-edit" type="button">修改本句配音</button>
-            </div>
-            <div class="si-zh" id="si-zh"></div>
-            <div class="si-src" id="si-src"></div>
-          </div>
-          <div class="media-tool-row" id="ctx-actions">
-            <button type="button" class="ctx-action" id="btn-cite-transcript" title="把当前视频文稿作为下一次提问的引用">引用文稿</button>
-            <button type="button" class="ctx-action" id="btn-transcribe" title="只取出带时间戳的台词，不自动总结">只要文稿</button>
-            <button type="button" class="ctx-action" id="btn-generate-full" title="完整生成整段纯享音频，无需保持播放，完成后可下载 WAV">完整生成</button>
-            <button type="button" class="ctx-action" id="btn-download-audio" title="下载完整中文配音">下载音频</button>
-          </div>
-          <details class="media-more">
-            <summary>更多视频操作</summary>
-            <div class="media-tool-row">
-              <button type="button" class="ctx-action hidden" id="btn-play-archive" title="画面时间轴同步配音（与视频进度对齐）">对齐配音</button>
-              <button type="button" class="ctx-action hidden" id="btn-regen-dub" title="清除该视频的历史配音与文稿缓存，重新生成">重新配音</button>
-              <button type="button" class="ctx-action" id="btn-clear-dub-cache" title="只清除当前视频的翻译、配音和完整音频缓存">清空本视频缓存</button>
-              <button type="button" class="ctx-action hidden" id="btn-video-switch" title="页面里有多个视频时，切换要总结/同传的那一个">画面</button>
-            </div>
-          </details>
-        </div>
-
-        <p class="media-tiny" id="media-note" role="status"></p>
-        <p class="media-tiny" id="media-progress" hidden></p>
-        <details class="usage-details" id="media-usage-wrap">
-          <summary><span id="media-usage">用量与耗时会在处理后显示</span><span>用量明细</span></summary>
-          <div id="media-usage-detail"></div>
-        </details>
-
-        <button type="button" id="btn-tasks-toggle" class="tasks-toggle" aria-expanded="true" aria-controls="media-tasks">
-          视频任务 <span id="task-count">0</span>
-          <svg class="ico tiny"><use href="#i-chevron"/></svg>
-        </button>
-        <div id="media-tasks" class="media-tasks">
-          <div class="task-heading">
-            <span id="media-task-heading">没有后台任务</span>
-            <button type="button" id="btn-add-video" class="link-btn" title="从已打开的视频标签添加后台任务">
-              <svg class="ico tiny"><use href="#i-plus"/></svg>添加视频
-            </button>
-          </div>
-          <div class="ctx-bg-tasks hidden" id="ctx-bg-tasks"></div>
-          <div id="media-task-picker" class="task-picker hidden">
-            <strong>从已打开的标签页添加</strong>
-            <div id="media-task-picker-list"></div>
-            <span class="media-tiny">后台准备需源视频保持打开；不会自动切换当前网页对话。</span>
-          </div>
-        </div>
-      </div>
-    </section>
-
     <div id="workspace" class="workspace">
+      <div id="focus-rail-backdrop" class="focus-rail-backdrop hidden" hidden></div>
+      <aside id="focus-sidebar" class="focus-sidebar hidden" hidden aria-label="专注模式对话列表">
+        <div class="focus-rail-top">
+          <button type="button" id="btn-focus-new" class="focus-new-btn">
+            <svg class="ico tiny" aria-hidden="true"><use href="#i-plus"/></svg>
+            <span>新建对话</span>
+          </button>
+          <input id="focus-rail-search" class="focus-rail-search" type="search" placeholder="搜索对话…" aria-label="搜索专注侧栏对话" />
+        </div>
+        <div class="focus-rail-scroll">
+          <div id="focus-rail-open-section" class="focus-rail-section hidden" hidden>
+            <div class="focus-rail-heading">进行中 / 已打开</div>
+            <div id="focus-rail-open-list" class="focus-rail-list" role="list"></div>
+          </div>
+          <div class="focus-rail-section">
+            <div class="focus-rail-heading">最近对话</div>
+            <div id="focus-rail-history-list" class="focus-rail-list" role="list"></div>
+          </div>
+        </div>
+        <div class="focus-rail-footer">
+          <span id="focus-rail-count" class="focus-rail-count"></span>
+          <button type="button" id="btn-focus-history" class="focus-rail-link">全部历史与图谱</button>
+        </div>
+      </aside>
+      <div class="focus-stage">
       <section id="view-chat" class="view">
         <div id="hitl-modal" class="hitl-modal hidden">
           <div class="hitl-card">
@@ -392,6 +521,7 @@
           </button>
         </div>
         <section id="origin-pacer-bar" class="origin-pacer-bar hidden" hidden aria-label="站点限流与停机状态" aria-live="polite"></section>
+        <div id="surface-conflict-bar" class="surface-conflict-bar hidden" hidden role="status" aria-live="polite"></div>
         <div class="messages-area">
           <div class="msgs" id="msgs" tabindex="0" aria-label="会话消息"></div>
           <div id="sc-margin-rail" class="sc-margin-rail hidden" aria-label="旁注定位轨"></div>
@@ -465,6 +595,10 @@
                   <svg class="ico tiny"><use href="#i-file"/></svg>
                   <span id="compose-chip-label">当前网页</span>
                   <button type="button" id="btn-clear-ref" class="chip-x" aria-label="去掉网页上下文" data-tooltip="去掉网页上下文">×</button>
+                </div>
+                <div class="page-picker-wrap">
+                  <button type="button" id="btn-pick-page" class="page-picker-btn" aria-haspopup="listbox" aria-expanded="false" aria-controls="page-picker-menu">关联网页 ▾</button>
+                  <div id="page-picker-menu" class="page-picker-menu hidden" hidden role="listbox" aria-label="选择要关联的网页标签"></div>
                 </div>
                 <div class="compose-chip is-hub-target hidden" id="hub-target-chip" role="status">
                   <span id="hub-target-chip-label"></span>
@@ -1213,6 +1347,7 @@
           <div id="review-sc-list" class="review-sc-list"></div>
         </div>
       </section>
+      </div>
     </div>
   </div>
   <dialog id="workflow-catalog-dialog" aria-labelledby="workflow-catalog-title">

@@ -163,6 +163,9 @@ export function bindWindowMail(windowId) {
   const log = document.getElementById("window-mail-log");
   const status = document.getElementById("window-mail-status");
   const summary = box.querySelector("summary");
+  box.dataset.windowId = String(windowId);
+  const dockMeta = document.getElementById("dock-window-mail-meta");
+  if (dockMeta) dockMeta.textContent = `本窗口 #${windowId}`;
   const title = `窗口协作 · 本窗口 ${windowId}`;
   summary.textContent = title;
   let revision = 0;

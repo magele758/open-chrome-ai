@@ -73,15 +73,18 @@ import {
   abortAllSessionsSideChats,
   applySession,
   downloadText,
+  openSessionRecord,
   persistAllSessions,
   persistSession,
   resolveWindowId,
   setView,
   startNewSession,
+  switchToSlot,
 } from "./session.js";
-import { hasAnyBusySession } from "./session-store.js";
+import { getSessionById, hasAnyBusySession, subscribeSessionStore } from "./session-store.js";
 import { initSessionTabs } from "./session-tabs.js";
 import { initOriginPacerBar } from "./origin-pacer-bar.js";
+import { initUtilityDock } from "./utility-dock.js";
 import { renderSettingsForm, refreshTtsRefLabel } from "./settings-form.js";
 import { createSettingsPage } from "./settings-page.js";
 import { initSideChat } from "./sidechat-ui.js";
@@ -95,7 +98,7 @@ import {
   slash,
 } from "./slash-menu.js";
 import { state } from "./state.js";
-import { pickTargetTab, refreshTab as refreshTabContext } from "./tab-context.js";
+import { bindPinnedTab as bindPinnedTabContext, clearPinnedTab as clearPinnedTabContext, pickTargetTab, refreshTab as refreshTabContext } from "./tab-context.js";
 import { applyUiTheme, bindThemeEditor } from "./theme.js";
 import { delegatePanel, trustPanel } from "./trust-runtime.js";
 import { bindWorkflowCatalog } from "./workflow-catalog.js";
@@ -127,7 +130,23 @@ import { testLangfuseConnection } from "../lib/langfuse.js";
 import { clearSavedHandle, pickLibraryFolder, setLibraryPath, syncPackToLibrary } from "../lib/library.js";
 import { initMarkdown } from "../lib/markdown.js";
 import { formatTime } from "../lib/prompts.js";
-import { loadActiveSession } from "../lib/sessions.js";
+import { FOCUS_SESSION_MSG } from "../lib/panel-sender.js";
+import { loadActiveSession, loadSession, openSessionInWindow } from "../lib/sessions.js";
+import {
+  FULLTAB_HANDOFF_KEY,
+  SURFACE_REGISTRY_KEY,
+  applySurfaceAttributes,
+  createSurfaceCoordinator,
+  detectSurfaceMode,
+  readFocusRailPref,
+  writeFocusRailPref,
+} from "./surface-mode.js";
+import {
+  createFocusSidebar,
+  createPagePicker,
+  openInFullTab,
+  renderSurfaceConflictBar,
+} from "./focus-sidebar.js";
 import { clearSkillFolderHandle, pickSkillFolder, setSkillFolderPath, skillFolderStatus } from "../lib/skill-folder.js";
 import {
   applyOptionalLocalSettings,
@@ -141,11 +160,251 @@ import {
 import { getSharedAudioContext } from "../lib/streaming-audio-player.js";
 import { abortRecording } from "../lib/tab-audio.js";
 
+let focusSidebar = null;
+let pagePicker = null;
+let focusHandoffChain = Promise.resolve();
+
+function handoffTargetId(handoff) {
+  const raw = handoff?.targetTabId ?? handoff?.tabId;
+  const id = Number(raw);
+  return raw == null || raw === "" || !Number.isInteger(id) ? null : id;
+}
+
+function shouldYieldExternalPromptSync() {
+  if (state.surfaceMode !== "tab") return false;
+  const coord = state.surfaceCoordinator;
+  if (!coord) return false;
+  if (typeof coord.hasPeerSidepanelSync === "function") {
+    try { return Boolean(coord.hasPeerSidepanelSync(state.windowId)); } catch { /* cached peer flag below */ }
+  }
+  return state.hasPeerSidepanel === true;
+}
+
+async function refreshPeerCache() {
+  const coord = state.surfaceCoordinator;
+  if (!coord || state.surfaceMode !== "tab") {
+    state.hasPeerSidepanel = false;
+    return;
+  }
+  try {
+    if (typeof coord.hasPeerSidepanelSync === "function") {
+      state.hasPeerSidepanel = Boolean(coord.hasPeerSidepanelSync(state.windowId));
+      return;
+    }
+    if (typeof coord.shouldHandleExternalPrompt === "function") {
+      state.hasPeerSidepanel = (await coord.shouldHandleExternalPrompt(state.windowId)) === false;
+      return;
+    }
+    if (typeof coord.hasActiveSidepanelInWindow === "function") {
+      state.hasPeerSidepanel = Boolean(await coord.hasActiveSidepanelInWindow(state.windowId));
+    }
+  } catch {
+    state.hasPeerSidepanel = false;
+  }
+}
+
+function paintSurfaceConflict(conflict) {
+  renderSurfaceConflictBar($("surface-conflict-bar"), conflict, {
+    onStartNewSession: () => {
+      startNewSession({ forceNew: true }).catch((err) => flashStatus(err?.message || String(err), false));
+    },
+  });
+}
+
+async function clearPinnedTab() {
+  await clearPinnedTabContext();
+  renderWorkflowShortcuts(state.tab);
+  pagePicker?.refresh?.().catch?.(() => {});
+}
+
+async function bindPinnedTab(tabId) {
+  await bindPinnedTabContext(tabId);
+  renderWorkflowShortcuts(state.tab);
+  pagePicker?.refresh?.().catch?.(() => {});
+}
+
 async function refreshTab() {
   try {
     await refreshTabContext();
   } finally {
     renderWorkflowShortcuts(state.tab);
+  }
+}
+
+async function openHistoryFromRail(summary) {
+  const id = summary?.id;
+  if (!id) return;
+  const existing = getSessionById(id);
+  if (existing) {
+    await switchToSlot(existing.slotId);
+    setView("chat");
+    return;
+  }
+  const opened = await openSessionInWindow(id, state.windowId ?? await resolveWindowId());
+  if (!opened) {
+    flashStatus("找不到这条对话", false);
+    return;
+  }
+  await openSessionRecord(opened);
+  setView("chat");
+}
+
+async function focusHandoffSession(handoff) {
+  if (state.surfaceMode !== "tab") return;
+  const sessionId = String(handoff?.sessionId || "");
+  if (!sessionId) return;
+  const target = handoffTargetId(handoff);
+  if (target != null && state.surfaceTabId != null && target !== state.surfaceTabId) return;
+  const session = await loadSession(sessionId);
+  if (!session) return;
+  try {
+    await openSessionRecord(session);
+  } catch (err) {
+    flashStatus(err?.message || String(err), false);
+    return;
+  }
+  setView("chat");
+  const coord = state.surfaceCoordinator;
+  if (typeof coord?.updateActiveSession === "function") {
+    Promise.resolve(coord.updateActiveSession(state.sessionId || "")).catch(() => {});
+  }
+}
+
+function queueFocusHandoff(handoff) {
+  focusHandoffChain = focusHandoffChain.then(() => focusHandoffSession(handoff)).catch((err) => {
+    console.warn("[pagelens] focus handoff", err);
+  });
+  return focusHandoffChain;
+}
+
+async function openFullTabFromSidepanel() {
+  if (state.surfaceMode === "tab") return;
+  let result;
+  try {
+    result = await openInFullTab({
+      persistCurrent: () => persistAllSessions(),
+      getActiveSessionId: () => state.sessionId || "",
+      getWindowId: () => state.windowId,
+      getSourceTabId: () => (state.share && Number.isInteger(state.tab?.id) ? state.tab.id : null),
+      hasBusySessions: () => hasAnyBusySession(),
+    });
+  } catch (err) {
+    flashStatus(err?.message || "打开独立标签页失败", false);
+    return;
+  }
+  if (!result?.ok) {
+    flashStatus("暂时无法打开独立标签页", false);
+    return;
+  }
+  if (result.closedSidepanel === false) {
+    flashStatus("已在独立标签页打开；当前侧栏仍有后台任务运行", true);
+  }
+}
+
+function initFocusUi() {
+  const pickerWrap = document.querySelector(".page-picker-wrap");
+  if (state.surfaceMode !== "tab") {
+    if (pickerWrap) pickerWrap.hidden = true;
+    return;
+  }
+  if (pickerWrap) pickerWrap.hidden = false;
+  focusSidebar = createFocusSidebar({
+    sidebar: $("focus-sidebar"),
+    backdrop: $("focus-rail-backdrop"),
+    toggleBtn: $("btn-focus-rail-toggle"),
+    newBtn: $("btn-focus-new"),
+    searchInput: $("focus-rail-search"),
+    openSection: $("focus-rail-open-section"),
+    openList: $("focus-rail-open-list"),
+    historyList: $("focus-rail-history-list"),
+    countEl: $("focus-rail-count"),
+    historyBtn: $("btn-focus-history"),
+    onOpenSlot: (slotId) => {
+      switchToSlot(slotId).catch((err) => flashStatus(err?.message || String(err), false));
+    },
+    onOpenHistorySession: (summary) => {
+      openHistoryFromRail(summary).catch((err) => flashStatus(err?.message || String(err), false));
+    },
+    onNewSession: () => {
+      startNewSession().catch((err) => flashStatus(err?.message || String(err), false));
+    },
+    onOpenAllHistory: () => {
+      openHistoryView().catch((err) => flashStatus(err?.message || String(err), false));
+    },
+    onToggle: (open) => {
+      state.focusRailOpen = open;
+      try { writeFocusRailPref(open); } catch { /* preference is best-effort */ }
+    },
+  });
+  focusSidebar.setOpen(state.focusRailOpen !== false);
+  focusSidebar.refresh().catch(() => {});
+  pagePicker = createPagePicker({
+    button: $("btn-pick-page"),
+    menu: $("page-picker-menu"),
+    getSelectedTabId: () => state.pinnedTabId,
+    getSelfTabId: () => state.surfaceTabId,
+    getCurrentWindowId: () => state.windowId,
+    onSelectTab: (tabId) => {
+      bindPinnedTab(tabId).catch((err) => flashStatus(err?.message || String(err), false));
+    },
+    onClearTab: () => {
+      clearPinnedTab().catch((err) => flashStatus(err?.message || String(err), false));
+    },
+  });
+}
+
+async function initSurfaceMode() {
+  let surface = { mode: "sidepanel", tabId: null, params: {} };
+  try {
+    const detected = await detectSurfaceMode();
+    if (detected && (detected.mode === "tab" || detected.mode === "sidepanel")) surface = detected;
+  } catch (err) {
+    console.warn("[pagelens] surface", err);
+  }
+  state.surfaceMode = surface.mode === "tab" ? "tab" : "sidepanel";
+  state.surfaceTabId = Number.isInteger(surface.tabId) ? surface.tabId : null;
+  state.surfaceParams = surface.params || {};
+  state.pinnedTabId = null;
+  state.hasPeerSidepanel = false;
+  try {
+    if (state.surfaceMode === "tab") {
+      state.share = false;
+      state.focusRailOpen = readFocusRailPref() !== false;
+      applySurfaceAttributes({ mode: "tab", railOpen: state.focusRailOpen });
+    } else {
+      state.share = true;
+      state.focusRailOpen = false;
+      applySurfaceAttributes({ mode: "sidepanel" });
+    }
+  } catch (err) {
+    console.warn("[pagelens] surface attributes", err);
+    if (state.surfaceMode !== "tab") state.share = true;
+  }
+  try {
+    state.surfaceCoordinator = createSurfaceCoordinator({
+      mode: state.surfaceMode,
+      windowId: state.windowId,
+      tabId: state.surfaceTabId,
+      onConflictChange: (conflict) => {
+        paintSurfaceConflict(conflict);
+        refreshPeerCache().catch(() => {});
+      },
+    });
+    await state.surfaceCoordinator.register(state.sessionId || "");
+    if (typeof state.surfaceCoordinator.findSessionConflict === "function") {
+      paintSurfaceConflict(await state.surfaceCoordinator.findSessionConflict(state.sessionId || ""));
+    }
+    await refreshPeerCache();
+  } catch (err) {
+    console.warn("[pagelens] surface coordinator", err);
+  }
+  if (!state.surfaceStoreBound) {
+    state.surfaceStoreBound = true;
+    subscribeSessionStore(() => {
+      const coord = state.surfaceCoordinator;
+      if (!coord || typeof coord.updateActiveSession !== "function") return;
+      Promise.resolve(coord.updateActiveSession(state.sessionId || "")).catch(() => {});
+    });
   }
 }
 
@@ -181,6 +440,7 @@ function bindExternalPromptBridge() {
   let externalRun = null;
   chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     if (sender?.id !== chrome.runtime.id || state.windowId == null || msg?.windowId !== state.windowId) return false;
+    if ((msg?.type === "pl.agentPrompt.ping" || msg?.type === "pl.agentPrompt.run") && shouldYieldExternalPromptSync()) return false;
     if (msg?.type === "pl.agentPrompt.ping") {
       sendResponse({ ok: true, busy: hasAnyBusySession() || externalRun != null, windowId: state.windowId });
       return false;
@@ -240,6 +500,7 @@ function wire() {
   bindComposer();
   initSessionTabs();
   const pacerBar = initOriginPacerBar();
+  const utilityDock = initUtilityDock();
   let openCatalog;
   const onBack = () => openCatalog();
   const openMarketing = bindShopeeMarketingPanel({
@@ -315,6 +576,12 @@ function wire() {
     applyMediaLayout();
   });
   on("btn-media-mini-pause", "click", () => toggleMiniPlayback());
+  on("btn-dock-media-pause", "click", () => toggleMiniPlayback());
+  on("btn-media-empty-queue", "click", () => utilityDock?.setDubTab?.("queue"));
+  on("btn-media-empty-pick", "click", () => {
+    utilityDock?.close?.("dub-queue");
+    document.dispatchEvent(new CustomEvent("pagelens:open-page-picker"));
+  });
   on("btn-back-video", "click", () => backToVideoTab());
   on("btn-cite-transcript", "click", () => citeTranscript());
   on("btn-clear-ref", "click", () => onComposerChipAction());
@@ -346,6 +613,9 @@ function wire() {
   });
   on("btn-new", "click", () => {
     startNewSession().catch((err) => flashStatus(err.message || String(err), false));
+  });
+  on("btn-open-tab", "click", () => {
+    openFullTabFromSidepanel().catch((err) => flashStatus(err?.message || String(err), false));
   });
   on("btn-history", "click", () => {
     if (state.view === "history") {
@@ -400,6 +670,7 @@ function wire() {
   $("btn-summarize-video")?.addEventListener("click", () => startSummarizeVideo());
   bindDubQueue(toggleDubPlayback);
   bindSavedGroupsPanel();
+  utilityDock?.sync?.();
   $("btn-interpret")?.addEventListener("click", () => {
     getSharedAudioContext();
     startInterpret();
@@ -802,6 +1073,12 @@ function wire() {
     if (area === "session" && changes[`pl.contextMenu.${state.windowId}`]?.newValue) consumePending().catch(() => {});
     if (area === "session" && changes[DELEGATE_STORAGE_KEY]) delegatePanel.render();
     if (area === "local" && changes[ACTIVITY_KEY]) paintInboxActivity();
+    if ((area === "session" || area == null) && changes?.[FULLTAB_HANDOFF_KEY]?.newValue) {
+      queueFocusHandoff(changes[FULLTAB_HANDOFF_KEY].newValue);
+    }
+    if ((area === "session" || area == null) && changes?.[SURFACE_REGISTRY_KEY]) {
+      refreshPeerCache().catch(() => {});
+    }
     if (area === "local" && changes.settings?.newValue) {
       state.settings = normalizeSettings(changes.settings.newValue);
       renderAllowCurrentSite($("btn-allow-current-site"), state.tab, state.settings);
@@ -812,6 +1089,10 @@ function wire() {
     }
   });
   chrome.runtime?.onMessage?.addListener((msg) => {
+    if (msg?.type === FOCUS_SESSION_MSG) {
+      queueFocusHandoff(msg);
+      return false;
+    }
     if (msg?.type !== SYNC_APPLIED_MSG) return false;
     const kinds = Array.isArray(msg.kinds) ? msg.kinds : [];
     if (kinds.includes("ttsRef")) refreshTtsRefLabel().catch(() => {});
@@ -887,15 +1168,28 @@ function wire() {
     state.image = null;
     renderAttach();
   });
+  initFocusUi();
   chrome.tabs?.onActivated?.addListener(({ windowId }) => {
+    if (state.surfaceMode === "tab") return;
     if (windowId === state.windowId) refreshTab();
   });
   chrome.tabs?.onUpdated?.addListener((tabId, info, tab) => {
-    if (tab.windowId === state.windowId && tab.active && (info.status === "complete" || info.title || info.url)) {
+    if (state.surfaceMode === "tab") {
+      if (tabId === state.pinnedTabId && (info?.status === "complete" || info?.title || info?.url)) refreshTab();
+      return;
+    }
+    if (tab?.windowId === state.windowId && tab.active && (info?.status === "complete" || info?.title || info?.url)) {
       refreshTab();
     }
   });
+  chrome.tabs?.onRemoved?.addListener((tabId) => {
+    if (tabId === state.pinnedTabId) clearPinnedTab().catch(() => {});
+  });
   window.addEventListener("pagehide", () => {
+    focusSidebar?.dispose?.();
+    pagePicker?.dispose?.();
+    state.surfaceCoordinator?.dispose?.();
+    utilityDock?.dispose?.();
     pacerBar?.dispose?.();
     persistAllSessions({ ifDirty: true });
     abortAllSessionsSideChats();
@@ -932,6 +1226,7 @@ async function boot() {
     } catch (err) {
       console.warn("[pagelens] initMarkdown", err);
     }
+    await initSurfaceMode();
     try {
       state.settings = (await applyOptionalLocalSettings()) || (await loadSettings());
       applyUiFont(state.settings.uiFont);
@@ -969,15 +1264,29 @@ async function boot() {
   refreshNativeHost({ silent: true }).catch(() => {});
   hubPanel.refreshStatus().catch(() => {});
   try {
-    const active = await loadActiveSession(await resolveWindowId());
+    let active = null;
+    const handedId = state.surfaceMode === "tab" ? String(state.surfaceParams?.sessionId || "") : "";
+    if (handedId) active = await loadSession(handedId);
+    if (!active) active = await loadActiveSession(await resolveWindowId());
     debugLog("session.boot", {
       windowId: state.windowId,
       sessionId: active?.id || null,
       restored: Boolean(active?.messages?.length),
     });
-    if (active?.messages?.length) {
+    if (active && (active.messages?.length || (state.surfaceMode === "tab" && active.id))) {
       applySession(active);
       renderMessages();
+    }
+    const handoff = await state.surfaceCoordinator?.consumeFullTabHandoff?.().catch(() => null);
+    if (handoff?.sessionId) {
+      const target = handoffTargetId(handoff);
+      if (target != null && state.surfaceTabId != null && target !== state.surfaceTabId) {
+        try {
+          await chrome.storage?.session?.set?.({ [FULLTAB_HANDOFF_KEY]: handoff });
+        } catch { /* the runtime message can still reach the target tab */ }
+      } else {
+        await queueFocusHandoff(handoff);
+      }
     }
   } catch (err) {
     console.warn("[pagelens] session", err);

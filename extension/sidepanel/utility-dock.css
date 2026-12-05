@@ -1,0 +1,847 @@
+/* Utility dock: one quiet pill row in the side panel, zero-height header cluster on a wide tab. */
+
+#app {
+  position: relative;
+}
+
+.utility-dock {
+  flex: none;
+  min-width: 0;
+  position: relative;
+  z-index: 18;
+  color: var(--ink);
+}
+
+.utility-dock-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  min-height: 34px;
+  border-bottom: 1px solid var(--line);
+  background: var(--subtle-bg, var(--bg));
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scroll-padding-inline: 10px;
+  scrollbar-width: none;
+}
+
+.utility-dock-bar::-webkit-scrollbar {
+  display: none;
+}
+
+.dock-pill {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  min-height: 24px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 550;
+  line-height: 1;
+  white-space: nowrap;
+  flex: none;
+  user-select: none;
+  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+
+.dock-pill:hover {
+  background: var(--surface);
+  border-color: var(--line);
+  color: var(--ink);
+}
+
+.dock-pill:active {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.dock-pill.is-active,
+.dock-pill[aria-expanded="true"] {
+  background: var(--surface);
+  border-color: var(--strong-line, var(--line));
+  color: var(--accent);
+  box-shadow: 0 1px 2px rgba(28, 25, 23, 0.06);
+}
+
+.dock-pill.is-active:hover,
+.dock-pill[aria-expanded="true"]:hover {
+  background: var(--surface);
+  border-color: var(--strong-line, var(--line));
+  color: var(--accent);
+}
+
+.dock-pill:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.dock-pill .dock-ico,
+.ico.dock-ico {
+  width: 13px;
+  height: 13px;
+  stroke-width: 1.85;
+  opacity: 0.85;
+}
+
+.dock-pill.is-active .dock-ico,
+.dock-pill[aria-expanded="true"] .dock-ico,
+.dock-pill.is-busy .dock-ico {
+  opacity: 1;
+}
+
+.dock-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 15px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--ink) 8%, transparent);
+  color: var(--muted);
+  font-size: 10px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+}
+
+.dock-badge:empty {
+  display: none;
+}
+
+.dock-pill.has-activity .dock-badge,
+.dock-pill.is-active .dock-badge,
+.dock-pill[aria-expanded="true"] .dock-badge {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.dock-pill.is-busy .dock-badge {
+  background: color-mix(in srgb, var(--ok, #3f7d4e) 16%, var(--surface));
+  color: var(--ok, #3f7d4e);
+}
+
+.dock-pill.is-busy:not(.is-active) {
+  color: var(--ink);
+}
+
+.dock-pill.is-busy:has(.dock-badge:empty)::after {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--ok, #3f7d4e);
+  flex: none;
+}
+
+/* Quiet teal point: a video is ready, and nothing is running. */
+.dock-pill.has-media:not(.is-busy):has(.dock-badge:empty)::after {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--teal, var(--accent));
+  flex: none;
+}
+
+.dock-mini-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  margin: 0;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--accent) 30%, var(--line));
+  background: var(--accent-soft);
+  color: var(--accent);
+  flex: none;
+  padding: 0;
+  font: inherit;
+  line-height: 1;
+  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+
+.dock-mini-btn .dock-ico,
+.dock-mini-btn .ico {
+  width: 12px;
+  height: 12px;
+  opacity: 1;
+}
+
+.dock-mini-btn:hover {
+  background: var(--surface);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.dock-mini-btn:active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--on-solid, #fff);
+}
+
+.dock-mini-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.dock-mini-btn[hidden],
+.dock-mini-btn.hidden {
+  display: none;
+}
+
+.utility-dock-panels {
+  min-width: 0;
+}
+
+#utility-dock-panels > details:not([open]) {
+  display: none;
+}
+
+.utility-dock :is(#window-mail, #dub-queue, #saved-groups-panel) > summary {
+  display: none;
+}
+
+.utility-dock :is(#window-mail, #dub-queue, #saved-groups-panel).dock-panel[open] {
+  display: block;
+  margin: 0;
+  min-width: 0;
+  padding: 10px 12px 12px;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface);
+  max-height: 46vh;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--line) transparent;
+  font-size: 12px;
+  accent-color: var(--accent);
+}
+
+.dock-panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+  padding-bottom: 8px;
+  margin-bottom: 10px;
+  border-bottom: 1px solid var(--line);
+}
+
+.dock-panel-title-group {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+
+.dock-panel-title {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ink);
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+.dock-panel-meta {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.3;
+}
+
+.dock-panel-meta:empty {
+  display: none;
+}
+
+.dock-panel-close {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  min-width: 24px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 16px;
+  font-weight: 500;
+  line-height: 1;
+  flex: none;
+}
+
+.dock-panel-close:hover {
+  background: var(--hover-bg, var(--bg));
+  color: var(--ink);
+}
+
+.dock-panel-close:active {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.dock-panel-close:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.dock-panel-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+
+.dock-panel-pin {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  min-width: 24px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  flex: none;
+  transition: transform 150ms ease, background-color 140ms ease, color 140ms ease;
+}
+
+.dock-panel-pin .dock-ico {
+  transform-origin: center;
+  transition: transform 150ms ease, opacity 140ms ease;
+}
+
+.dock-panel-pin:hover {
+  background: var(--hover-bg, var(--bg));
+  color: var(--ink);
+}
+
+.dock-panel-pin:hover .dock-ico {
+  opacity: 1;
+}
+
+.dock-panel-pin:active {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.dock-panel-pin:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.dock-panel-pin.is-pinned,
+.dock-panel-pin[aria-pressed="true"] {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.dock-panel-pin.is-pinned:hover,
+.dock-panel-pin[aria-pressed="true"]:hover {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.dock-panel-pin.is-pinned:active,
+.dock-panel-pin[aria-pressed="true"]:active {
+  background: color-mix(in srgb, var(--accent) 18%, var(--accent-soft));
+  color: var(--accent);
+}
+
+.dock-panel-pin.is-pinned .dock-ico,
+.dock-panel-pin[aria-pressed="true"] .dock-ico {
+  transform: rotate(-28deg);
+  opacity: 1;
+}
+
+.utility-dock .window-mail-compose {
+  margin-top: 0;
+  gap: 8px;
+}
+
+.utility-dock .window-mail-compose select {
+  width: 100%;
+  height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--subtle-bg, var(--bg));
+  color: var(--ink);
+  font-size: 12px;
+  line-height: 1.3;
+  transition: border-color 140ms ease, box-shadow 140ms ease;
+}
+
+.utility-dock .window-mail-compose select option {
+  background: var(--surface);
+  color: var(--ink);
+}
+
+.utility-dock .window-mail-compose textarea {
+  width: 100%;
+  box-sizing: border-box;
+  min-height: 64px;
+  height: auto;
+  max-height: 180px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--subtle-bg, var(--bg));
+  color: var(--ink);
+  font-size: 12px;
+  line-height: 1.45;
+  resize: vertical;
+  transition: border-color 140ms ease, box-shadow 140ms ease;
+}
+
+.utility-dock .window-mail-compose textarea::placeholder {
+  color: var(--muted);
+  opacity: 1;
+}
+
+.utility-dock .window-mail-compose :is(select, textarea):hover {
+  border-color: var(--strong-line, var(--line));
+}
+
+.utility-dock .window-mail-compose :is(select, textarea):focus,
+.utility-dock .window-mail-compose :is(select, textarea):focus-visible,
+html[data-theme] .utility-dock .window-mail-compose :is(select, textarea):focus,
+html[data-theme] .utility-dock .window-mail-compose :is(select, textarea):focus-visible {
+  border-color: var(--accent);
+  outline: none;
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 18%, transparent);
+}
+
+.utility-dock .window-mail-compose .row-btns {
+  gap: 8px;
+  margin-top: 2px;
+}
+
+.dock-subtabs {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 3px;
+  padding: 3px;
+  margin-bottom: 10px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: var(--subtle-bg, var(--bg));
+}
+
+.dock-subtab {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  width: 100%;
+  min-width: 0;
+  height: 26px;
+  padding: 0 8px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 550;
+  line-height: 1;
+  white-space: nowrap;
+  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+
+.dock-subtab:hover {
+  background: color-mix(in srgb, var(--surface) 72%, transparent);
+  color: var(--ink);
+}
+
+.dock-subtab:active {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.dock-subtab.is-active,
+.dock-subtab[aria-selected="true"] {
+  background: var(--surface);
+  border-color: var(--line);
+  color: var(--ink);
+  box-shadow: 0 1px 2px rgba(28, 25, 23, 0.06);
+}
+
+.dock-subtab.is-active:hover,
+.dock-subtab[aria-selected="true"]:hover {
+  background: var(--surface);
+  border-color: var(--line);
+  color: var(--ink);
+}
+
+.dock-subtab.is-active:active,
+.dock-subtab[aria-selected="true"]:active {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.dock-subtab:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.dock-subtab-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 15px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--ink) 8%, transparent);
+  color: var(--muted);
+  font-size: 10px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  flex: none;
+}
+
+.dock-subtab-count:empty {
+  display: none;
+}
+
+.dock-subtab.is-active .dock-subtab-count,
+.dock-subtab[aria-selected="true"] .dock-subtab-count {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.dock-subpane[hidden] {
+  display: none;
+}
+
+.media-empty-state {
+  padding: 14px 12px;
+  border: 1px dashed var(--line);
+  border-radius: 10px;
+  background: var(--subtle-bg, var(--bg));
+  display: grid;
+  gap: 6px;
+}
+
+.media-empty-state.hidden,
+.media-empty-state[hidden] {
+  display: none;
+}
+
+.media-empty-title {
+  margin: 0;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.media-empty-desc {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+
+.media-empty-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+html:not([data-surface="tab"]) #btn-media-empty-pick {
+  display: none;
+}
+
+/* Inside the dock the panel is the only frame. Standalone .media-zone stays in styles.css. */
+.utility-dock .media-zone,
+.utility-dock .media-zone.collapsed {
+  padding: 0;
+  background: transparent;
+  border: 0;
+  border-bottom: 0;
+  max-height: none;
+  overflow: visible;
+  box-shadow: none;
+}
+
+.utility-dock .media-zone.hidden,
+.utility-dock .media-zone[hidden] {
+  display: none;
+}
+
+.utility-dock .media-bar {
+  gap: 6px;
+  padding-bottom: 6px;
+  margin-bottom: 6px;
+  border-bottom: 1px solid var(--line);
+}
+
+.utility-dock .media-zone.collapsed .media-bar {
+  border-bottom: 0;
+  margin-bottom: 0;
+  padding-bottom: 0;
+}
+
+.utility-dock .media-bar .icon-btn,
+.utility-dock .media-mini-pause {
+  width: 24px;
+  height: 24px;
+  min-width: 24px;
+  border-radius: 6px;
+}
+
+/* Wide tab: the row leaves the document flow and sits in the header's empty center. */
+@media (min-width: 1080px) {
+  html[data-surface="tab"] .utility-dock {
+    height: 0;
+    min-height: 0;
+    overflow: visible;
+    border: 0;
+    padding: 0;
+    position: static;
+    /* Flex item z-index would trap the bar under the header (z-index 20). */
+    z-index: auto;
+  }
+
+  html[data-surface="tab"] .utility-dock-bar {
+    position: absolute;
+    top: 9px;
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 25;
+    max-width: min(380px, calc(100% - 640px));
+    padding: 3px;
+    min-height: 30px;
+    height: 30px;
+    border-radius: 999px;
+    border: 1px solid var(--line);
+    background: var(--subtle-bg, var(--bg));
+    gap: 2px;
+    border-bottom-color: var(--line);
+    box-shadow: none;
+  }
+
+  html[data-surface="tab"] .utility-dock-bar .dock-pill {
+    height: 22px;
+    min-height: 22px;
+    padding: 0 10px;
+    font-size: 11.5px;
+  }
+
+  /* Pause control or a short live label (同传中) needs a wider capsule without hitting the header icons. */
+  html[data-surface="tab"] .utility-dock-bar:has(.dock-mini-btn:not([hidden]):not(.hidden)),
+  html[data-surface="tab"] .utility-dock-bar:has(.dock-pill.is-busy .dock-badge:not(:empty)) {
+    max-width: min(420px, calc(100% - 600px));
+  }
+
+  html[data-surface="tab"] .utility-dock[data-dock-open] #utility-dock-panels,
+  html[data-surface="tab"] #utility-dock-panels:has(details[open]) {
+    position: absolute;
+    top: 48px;
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 45;
+    width: min(460px, calc(100vw - 32px));
+  }
+
+  html[data-surface="tab"] .utility-dock[data-dock-pinned="true"] #utility-dock-panels {
+    position: absolute;
+    left: auto;
+    right: 16px;
+    top: 56px;
+    transform: none;
+    z-index: 45;
+    width: min(400px, calc(100vw - 32px));
+  }
+
+  html[data-surface="tab"] .utility-dock :is(#window-mail, #dub-queue, #saved-groups-panel).dock-panel[open] {
+    border: 1px solid var(--strong-line, var(--line));
+    border-radius: 14px;
+    background: var(--surface);
+    box-shadow: 0 16px 42px rgba(28, 25, 23, 0.14), 0 2px 8px rgba(28, 25, 23, 0.06);
+    padding: 12px 14px 14px;
+    max-height: min(66vh, 500px);
+    overflow-x: hidden;
+    overflow-y: auto;
+  }
+
+  html[data-surface="tab"] .utility-dock[data-dock-pinned="true"] :is(#window-mail, #dub-queue, #saved-groups-panel).dock-panel[open] {
+    border-color: color-mix(in srgb, var(--accent) 45%, var(--strong-line, var(--line)));
+    box-shadow: 0 18px 44px rgba(28, 25, 23, 0.16), 0 0 0 1px color-mix(in srgb, var(--accent) 22%, transparent);
+  }
+}
+
+/* Narrow tab stays a single in-flow row so it never covers the brand or the header icons. */
+@media (max-width: 1079px) {
+  html[data-surface="tab"] .utility-dock {
+    position: relative;
+    z-index: 18;
+    height: auto;
+    min-height: 0;
+    overflow: visible;
+    border: 0;
+    padding: 0;
+  }
+
+  html[data-surface="tab"] .utility-dock-bar {
+    position: static;
+    top: auto;
+    left: auto;
+    transform: none;
+    width: auto;
+    max-width: none;
+    height: auto;
+    z-index: auto;
+    box-shadow: none;
+  }
+
+  html[data-surface="tab"] #utility-dock-panels {
+    position: static;
+    top: auto;
+    left: auto;
+    transform: none;
+    width: auto;
+    z-index: auto;
+  }
+
+  html[data-surface="tab"] .utility-dock[data-dock-pinned="true"] :is(#window-mail, #dub-queue, #saved-groups-panel).dock-panel[open] {
+    border-bottom-color: color-mix(in srgb, var(--accent) 40%, var(--line));
+  }
+}
+
+html:not([data-surface="tab"]) .utility-dock[data-dock-pinned="true"] :is(#window-mail, #dub-queue, #saved-groups-panel).dock-panel[open] {
+  border-bottom-color: color-mix(in srgb, var(--accent) 40%, var(--line));
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .utility-dock :is(#window-mail, #dub-queue, #saved-groups-panel).dock-panel[open] {
+    animation: utility-dock-in 180ms ease backwards;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .dock-panel-pin,
+  .dock-panel-pin .dock-ico,
+  .dock-subtab,
+  .dock-mini-btn {
+    transition: none;
+  }
+}
+
+@keyframes utility-dock-in {
+  from {
+    opacity: 0;
+    translate: 0 -6px;
+  }
+  to {
+    opacity: 1;
+    translate: 0 0;
+  }
+}
+
+@media (forced-colors: active) {
+  .dock-pill:focus-visible,
+  .dock-panel-close:focus-visible,
+  .dock-panel-pin:focus-visible,
+  .dock-subtab:focus-visible,
+  .dock-mini-btn:focus-visible,
+  .dock-pill.is-active,
+  .dock-pill[aria-expanded="true"] {
+    outline: 2px solid CanvasText;
+    outline-offset: 2px;
+  }
+
+  .utility-dock :is(#window-mail, #dub-queue, #saved-groups-panel).dock-panel[open] {
+    border: 1px solid CanvasText;
+    background: Canvas;
+    color: CanvasText;
+    box-shadow: none;
+    forced-color-adjust: auto;
+  }
+
+  html[data-surface="tab"] .utility-dock[data-dock-pinned="true"] :is(#window-mail, #dub-queue, #saved-groups-panel).dock-panel[open],
+  html:not([data-surface="tab"]) .utility-dock[data-dock-pinned="true"] :is(#window-mail, #dub-queue, #saved-groups-panel).dock-panel[open] {
+    border: 1px solid Highlight;
+    outline: 2px solid Highlight;
+    box-shadow: none;
+    background: Canvas;
+    color: CanvasText;
+  }
+
+  .dock-badge,
+  .dock-subtab-count {
+    border: 1px solid CanvasText;
+    background: Canvas;
+    color: CanvasText;
+  }
+
+  .dock-panel-pin.is-pinned,
+  .dock-panel-pin[aria-pressed="true"],
+  .dock-subtab.is-active,
+  .dock-subtab[aria-selected="true"] {
+    border: 1px solid Highlight;
+    background: Canvas;
+    color: Highlight;
+    box-shadow: none;
+    forced-color-adjust: auto;
+  }
+
+  .dock-subtabs,
+  .media-empty-state,
+  .dock-mini-btn {
+    border: 1px solid ButtonText;
+    background: Canvas;
+    color: ButtonText;
+    box-shadow: none;
+  }
+
+  .dock-pill.has-media:not(.is-busy):has(.dock-badge:empty)::after,
+  .dock-pill.is-busy:has(.dock-badge:empty)::after {
+    background: Highlight;
+    border: 1px solid CanvasText;
+    box-sizing: border-box;
+  }
+
+  .utility-dock .window-mail-compose :is(select, textarea) {
+    border: 1px solid CanvasText;
+  }
+
+  .utility-dock .media-bar {
+    border-bottom-color: CanvasText;
+  }
+}

@@ -6,10 +6,12 @@
  *   2. 侧栏内部 Agent 全部 5 个标签组工具（含已折叠组查询、按组内 URL 检索、加组、更新展开/改名/改色/移位、移出、解散、关闭删除）
  *   3. 外部 Bridge 全部 5 个标签组工具 + origin 白名单隔离（私有组不可见、混合组隐藏域外标签并拒绝改/删）
  *   4. 侧栏读取当前文档和打开一个参考页时保持标签未分组
- *   5. 侧栏列出未打开的原生组且不能代开或删除，删除网页仍在加载的已打开组并保留同名的另一组
+ *   5. 侧栏可选中未打开的原生组，验证手动打开引导和 Helper 自动打开后删除，并覆盖加载中及同名组删除
  *   6. 点击自定义「总结文章」，验证模型只读原文且全程未创建标签
  *
  *   node extension/tools/e2e_tab_groups.mjs [--headed] [--keep]
+ *   node extension/tools/e2e_tab_groups.mjs --native-ui
+ *   --native-ui 在 macOS 图形会话中使用已授权辅助功能的 PageLens Helper，验证自动打开后的原生 GUID 删除。
  *
  * 安全：只用 mkdtemp 的 --user-data-dir，不碰日常 Chrome profile，不改系统剪贴板。
  * 不属于 run-tests（文件名不以 test_ 开头）。
@@ -29,7 +31,9 @@ import { readNativeSavedTabGroups } from "../../native/saved-tab-groups.mjs";
 const ROOT = resolve(fileURLToPath(new URL("../..", import.meta.url)));
 const CHROME = process.env.CHROME_BIN || "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
 const keep = process.argv.includes("--keep");
-const headed = keep || process.argv.includes("--headed");
+const nativeUi = process.argv.includes("--native-ui");
+const headed = nativeUi || keep || process.argv.includes("--headed");
+if (nativeUi && process.platform !== "darwin") throw new Error("--native-ui 需要 macOS");
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const summaryPrompt = "帮我看看这个网页文章讲了什么，总结内容，重点解释核心观点、论据和结论";
 const articleFact = "研究人员在潮汐池观察了四十七只寄居蟹。";
@@ -177,6 +181,12 @@ const server = await startFixtureServer();
 const work = mkdtempSync(join(tmpdir(), "pl-e2e-tabgroups-"));
 const profile = join(work, "profile");
 mkdirSync(profile, { recursive: true });
+if (nativeUi) {
+  // The saved group toolbar used by Helper is on Chrome's bookmark bar.
+  const defaults = join(profile, "Default");
+  mkdirSync(defaults, { recursive: true });
+  writeFileSync(join(defaults, "Preferences"), JSON.stringify({ bookmark_bar: { show_on_all_tabs: true } }));
+}
 const port = server.address().port;
 const base = `http://127.0.0.1:${port}`;
 const privateBase = `http://localhost:${port}`;
@@ -486,7 +496,7 @@ try {
     return `bridge groupId=${gid} full CRUD ok; privGid=${privGid} & mixGid=${mixGid} isolated`;
   });
 
-  await step("已保存标签组：单行和批量确认、取消，PageLens 保存库 CRUD", async () => {
+  await step("已保存标签组：未打开原生组的选择与删除，PageLens 保存库 CRUD", async () => {
     // 1. 在新窗口创建 Chrome 原生标签组并关闭该窗口，使其成为真正的「已保存但已关闭」原生标签组
     await bridge.evaluate(`(async () => {
       const w = await chrome.windows.create({ url: ${JSON.stringify(`${base}/tiktok-mx-1`)}, focused: false });
@@ -498,7 +508,7 @@ try {
       await new Promise(r => setTimeout(r, 800));
     })()`);
 
-    // 2. 侧栏工具通过真实 Chrome Native Messaging 读取 Sync Data/LevelDB 查出已关闭原生组，并测试重建 + PageLens 库增删改查
+    // 2. 通过真实 Chrome Native Messaging 读取未打开的原生组，并测试 PageLens 库增删改查
     const out = await evalPanel(`(async () => {
       const { createSavedTabGroupTools } = await import("../lib/agent/saved-tab-group-tools.js");
       const { nativeSavedTabGroups } = await import("../lib/native-host.js");
@@ -557,57 +567,116 @@ try {
     assert.ok(out.closedList.chromeNative.count >= 1, "a closed native group stays listed");
     assert.equal(closedTikTok.isOpen, false);
     assert.equal(closedTikTok.openGroupId, undefined);
-    assert.equal(out.closedOnly.code, "OPEN_IN_CHROME_REQUIRED");
+    assert.ok(out.closedOnly.chromeNative.groups.some((group) => group.guid === closedTikTok.guid));
+    assert.ok(out.closedOnly.chromeNative.groups.every((group) => group.isOpen === false));
     const closedRow = JSON.stringify(`[data-sg-key="native:${closedTikTok.guid}"]`);
+    const panelAction = (selector) => evalPanel(`document.querySelector(${JSON.stringify(selector)}).click()`);
+    const readConfirmation = () => waitFor(() => evalPanel(`document.querySelector("#sg-dialog").open &&
+      document.querySelector("#sg-dialog-message").textContent`), 10000, "未打开组删除确认");
     await evalPanel(`document.querySelector("#saved-groups-panel").open = true;
       document.querySelector("#btn-sg-refresh").click()`);
     await waitFor(() => evalPanel(`Boolean(document.querySelector(${closedRow}))`), 12000, "侧栏显示未打开的测试组");
     const single = await evalPanel(`(() => {
       const row = document.querySelector(${closedRow});
-      const checked = row.querySelector(".sg-check").checked;
-      const del = row.querySelector(".sg-del-btn");
-      const dialog = document.querySelector("#sg-dialog");
+      const checkbox = row.querySelector(".sg-check");
       return {
-        checked,
-        deleteDisabled: del.disabled,
-        deleteTitle: del.title,
-        dialogClosed: !dialog.open,
+        checkboxDisabled: checkbox.disabled,
+        checked: checkbox.checked,
+        buttons: [...row.querySelectorAll(".sg-ops button")].map(button => [button.textContent, button.disabled]),
+        helperEnabled: document.querySelector("#sg-use-helper").checked,
+        dialogOpen: document.querySelector("#sg-dialog").open,
       };
     })()`);
-    assert.equal(single.checked, false);
-    assert.equal(single.deleteDisabled, true);
-    assert.match(single.deleteTitle, /请先在 Chrome 中打开该组/);
-    assert.equal(single.dialogClosed, true);
+    assert.deepEqual(single, {
+      checkboxDisabled: false,
+      checked: false,
+      buttons: [["打开", false], ["改名", false], ["删", false]],
+      helperEnabled: true,
+      dialogOpen: false,
+    });
+    const helperKey = "savedGroupsUseHelper";
+    const helperPref = () => evalPanel(`chrome.storage.local.get(${JSON.stringify(helperKey)}).then(prefs => prefs[${JSON.stringify(helperKey)}])`);
+    assert.equal(await helperPref(), undefined, "the temporary profile defaults to Helper without saving an override");
+
+    const total = await evalPanel(`document.querySelectorAll("#sg-list .sg-item").length`);
     const selection = await evalPanel(`(() => {
       const search = document.querySelector("#sg-search");
-      const setSearch = value => { search.value = value; search.dispatchEvent(new Event("input")); };
-      const selectAll = document.querySelector("#sg-select-all");
+      search.value = "TikTok MX 测试组";
+      search.dispatchEvent(new Event("input"));
       const checkbox = () => document.querySelector(${closedRow}).querySelector(".sg-check");
-      setSearch("TikTok MX 测试组");
+      const selectAll = document.querySelector("#sg-select-all");
       checkbox().click();
       const singlySelected = checkbox().checked;
       selectAll.click();
       const cleared = !checkbox().checked;
       selectAll.click();
-      const selectedAll = checkbox().checked && selectAll.checked;
-      const batchDelete = document.querySelector("#btn-sg-batch-delete");
-      const deleteEnabled = !batchDelete.disabled;
-      const hint = document.querySelector("#sg-selection-hint").textContent;
-      batchDelete.click();
-      const confirmation = document.querySelector("#sg-dialog").open
-        ? document.querySelector("#sg-dialog-message").textContent : "";
-      selectAll.click();
-      setSearch("");
-      return { singlySelected, cleared, selectedAll, deleteEnabled, confirmation, hint };
+      const batch = document.querySelector("#btn-sg-batch-delete");
+      const state = {
+        singlySelected,
+        cleared,
+        selectedAll: checkbox().checked && selectAll.checked,
+        batchEnabled: !batch.disabled && !batch.classList.contains("hidden"),
+        count: document.querySelector("#sg-selected-count").textContent,
+        label: batch.textContent,
+      };
+      search.value = "";
+      search.dispatchEvent(new Event("input"));
+      return state;
     })()`);
-    assert.equal(selection.singlySelected, true);
-    assert.equal(selection.cleared, true);
-    assert.equal(selection.selectedAll, true);
-    assert.equal(selection.deleteEnabled, false);
-    assert.equal(selection.confirmation, "");
-    assert.match(selection.hint, /1 个未打开的 Chrome 保存组需先在 Chrome 中打开/);
-    const afterCancel = await bridge.evaluate("chrome.tabGroups.query({})");
-    assert.ok(afterCancel.every(group => group.title !== closedTikTok.title), "the closed group stays closed");
+    assert.deepEqual(selection, {
+      singlySelected: true, cleared: true, selectedAll: true, batchEnabled: true,
+      count: `显示 1 / 共 ${total} · 已选 1`, label: "删除已选 (1)",
+    });
+    await evalPanel(`document.querySelector(${closedRow}).querySelector(".sg-del-btn").click()`);
+    assert.ok((await readConfirmation()).includes(closedTikTok.title));
+    await panelAction("#sg-dialog-cancel");
+    await panelAction("#btn-sg-batch-delete");
+    const confirmation = await readConfirmation();
+    assert.ok(confirmation.includes(closedTikTok.title), confirmation);
+    assert.match(confirmation, /自动打开.*取消分组.*关闭标签/);
+    await panelAction("#sg-dialog-cancel");
+
+    await panelAction("#sg-use-helper");
+    await waitFor(async () => (await helperPref()) === false, 10000, "Helper 关闭设置已保存");
+    const manual = await evalPanel(`(async () => {
+      const runtime = chrome.runtime;
+      const { sendMessage, sendNativeMessage } = runtime;
+      const helperRequests = [];
+      runtime.sendMessage = function(message, ...args) {
+        if (message?.type?.startsWith("pl.savedGroups.")) helperRequests.push(message.type);
+        return sendMessage.call(this, message, ...args);
+      };
+      runtime.sendNativeMessage = function(host, message, ...args) {
+        if (message?.op === "saved_tab_groups" && message.action !== "list") helperRequests.push(message.action);
+        return sendNativeMessage.call(this, host, message, ...args);
+      };
+      try {
+        document.querySelector("#btn-sg-batch-delete").click();
+        await new Promise(resolve => setTimeout(resolve, 250));
+        const guide = document.querySelector("#sg-manual-target");
+        return {
+          guide: guide.textContent,
+          visible: guide.checkVisibility(),
+          dialogOpen: document.querySelector("#sg-dialog").open,
+          resume: document.querySelector("#btn-sg-manual-refresh").textContent,
+          helperRequests,
+        };
+      } finally {
+        runtime.sendMessage = sendMessage;
+        runtime.sendNativeMessage = sendNativeMessage;
+      }
+    })()`);
+    assert.equal(manual.visible, true);
+    assert.match(manual.guide, /请在 Chrome 中打开/);
+    assert.ok(manual.guide.includes(closedTikTok.title), manual.guide);
+    assert.equal(manual.dialogOpen, false);
+    assert.equal(manual.resume, "我已打开，核对并继续");
+    assert.deepEqual(manual.helperRequests, [], "manual guidance sends no Helper or accessibility prompt requests");
+    const afterManual = await bridge.evaluate("chrome.tabGroups.query({})");
+    assert.ok(afterManual.every(group => group.title !== closedTikTok.title), "the target stays closed through cancellation and manual guidance");
+    await panelAction("#btn-sg-manual-cancel");
+    await panelAction("#sg-use-helper");
+    await waitFor(async () => (await helperPref()) === true, 10000, "Helper 开启设置已保存");
     assert.equal(out.stashed.ok, true);
     assert.equal(out.stashed.source, "pagelens");
     assert.equal(out.updated.group.title, "PL 归档组 v2");
@@ -649,10 +718,63 @@ try {
     assert.equal(bridgeTikTok.isOpen, false);
     assert.equal(bridgeTikTok.openGroupId, undefined);
     assert.ok(!JSON.stringify(bridgeSaved).includes("Private Bank"), "private closed/open group stays isolated");
-    const rejectedClosed = await bridge.callRaw("list_saved_tab_groups", { source: "chrome_native", closedOnly: true });
-    assert.equal(rejectedClosed.ok, false);
-    assert.equal(rejectedClosed.error.code, "BAD_ARGS");
-    return "未打开的组会列出并保持关闭，侧栏不能代开或删除。原 GUID 与成员保留";
+    const bridgeClosed = (await bridge.call("list_saved_tab_groups", { source: "chrome_native", closedOnly: true })).result;
+    assert.ok(bridgeClosed.chromeNative.groups.some((group) => group.guid === closedTikTok.guid));
+    assert.ok(bridgeClosed.chromeNative.groups.every((group) => group.isOpen === false));
+
+    if (!nativeUi) {
+      return "手动引导保留原 GUID。自动打开用例需要 --native-ui";
+    }
+
+    const panelWindowId = await evalPanel("chrome.tabs.getCurrent().then(tab => tab.windowId)");
+    await panelAction("#btn-sg-batch-delete");
+    const autoConfirmation = await readConfirmation();
+    assert.ok(autoConfirmation.includes(closedTikTok.title), autoConfirmation);
+    assert.match(autoConfirmation, /自动打开.*取消分组.*关闭标签/);
+    await panelAction("#sg-dialog-accept");
+
+    const deleteState = () => evalPanel(`({
+      rowPresent: Boolean(document.querySelector(${closedRow})),
+      status: document.querySelector("#sg-status").textContent,
+      failed: document.querySelector("#sg-status").classList.contains("bad"),
+      awaitingConfirmation: document.querySelector("#sg-manual-target").checkVisibility() &&
+        document.querySelector("#sg-manual-target").textContent.includes(${JSON.stringify(closedTikTok.title)}),
+    })`);
+    const deletion = await waitFor(async () => {
+      const state = await deleteState();
+      return (!state.rowPresent || state.awaitingConfirmation || state.failed) && state;
+    }, 70000, "Helper 自动打开后的删除结果");
+    if (deletion.awaitingConfirmation) {
+      const destination = await evalPanel(`(async () => {
+        const { createSavedTabGroupTools } = await import("../lib/agent/saved-tab-group-tools.js");
+        const list = createSavedTabGroupTools().find(tool => tool.name === "list_saved_tab_groups");
+        const rows = JSON.parse(await list.execute({ source: "chrome_native" })).chromeNative.groups;
+        return rows.find(row => row.guid === ${JSON.stringify(closedTikTok.guid)} && row.isOpen)?.openWindowId;
+      })()`);
+      assert.ok(Number.isInteger(destination) && destination !== panelWindowId, deletion.status);
+      await panelAction("#btn-sg-manual-refresh");
+      const crossWindowConfirmation = await readConfirmation();
+      assert.ok(crossWindowConfirmation.includes(closedTikTok.title) && crossWindowConfirmation.includes(String(destination)),
+        crossWindowConfirmation);
+      await panelAction("#sg-dialog-accept");
+    } else {
+      assert.equal(deletion.failed, false, deletion.status);
+    }
+    const finished = await waitFor(async () => {
+      const state = await deleteState();
+      return ((!state.rowPresent && state.status.includes("已永久删除")) || state.failed) && state;
+    }, 45000, "目标行消失且侧栏确认永久删除");
+    assert.equal(finished.failed, false, finished.status);
+    assert.equal(finished.rowPresent, false);
+    await waitFor(() => {
+      const result = readNativeSavedTabGroups({ userDataDir: profile, profile: "Default" });
+      return result.ok && result.groups.every((group) => group.guid !== closedTikTok.guid);
+    }, 10000, "从真实 LevelDB 回读确认原生 GUID 消失");
+    const liveTabs = await bridge.evaluate("chrome.tabs.query({})");
+    const deletedUrls = closedTikTok.tabs.map((tab) => tab.url);
+    assert.ok(liveTabs.every((tab) => !deletedUrls.includes(tab.url) && !deletedUrls.includes(tab.pendingUrl)),
+      "the restored target tabs have been closed");
+    return "Helper 自动打开原组后关闭所有成员，LevelDB 已清除目标 GUID";
   });
 
   await step("侧栏删除成员页仍在加载的 Chrome 原生组", async () => {
@@ -687,7 +809,6 @@ try {
     await evalPanel(`document.querySelector("#saved-groups-panel").open = true`);
     await evalPanel(`document.querySelector("#btn-sg-refresh").click()`);
     await waitFor(() => evalPanel(`Boolean(document.querySelector(${targetRow}) && document.querySelector(${survivorRow}))`), 12000, "侧栏显示两个已打开的测试组");
-    assert.equal(await evalPanel(`document.querySelector("#sg-use-helper")`), null);
     await evalPanel(`document.querySelector(${targetRow}).querySelector(".sg-del-btn").click()`);
     const message = await waitFor(() => evalPanel(`document.querySelector("#sg-dialog").open &&
       document.querySelector("#sg-dialog-message").textContent`), 10000, "删除确认");

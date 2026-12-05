@@ -7,10 +7,11 @@
  */
 
 import { createResearchWindowManager } from "./research-window.js";
+import { isExtensionPanelSender, resolvePanelSenderWindowId } from "../panel-sender.js";
 
 export const RESEARCH_WINDOW_MSG_PREFIX = "pl.researchWindow.";
 
-const SIDE_PANEL_ERROR = "仅侧栏可操作研究窗口。";
+const SIDE_PANEL_ERROR = "仅侧栏或独立标签页可操作研究窗口。";
 const CROSS_WINDOW_ERROR = "无权访问其他窗口的研究会话。";
 
 let singletonService = null;
@@ -55,25 +56,12 @@ export function installResearchWindowService(options = {}) {
   });
   let delegateManager = options.delegateManager || null;
 
-  const panelUrl = () => chromeApi.runtime.getURL("sidepanel/index.html");
-
   function isSidePanelSender(sender) {
-    if (!sender || sender.id !== chromeApi.runtime.id) return false;
-    if (sender.tab) return false;
-    return sender.url === panelUrl();
+    return isExtensionPanelSender(sender, chromeApi);
   }
 
-  async function boundWindowId(sender) {
-    if (!sender?.documentId) return null;
-    const url = panelUrl();
-    const panels = await chromeApi.runtime.getContexts({
-      contextTypes: ["SIDE_PANEL"],
-      documentUrls: [url],
-      documentIds: [sender.documentId],
-    });
-    const mine = (panels || []).find((row) => row.documentId === sender.documentId);
-    if (!mine || !Number.isInteger(mine.windowId) || mine.windowId < 0) return null;
-    return mine.windowId;
+  function boundWindowId(sender) {
+    return resolvePanelSenderWindowId(sender, chromeApi);
   }
 
   async function runReconcile() {

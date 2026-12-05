@@ -1,391 +1,563 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { test } from "node:test";
+import { setImmediate as nextTurn, setTimeout as delay } from "node:timers/promises";
 import { JSDOM } from "jsdom";
 
 const html = readFileSync(new URL("../sidepanel/index.html", import.meta.url), "utf8");
-const dom = new JSDOM(html, { url: "https://extension.invalid/sidepanel/index.html" });
-globalThis.window = dom.window;
-globalThis.document = dom.window.document;
-globalThis.HTMLElement = dom.window.HTMLElement;
-globalThis.Event = dom.window.Event;
-globalThis.CustomEvent = dom.window.CustomEvent;
-const $ = (id) => document.getElementById(id);
-// jsdom does not implement the dialog top layer. Drive its real form and cancel controls.
-const dialog = $("sg-dialog");
-dialog.showModal = () => { dialog.open = true; };
-dialog.close = (value = "") => {
-  dialog.returnValue = value;
-  dialog.open = false;
-  dialog.dispatchEvent(new Event("close"));
-};
-// jsdom recognizes method=dialog but does not implement requestSubmit, so the
-// accept click never closes the dialog. Mirror the platform close here.
-// mirrorDialogClose false is the Chrome case that sets returnValue and closes
-// without dispatching close. The test still preventDefault so jsdom does not navigate.
-let mirrorDialogClose = true;
-$("sg-dialog-form").addEventListener("submit", (event) => {
-  event.preventDefault();
-  if (!mirrorDialogClose) {
-    dialog.returnValue = event.submitter?.value || "";
-    dialog.open = false;
-    return;
-  }
-  dialog.close(event.submitter?.value || "");
-});
+const profile = "Default";
+const panelWindowId = 1;
+const firstClosed = "native:g-closed-1";
+const secondClosed = "native:g-closed-2";
+const initiallyOpen = "native:g-open";
+const closedSearch = "PageLens · MX";
 
-async function until(test, reason) {
-  const deadline = Date.now() + 6500;
-  while (!test()) {
-    assert.ok(Date.now() < deadline, reason);
-    await new Promise((resolve) => setTimeout(resolve, 10));
+async function until(predicate, reason, status) {
+  const deadline = Date.now() + 2500;
+  while (!predicate()) {
+    if (Date.now() >= deadline) {
+      assert.fail(status ? `${reason}. Panel status: ${status.textContent}` : reason);
+    }
+    await delay(10);
   }
 }
 
+async function createFixture(t, { dropDialogClose = false } = {}) {
+  const { window } = new JSDOM(html, { url: "https://extension.invalid/sidepanel/index.html" });
+  const { document, Event } = window;
+  Object.assign(globalThis, { window, document, HTMLElement: window.HTMLElement, Event, CustomEvent: window.CustomEvent });
+  t.after(() => window.close());
 
-const mem = {};
-const storage = {
-  get: async (k) => ({ [k]: structuredClone(mem[k]) }),
-  set: async (obj) => Object.assign(mem, structuredClone(obj)),
-};
+  function find(selector, root = document) {
+    const element = root.querySelector(selector);
+    assert.ok(element, `Missing ${selector}`);
+    return element;
+  }
+  const $ = (id) => find(`#${id}`);
+  const dialog = $("sg-dialog");
+  let closeEvents = 0;
+  dialog.addEventListener("close", () => { closeEvents += 1; });
+  dialog.showModal = () => { dialog.open = true; };
+  dialog.close = (value = "") => {
+    dialog.returnValue = value;
+    dialog.open = false;
+    dialog.dispatchEvent(new Event("close"));
+  };
+  // jsdom lacks method=dialog submission. Model the Chrome default action,
+  // including the case where it closes the dialog without a close event.
+  $("sg-dialog-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    const value = event.submitter?.value || "";
+    if (dropDialogClose) {
+      dialog.returnValue = value;
+      dialog.open = false;
+    } else {
+      dialog.close(value);
+    }
+  });
 
-const openGroups = new Map([
-  [10, { id: 10, windowId: 1, title: "Open Group", color: "blue", collapsed: true }],
-]);
-const openTabs = new Map([
-  [1, { id: 1, windowId: 1, title: "Open Tab", url: "https://open.example/1", groupId: 10, active: false }],
-]);
-const nativeStore = [
-  { guid: "g-open", title: "Open Group", color: "blue", tabCount: 1, tabs: [{ guid: "t1", title: "Open Tab", url: "https://open.example/1" }] },
-  { guid: "g-closed-1", title: "PageLens · MX 111", color: "green", tabCount: 1, tabs: [{ guid: "t2", title: "MX1", url: "https://mx.example/1" }] },
-  { guid: "g-closed-2", title: "PageLens · MX 222", color: "green", tabCount: 1, tabs: [{ guid: "t3", title: "MX2", url: "https://mx.example/2" }] },
-];
+  const memory = {};
+  const storage = {
+    get: async (key) => ({ [key]: structuredClone(memory[key]) }),
+    set: async (values) => Object.assign(memory, structuredClone(values)),
+  };
+  const nativeStore = new Map();
+  function saveNative(guid, title, color, urls) {
+    const tabs = urls.map((url, index) => ({ guid: `${guid}-tab-${index}`, url, title: url }));
+    const record = { guid, title, color, tabCount: tabs.length, tabs };
+    nativeStore.set(guid, record);
+    return record;
+  }
+  saveNative("g-open", "Open Group", "blue", ["https://open.example/1"]);
+  saveNative("g-closed-1", "PageLens · MX 111", "green", ["https://mx.example/1", "https://mx.example/1b"]);
+  saveNative("g-closed-2", "PageLens · MX 222", "green", ["https://mx.example/2"]);
 
-let axTrusted = false;
-let listGate = null;
-let diagnoseFailure = null;
-let listFailure = "";
-let deleteFailure = "";
-let nativeOpenWindow = 1;
+  const events = [];
+  const groups = new Map();
+  const tabs = new Map();
+  const guidByGroupId = new Map();
+  let nextTabId = 20;
+  let nextGroupId = 30;
+  let axTrusted = true;
+  let listError = "";
+  let openSnapshotError = false;
 
-const tabOps = [];
-let nextTabId = 20;
-let nextGroupId = 30;
-const nativeGuidByOpenId = new Map([[10, "g-open"]]);
+  function createTab({ url, windowId = panelWindowId, active = false }) {
+    if (active) {
+      for (const tab of tabs.values()) {
+        if (tab.windowId === windowId) tab.active = false;
+      }
+    }
+    const dataTitle = url.startsWith("data:") && decodeURIComponent(url).match(/<title>(.*?)<\/title>/i)?.[1];
+    const tab = { id: nextTabId++, url, title: dataTitle || url, windowId, groupId: -1, active };
+    tabs.set(tab.id, tab);
+    return tab;
+  }
 
-const mockChrome = {
-  permissions: { contains: async () => true, request: async () => true },
-  storage: { local: storage },
-  windows: {
-    getCurrent: async () => ({ id: 1 }),
-    update: async () => ({}),
-  },
-  tabs: {
-    get: async (id) => ({ ...openTabs.get(id) }),
-    query: async (q = {}) =>
-      [...openTabs.values()].filter((t) => (q.windowId == null || t.windowId === q.windowId) && (q.groupId == null || t.groupId === q.groupId)),
-    create: async (opts) => {
-      const id = nextTabId++;
-      const t = { id, windowId: opts.windowId ?? 1, title: opts.url.startsWith("data:") ? decodeURIComponent(opts.url).match(/<title>(.*?)<\/title>/i)?.[1] || opts.url : opts.url, url: opts.url, groupId: -1, active: Boolean(opts.active) };
-      openTabs.set(id, t);
-      return t;
-    },
-    update: async (id, patch) => Object.assign(openTabs.get(id), patch),
-    group: async (opts) => {
-      const gid = opts.groupId ?? nextGroupId++;
-      const windowId = openTabs.get([].concat(opts.tabIds)[0]).windowId;
-      if (!openGroups.has(gid)) openGroups.set(gid, { id: gid, windowId, title: "", color: "grey", collapsed: false });
-      for (const id of [].concat(opts.tabIds)) openTabs.get(id).groupId = gid;
-      return gid;
-    },
-    ungroup: async (rawIds) => {
-      const ids = [].concat(rawIds);
-      tabOps.push({ op: "ungroup", ids });
-      for (const id of ids) {
-        const t = openTabs.get(id);
-        if (t) {
-          const gid = t.groupId;
-          t.groupId = -1;
-          if (gid >= 0 && ![...openTabs.values()].some((x) => x.groupId === gid)) {
-            openGroups.delete(gid);
-            const i = nativeStore.findIndex((group) => group.guid === nativeGuidByOpenId.get(gid));
-            if (i >= 0) nativeStore.splice(i, 1);
+  // Open the original saved group in Chrome. This is also the user's manual
+  // action in the Helper-disabled case, so it does not log a native request.
+  function openInChrome(guid, windowId = panelWindowId) {
+    const saved = nativeStore.get(guid);
+    assert.ok(saved, `Missing saved GUID ${guid}`);
+    const group = { id: nextGroupId++, windowId, title: saved.title, color: saved.color, collapsed: true };
+    groups.set(group.id, group);
+    guidByGroupId.set(group.id, guid);
+    const tabIds = saved.tabs.map(({ url }) => {
+      const tab = createTab({ url, windowId });
+      tab.groupId = group.id;
+      return tab.id;
+    });
+    Object.assign(saved, { sessionWindowId: windowId, sessionTabIds: tabIds, sessionUpdatedAt: Date.now() });
+    return { group, tabIds };
+  }
+  openInChrome("g-open");
+
+  const api = {
+    permissions: { contains: async () => true, request: async () => true },
+    storage: { local: storage },
+    windows: { update: async () => ({}) },
+    tabs: {
+      get: async (id) => ({ ...tabs.get(id) }),
+      query: async ({ windowId, groupId } = {}) => [...tabs.values()]
+        .filter((tab) => (windowId == null || tab.windowId === windowId) && (groupId == null || tab.groupId === groupId))
+        .map((tab) => ({ ...tab })),
+      create: async (options) => ({ ...createTab(options) }),
+      update: async (id, patch) => {
+        const tab = tabs.get(id);
+        if (patch.active) {
+          for (const other of tabs.values()) {
+            if (other.windowId === tab.windowId) other.active = false;
           }
         }
-      }
-    },
-    remove: async (rawIds) => {
-      const ids = [].concat(rawIds);
-      tabOps.push({ op: "remove", ids });
-      for (const id of ids) {
-        const t = openTabs.get(id);
-        if (t) {
-          const gid = t.groupId;
-          openTabs.delete(id);
-          if (gid >= 0 && ![...openTabs.values()].some((x) => x.groupId === gid)) openGroups.delete(gid);
+        return { ...Object.assign(tab, patch) };
+      },
+      ungroup: async (tabIds) => {
+        const ids = [].concat(tabIds);
+        events.push({ action: "ungroup", ids });
+        for (const id of ids) {
+          const tab = tabs.get(id);
+          const groupId = tab.groupId;
+          tab.groupId = -1;
+          if (groupId >= 0 && ![...tabs.values()].some((other) => other.groupId === groupId)) {
+            groups.delete(groupId);
+            nativeStore.delete(guidByGroupId.get(groupId));
+            guidByGroupId.delete(groupId);
+          }
         }
+      },
+      remove: async (tabIds) => {
+        const ids = [].concat(tabIds);
+        events.push({ action: "remove", ids });
+        for (const id of ids) {
+          const groupId = tabs.get(id)?.groupId;
+          tabs.delete(id);
+          // Closing a group leaves its saved record intact in Chrome.
+          if (groupId >= 0 && ![...tabs.values()].some((tab) => tab.groupId === groupId)) groups.delete(groupId);
+        }
+      },
+    },
+    tabGroups: {
+      get: async (id) => ({ ...groups.get(id) }),
+      query: async ({ windowId } = {}) => {
+        if (openSnapshotError) throw new Error("无法读取已打开的标签组");
+        return [...groups.values()].filter((group) => windowId == null || group.windowId === windowId)
+          .map((group) => ({ ...group }));
+      },
+      update: async (id, patch) => {
+        const group = Object.assign(groups.get(id), patch);
+        const saved = nativeStore.get(guidByGroupId.get(id));
+        if (saved && patch.title !== undefined) saved.title = patch.title;
+        return { ...group };
+      },
+    },
+  };
+  globalThis.chrome = api;
+
+  const nativeCall = async (request) => {
+    const event = { ...request };
+    events.push(event);
+    switch (request.action) {
+      case "list":
+        if (listError) throw new Error(listError);
+        event.guids = [...nativeStore.keys()];
+        return { ok: true, supportsBoundOpen: true, profile, groups: structuredClone([...nativeStore.values()]) };
+      case "open": {
+        const markerTab = [...tabs.values()].find((tab) => tab.title === request.windowMarker && tab.url.startsWith("data:"));
+        event.markerWindowId = markerTab?.windowId;
+        if (!axTrusted) {
+          event.code = "ACCESSIBILITY_REQUIRED";
+          return { ok: false, code: event.code, error: "未授权辅助功能" };
+        }
+        if (!markerTab || request.profile !== profile) return { ok: false, code: "TARGET_REQUIRED" };
+        const { group, tabIds } = openInChrome(request.guid, markerTab.windowId);
+        Object.assign(event, { groupId: group.id, tabIds });
+        return { ok: true, guid: request.guid, profile: request.profile, windowMarker: request.windowMarker };
       }
-    },
-  },
-  tabGroups: {
-    get: async (id) => ({ ...openGroups.get(id) }),
-    query: async () => [...openGroups.values()].map((g) => ({ ...g })),
-    update: async (id, props) => {
-      const g = openGroups.get(id);
-      Object.assign(g, props);
-      const saved = nativeStore.find((row) => row.guid === nativeGuidByOpenId.get(id));
-      if (saved && props.title !== undefined) saved.title = props.title;
-      return { ...g };
-    },
-  },
-};
-globalThis.chrome = mockChrome;
+      case "ax_status":
+        return { ok: true, trusted: axTrusted };
+      case "request_accessibility":
+        return { ok: true, trusted: axTrusted, openedSettings: true };
+      case "reveal_helper":
+        return { ok: true, helperAppPath: "/Users/test/.pagelens/PageLens Helper.app" };
+      case "diagnose":
+        return { ok: true, trusted: axTrusted, standardWindowTitle: "Chrome", tabGroupsButtons: [{ texts: ["标签页分组"] }] };
+      default:
+        throw new Error(`Unexpected native action ${request.action}`);
+    }
+  };
 
-const { saveTabGroupRecord } = await import("../lib/saved-tab-groups.js");
-await saveTabGroupRecord(
-  { title: "插件库收藏", color: "purple", tabs: [{ url: "https://pl.example/a", title: "A" }] },
-  { storage, now: () => 1000 },
-);
+  const { saveTabGroupRecord, listSavedTabGroups } = await import("../lib/saved-tab-groups.js");
+  const { record } = await saveTabGroupRecord(
+    { title: "插件库收藏", color: "purple", tabs: [{ url: "https://pl.example/a", title: "A" }] },
+    { storage, now: () => 1000 },
+  );
+  const libraryKey = `pl:${record.id}`;
+  const { bindSavedGroupsPanel } = await import("../sidepanel/saved-groups-ui.js");
+  const ctrl = bindSavedGroupsPanel({ api, storage, nativeCall, getWindowId: () => panelWindowId });
+  await ctrl.refresh();
 
-const nativeCalls = [];
-const openedForDeletion = [];
-const nativeCall = async (req) => {
-  nativeCalls.push(req);
-  if (req.action === "list" && listGate) await listGate;
-  if (req.action === "list" && listFailure) throw new Error(listFailure);
-  if (req.action === "list") return { ok: true, supportsBoundOpen: true, profile: "Default", groups: structuredClone(nativeStore) };
-  if (req.action === "ax_status") return { ok: true, trusted: axTrusted, ...(!axTrusted ? { code: "ACCESSIBILITY_REQUIRED", hint: "请开启 Google Chrome 辅助功能" } : {}) };
-  if (req.action === "request_accessibility") {
-    axTrusted = true;
-    return { ok: true, trusted: true, openedSettings: false };
+  const rowSelector = (key) => `#sg-list .sg-item[data-sg-key="${key}"]`;
+  const row = (key) => find(rowSelector(key));
+  const buttons = (key) => [...row(key).querySelectorAll(".sg-ops button")];
+  function clickAction(key, label) {
+    const button = buttons(key).find((candidate) => candidate.textContent.trim() === label);
+    assert.ok(button, `${key} has a ${label} button`);
+    assert.equal(button.disabled, false, `${key} ${label} is enabled`);
+    button.click();
   }
-  if (req.action === "reveal_helper") {
-    return { ok: true, helperName: "PageLens Helper", helperAppPath: "/Users/test/.pagelens/PageLens Helper.app" };
+  const check = (key) => find(".sg-check", row(key));
+  const visibleKeys = () => [...document.querySelectorAll("#sg-list .sg-item")].map((item) => item.dataset.sgKey).sort();
+  function filter(mode) {
+    const button = find(`button[data-sg-filter="${mode}"]`);
+    button.click();
+    assert.equal(button.getAttribute("aria-pressed"), "true");
+    assert.equal(document.querySelectorAll('button[data-sg-filter][aria-pressed="true"]').length, 1);
   }
-  if (req.action === "open") {
-    if (!axTrusted) return { ok: false, code: "ACCESSIBILITY_REQUIRED", error: "未授权辅助功能" };
-    if (deleteFailure) return typeof deleteFailure === "string" ? { ok: false, code: "HELPER_LAUNCH_FAILED", error: deleteFailure } : deleteFailure;
-    const saved = nativeStore.find((row) => row.guid === req.guid);
-    assert.ok(saved, "panel opens the selected native GUID");
-    assert.equal(req.profile, "Default");
-    assert.ok([...openTabs.values()].some((tab) => tab.title === req.windowMarker && tab.windowId === nativeOpenWindow));
-    const previous = openedForDeletion.at(-1);
-    if (previous) assert.ok(!nativeStore.some((row) => row.guid === previous.guid), "next group opens after the previous GUID disappears");
-    const tab = await mockChrome.tabs.create({ url: saved.tabs[0].url, windowId: nativeOpenWindow });
-    const gid = await mockChrome.tabs.group({ tabIds: [tab.id] });
-    await mockChrome.tabGroups.update(gid, { title: saved.title, color: saved.color });
-    nativeGuidByOpenId.set(gid, saved.guid);
-    Object.assign(saved, { sessionWindowId: nativeOpenWindow, sessionTabIds: [tab.id], sessionUpdatedAt: Date.now() });
-    openedForDeletion.push({ guid: req.guid, tabId: tab.id });
-    return { ok: true, guid: req.guid, profile: req.profile, windowMarker: req.windowMarker };
+  function search(query) {
+    const input = $("sg-search");
+    input.value = query;
+    input.dispatchEvent(new Event("input", { bubbles: true }));
   }
-  if (req.action === "diagnose" && diagnoseFailure) return diagnoseFailure;
-  if (req.action === "diagnose") {
-    return { ok: true, trusted: axTrusted, standardWindowTitle: "Chrome", tabGroupsButtons: [{ role: "AXButton", texts: ["标签页分组"] }], appMenuButtons: [{ role: "AXButton", texts: ["自定义及控制 Google Chrome"] }] };
+  function confirmDelete() {
+    assert.equal(dialog.open, true, "deletion requires confirmation");
+    assert.equal($("sg-dialog-accept").textContent, "永久删除");
+    $("sg-dialog-accept").click();
   }
-  return { ok: false };
-};
 
-const { bindSavedGroupsPanel } = await import("../sidepanel/saved-groups-ui.js");
-const ctrl = bindSavedGroupsPanel({
-  api: mockChrome,
-  storage,
-  nativeCall,
-  getWindowId: () => 1,
+  return {
+    $, dialog, status: $("sg-status"), batchDelete: $("btn-sg-batch-delete"), selectAll: $("sg-select-all"),
+    row, buttons, clickAction, check, visibleKeys, filter, search, confirmDelete,
+    refresh: ctrl.refresh, events, nativeStore, groups, tabs, libraryKey, saveNative, openInChrome,
+    listLibrary: () => listSavedTabGroups({ storage }),
+    closeEvents: () => closeEvents,
+    setAxTrusted(value) { axTrusted = value; },
+    setListError(value) { listError = value; },
+    failOpenSnapshot() { openSnapshotError = true; },
+  };
+}
+
+function assertBoundOpen(event, guid) {
+  assert.equal(event?.action, "open", `expected a Helper open for ${guid}`);
+  assert.equal(event.guid, guid);
+  assert.equal(event.profile, profile);
+  assert.match(event.windowMarker, /^PageLens-[0-9a-f-]+$/);
+  assert.equal(event.markerWindowId, panelWindowId, "the marker was a live tab in the panel's Chrome window");
+}
+
+function assertGroupDeletion(events, tabIds, guid) {
+  // Ignore Chrome API calls for unrelated tabs, including marker cleanup.
+  const tabOps = events.filter(({ ids }) => ids?.some((id) => tabIds.includes(id)));
+  assert.deepEqual(tabOps, [{ action: "ungroup", ids: tabIds }, { action: "remove", ids: tabIds }]);
+  const readBack = events.slice(events.indexOf(tabOps[1]) + 1).find((event) =>
+    event.action === "list" && event.profile === profile && event.guids && !event.guids.includes(guid));
+  assert.ok(readBack, `re-read the selected profile after closing the tabs and confirmed ${guid} is absent`);
+}
+
+test("closed native groups are actionable, and all four filters show the right rows", async (t) => {
+  const ui = await createFixture(t);
+  assert.equal(ui.$("sg-use-helper").checked, true);
+  assert.equal(ui.$("sg-ax-banner").classList.contains("hidden"), true);
+  assert.equal(ui.$("saved-groups-badge").textContent, "4");
+  for (const [key, firstAction] of [
+    [firstClosed, "打开"],
+    [secondClosed, "打开"],
+    [initiallyOpen, "定位"],
+    [ui.libraryKey, "打开"],
+  ]) {
+    assert.equal(ui.check(key).disabled, false, key);
+    assert.deepEqual(ui.buttons(key).map((button) => [button.textContent.trim(), button.disabled]), [
+      [firstAction, false], ["改名", false], ["删", false],
+    ], key);
+  }
+  for (const [mode, keys] of [
+    ["closed", [firstClosed, secondClosed]],
+    ["open", [initiallyOpen]],
+    ["pagelens", [ui.libraryKey]],
+    ["all", [firstClosed, secondClosed, initiallyOpen, ui.libraryKey]],
+  ]) {
+    ui.filter(mode);
+    assert.deepEqual(ui.visibleKeys(), keys.sort(), mode);
+  }
 });
 
-// Refresh lists every saved native group, including closed ones, plus the PageLens library.
-const closedRows = nativeStore.filter((row) => row.guid !== "g-open");
-await ctrl.refresh();
-assert.equal(nativeCalls.filter((req) => req.action !== "list").length, 0);
-assert.equal(document.querySelectorAll("#sg-list .sg-item").length, 4);
-assert.equal($("saved-groups-badge").textContent, "4");
-const closedRow = document.querySelector('[data-sg-key="native:g-closed-1"]');
-assert.equal(closedRow.querySelector(".sg-meta").textContent.startsWith("未打开"), true);
-assert.equal(closedRow.querySelector(".sg-ops button").textContent, "未打开");
-assert.equal(closedRow.querySelector(".sg-ops button").disabled, true);
-assert.equal(closedRow.querySelector(".sg-check").disabled, false);
-const ungroupBefore = tabOps.filter((op) => op.op === "ungroup").length;
-// HTMLElement.click() does not activate a disabled control. Dispatch the event
-// so the handler still refuses a closed native group.
-for (const button of closedRow.querySelectorAll(".sg-ops button:not(.sg-del-btn)")) {
-  button.dispatchEvent(new dom.window.Event("click"));
-}
-assert.match($("sg-status").textContent, /请先在 Chrome 中打开该组/);
-assert.equal(dialog.open, false);
-assert.equal(nativeCalls.filter((req) => req.action !== "list").length, 0);
-assert.equal(tabOps.filter((op) => op.op === "ungroup").length, ungroupBefore);
-assert.equal(document.querySelector('button[data-sg-filter="closed"]'), null);
-assert.equal($("sg-use-helper"), null);
-assert.equal($("sg-ax-banner"), null);
-const singleDelete = closedRow.querySelector(".sg-del-btn");
-assert.equal(singleDelete.disabled, true);
-assert.match(singleDelete.title, /请先在 Chrome 中打开该组/);
-singleDelete.dispatchEvent(new dom.window.Event("click"));
-assert.match($("sg-status").textContent, /请先在 Chrome 中打开该组/);
-assert.equal(dialog.open, false);
-assert.equal(nativeCalls.filter((req) => req.action === "open").length, 0);
+test("search selection and the batch delete button always share the same count", async (t) => {
+  const ui = await createFixture(t);
+  const { $, selectAll, batchDelete } = ui;
+  ui.search(closedSearch);
+  assert.deepEqual(ui.visibleKeys(), [firstClosed, secondClosed]);
+  assert.equal(selectAll.disabled, false);
 
-document.querySelector('button[data-sg-filter="open"]').click();
-assert.equal(document.querySelectorAll("#sg-list .sg-item").length, 1);
-assert.equal(document.querySelector(".sg-item .sg-meta").textContent.startsWith("已打开"), true);
-document.querySelector('button[data-sg-filter="pagelens"]').click();
-assert.equal(document.querySelectorAll("#sg-list .sg-item").length, 1);
-document.querySelector('button[data-sg-filter="all"]').click();
+  function assertSelected(count) {
+    assert.equal($("sg-selected-count").textContent, `显示 2 / 共 4 · 已选 ${count}`);
+    assert.equal(batchDelete.classList.contains("hidden"), false);
+    assert.equal(batchDelete.disabled, false);
+    assert.equal(batchDelete.textContent, `删除已选 (${count})`);
+  }
 
-const search = document.getElementById("sg-search");
-const selectAll = $("sg-select-all");
-const batchDelete = $("btn-sg-batch-delete");
-const checkFor = (key) => document.querySelector(`[data-sg-key="${key}"] .sg-check`);
-search.value = "PageLens";
-search.dispatchEvent(new dom.window.Event("input"));
-assert.equal(document.querySelectorAll("#sg-list .sg-item").length, 2);
-assert.equal(selectAll.disabled, false, "closed-only results can be selected");
-checkFor("native:g-closed-1").click();
-assert.equal(checkFor("native:g-closed-1").checked, true);
-assert.equal(selectAll.indeterminate, true);
-assert.match($("sg-selected-count").textContent, /已选 1$/);
-assert.equal(batchDelete.disabled, true);
-assert.match($("sg-selection-hint").textContent, /1 个未打开的 Chrome 保存组需先在 Chrome 中打开/);
-batchDelete.dispatchEvent(new dom.window.Event("click"));
-assert.equal(dialog.open, false);
-assert.match($("sg-status").textContent, /请先在 Chrome 中打开该组/);
-assert.equal(nativeCalls.filter((req) => req.action === "open").length, 0, "a closed selection is not opened");
-await ctrl.refresh();
-assert.equal(checkFor("native:g-closed-1").checked, true, "selection persists on refresh");
-selectAll.click();
-assert.equal(checkFor("native:g-closed-1").checked, true);
-assert.equal(checkFor("native:g-closed-2").checked, true);
-assert.match($("sg-selected-count").textContent, /已选 2$/);
-selectAll.click();
-assert.equal(checkFor("native:g-closed-1").checked, false);
-assert.equal(checkFor("native:g-closed-2").checked, false);
-assert.equal($("sg-selection-hint").textContent, "");
+  ui.check(firstClosed).click();
+  assert.equal(ui.check(firstClosed).checked, true);
+  assert.equal(ui.check(secondClosed).checked, false);
+  assert.equal(selectAll.indeterminate, true);
+  assertSelected(1);
+  await ui.refresh();
+  assert.equal(ui.check(firstClosed).checked, true, "the visible selection survives refresh");
+  assertSelected(1);
 
-search.value = "MX 111";
-search.dispatchEvent(new dom.window.Event("input"));
-assert.equal(document.querySelectorAll("#sg-list .sg-item").length, 1, "a closed native group stays searchable");
-assert.equal(document.querySelector(".sg-item .sg-meta").textContent.startsWith("未打开"), true);
-search.value = "Open Group";
-search.dispatchEvent(new dom.window.Event("input"));
-assert.equal(document.querySelectorAll("#sg-list .sg-item").length, 1);
-search.value = "";
-search.dispatchEvent(new dom.window.Event("input"));
+  selectAll.click();
+  assert.equal(selectAll.checked, true);
+  assert.equal(selectAll.indeterminate, false);
+  assert.equal(ui.check(firstClosed).checked, true);
+  assert.equal(ui.check(secondClosed).checked, true);
+  assertSelected(2);
 
-const openRow = document.querySelector('.sg-item[data-sg-key="native:g-open"]');
-assert.equal(openRow.querySelector(".sg-ops button").textContent, "定位");
-openRow.querySelector(".sg-ops button").click();
-await until(() => $("sg-status").textContent.includes("已打开"), "open group is focused");
+  selectAll.click();
+  assert.equal(selectAll.checked, false);
+  assert.equal(ui.check(firstClosed).checked, false);
+  assert.equal(ui.check(secondClosed).checked, false);
+  assert.equal($("sg-selected-count").textContent, "显示 2 / 共 4");
+  assert.equal(batchDelete.classList.contains("hidden"), true);
+  assert.equal(batchDelete.disabled, true);
+});
 
-document.querySelectorAll('.sg-item[data-sg-key="native:g-open"] button')[1].click();
-assert.equal($("sg-dialog-name").value, "Open Group");
-$("sg-dialog-name").value = "打开的组新名称";
-$("sg-dialog-accept").click();
-await until(() => document.querySelector('.sg-item[data-sg-key="native:g-open"] .sg-title')?.textContent === "打开的组新名称", "open native group renamed");
+test("batch delete opens, ungroups, closes and verifies each selected native GUID in order", async (t) => {
+  const ui = await createFixture(t);
+  ui.search(closedSearch);
+  ui.selectAll.click();
+  assert.equal(ui.batchDelete.textContent, "删除已选 (2)");
+  const start = ui.events.length;
+  ui.batchDelete.click();
+  assert.equal(ui.dialog.open, true);
+  assert.match(ui.$("sg-dialog-message").textContent, /选中的 2 个标签组/);
+  assert.deepEqual(ui.events.slice(start), [], "no Chrome operation before confirmation");
+  ui.confirmDelete();
+  await until(() => ui.status.textContent === "已永久删除 2 个标签组", "batch deletion did not finish", ui.status);
 
-nativeStore.push({ guid: "g-remote", title: "远处的组", color: "cyan", tabCount: 1, tabs: [{ url: "https://remote.example/" }] });
-const remoteTab = await mockChrome.tabs.create({ url: "https://remote.example/", windowId: 2 });
-const remoteGid = await mockChrome.tabs.group({ tabIds: [remoteTab.id] });
-await mockChrome.tabGroups.update(remoteGid, { title: "远处的组", color: "cyan" });
-nativeGuidByOpenId.set(remoteGid, "g-remote");
-await ctrl.refresh();
-document.querySelector('.sg-item[data-sg-key="native:g-remote"] .sg-del-btn').click();
-assert.ok(dialog.open);
-assert.match($("sg-dialog-message").textContent, /其他 Chrome 窗口（2）/);
-$("sg-dialog-cancel").click();
-await Promise.resolve();
-assert.ok(nativeStore.some((row) => row.guid === "g-remote"));
+  const events = ui.events.slice(start);
+  const opens = events.filter((event) => event.action === "open");
+  assert.deepEqual(opens.map(({ guid }) => guid).sort(), ["g-closed-1", "g-closed-2"]);
+  for (const [index, event] of opens.entries()) {
+    assertBoundOpen(event, event.guid);
+    assert.equal(event.tabIds.length, event.guid === "g-closed-1" ? 2 : 1);
+    const nextOpen = opens[index + 1];
+    const groupEvents = events.slice(events.indexOf(event) + 1, nextOpen ? events.indexOf(nextOpen) : events.length);
+    assertGroupDeletion(groupEvents, event.tabIds, event.guid);
+    assert.ok(event.tabIds.every((id) => !ui.tabs.has(id)));
+    assert.equal(ui.groups.has(event.groupId), false);
+  }
+  assert.deepEqual([...ui.nativeStore.keys()], ["g-open"]);
+  assert.deepEqual(ui.visibleKeys(), []);
+  assert.equal(ui.$("saved-groups-badge").textContent, "2");
+  assert.equal(ui.$("sg-selected-count").textContent, "共 2 个");
+  assert.equal(ui.selectAll.checked, false);
+  assert.equal(ui.batchDelete.classList.contains("hidden"), true);
+  ui.search("");
+  assert.deepEqual(ui.visibleKeys(), [initiallyOpen, ui.libraryKey]);
+  assert.equal(ui.check(initiallyOpen).checked, false);
+  assert.equal(ui.check(ui.libraryKey).checked, false);
+});
 
-document.querySelector('.sg-item[data-sg-key="native:g-open"] .sg-del-btn').click();
-nativeStore.find((row) => row.guid === "g-open").tabs[0].url = "https://changed.example/";
-$("sg-dialog-accept").click();
-await until(() => $("sg-status").textContent.includes("发生变化"), "changed snapshot is rejected");
-nativeStore.find((row) => row.guid === "g-open").tabs[0].url = "https://open.example/1";
-await ctrl.refresh();
+test("the open action restores a closed native group and activates its tab", async (t) => {
+  const ui = await createFixture(t);
+  ui.clickAction(firstClosed, "打开");
+  await until(() => ui.buttons(firstClosed)[0]?.textContent === "定位", "the restored group never became locatable", ui.status);
+  const opens = ui.events.filter((event) => event.action === "open");
+  assert.equal(opens.length, 1);
+  assertBoundOpen(opens[0], "g-closed-1");
+  const activeTab = opens[0].tabIds.map((id) => ui.tabs.get(id)).find((tab) => tab.active);
+  assert.equal(activeTab?.groupId, opens[0].groupId);
+  assert.equal(ui.nativeStore.has("g-closed-1"), true);
+});
 
-selectAll.click();
-assert.equal(checkFor("native:g-closed-1").checked, true);
-assert.match($("sg-selected-count").textContent, /已选 5$/);
-assert.equal(batchDelete.textContent, "删除 (3)");
-assert.match($("sg-selection-hint").textContent, /2 个未打开的 Chrome 保存组需先在 Chrome 中打开/);
-batchDelete.click();
-assert.match($("sg-dialog-message").textContent, /选中的 3 个标签组/);
-assert.match($("sg-dialog-message").textContent, /另外 2 个所选组会保留/);
-assert.match($("sg-dialog-message").textContent, /也会关闭/);
-assert.doesNotMatch($("sg-dialog-message").textContent, /逐个打开/);
-$("sg-dialog-cancel").click();
-await Promise.resolve();
-assert.ok(nativeStore.some((row) => row.guid === "g-open"));
+test("the rename action opens a closed native group and saves its new title", async (t) => {
+  const ui = await createFixture(t);
+  const title = "已重新命名的 MX 收藏";
+  ui.clickAction(secondClosed, "改名");
+  assert.equal(ui.dialog.open, true);
+  assert.equal(ui.$("sg-dialog-name").value, "PageLens · MX 222");
+  ui.$("sg-dialog-name").value = title;
+  ui.$("sg-dialog-accept").click();
+  await until(() => ui.row(secondClosed).querySelector(".sg-title").textContent === title, "the renamed row was not refreshed", ui.status);
 
-checkFor("native:g-remote").click();
-document.querySelector('[data-sg-key^="pl:"] .sg-check').click();
-checkFor("native:g-closed-1").click();
-checkFor("native:g-closed-2").click();
-batchDelete.click();
-assert.match($("sg-dialog-message").textContent, /打开的组新名称/);
-assert.match($("sg-dialog-message").textContent, /也会关闭/);
-$("sg-dialog-accept").click();
-await until(() => $("sg-status").textContent === "已永久删除 1 个标签组", "open group deletion completed");
-assert.equal(openGroups.has(10), false, "open group deleted");
-assert.deepEqual(tabOps.filter((op) => op.ids.includes(1)).map((x) => x.op), ["ungroup", "remove"], "ungrouped before removing open group tabs");
-assert.ok(closedRows.every((row) => nativeStore.includes(row)), "unselected groups are left untouched");
+  const opens = ui.events.filter((event) => event.action === "open");
+  assert.equal(opens.length, 1);
+  assertBoundOpen(opens[0], "g-closed-2");
+  assert.equal(ui.groups.get(opens[0].groupId)?.title, title);
+  assert.equal(ui.nativeStore.get("g-closed-2")?.title, title);
+});
 
-search.value = "PageLens · MX";
-search.dispatchEvent(new dom.window.Event("input"));
-selectAll.click();
-assert.equal(batchDelete.disabled, true);
-assert.match($("sg-selection-hint").textContent, /2 个未打开的 Chrome 保存组需先在 Chrome 中打开/);
-batchDelete.dispatchEvent(new dom.window.Event("click"));
-assert.equal(dialog.open, false);
-assert.equal(nativeCalls.filter((req) => req.action === "open").length, 0);
-assert.ok(closedRows.every((row) => nativeStore.includes(row)));
-assert.equal(checkFor("native:g-closed-1").checked, true);
-assert.equal(checkFor("native:g-closed-2").checked, true);
-search.value = "";
-search.dispatchEvent(new dom.window.Event("input"));
+test("an accessibility denial exposes recovery controls and a recheck confirms authorization", async (t) => {
+  const ui = await createFixture(t);
+  const banner = ui.$("sg-ax-banner");
+  assert.equal(banner.classList.contains("hidden"), true);
+  ui.setAxTrusted(false);
+  ui.clickAction(firstClosed, "删");
+  ui.confirmDelete();
+  const manual = ui.$("btn-sg-manual-refresh");
+  await until(() => !banner.classList.contains("hidden") && manual.textContent === "我已打开，核对并继续",
+    "denied Helper open did not display manual recovery", ui.status);
+  const denied = ui.events.find((event) => event.action === "open");
+  assertBoundOpen(denied, "g-closed-1");
+  assert.equal(denied.code, "ACCESSIBILITY_REQUIRED");
+  assert.equal(banner.classList.contains("sg-helper-error"), true);
+  assert.match(ui.$("sg-manual-target").textContent, /Chrome.*PageLens · MX 111/);
+  assert.equal(ui.nativeStore.has("g-closed-1"), true);
+  assert.equal(ui.events.some((event) => event.action === "ungroup"), false);
+  for (const [id, label] of [
+    ["btn-sg-ax-open", "打开辅助功能设置"],
+    ["btn-sg-ax-reveal", "定位 Helper"],
+    ["btn-sg-ax-recheck", "重新检测"],
+  ]) {
+    const button = ui.$(id);
+    assert.equal(button.textContent.trim(), label);
+    assert.equal(button.classList.contains("hidden"), false, label);
+    assert.equal(button.disabled, false, label);
+  }
 
-nativeStore.push({ guid: "g-single", title: "未打开的单组", color: "red", tabCount: 1, tabs: [{ url: "https://single.example/" }] });
-await ctrl.refresh();
-const singleRowDelete = document.querySelector('[data-sg-key="native:g-single"] .sg-del-btn');
-assert.equal(singleRowDelete.disabled, true);
-singleRowDelete.dispatchEvent(new dom.window.Event("click"));
-assert.match($("sg-status").textContent, /请先在 Chrome 中打开该组/);
-assert.equal(dialog.open, false);
-assert.ok(nativeStore.some((row) => row.guid === "g-single"));
+  ui.$("btn-sg-ax-reveal").click();
+  await nextTurn();
+  assert.equal(ui.events.filter((event) => event.action === "reveal_helper").length, 1);
 
-const plRowRename = [...document.querySelectorAll('.sg-item[data-sg-key^="pl:"] button')].find((b) => b.textContent === "改名");
-plRowRename.click();
-assert.equal($("sg-dialog-name").value, "插件库收藏");
-$("sg-dialog-name").value = "改名后的插件库";
-$("sg-dialog-accept").click();
-await until(() => document.querySelector('.sg-item[data-sg-key^="pl:"] .sg-title')?.textContent === "改名后的插件库", "renamed row is refreshed");
+  ui.$("btn-sg-ax-open").click();
+  await nextTurn();
+  assert.equal(ui.events.filter((event) => event.action === "request_accessibility").length, 1);
+  // The user grants permission in System Settings after the Helper opens it.
+  ui.setAxTrusted(true);
+  const start = ui.events.length;
+  ui.$("btn-sg-ax-recheck").click();
+  await until(() => /已获得.*辅助功能权限|辅助功能.*已授权/.test(ui.status.textContent),
+    "recheck did not report that the Helper is authorized", ui.status);
+  assert.ok(ui.events.slice(start).some((event) => event.action === "ax_status"));
+  assert.equal(banner.classList.contains("sg-helper-error"), false);
+});
 
-listFailure = "测试助手未安装";
-await ctrl.refresh();
-assert.match($("sg-load-error").textContent, /Chrome 原生组读取失败.*测试助手未安装/);
-assert.equal(document.querySelector('[data-sg-key="native:g-remote"]'), null, "a failed native read does not invent rows");
-document.querySelector('.sg-item[data-sg-key^="pl:"] .sg-del-btn').click();
-$("sg-dialog-accept").click();
-await until(() => !document.querySelector('.sg-item[data-sg-key^="pl:"]') && $("sg-status").textContent === "已永久删除 1 个标签组", "local deletion still succeeds");
-assert.match($("sg-load-error").textContent, /测试助手未安装/);
-assert.equal(nativeCalls.filter((req) => req.action === "ax_status").length, 0);
+test("the 助手 button opens the normally hidden banner and runs diagnostics", async (t) => {
+  const ui = await createFixture(t);
+  const banner = ui.$("sg-ax-banner");
+  const button = ui.$("btn-sg-ax-diagnose");
+  assert.equal(banner.classList.contains("hidden"), true);
+  assert.equal(button.textContent.trim(), "助手");
+  button.click();
+  await nextTurn();
+  assert.equal(banner.classList.contains("hidden"), false);
+  assert.equal(ui.events.filter((event) => event.action === "diagnose").length, 1);
+  assert.equal(banner.classList.contains("sg-helper-error"), false);
+});
 
-listFailure = "";
-await saveTabGroupRecord(
-  { title: "关闭事件丢失", color: "grey", tabs: [{ url: "https://pl.example/drop-close", title: "D" }] },
-  { storage, now: () => 2000 },
-);
-await ctrl.refresh();
-mirrorDialogClose = false;
-document.querySelector('.sg-item[data-sg-key^="pl:"] .sg-del-btn').click();
-assert.equal(dialog.open, true, "dropped-close delete still asks");
-$("sg-dialog-accept").click();
-await until(
-  () => !document.querySelector('.sg-item[data-sg-key^="pl:"]') && $("sg-status").textContent === "已永久删除 1 个标签组",
-  "accept resumes when the dialog closes without a close event",
-);
-assert.equal(dialog.open, false);
-assert.equal(dialog.returnValue, "accept", "submit fallback must leave returnValue for a close listener that never runs");
-mirrorDialogClose = true;
+test("disabling the Helper allows deletion after opening the original group manually", async (t) => {
+  const ui = await createFixture(t);
+  // Open the banner through the real toolbar control before changing the switch.
+  ui.$("btn-sg-ax-diagnose").click();
+  await nextTurn();
+  const helperSwitch = ui.$("sg-use-helper");
+  helperSwitch.click();
+  assert.equal(helperSwitch.checked, false);
 
-dom.window.close();
-console.log("PASS test_saved_groups_ui.mjs");
+  const start = ui.events.length;
+  ui.clickAction(firstClosed, "删");
+  const continueButton = ui.$("btn-sg-manual-refresh");
+  assert.equal(ui.$("sg-ax-banner").classList.contains("hidden"), false);
+  assert.equal(continueButton.textContent, "我已打开，核对并继续");
+  assert.equal(continueButton.disabled, false);
+  assert.match(ui.$("sg-manual-target").textContent, /PageLens · MX 111/);
+  assert.equal(ui.nativeStore.has("g-closed-1"), true);
+
+  const { tabIds } = ui.openInChrome("g-closed-1");
+  continueButton.click();
+  await until(() => ui.dialog.open || ui.status.textContent === "已永久删除 1 个标签组",
+    "manual continuation did not resume deletion", ui.status);
+  if (ui.dialog.open) ui.confirmDelete();
+  await until(() => ui.status.textContent === "已永久删除 1 个标签组", "manual deletion did not finish");
+  const events = ui.events.slice(start);
+  assert.equal(events.some((event) => event.action === "open"), false, "manual mode never asks the Helper to open");
+  assertGroupDeletion(events, tabIds, "g-closed-1");
+  assert.equal(ui.nativeStore.has("g-closed-1"), false);
+  assert.ok(tabIds.every((id) => !ui.tabs.has(id)));
+  assert.equal(ui.visibleKeys().includes(firstClosed), false);
+  assert.equal(ui.$("saved-groups-badge").textContent, "3");
+});
+
+test("cross-window deletion names the other Chrome window and cancellation leaves it intact", async (t) => {
+  const ui = await createFixture(t);
+  ui.saveNative("g-remote", "远处的组", "cyan", ["https://remote.example/"]);
+  const { tabIds } = ui.openInChrome("g-remote", 2);
+  await ui.refresh();
+  const start = ui.events.length;
+  ui.clickAction("native:g-remote", "删");
+  assert.equal(ui.dialog.open, true);
+  assert.match(ui.$("sg-dialog-message").textContent, /其他 Chrome 窗口（2）/);
+  ui.$("sg-dialog-cancel").click();
+  await nextTurn();
+  assert.equal(ui.dialog.open, false);
+  assert.equal(ui.nativeStore.has("g-remote"), true);
+  assert.equal(ui.tabs.get(tabIds[0])?.windowId, 2);
+  assert.deepEqual(ui.events.slice(start), []);
+});
+
+test("changing a native snapshot while confirmation is open blocks deletion", async (t) => {
+  const ui = await createFixture(t);
+  const start = ui.events.length;
+  ui.clickAction(initiallyOpen, "删");
+  assert.equal(ui.dialog.open, true);
+  const record = ui.nativeStore.get("g-open");
+  record.tabs[0].url = "https://changed.example/";
+  ui.confirmDelete();
+  await until(() => ui.status.textContent.includes("发生变化"), "the changed snapshot was not rejected");
+  assert.equal(ui.nativeStore.get("g-open"), record);
+  assert.ok(record.sessionTabIds.every((id) => ui.tabs.has(id)));
+  assert.equal(ui.events.slice(start).some((event) => ["open", "ungroup", "remove"].includes(event.action)), false);
+});
+
+test("an open-state snapshot failure reports an unknown state", async (t) => {
+  const ui = await createFixture(t);
+  ui.failOpenSnapshot();
+  await ui.refresh();
+  assert.match(ui.$("sg-load-error").textContent, /打开状态读取失败.*无法读取已打开的标签组/);
+  assert.match(ui.row(firstClosed).querySelector(".sg-meta").textContent, /状态未知/);
+});
+
+test("PageLens library deletion still succeeds while native listing fails", async (t) => {
+  const ui = await createFixture(t);
+  ui.setListError("测试助手未安装");
+  await ui.refresh();
+  assert.match(ui.$("sg-load-error").textContent, /Chrome 原生组读取失败.*测试助手未安装/);
+  assert.deepEqual(ui.visibleKeys(), [ui.libraryKey]);
+  ui.clickAction(ui.libraryKey, "删");
+  ui.confirmDelete();
+  await until(() => ui.status.textContent === "已永久删除 1 个标签组", "library deletion did not finish");
+  assert.deepEqual(await ui.listLibrary(), []);
+  assert.deepEqual(ui.visibleKeys(), []);
+  assert.match(ui.$("sg-load-error").textContent, /测试助手未安装/);
+  assert.deepEqual([...ui.nativeStore.keys()], ["g-open", "g-closed-1", "g-closed-2"]);
+});
+
+test("dialog submit confirms deletion even when Chrome drops the close event", async (t) => {
+  const ui = await createFixture(t, { dropDialogClose: true });
+  ui.clickAction(ui.libraryKey, "删");
+  ui.confirmDelete();
+  await until(() => ui.status.textContent === "已永久删除 1 个标签组", "submit fallback did not complete deletion");
+  assert.equal(ui.dialog.open, false);
+  assert.equal(ui.dialog.returnValue, "accept");
+  assert.equal(ui.closeEvents(), 0);
+  assert.deepEqual(await ui.listLibrary(), []);
+  assert.equal(ui.visibleKeys().includes(ui.libraryKey), false);
+});

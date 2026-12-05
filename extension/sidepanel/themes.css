@@ -55,14 +55,15 @@ html[data-theme="cyber"] .header{background:repeating-linear-gradient(0deg,trans
 html[data-theme="cyber"] .header::after{content:"";position:absolute;bottom:0;left:0;width:70%;height:2px;background:linear-gradient(90deg,#d67aff 0 22%,transparent 22% 25%,#768aff 25% 75%,transparent 75% 83%,#71baff 83%);pointer-events:none}
 html[data-theme="cyber"] .brand{text-shadow:-1px 0 #ed60e9aa,1px 1px #428effaa}
 html[data-theme="cyber"] .mark{border-radius:2px;transform:rotate(45deg) scale(.7);background:#a780fa;box-shadow:-3px 2px #e15acf,3px -2px #589eff}
-html[data-theme="cyber"] .media-zone{background:linear-gradient(125deg,#201436,#13182f);box-shadow:inset 2px 0 #a978fa}
+html[data-theme="cyber"] .media-zone:not(.utility-dock .media-zone){background:linear-gradient(125deg,#201436,#13182f);box-shadow:inset 2px 0 #a978fa}
+html[data-theme="cyber"] .utility-dock .media-zone{background:transparent;box-shadow:none;border:0}
 html[data-theme="cyber"] .msg.user{border-right:2px solid #8b9dff;border-radius:2px 10px 2px 2px}
 html[data-theme="cyber"] .input-box{background:linear-gradient(110deg,#211435,#171a33);border-color:#7750a4;border-radius:3px 12px 3px 3px}
 html[data-theme="cyber"] .send{border-radius:2px 8px 2px 2px;box-shadow:2px 2px #507cd0}
 html[data-theme="terminal"] body{font-family:"SFMono-Regular",Menlo,Consolas,"PingFang SC",monospace}
 html[data-theme="terminal"] .mark{background:none;width:21px;border-radius:0}
 html[data-theme="terminal"] .mark::before{content:">_";color:var(--accent);font-weight:700}
-html[data-theme="terminal"] :is(.input-box,.ctx-action,.block,.provider-card,.msg.user,.theme-option,.tool-card,.compact-player-bar,.send,.mode-seg,.hist-sort-btn,.session-tab,.session-add-btn,.session-tab-close,.pacer-item,.pacer-resume-btn){border-radius:2px}
+html[data-theme="terminal"] :is(.input-box,.ctx-action,.block,.provider-card,.msg.user,.theme-option,.tool-card,.compact-player-bar,.send,.mode-seg,.hist-sort-btn,.session-tab,.session-add-btn,.session-tab-close,.pacer-item,.pacer-resume-btn,.focus-new-btn,.focus-rail-search,.focus-rail-item,.page-picker-btn,.page-picker-menu,.surface-conflict-btn){border-radius:2px}
 html[data-theme="terminal"] .msg.user{margin-left:0;background:transparent;border-left:2px solid var(--accent)}
 html[data-theme="terminal"] .msg.user::before{content:"❯ ";color:var(--accent)}
 html[data-theme="terminal"] .msg.bot .who{color:var(--teal)}
@@ -88,7 +89,8 @@ html[data-theme]:not([data-theme="default"]) :is(input,textarea)::placeholder{co
 .theme-color-field input[type="text"]{width:0;min-width:0;flex:1;padding:6px 4px;font:11px ui-monospace,monospace;border:1px solid var(--line);border-radius:5px;background:var(--surface);color:var(--ink)}
 /* Custom colors also recolor decorative surfaces while preserving theme shapes. */
 html[data-custom-colors] .header{background:linear-gradient(115deg,var(--accent-soft),var(--surface));border-color:var(--strong-line)}
-html[data-custom-colors] .media-zone{background:linear-gradient(125deg,var(--bg),var(--surface));box-shadow:inset 2px 0 var(--teal)}
+html[data-custom-colors] .media-zone:not(.utility-dock .media-zone){background:linear-gradient(125deg,var(--bg),var(--surface));box-shadow:inset 2px 0 var(--teal)}
+html[data-custom-colors] .utility-dock .media-zone{background:transparent;box-shadow:none;border:0}
 html[data-custom-colors] .input-box{background:var(--subtle-bg);border-color:var(--strong-line)}
 html[data-custom-colors] .mark{background:var(--accent)}
 html[data-custom-colors][data-theme="terminal"] .mark{background:none}
@@ -155,4 +157,592 @@ html[data-custom-colors] .input-box textarea:focus-visible,
 #input:focus-visible {
   outline: none !important;
   box-shadow: none !important;
+}
+
+/* Full-tab focus workspace. Higher specificity than focus-mode.css so theme shape survives either load order. */
+html[data-theme="cyber"][data-surface="tab"] .focus-sidebar{background:linear-gradient(180deg,rgba(163,107,255,.18),transparent 46%),linear-gradient(165deg,#2a1848 0%,#16132e 68%,#100c25 100%);border-right-color:#c293ff;color:var(--ink)}
+html[data-theme="cyber"][data-surface="tab"] .focus-rail-footer{border-top-color:#7750a4}
+html[data-theme="cyber"][data-surface="tab"] :is(.focus-new-btn,.focus-rail-search,.focus-rail-item,.page-picker-btn,.page-picker-menu,.surface-conflict-btn),
+html[data-theme="cyber"][data-surface="tab"] #btn-pick-page,
+html[data-theme="cyber"][data-surface="tab"] .composer .input-box{border-radius:2px 8px 2px 2px}
+html[data-theme="cyber"][data-surface="tab"] .focus-rail-item.is-active{background:#24183f;border-color:#a78bfa;box-shadow:0 0 0 1px rgba(194,147,255,.45),0 0 16px rgba(124,77,255,.28)}
+html[data-theme="cyber"][data-surface="tab"] .composer .input-box{box-shadow:0 8px 28px rgba(0,0,0,.32)}
+html[data-theme="terminal"][data-surface="tab"] .focus-sidebar{background:var(--bg);border-right-color:var(--strong-line);color:var(--ink)}
+html[data-theme="terminal"][data-surface="tab"] :is(.focus-new-btn,.focus-rail-search,.focus-rail-item,.page-picker-btn,.page-picker-menu,.surface-conflict-btn),
+html[data-theme="terminal"][data-surface="tab"] #btn-pick-page,
+html[data-theme="terminal"][data-surface="tab"] .composer .input-box{border-radius:2px}
+html[data-theme="terminal"][data-surface="tab"] .focus-rail-item.is-active{background:var(--surface);border-color:transparent;border-radius:2px;box-shadow:inset 2px 0 var(--accent)}
+html[data-theme="terminal"][data-surface="tab"] .composer .input-box{box-shadow:0 8px 28px rgba(0,0,0,.32)}
+html[data-theme="warm"][data-surface="tab"] .focus-sidebar{background:#f6efe3;border-right-color:#e0d0ba;color:var(--ink);box-shadow:8px 0 28px rgba(74,61,48,.05)}
+html[data-theme="warm"][data-surface="tab"] :is(.focus-new-btn,.focus-rail-search,.focus-rail-item,.page-picker-btn,.surface-conflict-btn),
+html[data-theme="warm"][data-surface="tab"] #btn-pick-page{border-radius:10px 4px 10px 4px}
+html[data-theme="warm"][data-surface="tab"] .page-picker-menu{border-radius:14px 6px 14px 6px}
+html[data-theme="warm"][data-surface="tab"] .focus-rail-item.is-active{background:#fffaf3;border-color:#d7c4a8;box-shadow:inset 2px 0 var(--accent),0 1px 2px rgba(74,61,48,.06),0 10px 22px rgba(74,61,48,.06)}
+html[data-theme="warm"][data-surface="tab"] .composer .input-box{box-shadow:0 8px 22px rgba(74,61,48,.08)}
+html[data-theme="mint"][data-surface="tab"] .focus-sidebar{background:#f3f6d8;border-right-color:#d4dbaa;color:var(--ink)}
+html[data-theme="mint"][data-surface="tab"] .focus-rail-top{padding:14px 14px 12px;gap:10px}
+html[data-theme="mint"][data-surface="tab"] .focus-rail-scroll{padding:8px 10px 16px}
+html[data-theme="mint"][data-surface="tab"] :is(.focus-new-btn,.focus-rail-search,.page-picker-btn,.surface-conflict-btn),
+html[data-theme="mint"][data-surface="tab"] #btn-pick-page{border-radius:999px}
+html[data-theme="mint"][data-surface="tab"] .focus-rail-item{border-radius:14px;padding-top:9px;padding-bottom:9px}
+html[data-theme="mint"][data-surface="tab"] .page-picker-menu{border-radius:16px}
+html[data-theme="mint"][data-surface="tab"] .focus-rail-item.is-active{background:#fcfdec;border-color:#c5d07a;box-shadow:inset 2px 0 var(--accent)}
+@media (max-width:960px){
+  html[data-theme="warm"][data-surface="tab"] #focus-sidebar{box-shadow:8px 0 28px rgba(74,61,48,.05),0 12px 32px rgba(0,0,0,0.18)}
+}
+html[data-custom-colors][data-surface="tab"] .focus-sidebar{background:var(--subtle-bg,var(--bg));border-right-color:var(--line);color:var(--ink);box-shadow:none}
+html[data-custom-colors][data-theme="cyber"][data-surface="tab"] .focus-sidebar{background:linear-gradient(180deg,var(--bg),var(--surface));border-right-color:var(--accent)}
+html[data-custom-colors][data-theme="cyber"][data-surface="tab"] .focus-rail-footer{border-top-color:var(--strong-line)}
+html[data-custom-colors][data-theme="cyber"][data-surface="tab"] .focus-rail-item.is-active{background:var(--surface);border-color:var(--accent);box-shadow:0 0 0 1px var(--accent),0 0 16px color-mix(in srgb,var(--accent) 32%,transparent)}
+html[data-custom-colors][data-theme="cyber"][data-surface="tab"] .composer .input-box{background:var(--subtle-bg);border-color:var(--strong-line);box-shadow:0 8px 28px rgba(0,0,0,.32)}
+html[data-custom-colors][data-theme="warm"][data-surface="tab"] .focus-sidebar{background:var(--subtle-bg,var(--bg));border-right-color:var(--line)}
+html[data-custom-colors][data-theme="warm"][data-surface="tab"] .focus-rail-item.is-active{background:var(--surface);border-color:var(--strong-line);box-shadow:inset 2px 0 var(--accent),0 1px 2px color-mix(in srgb,var(--ink) 8%,transparent)}
+html[data-custom-colors][data-theme="mint"][data-surface="tab"] .focus-sidebar{background:var(--subtle-bg,var(--bg));border-right-color:var(--line)}
+html[data-custom-colors][data-theme="mint"][data-surface="tab"] .focus-rail-item.is-active{background:var(--surface);border-color:var(--accent);box-shadow:inset 2px 0 var(--accent)}
+html[data-custom-colors][data-theme="terminal"][data-surface="tab"] .focus-rail-item.is-active{background:var(--surface);border-color:transparent;box-shadow:inset 2px 0 var(--accent)}
+html[data-custom-colors] .surface-conflict-bar,
+html[data-custom-colors] #surface-conflict-bar{background:var(--warning-bg);border-bottom-color:var(--warning-line);color:var(--warning-ink)}
+html[data-custom-colors] .surface-conflict-dot{background:var(--warning-ink)}
+html[data-custom-colors] .surface-conflict-btn{background:var(--surface);border-color:var(--warning-line);color:var(--warning-ink)}
+@media (max-width:960px){
+  html[data-custom-colors][data-surface="tab"] #focus-sidebar{box-shadow:0 12px 32px rgba(0,0,0,0.18)}
+  html[data-custom-colors][data-theme="cyber"][data-surface="tab"] #focus-sidebar{box-shadow:inset -1px 0 0 var(--accent),0 12px 32px rgba(0,0,0,0.18)}
+  html[data-custom-colors][data-theme="warm"][data-surface="tab"] #focus-sidebar{box-shadow:0 12px 32px rgba(0,0,0,0.18)}
+}
+
+/* Utility dock. Shapes stay with the theme; custom colors repaint with tokens. */
+html[data-theme="cyber"] .utility-dock-bar {
+  background: #16102c;
+  border-bottom-color: #7750a4;
+}
+html[data-theme="cyber"] .dock-pill,
+html[data-theme="cyber"] .dock-panel-close,
+html[data-theme="cyber"] .dock-panel-pin,
+html[data-theme="cyber"] .dock-subtabs,
+html[data-theme="cyber"] .dock-subtab,
+html[data-theme="cyber"] .media-empty-state,
+html[data-theme="cyber"] .utility-dock .media-bar .icon-btn,
+html[data-theme="cyber"] .utility-dock .media-mini-pause {
+  border-radius: 2px 8px 2px 2px;
+}
+html[data-theme="cyber"] .dock-pill.is-active,
+html[data-theme="cyber"] .dock-pill[aria-expanded="true"] {
+  border-color: #c293ff;
+  box-shadow: 0 0 0 1px rgba(194, 147, 255, 0.35);
+}
+html[data-theme="cyber"] .dock-panel-pin.is-pinned,
+html[data-theme="cyber"] .dock-panel-pin[aria-pressed="true"] {
+  background: #2d1b48;
+  color: #c293ff;
+  box-shadow: inset 0 0 0 1px #a78bfa, 0 0 8px rgba(167, 139, 250, 0.35);
+}
+html[data-theme="cyber"] .dock-subtabs,
+html[data-theme="cyber"] .media-empty-state {
+  background: #16102c;
+  border-color: #7750a4;
+}
+html[data-theme="cyber"] .dock-subtab.is-active,
+html[data-theme="cyber"] .dock-subtab[aria-selected="true"] {
+  background: #120e24;
+  border-color: #c293ff;
+  color: #e5dffc;
+  box-shadow: 0 0 0 1px rgba(194, 147, 255, 0.35);
+}
+html[data-theme="cyber"] .utility-dock :is(#window-mail, #dub-queue, #saved-groups-panel).dock-panel[open] {
+  background: #120e24;
+  border-bottom-color: #7750a4;
+}
+html[data-theme="terminal"] .utility-dock-bar {
+  background: var(--bg);
+  border-bottom-color: var(--strong-line);
+}
+html[data-theme="terminal"] .dock-pill,
+html[data-theme="terminal"] .dock-panel-close,
+html[data-theme="terminal"] .dock-panel-pin,
+html[data-theme="terminal"] .dock-subtabs,
+html[data-theme="terminal"] .dock-subtab,
+html[data-theme="terminal"] .dock-mini-btn,
+html[data-theme="terminal"] .media-empty-state,
+html[data-theme="terminal"] .utility-dock .media-bar .icon-btn,
+html[data-theme="terminal"] .utility-dock .media-mini-pause,
+html[data-theme="terminal"] .utility-dock :is(#window-mail, #dub-queue, #saved-groups-panel).dock-panel[open] {
+  border-radius: 2px;
+  box-shadow: none;
+}
+html[data-theme="terminal"] .dock-pill.is-active,
+html[data-theme="terminal"] .dock-pill[aria-expanded="true"] {
+  color: var(--accent);
+  border-color: var(--accent);
+  background: var(--surface);
+  box-shadow: none;
+}
+html[data-theme="terminal"] .dock-panel-pin.is-pinned,
+html[data-theme="terminal"] .dock-panel-pin[aria-pressed="true"] {
+  background: var(--surface);
+  color: var(--accent);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+html[data-theme="terminal"] .dock-subtab.is-active,
+html[data-theme="terminal"] .dock-subtab[aria-selected="true"] {
+  background: var(--surface);
+  border-color: var(--accent);
+  color: var(--ink);
+  box-shadow: none;
+}
+html[data-theme="terminal"] .utility-dock[data-dock-pinned="true"] :is(#window-mail, #dub-queue, #saved-groups-panel).dock-panel[open] {
+  border-bottom-color: var(--accent);
+  box-shadow: none;
+}
+html[data-theme="warm"] .utility-dock-bar {
+  background: #f6efe3;
+  border-bottom-color: #e0d0ba;
+}
+html[data-theme="warm"] .utility-dock :is(#window-mail, #dub-queue, #saved-groups-panel).dock-panel[open] {
+  background: #fffaf3;
+  border-bottom-color: #e0d0ba;
+}
+html[data-theme="warm"] .dock-subtabs,
+html[data-theme="warm"] .media-empty-state {
+  background: #f8f1e5;
+  border-color: #e0d0ba;
+}
+html[data-theme="warm"] .dock-subtab.is-active,
+html[data-theme="warm"] .dock-subtab[aria-selected="true"] {
+  background: #fffaf3;
+  border-color: #e0d0ba;
+  box-shadow: 0 1px 2px rgba(74, 61, 48, 0.06);
+}
+html[data-theme="mint"] .utility-dock-bar {
+  background: #f3f6d8;
+  border-bottom-color: #d4dbaa;
+}
+html[data-theme="mint"] .dock-pill,
+html[data-theme="mint"] .dock-panel-close,
+html[data-theme="mint"] .dock-panel-pin,
+html[data-theme="mint"] .dock-mini-btn,
+html[data-theme="mint"] .dock-subtab,
+html[data-theme="mint"] .utility-dock .media-bar .icon-btn,
+html[data-theme="mint"] .utility-dock .media-mini-pause {
+  border-radius: 999px;
+}
+html[data-theme="mint"] .dock-subtabs,
+html[data-theme="mint"] .media-empty-state {
+  border-radius: 10px;
+  border-color: #d4dbaa;
+  background: #f3f6d8;
+}
+html[data-theme="mint"] .media-empty-state {
+  background: #fafbe9;
+}
+html[data-theme="mint"] .dock-subtab.is-active,
+html[data-theme="mint"] .dock-subtab[aria-selected="true"] {
+  background: #fcfdec;
+  border-color: #d4dbaa;
+}
+html[data-theme="mint"] .utility-dock :is(#window-mail, #dub-queue, #saved-groups-panel).dock-panel[open] {
+  background: #fcfdec;
+  border-bottom-color: #d4dbaa;
+}
+html[data-theme="cyber"] .sg-ax-banner {
+  border-radius: 2px 8px 2px 2px;
+}
+html[data-theme="cyber"] .sg-ax-banner:not(.sg-helper-error) {
+  background: #16102c;
+  border-color: #44325f;
+}
+html[data-theme="cyber"] .sg-toolbar > .mini,
+html[data-theme="cyber"] .sg-filter-row > .mini,
+html[data-theme="cyber"] .sg-batch-bar > .mini,
+html[data-theme="cyber"] .sg-ax-ops > .mini {
+  border-radius: 2px 8px 2px 2px;
+  background: #16102c;
+  border-color: #44325f;
+}
+html[data-theme="cyber"] .sg-batch-bar > .sg-danger-btn:not(:disabled) {
+  color: var(--danger);
+  border-color: var(--danger-line);
+  background: var(--danger-bg, var(--bg));
+}
+html[data-theme="cyber"] .sg-batch-bar > .sg-danger-btn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--danger) 12%, var(--surface));
+  border-color: var(--danger);
+}
+html[data-theme="cyber"] .sg-toolbar > button:disabled,
+html[data-theme="cyber"] .sg-filter-row > button:disabled,
+html[data-theme="cyber"] .sg-batch-bar > button:disabled,
+html[data-theme="cyber"] .sg-ax-ops > button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+  color: var(--muted);
+  border-color: var(--line);
+  background: var(--bg);
+}
+html[data-theme="terminal"] .sg-ax-banner,
+html[data-theme="terminal"] .sg-toolbar > .mini,
+html[data-theme="terminal"] .sg-filter-row > .mini,
+html[data-theme="terminal"] .sg-batch-bar > .mini,
+html[data-theme="terminal"] .sg-ax-ops > .mini {
+  border-radius: 2px;
+}
+html[data-theme="warm"] .sg-ax-banner {
+  border-radius: 10px 4px 10px 4px;
+}
+html[data-theme="warm"] .sg-ax-banner:not(.sg-helper-error) {
+  background: #fffaf3;
+  border-color: #e0d0ba;
+}
+html[data-theme="warm"] .sg-ax-ops > .mini {
+  border-radius: 8px 3px 8px 3px;
+  background: #fffaf3;
+  border-color: #e0d0ba;
+}
+html[data-theme="mint"] .sg-ax-banner {
+  border-radius: 12px;
+}
+html[data-theme="mint"] .sg-ax-banner:not(.sg-helper-error) {
+  background: #fafbe9;
+  border-color: #d4dbaa;
+}
+html[data-theme="mint"] .sg-toolbar > .mini,
+html[data-theme="mint"] .sg-filter-row > .mini,
+html[data-theme="mint"] .sg-batch-bar > .mini,
+html[data-theme="mint"] .sg-ax-ops > .mini {
+  border-radius: 8px;
+}
+html[data-theme="cyber"] .utility-dock .window-mail-compose :is(select, textarea) {
+  border-radius: 2px 8px 2px 2px;
+  background: #100c25;
+  border-color: #44325f;
+}
+html[data-theme="cyber"] .utility-dock .window-mail-compose :is(select, textarea):hover {
+  border-color: #7750a4;
+}
+html[data-theme="cyber"] .utility-dock .window-mail-compose :is(select, textarea):is(:focus, :focus-visible) {
+  border-color: #c293ff;
+}
+html[data-theme="terminal"] .utility-dock .window-mail-compose :is(select, textarea) {
+  border-radius: 2px;
+  background: var(--bg);
+  border-color: var(--line);
+}
+html[data-theme="terminal"] .utility-dock .window-mail-compose :is(select, textarea):hover {
+  border-color: var(--strong-line, var(--line));
+}
+html[data-theme="mint"] .utility-dock .window-mail-compose :is(select, textarea) {
+  border-radius: 10px;
+}
+
+@media (min-width: 1080px) {
+  html[data-theme="cyber"][data-surface="tab"] .utility-dock-bar {
+    background: #16102c;
+    border-color: #a36bff;
+    border-radius: 2px 8px 2px 2px;
+    box-shadow: 0 0 0 1px rgba(194, 147, 255, 0.28), 0 0 16px rgba(124, 77, 255, 0.2);
+  }
+  html[data-theme="cyber"][data-surface="tab"] .utility-dock :is(#window-mail, #dub-queue, #saved-groups-panel).dock-panel[open] {
+    border: 1px solid #a78bfa;
+    border-radius: 2px 12px 2px 2px;
+    background: #120e24;
+    box-shadow: 0 18px 48px rgba(0, 0, 0, 0.5), 0 0 0 1px rgba(194, 147, 255, 0.35);
+  }
+  html[data-theme="terminal"][data-surface="tab"] .utility-dock-bar {
+    background: var(--bg);
+    border-color: var(--strong-line);
+    border-radius: 2px;
+    box-shadow: none;
+  }
+  html[data-theme="terminal"][data-surface="tab"] .utility-dock :is(#window-mail, #dub-queue, #saved-groups-panel).dock-panel[open] {
+    border: 1px solid var(--strong-line);
+    border-radius: 2px;
+    background: var(--surface);
+    box-shadow: 0 16px 40px rgba(0, 0, 0, 0.45);
+  }
+  html[data-theme="warm"][data-surface="tab"] .utility-dock-bar {
+    background: #f6efe3;
+    border-color: #e0d0ba;
+    box-shadow: none;
+  }
+  html[data-theme="warm"][data-surface="tab"] .utility-dock :is(#window-mail, #dub-queue, #saved-groups-panel).dock-panel[open] {
+    border: 1px solid #e0d0ba;
+    background: #fffaf3;
+    box-shadow: 0 16px 40px rgba(74, 61, 48, 0.12), 0 2px 8px rgba(74, 61, 48, 0.06);
+  }
+  html[data-theme="mint"][data-surface="tab"] .utility-dock-bar {
+    background: #f3f6d8;
+    border-color: #d4dbaa;
+    border-radius: 999px;
+    box-shadow: none;
+  }
+  html[data-theme="mint"][data-surface="tab"] .utility-dock :is(#window-mail, #dub-queue, #saved-groups-panel).dock-panel[open] {
+    border: 1px solid #d4dbaa;
+    border-radius: 16px;
+    background: #fcfdec;
+    box-shadow: 0 16px 40px rgba(61, 72, 37, 0.1), 0 2px 8px rgba(61, 72, 37, 0.05);
+  }
+  html[data-custom-colors][data-surface="tab"] .utility-dock-bar {
+    background: var(--subtle-bg, var(--bg));
+    border-color: var(--strong-line, var(--line));
+    box-shadow: none;
+  }
+  html[data-theme="cyber"][data-surface="tab"] .utility-dock[data-dock-pinned="true"] :is(#window-mail, #dub-queue, #saved-groups-panel).dock-panel[open] {
+    border-color: #c293ff;
+    box-shadow: 0 18px 48px rgba(0, 0, 0, 0.5), 0 0 0 1px #a78bfa;
+  }
+  html[data-theme="terminal"][data-surface="tab"] .utility-dock[data-dock-pinned="true"] :is(#window-mail, #dub-queue, #saved-groups-panel).dock-panel[open] {
+    border-color: var(--accent);
+    box-shadow: none;
+  }
+  html[data-theme="warm"][data-surface="tab"] .utility-dock[data-dock-pinned="true"] :is(#window-mail, #dub-queue, #saved-groups-panel).dock-panel[open] {
+    border-color: color-mix(in srgb, var(--accent) 45%, #e0d0ba);
+    background: #fffaf3;
+    box-shadow: 0 18px 44px rgba(74, 61, 48, 0.16), 0 0 0 1px color-mix(in srgb, var(--accent) 22%, transparent);
+  }
+  html[data-theme="mint"][data-surface="tab"] .utility-dock[data-dock-pinned="true"] :is(#window-mail, #dub-queue, #saved-groups-panel).dock-panel[open] {
+    border-color: #d4dbaa;
+    box-shadow: 0 18px 44px rgba(61, 72, 37, 0.12), 0 0 0 1px #d4dbaa;
+  }
+  html[data-custom-colors][data-surface="tab"] .utility-dock :is(#window-mail, #dub-queue, #saved-groups-panel).dock-panel[open] {
+    background: var(--surface);
+    border-color: var(--strong-line, var(--line));
+    color: var(--ink);
+    box-shadow: 0 16px 42px color-mix(in srgb, var(--ink) 18%, transparent), 0 2px 8px color-mix(in srgb, var(--ink) 8%, transparent);
+  }
+  html[data-custom-colors][data-surface="tab"] .utility-dock[data-dock-pinned="true"] :is(#window-mail, #dub-queue, #saved-groups-panel).dock-panel[open] {
+    background: var(--surface);
+    border-color: color-mix(in srgb, var(--accent) 45%, var(--strong-line, var(--line)));
+    color: var(--ink);
+    box-shadow: 0 18px 44px color-mix(in srgb, var(--ink) 16%, transparent), 0 0 0 1px color-mix(in srgb, var(--accent) 22%, transparent);
+  }
+}
+
+html[data-custom-colors] .utility-dock-bar {
+  background: var(--subtle-bg, var(--bg));
+  border-color: var(--line);
+}
+html[data-custom-colors] .dock-pill {
+  color: var(--muted);
+}
+html[data-custom-colors] .dock-pill:hover {
+  background: var(--surface);
+  border-color: var(--line);
+  color: var(--ink);
+}
+html[data-custom-colors] .dock-pill.is-active,
+html[data-custom-colors] .dock-pill[aria-expanded="true"] {
+  background: var(--surface);
+  border-color: var(--accent);
+  color: var(--accent);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 35%, transparent);
+}
+html[data-custom-colors] .dock-pill.has-activity .dock-badge,
+html[data-custom-colors] .dock-pill.is-active .dock-badge {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+html[data-custom-colors] .dock-pill.is-busy .dock-badge {
+  background: color-mix(in srgb, var(--ok, #3f7d4e) 16%, var(--surface));
+  color: var(--ok, #3f7d4e);
+}
+html[data-custom-colors] .dock-pill.is-busy:has(.dock-badge:empty)::after {
+  background: var(--ok, #3f7d4e);
+}
+html[data-custom-colors] .utility-dock :is(#window-mail, #dub-queue, #saved-groups-panel).dock-panel[open] {
+  background: var(--surface);
+  border-color: var(--line);
+  color: var(--ink);
+}
+html[data-custom-colors] .dock-panel-title {
+  color: var(--ink);
+}
+html[data-custom-colors] .dock-panel-meta,
+html[data-custom-colors] .dock-panel-close {
+  color: var(--muted);
+}
+html[data-custom-colors] .dock-panel-head {
+  border-bottom-color: var(--line);
+}
+html[data-custom-colors] .dock-panel-close:hover {
+  background: var(--hover-bg, var(--bg));
+  color: var(--ink);
+}
+html[data-custom-colors] .utility-dock .window-mail-compose :is(select, textarea) {
+  background: var(--subtle-bg, var(--bg));
+  border-color: var(--line);
+  color: var(--ink);
+}
+html[data-custom-colors] .utility-dock .window-mail-compose select option {
+  background: var(--surface);
+  color: var(--ink);
+}
+html[data-custom-colors] .utility-dock .window-mail-compose :is(select, textarea):hover {
+  border-color: var(--strong-line, var(--line));
+}
+html[data-custom-colors] .utility-dock .window-mail-compose :is(select, textarea):is(:focus, :focus-visible) {
+  border-color: var(--accent);
+  outline: none;
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 18%, transparent);
+}
+html[data-custom-colors] .dock-panel-pin {
+  background: transparent;
+  color: var(--muted);
+}
+html[data-custom-colors] .dock-panel-pin:hover {
+  background: var(--hover-bg, var(--bg));
+  color: var(--ink);
+}
+html[data-custom-colors] .dock-panel-pin.is-pinned,
+html[data-custom-colors] .dock-panel-pin[aria-pressed="true"] {
+  background: var(--accent-soft);
+  color: var(--accent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 55%, transparent);
+}
+html[data-custom-colors] .dock-subtabs {
+  background: var(--subtle-bg, var(--bg));
+  border-color: var(--line);
+}
+html[data-custom-colors] .dock-subtab {
+  background: transparent;
+  color: var(--muted);
+}
+html[data-custom-colors] .dock-subtab:hover {
+  color: var(--ink);
+}
+html[data-custom-colors] .dock-subtab.is-active,
+html[data-custom-colors] .dock-subtab[aria-selected="true"] {
+  background: var(--surface);
+  border-color: var(--line);
+  color: var(--ink);
+  box-shadow: 0 1px 2px color-mix(in srgb, var(--ink) 8%, transparent);
+}
+html[data-custom-colors] .dock-subtab-count {
+  background: color-mix(in srgb, var(--ink) 8%, transparent);
+  color: var(--muted);
+}
+html[data-custom-colors] .dock-subtab.is-active .dock-subtab-count,
+html[data-custom-colors] .dock-subtab[aria-selected="true"] .dock-subtab-count {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+html[data-custom-colors] .dock-mini-btn {
+  border-color: color-mix(in srgb, var(--accent) 30%, var(--line));
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+html[data-custom-colors] .dock-mini-btn:hover {
+  background: var(--surface);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+html[data-custom-colors] .dock-mini-btn:active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--on-solid, var(--surface));
+}
+html[data-custom-colors] .media-empty-state {
+  border-color: var(--line);
+  background: var(--subtle-bg, var(--bg));
+}
+html[data-custom-colors] .media-empty-title {
+  color: var(--ink);
+}
+html[data-custom-colors] .media-empty-desc {
+  color: var(--muted);
+}
+html[data-custom-colors] .dock-pill.has-media:not(.is-busy):has(.dock-badge:empty)::after {
+  background: var(--teal, var(--accent));
+}
+html[data-custom-colors] .utility-dock .media-bar {
+  border-bottom-color: var(--line);
+}
+html[data-custom-colors] .utility-dock[data-dock-pinned="true"] :is(#window-mail, #dub-queue, #saved-groups-panel).dock-panel[open] {
+  border-bottom-color: color-mix(in srgb, var(--accent) 40%, var(--line));
+}
+html[data-custom-colors] .sg-ax-banner {
+  color: var(--ink);
+}
+html[data-custom-colors] .sg-ax-banner:not(.sg-helper-error) {
+  border-color: var(--line);
+  background: var(--subtle-bg, var(--bg));
+}
+html[data-custom-colors] .sg-ax-banner.sg-helper-error {
+  border-color: var(--warning-line, var(--line));
+  background: var(--warning-bg, var(--bg));
+}
+html[data-custom-colors] .sg-ax-text {
+  color: var(--muted);
+}
+html[data-custom-colors] .sg-helper-error #sg-ax-text,
+html[data-custom-colors] .sg-ax-banner.sg-helper-error .sg-ax-text {
+  color: var(--warning-ink, var(--ink));
+}
+html[data-custom-colors] .sg-toolbar > .mini,
+html[data-custom-colors] .sg-filter-row > .mini,
+html[data-custom-colors] .sg-batch-bar > .mini,
+html[data-custom-colors] .sg-ax-ops > .mini {
+  background: var(--bg);
+  border-color: var(--line);
+}
+html[data-custom-colors] .sg-batch-bar > .sg-danger-btn:not(:disabled) {
+  color: var(--danger);
+  border-color: var(--danger-line);
+  background: var(--danger-bg, var(--bg));
+}
+html[data-custom-colors] .sg-batch-bar > .sg-danger-btn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--danger) 12%, var(--surface));
+  border-color: var(--danger);
+}
+html[data-custom-colors] .sg-danger-btn:disabled,
+html[data-custom-colors] .sg-toolbar > button:disabled,
+html[data-custom-colors] .sg-filter-row > button:disabled,
+html[data-custom-colors] .sg-batch-bar > button:disabled,
+html[data-custom-colors] .sg-ax-ops > button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+  color: var(--muted);
+  border-color: var(--line);
+  background: var(--bg);
+}
+
+@media (forced-colors: active) {
+  html[data-theme] .utility-dock :is(button.dock-pill, button.dock-panel-close, button.dock-panel-pin, button.dock-subtab, button.dock-mini-btn):focus-visible,
+  html[data-custom-colors] .utility-dock :is(button.dock-pill, button.dock-panel-close, button.dock-panel-pin, button.dock-subtab, button.dock-mini-btn):focus-visible,
+  html[data-theme] .utility-dock .window-mail-compose :is(select, textarea):is(:focus, :focus-visible),
+  html[data-custom-colors] .utility-dock .window-mail-compose :is(select, textarea):is(:focus, :focus-visible) {
+    outline: 2px solid CanvasText;
+    outline-offset: 2px;
+  }
+  html[data-theme][data-surface="tab"] .utility-dock[data-dock-pinned="true"] :is(#window-mail, #dub-queue, #saved-groups-panel).dock-panel[open],
+  html[data-custom-colors][data-surface="tab"] .utility-dock[data-dock-pinned="true"] :is(#window-mail, #dub-queue, #saved-groups-panel).dock-panel[open] {
+    border: 1px solid Highlight;
+    outline: 2px solid Highlight;
+    box-shadow: none;
+    background: Canvas;
+    color: CanvasText;
+    forced-color-adjust: auto;
+  }
+  html[data-theme] .dock-panel-pin.is-pinned,
+  html[data-theme] .dock-panel-pin[aria-pressed="true"],
+  html[data-custom-colors] .dock-panel-pin.is-pinned,
+  html[data-custom-colors] .dock-panel-pin[aria-pressed="true"],
+  html[data-theme] .dock-subtab.is-active,
+  html[data-theme] .dock-subtab[aria-selected="true"],
+  html[data-custom-colors] .dock-subtab.is-active,
+  html[data-custom-colors] .dock-subtab[aria-selected="true"] {
+    border: 1px solid Highlight;
+    background: Canvas;
+    color: Highlight;
+    box-shadow: none;
+    forced-color-adjust: auto;
+  }
+  html[data-theme] .dock-subtabs,
+  html[data-theme] .media-empty-state,
+  html[data-theme] .dock-mini-btn,
+  html[data-custom-colors] .dock-subtabs,
+  html[data-custom-colors] .media-empty-state,
+  html[data-custom-colors] .dock-mini-btn {
+    border: 1px solid ButtonText;
+    background: Canvas;
+    color: ButtonText;
+    box-shadow: none;
+  }
 }

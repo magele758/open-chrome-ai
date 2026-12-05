@@ -1,4 +1,5 @@
 import { DELEGATE_STORAGE_KEY, MAX_CONCURRENT_TASKS } from "./agent/delegate.js";
+import { isExtensionPanelSender, resolvePanelSenderWindowId } from "./panel-sender.js";
 
 export const mailKey = (id) => `pl.windowMail.${id}`;
 export const WORK_STATUS = { running: "执行中", done: "已完成", failed: "失败", cancelled: "已取消", needs_approval: "待批准" };
@@ -66,20 +67,11 @@ export function waitForWindowResult(from, id, signal) {
 }
 
 function requireSidePanelSender(sender) {
-  const panelUrl = chrome.runtime.getURL("sidepanel/index.html");
-  if (!sender || sender.tab || sender.url !== panelUrl) throw new Error("仅侧栏可发送窗口消息。");
+  if (!isExtensionPanelSender(sender)) throw new Error("仅侧栏或独立标签页可发送窗口消息。");
 }
 
-// Only the context for this sender counts. Missing documentId or windowId -1 is not a match.
-async function boundWindowId(sender) {
-  if (!sender.documentId) return null;
-  const panelUrl = chrome.runtime.getURL("sidepanel/index.html");
-  const panels = await chrome.runtime.getContexts({
-    contextTypes: ["SIDE_PANEL"], documentUrls: [panelUrl], documentIds: [sender.documentId],
-  });
-  const mine = panels.find(p => p.documentId === sender.documentId);
-  if (!mine || !Number.isInteger(mine.windowId) || mine.windowId < 0) return null;
-  return mine.windowId;
+function boundWindowId(sender) {
+  return resolvePanelSenderWindowId(sender);
 }
 
 export function installWindowMail(manager, researchWindows = null, options = {}) {
@@ -89,7 +81,8 @@ export function installWindowMail(manager, researchWindows = null, options = {})
   async function deliver(msg, sender) {
     const { from, to, kind } = msg;
     requireSidePanelSender(sender);
-    if (await boundWindowId(sender) !== from) throw new Error("发送侧栏与窗口不匹配。");
+    const bound = await boundWindowId(sender);
+    if (bound == null || bound !== from) throw new Error("发送侧栏与窗口不匹配。");
     const text = String(msg.text ?? "").trim();
     if (!text || text.length > 8000) throw new Error("消息长度须为 1 至 8000 个字符。");
     const requestKey = typeof msg.requestKey === "string" ? msg.requestKey.slice(0, 500) : "";
