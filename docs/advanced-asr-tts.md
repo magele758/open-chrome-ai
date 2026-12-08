@@ -55,6 +55,23 @@ curl -sS http://127.0.0.1:18789/health
 
 扩展**不会**调用服务端本机路径接口（`/v1/transcribe_path`）。那只适合 GPU 机器上的文件，不适合浏览器。
 
+## 配音（Index-TTS 2.5 / OpenAI /v1）
+
+设置 → 配音（高级，可选）：
+
+- 预设 **Index-TTS 2.5（OpenAI /v1）**；`base_url` 占位 `http://127.0.0.1:8022/v1`；模型名 `IndexTTS-2.5`
+- 可选：默认音色名 `voice`（服务端已上传的音色）、API Key
+- **测试连接**：`GET /v1/models`，不占 GPU
+- **上传音色**：`POST /v1/audio/voices`，multipart 字段 `audio_sample`、`consent`、`name`、`speaker_description`
+- **合成**：`POST /v1/audio/speech`，JSON：`model`、`input`、`voice`、`response_format: "wav"`、`speed`、`extra_params: { lang, text_normalization: true }`
+- **语速 `speed` 与 Gradio 的 `duration_factor` 相反**：`speed > 1` 更快，`< 1` 更慢（通用 OpenAI `/v1` 输入范围 0.25–4，但 IndexTTS 2.5 服务端原生只校验 `0.5–2.0`）。显式设置的 `speed` 优先；未设置时由 `duration_factor` 换算（`speed = 1 / duration_factor`）
+- **配音并发 `tts.concurrency`**：配音并发数，范围 1–4。OpenAI `/v1` 默认 2，Gradio 及其他接口默认 1。并发数不参与缓存键计算，调整不会使已有配音缓存失效。IndexTTS-2.5 推荐 2 路以兼顾吞吐与稳定性。切换预设会清掉已保存的并发数，改用新协议的默认值
+- **参考音缓存**：每个说话人的参考音只上传一次（按参考 blob 缓存音色名）；服务端重启丢失音色（400/404）时自动重新上传一次（重试保留该行的 `emo_audio` / `emo_alpha`）。填了默认 `voice` 且没有参考音时，直接用该音色名
+- **逐句情绪参考音**：实时同传为某句提供情绪参考音（`emotionBlob`）时，`POST /v1/audio/speech` 在 `extra_params` 中附带 `emo_audio`（`data:audio/wav;base64,...`）和 `emo_alpha`（默认 `0.8`，与 Gradio 情绪参考音频权重一致）
+  - 说话人音色仍只经 `POST /v1/audio/voices` 上传一次并跨句复用；逐句情绪参考音随 `/v1/audio/speech` 内联发送，**不会**上传到 `/v1/audio/voices`，不污染服务端音色列表
+  - 没有逐句情绪参考音（空、`null` 或大小为 0）时，不发送 `emo_audio` / `emo_alpha`，服务端沿用同一说话人的情绪缓存
+- Gradio 的 `/gen_single` 仍然支持，两种预设并存：切换预设后表单字段随协议变化，Gradio 模式仍显示 `duration_factor`
+
 ## 配音（Index-TTS 2.5 / Gradio）
 
 设置 → 配音（高级，可选）：
@@ -72,6 +89,10 @@ Index-TTS 2.5 的 `/gen_single` 共 26 个参数。扩展固定：
 - `text` + `lang_choice`（默认 `ZH`）
 
 不是对口型。多人、音乐底、DRM 页效果会差。同传时会关掉原片扬声器，只留中文配音；点「停止同传」后恢复。
+
+翻译上下文默认 `sentence`：按语义句合并翻译，含未标注说话人的字幕合并与跨窗口整句保护。需要逐条字幕时改为 `cue`。
+
+`playbackMode` 可在两种播放方式间切换：`sync` 跟随时间轴，偏短句微调至最低 0.90x 减少静音空档；`stream` 无间隔连续播报。
 
 「测试连接」只打 `GET {base_url}/gradio_api/info`，确认有 `/gen_single`，不占 GPU。
 

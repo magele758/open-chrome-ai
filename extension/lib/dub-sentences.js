@@ -67,10 +67,12 @@ export async function restoreSentenceBreaks(text, ask) {
   return { breaks, parts };
 }
 
+const isUnknownSpeaker = s => !s || String(s).startsWith('unassigned:');
+
 function canMerge(group, cue, maxSeconds, maxGap) {
   const prev = group.cues[group.cues.length - 1];
   const first = group.cues[0];
-  if (prev.speaker !== cue.speaker) return false;
+  if (prev.speaker !== cue.speaker && !(isUnknownSpeaker(prev.speaker) && isUnknownSpeaker(cue.speaker))) return false;
   if (prev.overlap || cue.overlap) return false;
   // 1µs absorbs binary rounding so a gap of 0.35 still counts as <= maxGap.
   if (cue.start - prev.end > maxGap + 1e-6) return false;
@@ -225,7 +227,7 @@ export function splitZhProportional(zh, sources) {
 }
 
 /** Map restored break indexes back onto cues. Null keeps the caller's groupSentences result. */
-export function sentenceUnitsFromRestore(cues, restored) {
+export function sentenceUnitsFromRestore(cues, restored, options = {}) {
   if (!Array.isArray(cues) || !cues.length || !restored?.breaks || !restored.parts) return null;
   const text = cues.map(cue => String(cue.src || '')).join(' ');
   if (restored.parts.join('') !== text) return null;
@@ -259,7 +261,7 @@ export function sentenceUnitsFromRestore(cues, restored) {
       const id = localStart === 0 && localEnd === src.length ? cues[n].id : `${cues[n].id}@${localStart}`;
       slice.push({ ...cues[n], id, start, end, src: part, originalCueId: cues[n].originalCueId || cues[n].id, charStart: localStart, charEnd: localEnd, timingQuality: 'estimated' });
     }
-    if (slice.length) units.push(...groupSentences(slice));
+    if (slice.length) units.push(...groupSentences(slice, options));
   }
   return units.length ? units : null;
 }

@@ -13,9 +13,12 @@ import {
   loadFullMediaArchive,
   cleanExpiredMediaArchives,
   deleteMediaArchive,
+  mapTimelineToCompact,
+  enforceArchiveStorageBudget,
   ARCHIVE_TTL_DAYS,
 } from "../lib/audio-composer.js";
-import { idbSet } from "../lib/idb-kv.js";
+import { muxOpusPacketsToOgg, isValidAudioHeader, encodeAudioForStorage, audioExtensionForMime, oggCrc32 } from "../lib/audio-codec.js";
+import { idbSet, idbGet } from "../lib/idb-kv.js";
 
 console.log("--- 1. Testing PCM Extraction & Encoding ---");
 const sampleRate = 16000;
@@ -148,5 +151,166 @@ await deleteMediaArchive("to-delete");
 assert.equal(await loadFullMediaArchive("to-delete"), null, "Archive is deleted after deleteMediaArchive");
 console.log("PASS: Delete media archive");
 
+console.log("--- 6. Testing Ogg/Opus muxer ---");
+const silence = Uint8Array.from([0xf8, 0xff, 0xfe]); // valid 20 ms CELT silence packet
+const oggBuf = muxOpusPacketsToOgg(Array.from({ length: 120 }, () => silence), { serialNumber: 0x1234abcd });
+const ogg = new Uint8Array(oggBuf);
+assert.ok(isValidAudioHeader(ogg), "Ogg header is recognised");
+// Independent bitwise CRC (poly 0x04C11DB7, MSB-first, init 0, no xorout).
+const refCrc = bytes => {
+  let crc = 0;
+  for (const b of bytes) {
+    crc ^= b << 24;
+    for (let k = 0; k < 8; k++) crc = (crc & 0x80000000) ? (crc << 1) ^ 0x04c11db7 : crc << 1;
+  }
+  return crc >>> 0;
+};
+const pages = [];
+for (let off = 0; off < ogg.length; ) {
+  assert.equal(String.fromCharCode(...ogg.subarray(off, off + 4)), "OggS", "page magic");
+  const dv = new DataView(ogg.buffer, off);
+  const nseg = ogg[off + 26];
+  let body = 0;
+  for (let i = 0; i < nseg; i++) body += ogg[off + 27 + i];
+  const size = 27 + nseg + body;
+  const page = ogg.slice(off, off + size);
+  const stored = new DataView(page.buffer).getUint32(22, true);
+  page.fill(0, 22, 26);
+  assert.equal(refCrc(page), stored, "page CRC matches reference");
+  assert.equal(oggCrc32(page), stored, "oggCrc32 matches");
+  pages.push({ type: ogg[off + 4 + 1], granule: dv.getBigInt64(6, true), serial: dv.getUint32(14, true), seq: dv.getUint32(18, true), body: ogg.slice(off + 27 + nseg, off + size) });
+  off += size;
+}
+assert.ok(pages.length >= 5, "head + tags + >=3 audio pages (120 packets / 50 per page)");
+assert.equal(pages[0].type, 0x02, "BOS on first page");
+assert.equal(String.fromCharCode(...pages[0].body.subarray(0, 8)), "OpusHead");
+assert.equal(pages[0].body[8], 1, "OpusHead version 1");
+assert.equal(pages[0].body[9], 1, "mono");
+assert.equal(new DataView(pages[0].body.buffer, pages[0].body.byteOffset).getUint16(10, true), 312, "pre-skip");
+assert.equal(String.fromCharCode(...pages[1].body.subarray(0, 8)), "OpusTags");
+assert.deepEqual(pages.map(p => p.seq), pages.map((_, i) => i), "sequence numbers are contiguous");
+assert.ok(pages.every(p => p.serial === 0x1234abcd), "serial is shared");
+assert.equal(pages.at(-1).type & 0x04, 0x04, "EOS on last page");
+assert.equal(pages.slice(0, -1).filter(p => p.type & 0x04).length, 0, "EOS only on last page");
+assert.equal(pages.at(-1).granule, BigInt(120 * 960), "final granule without totalSamples matches total decoded samples");
+assert.equal(pages[2].granule, BigInt(50 * 960), "intermediate granule follows RFC 7845 §4.3 without double-counting pre-skip");
+const trimmedOgg = new Uint8Array(muxOpusPacketsToOgg(Array.from({ length: 101 }, () => silence), { serialNumber: 0x5678, totalSamples: 96000 }));
+const trimmedPages = [];
+for (let off = 0; off < trimmedOgg.length; ) {
+  const dv = new DataView(trimmedOgg.buffer, off);
+  const nseg = trimmedOgg[off + 26];
+  let body = 0;
+  for (let i = 0; i < nseg; i++) body += trimmedOgg[off + 27 + i];
+  trimmedPages.push({ granule: dv.getBigInt64(6, true) });
+  off += 27 + nseg + body;
+}
+assert.equal(trimmedPages[2].granule, BigInt(50 * 960), "trimmed intermediate granule");
+assert.equal(trimmedPages.at(-1).granule, BigInt(312 + 96000), "trimmed EOS granule preserves full totalSamples after pre-skip");
+assert.ok(isValidAudioHeader(await wavBlob.arrayBuffer()) && !isValidAudioHeader(new Uint8Array(64)), "header validation");
+assert.equal(audioExtensionForMime("audio/ogg; codecs=opus"), ".ogg");
+console.log("PASS: Ogg/Opus muxer");
+
+console.log("--- 6.1 Testing encodeAudioForStorage ---");
+const fakeWav = encodeMonoWav(new Float32Array(24000 * 2).fill(0.1), 24000); // 2 s @ 24 kHz
+const wavBytes = await fakeWav.arrayBuffer();
+const plain = await encodeAudioForStorage(fakeWav);
+assert.equal(plain.compressed, false, "Node has no WebCodecs: falls back");
+assert.equal(plain.buffer.byteLength, wavBytes.byteLength);
+assert.equal(plain.mime, "audio/wav");
+const alreadyOgg = await encodeAudioForStorage(new Blob([oggBuf], { type: "audio/ogg" }));
+assert.deepEqual([alreadyOgg.compressed, alreadyOgg.mime, alreadyOgg.buffer.byteLength], [true, "audio/ogg", oggBuf.byteLength]);
+assert.deepEqual(await encodeAudioForStorage(null), { buffer: null, mime: "audio/wav", compressed: false });
+let configured, encoded = 0, packetSize = 20;
+globalThis.AudioData = class { constructor(init) { this.init = init; } close() {} };
+globalThis.AudioEncoder = class {
+  static async isConfigSupported(config) { return { supported: config.codec === "opus" }; }
+  constructor({ output }) { this.output = output; this.encodeQueueSize = 0; }
+  configure(config) { configured = config; }
+  encode() { encoded++; this.output({ byteLength: packetSize, copyTo: dest => dest.fill(0xf8) }, {}); }
+  async flush() {}
+  close() {}
+};
+try {
+  const opus = await encodeAudioForStorage(fakeWav, { bitrate: 16000 });
+  assert.equal(opus.compressed, true);
+  assert.equal(opus.mime, "audio/ogg; codecs=opus");
+  assert.ok(isValidAudioHeader(opus.buffer) && opus.buffer.byteLength < wavBytes.byteLength, "smaller Ogg output");
+  assert.equal(encoded, 101, "2 s + 312 pre-skip flush => 101 frames of 20 ms");
+  assert.equal(configured.bitrate, 16000);
+  assert.equal(configured.sampleRate, 48000);
+  // Output not smaller than the source => keep the original.
+  packetSize = 2000;
+  assert.equal((await encodeAudioForStorage(fakeWav)).compressed, false);
+  packetSize = 20;
+  globalThis.AudioEncoder.isConfigSupported = async () => { throw new Error("boom"); };
+  assert.equal((await encodeAudioForStorage(fakeWav)).compressed, false, "errors never throw");
+} finally {
+  delete globalThis.AudioEncoder;
+  delete globalThis.AudioData;
+}
+console.log("PASS: encodeAudioForStorage");
+
+console.log("--- 7. Testing single-track compact-mapped archive ---");
+installMemoryIndexedDB();
+const mapLines = [{ id: "a", start: 10, end: 12, zh: "甲" }, { id: "b", start: 20, end: 22, zh: "乙" }];
+const mapCues = [{ id: "a", compactStart: 0, compactEnd: 1.5 }, { id: "b", compactStart: 1.75, compactEnd: 3 }];
+const compactWav = encodeMonoWav(new Float32Array(16000 * 3).fill(0.2), 16000);
+const saved = await saveFullMediaArchive({
+  videoId: "mapped", title: "Mapped", duration: 30, complete: true,
+  lines: mapLines, compactCues: mapCues, audioBlob: fullTrackBlob, compactAudioBlob: compactWav,
+});
+assert.equal(saved.timelineMode, "compact-mapped");
+const rawMapped = await idbGet("pl.media.archive.mapped");
+assert.equal(rawMapped.audioBuffer, null, "full-length track is not persisted");
+assert.ok(rawMapped.compactAudioBuffer.byteLength > 100);
+const mappedInfo = await idbGet("pl.media.info.mapped");
+assert.equal(mappedInfo.byteLength, rawMapped.compactAudioBuffer.byteLength);
+assert.deepEqual([mappedInfo.timelineMode, mappedInfo.hasAudio, mappedInfo.hasCompactAudio, mappedInfo.playable], ["compact-mapped", true, true, true]);
+assert.equal(mappedInfo.compactAudioMime, "audio/wav");
+const mappedLoaded = await loadFullMediaArchive("mapped");
+assert.equal(mappedLoaded.audioBlob, null);
+assert.ok(mappedLoaded.hasAudio && mappedLoaded.hasCompactAudio);
+assert.equal(mappedLoaded.compactAudioBlob.type, "audio/wav");
+// Without cue mapping the compact blob stays a plain (legacy-style) compact track.
+await saveFullMediaArchive({ videoId: "bare", complete: true, compactAudioBlob: compactWav });
+const bare = await loadFullMediaArchive("bare");
+assert.deepEqual([bare.timelineMode, bare.hasAudio, bare.hasCompactAudio], ["direct", false, true]);
+console.log("PASS: compact-mapped single-track archive");
+
+console.log("--- 7.1 Testing mapTimelineToCompact ---");
+const at = t => mapTimelineToCompact(mapLines, mapCues, t);
+assert.equal(at(10.5).active, true);
+assert.ok(Math.abs(at(10.5).compactTime - 0.5) < 1e-9, "offset within first cue");
+assert.ok(Math.abs(at(21).compactTime - 2.75) < 1e-9, "offset within second cue");
+assert.equal(at(5).active, false, "before first line");
+assert.equal(at(13).active, false, "silent gap");
+assert.equal(at(-1).active, false);
+assert.equal(mapTimelineToCompact([], mapCues, 10.5).active, false);
+console.log("PASS: mapTimelineToCompact");
+
+console.log("--- 7.2 Testing archive LRU budget ---");
+installMemoryIndexedDB();
+const pause = () => new Promise(resolve => setTimeout(resolve, 5));
+for (const id of ["a", "b", "c"]) {
+  await saveFullMediaArchive({ videoId: id, complete: true, audioBlob: wavBlob });
+  await pause();
+}
+const wavSize = wavBlob.size;
+// Unindexed legacy record, older than the rest.
+await idbSet("pl.media.archive.old", { videoId: "old", createdAt: 1, expireAt: Date.now() + 60000, audioBuffer: new ArrayBuffer(wavSize), hasAudio: true });
+assert.deepEqual(await enforceArchiveStorageBudget(10 * wavSize), [], "within budget: nothing evicted");
+assert.ok(await idbGet("pl.media.info.old"), "legacy info backfilled");
+assert.deepEqual(await enforceArchiveStorageBudget(3 * wavSize, { excludeVideoId: "c" }), ["old"], "oldest evicted first");
+assert.deepEqual(await enforceArchiveStorageBudget(wavSize, { excludeVideoId: "a" }), ["b", "c"], "excluded id survives");
+assert.ok(await loadFullMediaArchive("a") && !await loadFullMediaArchive("b") && !await idbGet("pl.media.info.b"));
+await idbSet("pl.media.archive.stale", { videoId: "stale", createdAt: 1, expireAt: Date.now() - 1000, audioBuffer: new ArrayBuffer(wavSize) });
+assert.deepEqual(await enforceArchiveStorageBudget(10 * wavSize), ["stale"], "expired dropped");
+console.log("PASS: archive LRU budget");
+
+assert.equal(mapTimelineToCompact(
+  [{ id: "a", start: 0, end: 1 }, { id: "b", start: 1, end: 2 }],
+  [{ id: "a", compactStart: 0, compactEnd: 2 }, { id: "b", compactStart: 2.25, compactEnd: 3.25 }],
+  1.25,
+).line?.id, "b", "overrunning first clip must not shadow the start of the next line");
 console.log("ALL AUDIO COMPOSER TESTS PASSED!");
 

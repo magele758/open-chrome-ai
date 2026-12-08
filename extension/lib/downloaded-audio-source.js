@@ -47,12 +47,13 @@ export async function openInterpretSource({ url, mediaUrl, signal, onProgress = 
     id = (await (await request('/jobs', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ url, mediaUrl }) })).json()).id;
     if (!/^[a-f0-9]{32}$/.test(id || '')) { id = null; throw new Error('媒体服务返回无效任务'); }
     let job;
-    const wait = () => new Promise((resolve, reject) => {
+    const sleep = ms => new Promise((resolve, reject) => {
       const stop = () => { clearTimeout(timer); signal?.removeEventListener('abort', stop); reject(signal.reason || new DOMException('Aborted', 'AbortError')); };
-      const timer = setTimeout(() => { signal?.removeEventListener('abort', stop); resolve(); }, 100);
+      const timer = setTimeout(() => { signal?.removeEventListener('abort', stop); resolve(); }, ms);
       signal?.addEventListener('abort', stop, { once: true });
       if (signal?.aborted) stop();
     });
+    const wait = () => sleep(100);
     const openedAt = Date.now();
     const poll = async () => {
       if (Date.now() - openedAt > 180000) throw new Error('音轨准备超时，请稍后重试');
@@ -95,17 +96,27 @@ export async function openInterpretSource({ url, mediaUrl, signal, onProgress = 
       return loading.get(key);
     };
     return {
-      duration: job.duration, close, subtitles: job.subtitles || null, subtitlesComplete: job.subtitlesComplete === true,
+      get duration() { return job.duration; }, close, subtitles: job.subtitles || null, subtitlesComplete: job.subtitlesComplete === true,
       audioReady: ensureReady,
-      async analyze() {
+      async analyze(options = {}) {
+        const { onUpdate } = options || {};
         await ensureReady();
         await request(`/jobs/${id}/analysis`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+        let lastPartialKey = null;
         for (;;) {
           signal?.throwIfAborted();
           const state = await (await request(`/jobs/${id}/analysis`)).json();
           if (state.status === 'ready') return state.result;
           if (state.status === 'error') throw new Error(state.error || '声音分析失败');
-          await new Promise(resolve => setTimeout(resolve, 500));
+          const partial = state.partial;
+          if (partial && Array.isArray(partial.spans)) {
+            const key = partial.revision != null ? `rev:${partial.revision}:${partial.stage || ''}` : `len:${partial.spans.length}:${partial.duration}`;
+            if (key !== lastPartialKey) {
+              lastPartialKey = key;
+              await onUpdate?.(partial);
+            }
+          }
+          await sleep(500);
         }
       },
       async slice(start, seconds = 5, track = 'audio') {

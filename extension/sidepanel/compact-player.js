@@ -6,7 +6,8 @@ import { mediaShouldShow, renderContext, renderTranscribeAction } from "./media-
 import { pushError } from "./messages.js";
 import { state } from "./state.js";
 import { bindMediaSource, mediaActionTab, packForMedia, packForMediaWrite } from "./tab-context.js";
-import { deleteMediaArchive, loadFullMediaArchive } from "../lib/audio-composer.js";
+import { audioExtensionForMime } from "../lib/audio-codec.js";
+import { deleteMediaArchive, loadFullMediaArchive, mapTimelineToCompact } from "../lib/audio-composer.js";
 import { injectVideo } from "../lib/chrome.js";
 import { clearVideoDubCache } from "../lib/dub-cache.js";
 import { InterpretController } from "../lib/interpret-controller.js";
@@ -48,7 +49,29 @@ compactController.setAudioProviders({
   }
 });
 
+function trackInterpretFeedback(event, taskState) {
+  const tabId = event?.tabId ?? taskState?.tabId ?? state.mediaTab?.id ?? state.tab?.id;
+  if (tabId == null) return;
+  const type = event?.type;
+  state.interpretErrors ||= {};
+  state.interpretPending ||= {};
+  if (type === "error") {
+    state.interpretErrors[tabId] = {
+      message: String(event.error || taskState?.error || "同声传译失败"),
+      at: Date.now(),
+    };
+    delete state.interpretPending[tabId];
+  } else if (type === "preparing" || type === "started" || type === "line") {
+    delete state.interpretErrors[tabId];
+    delete state.interpretPending[tabId];
+  } else if (type === "stopped" || type === "idle") {
+    // Never clear interpretErrors here: idle follows error right away.
+    delete state.interpretPending[tabId];
+  }
+}
+
 interpretController.subscribe((event, taskState) => {
+  trackInterpretFeedback(event, taskState);
   if (taskState?.tabId && state.mediaTab?.id && taskState.tabId !== state.mediaTab.id) {
     renderContext();
     return;
@@ -617,7 +640,7 @@ function downloadCompactAudio() {
   const a = document.createElement("a");
   a.href = url;
   const title = (state.pack?.title || "中文配音").replace(/[\\/:*?"<>|]/g, "_").trim();
-  a.download = `${title}_纯享中文配音.wav`;
+  a.download = `${title}_纯享中文配音${audioExtensionForMime(archive.compactAudioBlob.type)}`;
   document.body.appendChild(a);
   a.click();
   setTimeout(() => {
@@ -727,7 +750,10 @@ async function toggleDubPlayback() {
   stopCompactPlayback();
   await compactController.stop(dubTab?.id);
   const archive = ((typeof packForMedia === "function" && packForMedia()) || state.pack)?.archive;
-  if (!archive?.audioBlob) return;
+  const mapped = !archive?.audioBlob && archive?.timelineMode === 'compact-mapped'
+    && archive.compactAudioBlob && archive.compactCues?.length;
+  const playBlob = archive?.audioBlob || (mapped ? archive.compactAudioBlob : null);
+  if (!playBlob) return;
   if (state.dubPlaying) {
     stopDubPlayback();
     return;
@@ -738,11 +764,11 @@ async function toggleDubPlayback() {
   if (interpretController.isRunning(tabId)) await interpretController.stop(tabId);
 
   try {
-    const buf = await archive.audioBlob.slice(0, 16).arrayBuffer();
+    const buf = await playBlob.slice(0, 16).arrayBuffer();
     if (!buf || buf.byteLength === 0) throw new Error('Unreadable blob');
   } catch {
     console.warn('[dub-player] Archive audioBlob unreadable, dropping');
-    if (state.pack?.archive) state.pack.archive.audioBlob = null;
+    if (state.pack?.archive) state.pack.archive[mapped ? 'compactAudioBlob' : 'audioBlob'] = null;
     return;
   }
 
@@ -752,7 +778,7 @@ async function toggleDubPlayback() {
       setTimeout(() => { try { URL.revokeObjectURL(u); } catch {} }, 2000);
       dubPlayerBlobUrl = null;
     }
-    dubPlayerBlobUrl = URL.createObjectURL(archive.audioBlob);
+    dubPlayerBlobUrl = URL.createObjectURL(playBlob);
     dubPlayerAudio = new Audio(dubPlayerBlobUrl);
     state.dubPlaying = true;
     renderTranscribeAction();
@@ -760,14 +786,18 @@ async function toggleDubPlayback() {
     await injectVideo(tabId, "silence");
     const st = await injectVideo(tabId, "state");
     const startTime = Number(st?.currentTime) || 0;
-    dubPlayerAudio.currentTime = startTime;
+    const mapAt = time => mapTimelineToCompact(archive.lines, archive.compactCues, time);
+    const startMap = mapped ? mapAt(startTime) : null;
+    let mappedCue = startMap?.active ? startMap.cue : undefined;
+    dubPlayerAudio.playbackRate = (Number(st?.playbackRate) || 1) * (startMap?.speedScale || 1);
+    dubPlayerAudio.currentTime = mapped ? (startMap.compactTime ?? 0) : startTime;
 
-    if (st?.ok && !st.paused) {
+    if (st?.ok && !st.paused && !st.ended && (!mapped || startMap.active)) {
       dubPlayerAudio.play().catch(() => {});
     }
 
     dubPlayerAudio.onended = () => {
-      stopDubPlayback();
+      if (!mapped) stopDubPlayback();
     };
 
     if (dubPlayerTimer) clearInterval(dubPlayerTimer);
@@ -779,10 +809,26 @@ async function toggleDubPlayback() {
       }
       try {
         const liveSt = await injectVideo(tabId, "state");
-        if (!liveSt?.ok) {
+        if (!liveSt?.ok || liveSt.ended) {
           stopDubPlayback();
           return;
         }
+        if (mapped) {
+          const live = mapAt(Number(liveSt.currentTime) || 0);
+          dubPlayerAudio.playbackRate = (Number(liveSt.playbackRate) || 1) * (live.speedScale || 1);
+          if (liveSt.paused || !live.active) {
+            mappedCue = undefined;
+            if (!dubPlayerAudio.paused) dubPlayerAudio.pause();
+            return;
+          }
+          if (live.cue !== mappedCue || Math.abs(dubPlayerAudio.currentTime - live.compactTime) > 0.35) {
+            dubPlayerAudio.currentTime = live.compactTime;
+          }
+          mappedCue = live.cue;
+          if (dubPlayerAudio.paused) dubPlayerAudio.play().catch(() => {});
+          return;
+        }
+        dubPlayerAudio.playbackRate = Number(liveSt.playbackRate) || 1;
         if (liveSt.paused && !dubPlayerAudio.paused) {
           dubPlayerAudio.pause();
         } else if (!liveSt.paused && dubPlayerAudio.paused) {

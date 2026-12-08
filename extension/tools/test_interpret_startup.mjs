@@ -36,7 +36,8 @@ for (const audioOnly of [true, false]) {
   });
   try {
     for (let i = 0; i < 100 && !events.some(e => e.type === 'dub_segment'); i++) await new Promise(r => setTimeout(r, 10));
-    assert(slices.every(slice => slice.seconds <= 7), 'subtitle planning must not download/hash a translation window; only references need slices');
+    // Timbre references slice <= 7s and per-line emotion references slice <= 10s; a 12s+ translation window must never be sliced for subtitles.
+    assert(slices.every(slice => slice.seconds <= 10), 'subtitle planning must not download/hash a translation window; only references need slices');
     assert(events.some(e => e.type === 'dub_segment'), 'first speech must reach TTS while later translation is blocked');
     assert.equal(events.find(e => e.type === 'dub_segment').segment.start, 37.136);
   } finally {

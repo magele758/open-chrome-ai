@@ -68,8 +68,17 @@ export function bindDubQueue(toggleDubPlayback) {
     if (!res?.ok) throw Error(res?.error || "预处理后台未响应");
     return res;
   }
+  function syncAddButton() {
+    const tab = state.tab;
+    const canAdd = Boolean(tab?.id && (isVideoPack(state.pack) || isVideoUrl(tab.url)));
+    const button = $("queue-add");
+    button.disabled = !canAdd;
+    button.textContent = canAdd ? "加入队列 · " + (tab.title || tab.url) : "切换到视频标签页即可加入队列";
+    return canAdd;
+  }
   async function add(tab) {
     if (!tab?.url) throw Error("请选择视频网页");
+    if (tab === state.tab && !syncAddButton()) throw Error("当前网页不是视频页，请切换到视频标签页");
     await command("queueAdd", { tab: { url: tab.url, title: tab.title, id: tab.id } });
     missing.delete(videoIdentity(tab.url));
     status.textContent = "已加入队列";
@@ -94,7 +103,9 @@ export function bindDubQueue(toggleDubPlayback) {
     const tab = mediaActionTab();
     if (!tab?.id || videoIdentity(tab.url) !== row.id) throw Error("请先切回此视频的标签页");
     const archive = await loadFullMediaArchive(row.id);
-    if (!archive?.audioBlob) throw Error("缓存已清除或过期，请重新加入队列");
+    const playable = archive?.audioBlob
+      || (archive?.timelineMode === "compact-mapped" && archive?.compactAudioBlob && archive?.compactCues?.length);
+    if (!playable) throw Error("缓存已清除或过期，请重新加入队列");
     if (mediaActionTab()?.id !== tab.id || mediaActionTab()?.url !== tab.url) return;
     player.pause();
     const pack = packForMediaWrite(tab.id);
@@ -120,14 +131,12 @@ export function bindDubQueue(toggleDubPlayback) {
   }
   async function refresh() {
     const request = ++revision;
+    syncAddButton();
     const { jobs } = await command("queueList");
     if (request !== revision) return;
     const labels = { live: "实时同传", ready: "已完成", queued: "排队中", paused: "已暂停", running: "处理中", failed: "失败", expired: "缓存已过期" };
     const rows = jobs.map(row => row.status === "ready" && ((row.expireAt && row.expireAt <= Date.now()) || missing.has(row.id)) ? { ...row, status: "expired" } : row);
-    const tab = state.tab;
-    const canAdd = Boolean(tab?.id && (isVideoPack(state.pack) || isVideoUrl(tab.url)));
-    $("queue-add").disabled = !canAdd;
-    $("queue-add").textContent = canAdd ? "加入队列 · " + (tab.title || tab.url) : "切换到视频标签页即可加入队列";
+    syncAddButton();
     const currentId = videoIdentity(mediaActionTab()?.url);
     const next = JSON.stringify([currentId, rows]);
     if (next === signature) return;
@@ -212,6 +221,7 @@ export function bindDubQueue(toggleDubPlayback) {
     try { await openDubFolder(status); } catch (err) { report(err); }
     finally { folder.disabled = false; }
   };
+  syncAddButton();
   $("queue-add").onclick = () => add(state.tab).catch(report);
   panel.ontoggle = () => {
     clearInterval(timer);

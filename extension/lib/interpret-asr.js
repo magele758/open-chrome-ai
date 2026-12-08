@@ -8,7 +8,7 @@ import { debugLog } from './debug-log.js';
 // Keep the original slice until recognition succeeds. A shorter decoding window
 // can recover a looping model without guessing which repeated words were spoken.
 export async function transcribeInterpretSlice(model, item, { signal, trace,
-  transcribe = transcribeAudio, onUnrecognized, timeoutMs = 60000 } = {}) {
+  transcribe = transcribeAudio, onUnrecognized, onSilent, timeoutMs = 60000 } = {}) {
   signal?.throwIfAborted();
   let pcm;
   try { pcm = readPcmWav(await item.blob.arrayBuffer()); } catch { /* encoded tab capture */ }
@@ -23,6 +23,7 @@ export async function transcribeInterpretSlice(model, item, { signal, trace,
     // Only digital/near-digital silence; quiet speech must still reach ASR.
     if (peak <= 8 && Math.sqrt(energy / Math.max(1, pcm.length / 2)) <= 4) {
       debugLog('audio.skipped', { ...trace, reason: 'pcm-silence' });
+      onSilent?.();
       return [];
     }
   }

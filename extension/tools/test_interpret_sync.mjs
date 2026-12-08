@@ -1,16 +1,16 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { installMemoryIndexedDB } from "./idb_mem.mjs";
-import { idbDel, idbGet, idbSet } from "../lib/idb-kv.js";
-import { saveFullMediaArchive } from "../lib/audio-composer.js";
-import { encodeMonoWav } from "../lib/tts.js";
+import { idbGet, idbSet } from "../lib/idb-kv.js";
 import {
   INTERPRET_EXTENSION_ID,
   PAGELENS_EXTENSION_ID,
+  SYNC_NOTIFY_MSG,
   chooseSettingsSyncAction,
   decodeRecordFromWire,
   encodeRecordForWire,
   installInterpretSync,
+  isSyncableIdbKey,
   joinBase64Chunks,
   mergeSharedSettings,
   splitUint8Chunks,
@@ -147,9 +147,11 @@ test("bidirectional sync migrates PageLens settings & data and syncs changes bac
     },
   });
 
-  // Seed one queue job in shared IDB (note: in real Chrome they have separate IDBs;
-  // here we also verify settings & manifest sync end-to-end across separate chrome.storage stores).
+  // Shared memory IDB stands in for both profiles. Settings still travel through separate chrome.storage stores.
+  await idbSet("pl.asr.item.demo", { id: "demo", at: 100, text: "caption line" });
   await idbSet("dub-queue:yt:demo", { id: "yt:demo", url: "https://youtu.be/demo", title: "Demo", status: "queued", added: 100 });
+  await idbSet("pl.media.archive.yt:demo", { createdAt: 100, complete: true, marker: "keep-archive" });
+  await idbSet("dub-v2:video:demo:0", { expires: 100, marker: "keep-dub" });
 
   installInterpretSync({ role: "pagelens", chromeApi: pagelensChrome });
   const interpretSync = installInterpretSync({ role: "interpret", chromeApi: interpretChrome });
@@ -173,49 +175,236 @@ test("bidirectional sync migrates PageLens settings & data and syncs changes bac
   assert.equal(pagelensChrome.storage.store.settings.tts.lang, "EN");
   assert.equal(pagelensChrome.storage.store.settings.hitlMode, "strict");
   assert.equal(pagelensChrome.storage.store.settings.text.summaryInputTokens, 150000);
-  assert.ok(await idbGet("dub-queue:yt:demo"));
+
+  const manifest = await interpretSync.handleExternal({ type: "pl.sync.getManifest" });
+  assert.equal(manifest.records["pl.asr.item.demo"].ts, 100);
+  assert.equal(manifest.records["dub-queue:yt:demo"], undefined);
+  assert.equal(manifest.records["pl.media.archive.yt:demo"], undefined);
+  assert.equal(manifest.records["dub-v2:video:demo:0"], undefined);
+  assert.equal((await idbGet("pl.asr.item.demo")).text, "caption line");
+  assert.equal((await idbGet("dub-queue:yt:demo")).status, "queued");
+  assert.equal((await idbGet("pl.media.archive.yt:demo")).marker, "keep-archive");
+  assert.equal((await idbGet("dub-v2:video:demo:0")).marker, "keep-dub");
 });
 
-test("archive manifest uses pl.media.info metadata and syncs/deletes info alongside archive", async () => {
+test("captions and voice reference sync; legacy audio, archive, and queue keys are skipped", async () => {
   installMemoryIndexedDB();
   const bus = makeExtensionBus();
   const pagelensChrome = bus.createChrome(PAGELENS_EXTENSION_ID, {});
   const interpretChrome = bus.createChrome(INTERPRET_EXTENSION_ID, {});
-
-  const wav = encodeMonoWav(new Float32Array(1600), 16000);
-  const archive = await saveFullMediaArchive({
-    videoId: "yt:syncinfo",
-    title: "Info Sync",
-    url: "https://youtu.be/syncinfo",
-    duration: 10,
-    audioBlob: wav,
-    complete: true,
-  });
-  // Orphan info record without a backing pl.media.archive. record must be ignored.
-  await idbSet("pl.media.info.yt:orphan", { id: "yt:orphan", added: 500, playable: true });
-
   const pagelensSync = installInterpretSync({ role: "pagelens", chromeApi: pagelensChrome });
-  const manifest = await pagelensSync.handleExternal({ type: "pl.sync.getManifest" });
-  assert.equal(manifest.records["pl.media.archive.yt:syncinfo"].ts, archive.createdAt);
-  assert.equal(manifest.records["pl.media.archive.yt:syncinfo"].complete, true);
-  assert.equal(manifest.records["pl.media.archive.yt:orphan"], undefined);
+  const interpretSync = installInterpretSync({ role: "interpret", chromeApi: interpretChrome });
 
-  const readRes = await pagelensSync.handleExternal({
+  assert.equal(isSyncableIdbKey("pl.asr.item.cap1"), true);
+  assert.equal(isSyncableIdbKey("pl.media.archive.yt:keep"), false);
+  assert.equal(isSyncableIdbKey("pl.media.info.yt:keep"), false);
+  assert.equal(isSyncableIdbKey("dub-v2:video:x:0"), false);
+  assert.equal(isSyncableIdbKey("dub-queue:yt:keep"), false);
+
+  await idbSet("pl.media.archive.yt:keep", { createdAt: 9, complete: true, audio: "STAY" });
+  await idbSet("pl.media.info.yt:keep", { id: "yt:keep", added: 9, playable: true, audio: "STAY-INFO" });
+  await idbSet("dub-v2:video:x:0", { expires: 99, audio: "STAY" });
+  await idbSet("dub-queue:yt:keep", { id: "yt:keep", status: "queued", added: 9 });
+
+  const skippedRead = await pagelensSync.handleExternal({
     type: "pl.sync.beginRead",
     kind: "idb",
-    key: "pl.media.archive.yt:syncinfo",
+    key: "pl.media.archive.yt:keep",
   });
-  assert.equal(readRes.exists, true);
-  assert.equal(readRes.payload.info.id, "yt:syncinfo");
+  assert.equal(skippedRead.ok, true);
+  assert.equal(skippedRead.skipped, true);
+  assert.equal(skippedRead.exists, false);
 
-  const interpretSync = installInterpretSync({ role: "interpret", chromeApi: interpretChrome });
+  const skippedDubRead = await interpretSync.handleExternal({
+    type: "pl.sync.beginRead",
+    kind: "idb",
+    key: "dub-v2:video:x:0",
+  });
+  assert.equal(skippedDubRead.skipped, true);
+  assert.equal(skippedDubRead.exists, false);
+
+  const skippedWrite = await pagelensSync.handleExternal({
+    type: "pl.sync.beginWrite",
+    transferId: "legacy-archive",
+    kind: "idb",
+    key: "pl.media.archive.yt:keep",
+    payload: { audio: "REPLACED" },
+    binaryCount: 4,
+  });
+  assert.deepEqual(skippedWrite, { ok: true, skipped: true });
+
+  const skippedChunk = await pagelensSync.handleExternal({
+    type: "pl.sync.writeChunk",
+    transferId: "legacy-archive",
+    binIndex: 0,
+    chunkIndex: 0,
+    totalChunks: 1,
+    data: "AAAA",
+  });
+  assert.deepEqual(skippedChunk, { ok: true, skipped: true });
+
+  const skippedCommit = await pagelensSync.handleExternal({
+    type: "pl.sync.commitWrite",
+    transferId: "legacy-archive",
+  });
+  assert.deepEqual(skippedCommit, { ok: true, skipped: true });
+
+  const skippedInline = await interpretSync.handleExternal({
+    type: "pl.sync.putInline",
+    kind: "idb",
+    key: "dub-queue:yt:keep",
+    payload: { id: "yt:keep", status: "done", added: 1 },
+  });
+  assert.equal(skippedInline.skipped, true);
+  assert.equal((await idbGet("dub-queue:yt:keep")).status, "queued");
+
+  const skippedDelete = await pagelensSync.handleExternal({
+    type: "pl.sync.deleteRecord",
+    kind: "idbDelete",
+    keys: ["pl.media.archive.yt:keep", "pl.media.info.yt:keep", "dub-v2:video:x:0", "dub-queue:yt:keep"],
+    deletedAt: Date.now(),
+  });
+  assert.equal(skippedDelete.skipped, true);
+  const skippedClear = await interpretSync.handleExternal({
+    type: "pl.sync.deleteRecord",
+    kind: "clearVideoDubCache",
+    keys: ["x"],
+    deletedAt: Date.now(),
+  });
+  assert.equal(skippedClear.skipped, true);
+  assert.equal((await idbGet("pl.media.archive.yt:keep")).audio, "STAY");
+  assert.equal((await idbGet("pl.media.info.yt:keep")).audio, "STAY-INFO");
+  assert.equal((await idbGet("dub-v2:video:x:0")).audio, "STAY");
+
+  await pagelensChrome.runtime.sendMessage({
+    type: SYNC_NOTIFY_MSG,
+    kind: "idb",
+    key: "dub-v2:video:x:0",
+  });
+  await pagelensChrome.runtime.sendMessage({
+    type: SYNC_NOTIFY_MSG,
+    kind: "idbBatch",
+    keys: ["dub-queue:yt:keep", "pl.media.archive.yt:keep"],
+  });
+  await pagelensChrome.runtime.sendMessage({
+    type: SYNC_NOTIFY_MSG,
+    kind: "idbDelete",
+    keys: ["dub-v2:video:x:0"],
+    deletedAt: Date.now(),
+  });
+  await pagelensChrome.runtime.sendMessage({
+    type: SYNC_NOTIFY_MSG,
+    kind: "clearVideoDubCache",
+    videoId: "x",
+    keys: ["dub-v2:video:x:0"],
+    deletedAt: Date.now(),
+  });
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  assert.equal((await idbGet("dub-v2:video:x:0")).audio, "STAY");
+  assert.equal(pagelensChrome.storage.store.plSyncTombstones, undefined);
+
+  const now = Date.now();
+  pagelensChrome.storage.store.plSyncTombstones = {
+    ttsRef: now,
+    "pl.asr.item.old": now,
+    "dub-v2:video:x:0": now,
+    "pl.media.archive.yt:keep": now,
+    "dub-queue:yt:keep": now,
+  };
+  const cleaned = await pagelensSync.handleExternal({ type: "pl.sync.getManifest" });
+  assert.equal(cleaned.records["pl.media.archive.yt:keep"], undefined);
+  assert.equal(cleaned.records["dub-v2:video:x:0"], undefined);
+  assert.equal(cleaned.records["dub-queue:yt:keep"], undefined);
+  assert.equal(cleaned.tombstones.ttsRef, now);
+  assert.equal(cleaned.tombstones["pl.asr.item.old"], now);
+  assert.equal(cleaned.tombstones["dub-v2:video:x:0"], undefined);
+  assert.equal(pagelensChrome.storage.store.plSyncTombstones["pl.media.archive.yt:keep"], undefined);
+  assert.equal(pagelensChrome.storage.store.plSyncTombstones["dub-queue:yt:keep"], undefined);
+  assert.equal((await idbGet("pl.media.archive.yt:keep")).audio, "STAY");
+
+  const captionPut = await pagelensSync.handleExternal({
+    type: "pl.sync.putInline",
+    kind: "idb",
+    key: "pl.asr.item.cap1",
+    payload: { id: "cap1", at: 1234, text: "hola" },
+  });
+  assert.equal(captionPut.ok, true);
+  assert.equal(captionPut.skipped, undefined);
+  assert.equal((await idbGet("pl.asr.item.cap1")).text, "hola");
+  assert.equal(pagelensChrome.storage.store["pl.asr.index"][0].id, "cap1");
+  assert.equal(pagelensChrome.storage.store["pl.asr.index"][0].at, 1234);
+
+  const captionRead = await interpretSync.handleExternal({
+    type: "pl.sync.beginRead",
+    kind: "idb",
+    key: "pl.asr.item.cap1",
+  });
+  assert.equal(captionRead.ok, true);
+  assert.equal(captionRead.exists, true);
+  assert.equal(captionRead.inline, true);
+  assert.equal(captionRead.payload.text, "hola");
+  const manifest = await interpretSync.handleExternal({ type: "pl.sync.getManifest" });
+  assert.equal(manifest.records["pl.asr.item.cap1"].ts, 1234);
+
+  const record = {
+    name: "voice",
+    bytes: 4,
+    updatedAt: 77,
+    buffer: new Uint8Array([1, 2, 3, 4]).buffer,
+  };
+  const { payload, binaries } = encodeRecordForWire(record);
+  const begin = await interpretSync.handleExternal({
+    type: "pl.sync.beginWrite",
+    transferId: "tts-1",
+    kind: "ttsRef",
+    key: "ttsRefAudio",
+    payload,
+    binaryCount: binaries.length,
+  });
+  assert.equal(begin.ok, true);
+  assert.equal(begin.skipped, undefined);
+  const chunks = splitUint8Chunks(binaries[0], 2);
+  for (let i = 0; i < chunks.length; i++) {
+    const part = await interpretSync.handleExternal({
+      type: "pl.sync.writeChunk",
+      transferId: "tts-1",
+      binIndex: 0,
+      chunkIndex: i,
+      totalChunks: chunks.length,
+      data: chunks[i],
+    });
+    assert.equal(part.ok, true);
+  }
+  const commit = await interpretSync.handleExternal({ type: "pl.sync.commitWrite", transferId: "tts-1" });
+  assert.equal(commit.ok, true);
+  const ttsRead = await pagelensSync.handleExternal({
+    type: "pl.sync.beginRead",
+    kind: "ttsRef",
+    key: "ttsRefAudio",
+  });
+  assert.equal(ttsRead.exists, true);
+  assert.equal(ttsRead.payload.name, "voice");
+  const ttsBytes = joinBase64Chunks([
+    (await pagelensSync.handleExternal({
+      type: "pl.sync.readChunk",
+      transferId: ttsRead.transferId,
+      binIndex: 0,
+      chunkIndex: 0,
+    })).data,
+  ]);
+  assert.deepEqual(ttsBytes, new Uint8Array([1, 2, 3, 4]));
+  const ttsManifest = await pagelensSync.handleExternal({ type: "pl.sync.getManifest" });
+  assert.equal(ttsManifest.ttsRefMeta.exists, true);
+  assert.equal(ttsManifest.ttsRefMeta.name, "voice");
+
   await interpretSync.handleExternal({
     type: "pl.sync.deleteRecord",
     kind: "idbDelete",
-    keys: ["pl.media.archive.yt:syncinfo"],
+    keys: ["pl.asr.item.cap1"],
     deletedAt: Date.now(),
   });
-  assert.equal(await idbGet("pl.media.archive.yt:syncinfo"), undefined);
-  assert.equal(await idbGet("pl.media.info.yt:syncinfo"), undefined);
-  await idbDel(["pl.media.info.yt:orphan"]);
+  assert.equal(await idbGet("pl.asr.item.cap1"), undefined);
+  assert.equal((await idbGet("pl.media.archive.yt:keep")).audio, "STAY");
+  assert.equal((await idbGet("dub-v2:video:x:0")).audio, "STAY");
+  assert.equal((await idbGet("dub-queue:yt:keep")).status, "queued");
 });

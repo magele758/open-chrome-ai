@@ -1,0 +1,466 @@
+// Interpretation UI feedback regression: loads the production sidepanel (index.html + app.js)
+// in JSDOM against an in-memory chrome host. No network access.
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import { fileURLToPath } from "node:url";
+import { setTimeout as delay } from "node:timers/promises";
+import { build } from "esbuild";
+import { JSDOM, VirtualConsole } from "jsdom";
+import { INTERPRET_CMD, INTERPRET_EVENT } from "../lib/interpret-messages.js";
+
+const sidepanel = new URL("../sidepanel/", import.meta.url);
+const VIDEO_A = { id: 17, windowId: 1, title: "Fixture video A", url: "https://www.youtube.com/watch?v=AAAAAAAAAAA" };
+const VIDEO_B = { id: 19, windowId: 1, title: "Fixture video B", url: "https://www.youtube.com/watch?v=BBBBBBBBBBB" };
+const ARTICLE = { id: 18, windowId: 1, title: "Fixture article", url: "https://fixture.invalid/article" };
+const VIDEO_REMOTE = { id: 31, windowId: 2, title: "Remote window video", url: "https://www.bilibili.com/video/BV1fixture" };
+
+async function buildPanelHtml() {
+  const dom = new JSDOM(await readFile(new URL("index.html", sidepanel), "utf8"));
+  const { document } = dom.window;
+  // applyUiTheme reads computed colors, so keep the production stylesheets inline.
+  for (const link of document.querySelectorAll('link[rel="stylesheet"]')) {
+    const style = document.createElement("style");
+    style.textContent = await readFile(new URL(link.getAttribute("href"), sidepanel), "utf8");
+    link.replaceWith(style);
+  }
+  for (const node of document.querySelectorAll("script, link")) node.remove();
+  const bundle = await build({
+    stdin: {
+      resolveDir: fileURLToPath(sidepanel),
+      contents: "import { state } from './state.js'; import './app.js'; globalThis.__pl = { state };",
+    },
+    define: { "import.meta.url": "location.href" },
+    external: ["../vendor/pdfjs/pdf.min.mjs"],
+    bundle: true, write: false, format: "iife", target: "es2022",
+  });
+  const script = document.createElement("script");
+  script.textContent = bundle.outputFiles[0].text.replace(/<\/script/gi, "<\\/script");
+  document.body.append(script);
+  const html = dom.serialize();
+  dom.window.close();
+  return html;
+}
+
+function createHost({ tabs, activeTabId, surfaceTabId = null, windowId = 1, queueListFails = false }) {
+  const cmds = [];
+  const calls = { windowsUpdate: [], tabsUpdate: [] };
+  const onMessage = new Set();
+  const onActivated = new Set();
+  const storageListeners = new Set();
+  const host = {
+    cmds, calls, tasks: [], activeTabId, startGate: null, startError: "", failTabsUpdate: false, queueListFails,
+    ops: (name) => cmds.filter((c) => c.op === name),
+    async emit(event, state, tasks) {
+      host.tasks = tasks ?? host.tasks;
+      for (const listener of [...onMessage]) listener({ type: INTERPRET_EVENT, event, state, tasks: host.tasks }, {}, () => {});
+      await delay(0);
+    },
+    activate(tabId) {
+      host.activeTabId = tabId;
+      const tab = tabs.find((t) => t.id === tabId);
+      for (const listener of [...onActivated]) listener({ tabId, windowId: tab.windowId });
+    },
+  };
+  const events = (set) => ({ addListener: (fn) => set.add(fn), removeListener: (fn) => set.delete(fn), hasListener: (fn) => set.has(fn) });
+  const lazyEvents = (target) => new Proxy(target, {
+    get(obj, prop) {
+      if (prop in obj) return obj[prop];
+      if (typeof prop === "string" && prop.startsWith("on")) return (obj[prop] = events(new Set()));
+      return undefined;
+    },
+  });
+  function storageArea(data) {
+    return {
+      async get(keys) {
+        const names = keys == null ? Object.keys(data) : [].concat(keys);
+        return JSON.parse(JSON.stringify(Object.fromEntries(names.filter((k) => k in data).map((k) => [k, data[k]]))));
+      },
+      async set(values) {
+        const changes = {};
+        for (const [key, value] of Object.entries(values)) {
+          changes[key] = { oldValue: data[key], newValue: value };
+          data[key] = JSON.parse(JSON.stringify(value));
+        }
+        for (const listener of storageListeners) listener(changes, "local");
+      },
+      async remove(keys) { for (const key of [].concat(keys)) delete data[key]; },
+    };
+  }
+  const local = {
+    settings: {
+      text: { baseUrl: "https://model.invalid", model: "fixture", apiKey: "fixture" },
+      asr: { baseUrl: "https://asr.invalid", model: "whisper-fixture" },
+    },
+  };
+  const byId = (id) => tabs.find((t) => t.id === id);
+  const packFor = (tab) => (tab === ARTICLE
+    ? { ...tab, text: "Fixture article body", kind: "article", video: null }
+    : { ...tab, text: "", video: { duration: 120, currentTime: 0 }, videoIsPrimary: true });
+  host.chrome = {
+    storage: {
+      local: storageArea(local), session: storageArea({}), sync: storageArea({}),
+      onChanged: { addListener: (fn) => storageListeners.add(fn), removeListener: (fn) => storageListeners.delete(fn) },
+    },
+    windows: lazyEvents({
+      getCurrent: async () => ({ id: windowId }),
+      getAll: async () => [{ id: 1 }, { id: 2 }],
+      update: async (id, props) => { calls.windowsUpdate.push([id, props]); return { id }; },
+    }),
+    tabs: lazyEvents({
+      get: async (id) => { const tab = byId(id); if (!tab) throw new Error("No tab with id " + id); return { ...tab }; },
+      getCurrent: async () => (surfaceTabId == null ? undefined : { id: surfaceTabId, windowId }),
+      query: async (q = {}) => tabs
+        .filter((t) => (q.windowId == null || t.windowId === q.windowId) && (!q.active || t.id === host.activeTabId))
+        .map((t) => ({ ...t, active: t.id === host.activeTabId })),
+      update: async (id, props) => {
+        calls.tabsUpdate.push([id, props]);
+        if (host.failTabsUpdate) throw new Error("tab closed");
+        return { id };
+      },
+      onActivated: events(onActivated),
+    }),
+    permissions: { contains: async () => true },
+    scripting: { executeScript: async ({ target }) => [{ result: packFor(byId(target.tabId)) }] },
+    runtime: {
+      id: "fixture",
+      onMessage: events(onMessage),
+      getURL: (path) => "https://extension.invalid/" + path,
+      async sendMessage(msg) {
+        if (msg?.type !== INTERPRET_CMD) return { ok: false, error: "Service unavailable in fixture" };
+        const cmd = { op: msg.op, tabId: msg.tabId ?? msg.tab?.id, msg };
+        cmds.push(cmd);
+        if (msg.op === "list") return { ok: true, tasks: host.tasks };
+        if (msg.op === "queueList") return host.queueListFails ? { ok: false, error: "queue offline" } : { ok: true, jobs: [] };
+        if (msg.op === "start") {
+          if (host.startGate) await host.startGate;
+          if (host.startError) return { ok: false, error: host.startError };
+        }
+        return { ok: true };
+      },
+    },
+  };
+  return host;
+}
+
+async function until(check, label) {
+  for (let n = 0; n < 200; n++) {
+    if (await check()) return;
+    await delay(10);
+  }
+  assert.fail("timeout: " + label);
+}
+
+function visible(el) {
+  for (let node = el; node?.nodeType === 1; node = node.parentElement) {
+    if (node.classList.contains("hidden") || node.hidden) return false;
+    if (node.tagName === "DETAILS" && !node.open) return false;
+  }
+  return true;
+}
+
+const panelHtml = await buildPanelHtml();
+
+async function mount({ mode = "sidepanel", tabs = [VIDEO_A, VIDEO_B, ARTICLE, VIDEO_REMOTE], activeTabId = VIDEO_A.id, queueListFails = false } = {}) {
+  const host = createHost({ tabs, activeTabId, surfaceTabId: mode === "tab" ? 99 : null, queueListFails });
+  const errors = [];
+  const virtualConsole = new VirtualConsole().on("jsdomError", (e) => errors.push(e));
+  if (process.env.DEBUG_PANEL) virtualConsole.on("error", (...a) => console.log("[panel error]", ...a.map((x) => x?.stack || x))).on("warn", (...a) => console.log("[panel warn]", ...a));
+  const dom = new JSDOM(panelHtml, {
+    url: "https://fixture.invalid/sidepanel/index.html" + (mode === "tab" ? "?mode=tab" : ""),
+    runScripts: "dangerously", pretendToBeVisual: true, virtualConsole,
+    beforeParse(w) {
+      Object.assign(w, { chrome: host.chrome, innerWidth: 900, TextEncoder, TextDecoder, structuredClone });
+      w.HTMLElement.prototype.scrollIntoView = () => {};
+      w.fetch = async () => { throw new Error("Offline UI fixture"); };
+      w.window.alert = () => {};
+    },
+  });
+  const { document } = dom.window;
+  const $ = (id) => document.getElementById(id);
+  const ctx = {
+    host, dom, document, $, errors,
+    get state() { return dom.window.__pl?.state; },
+    click: (id) => $(id).click(),
+    close: () => dom.window.close(),
+  };
+  await until(() => ctx.state && document.documentElement.dataset.pagelensWired === "1", "panel wired");
+  return ctx;
+}
+
+async function waitForTab(ctx, id) {
+  await until(() => ctx.state.tab?.id === id && ctx.state.pack && !ctx.state.pack.loading, "tab " + id + " loaded");
+}
+
+const taskFor = (tab, extra = {}) => ({
+  tabId: tab.id, url: tab.url, title: tab.title, fsmState: "running", status: "running", originalAudioOn: true, zh: "", src: "", ...extra,
+});
+
+const tests = [];
+const test = (name, run) => tests.push({ name, run });
+
+test("async error followed by idle stays visible until the next start", async () => {
+  const ctx = await mount();
+  try {
+    const { host, $, click, document } = ctx;
+    await waitForTab(ctx, 17);
+    click("btn-dock-dub-queue");
+    click("btn-interpret");
+    await until(() => host.ops("start").length === 1, "start sent");
+    assert.equal(host.ops("start")[0].tabId, 17);
+    const running = taskFor(VIDEO_A);
+    await host.emit({ type: "started", tabId: 17 }, running, [running]);
+    await host.emit({ type: "line", tabId: 17, line: { zh: "x" } }, running, [running]);
+    assert.equal($("media-status-label").textContent, "同传中");
+    // Host publishes the failure, then the idle notification with the task already gone.
+    await host.emit({ type: "error", error: "fixture ASR offline", tabId: 17 }, { tabId: 17, fsmState: "idle", status: "error", error: "fixture ASR offline" }, []);
+    await host.emit({ type: "idle", tabId: 17 }, undefined, []);
+
+    const note = $("media-note");
+    assert.match(note.textContent, /同传失败：fixture ASR offline/);
+    assert.ok(note.classList.contains("is-error"));
+    assert.equal(note.getAttribute("role"), "alert");
+    assert.equal($("media-status-label").textContent, "同传失败");
+    assert.equal($("media-zone").dataset.mediaState, "error");
+    assert.equal($("media-zone").dataset.mediaStatusText, "同传失败");
+    const pill = $("btn-dock-dub-queue");
+    await until(() => pill.classList.contains("has-error"), "capsule error state");
+    assert.equal(pill.querySelector(".dock-badge").textContent, "失败");
+    assert.equal($("dock-media-meta").textContent, "同传失败");
+    assert.match($("media-progress").textContent, /fixture ASR offline/);
+    assert.ok(visible(note), "error note is visible in the open dock");
+    assert.equal(ctx.state.interpretPending[17], undefined);
+
+    // An unrelated re-render must not wipe it.
+    await host.emit({ type: "sync" }, undefined, []);
+    assert.match(note.textContent, /同传失败/);
+
+    click("btn-interpret");
+    await until(() => host.ops("start").length === 2, "retry start sent");
+    await host.emit({ type: "started", tabId: 17 }, running, [running]);
+    assert.equal(note.textContent, "");
+    assert.ok(!note.classList.contains("is-error"));
+    assert.equal(note.getAttribute("role"), "status");
+    assert.equal(ctx.state.interpretErrors[17], undefined);
+    assert.equal($("media-status-label").textContent, "同传中");
+    assert.equal($("media-zone").dataset.mediaState, "interpreting");
+    await until(() => !pill.classList.contains("has-error"), "capsule error cleared");
+    assert.notEqual(pill.querySelector(".dock-badge").textContent, "失败");
+    assert.ok(document.contains(note));
+  } finally { ctx.close(); }
+});
+
+test("error of a background tab is recorded without leaking onto the shown video", async () => {
+  const ctx = await mount();
+  try {
+    const { host, $ } = ctx;
+    await waitForTab(ctx, 17);
+    const running = taskFor(VIDEO_A);
+    await host.emit({ type: "started", tabId: 17 }, running, [running]);
+    await host.emit({ type: "error", error: "other video failed", tabId: 19 }, { tabId: 19, fsmState: "idle", status: "error", error: "other video failed" }, [running]);
+    assert.equal(ctx.state.interpretErrors[19].message, "other video failed");
+    assert.equal($("media-note").textContent.includes("other video failed"), false);
+    assert.notEqual($("media-zone").dataset.mediaState, "error");
+  } finally { ctx.close(); }
+});
+
+test("live translation is visible outside the collapsed tools section", async () => {
+  const ctx = await mount();
+  try {
+    const { host, $, click } = ctx;
+    await waitForTab(ctx, 17);
+    assert.equal(ctx.state.toolsExpanded, false);
+    const live = $("si-live");
+    assert.equal(live.parentElement.id, "media-body");
+    assert.ok(!$("media-tools").contains(live));
+    click("btn-dock-dub-queue");
+    const task = taskFor(VIDEO_A, { zh: "实时中文测试", src: "live source text" });
+    await host.emit({ type: "started", tabId: 17 }, task, [task]);
+    await host.emit({ type: "line", tabId: 17, line: { zh: task.zh } }, task, [task]);
+    assert.ok(visible(live), "#si-live visible");
+    assert.equal($("si-zh").textContent, "实时中文测试");
+    assert.equal($("si-src").textContent, "live source text");
+    assert.ok($("media-tools").classList.contains("hidden"), "tools stay collapsed");
+    assert.ok(visible($("btn-media-tools")));
+    // The tools preference still works.
+    click("btn-media-tools");
+    assert.ok(!$("media-tools").classList.contains("hidden"));
+    assert.ok(visible(live));
+  } finally { ctx.close(); }
+});
+
+test("stop targets the displayed running video, not the newly activated tab", async () => {
+  const ctx = await mount();
+  try {
+    const { host, $, click } = ctx;
+    await waitForTab(ctx, 17);
+    click("btn-interpret");
+    await until(() => host.ops("start").length === 1, "start A");
+    const running = taskFor(VIDEO_A);
+    await host.emit({ type: "started", tabId: 17 }, running, [running]);
+    host.activate(19);
+    await waitForTab(ctx, 19);
+    assert.equal(ctx.state.mediaTab?.id, 17, "running video stays the displayed media source");
+    assert.match($("media-active-title").textContent, /video A/);
+    assert.match($("btn-interpret").textContent, /停止同传/);
+    host.cmds.length = 0;
+    click("btn-interpret");
+    await until(() => host.ops("stop").length === 1, "stop sent");
+    await delay(30);
+    assert.equal(host.ops("stop")[0].tabId, 17);
+    assert.deepEqual(host.ops("start"), [], "no start for the newly activated tab");
+  } finally { ctx.close(); }
+});
+
+test("rapid double click sends one start and shows a starting state", async () => {
+  const ctx = await mount();
+  try {
+    const { host, $ } = ctx;
+    await waitForTab(ctx, 17);
+    let release;
+    host.startGate = new Promise((resolve) => { release = resolve; });
+    const button = $("btn-interpret");
+    button.click();
+    button.click();
+    await until(() => host.ops("start").length >= 1, "start sent");
+    await delay(60);
+    assert.equal(host.ops("start").length, 1);
+    assert.ok(ctx.state.interpretPending[17]);
+    assert.equal(button.disabled, true);
+    assert.match(button.textContent, /启动中/);
+    assert.ok(button.classList.contains("busy"));
+    assert.equal($("media-status-label").textContent, "启动中…");
+    release();
+    const running = taskFor(VIDEO_A);
+    await host.emit({ type: "started", tabId: 17 }, running, [running]);
+    assert.equal(ctx.state.interpretPending[17], undefined);
+    assert.equal(button.disabled, false);
+    assert.match(button.textContent, /停止同传/);
+    assert.equal(host.ops("start").length, 1);
+  } finally { ctx.close(); }
+});
+
+test("synchronous start rejection releases the lock and is reported", async () => {
+  const ctx = await mount();
+  try {
+    const { host, $ } = ctx;
+    await waitForTab(ctx, 17);
+    host.startError = "后台忙";
+    $("btn-interpret").click();
+    await until(() => ctx.state.interpretErrors[17], "rejection recorded");
+    assert.equal(ctx.state.interpretPending[17], undefined);
+    assert.equal($("btn-interpret").disabled, false);
+    assert.match($("media-note").textContent, /同传失败：后台忙/);
+    assert.match($("msgs").textContent, /同传启动失败：后台忙/);
+    host.startError = "";
+    $("btn-interpret").click();
+    await until(() => host.ops("start").length === 2, "can retry");
+  } finally { ctx.close(); }
+});
+
+test("focus mode without a bound page explains how to pick one", async () => {
+  const ctx = await mount({ mode: "tab" });
+  try {
+    const { host, $ } = ctx;
+    assert.equal(ctx.state.surfaceMode, "tab");
+    assert.equal(ctx.state.tab, null);
+    // #btn-interpret is disabled without a target; the dock pause control is the reachable entry.
+    $("btn-dock-media-pause").click();
+    await until(() => $("msgs").textContent.includes("关联网页"), "visible hint");
+    assert.match($("media-note").textContent, /请先点击「关联网页」选择要同传的视频标签页/);
+    assert.match($("msgs").textContent, /请先点击「关联网页」选择要同传的视频标签页/);
+    assert.ok(visible($("msgs")));
+    assert.deepEqual(host.ops("start"), []);
+  } finally { ctx.close(); }
+});
+
+test("empty-state pick from settings returns to chat and opens a visible picker", async () => {
+  const ctx = await mount({ mode: "tab" });
+  try {
+    const { $, click } = ctx;
+    click("btn-settings");
+    assert.equal(ctx.state.view, "settings");
+    assert.ok($("view-chat").classList.contains("hidden"));
+    click("btn-media-empty-pick");
+    assert.equal(ctx.state.view, "chat");
+    assert.ok(visible($("page-picker-menu")), "picker menu is visible");
+    await until(() => $("page-picker-menu").querySelector('[data-tab-id="17"]'), "picker options");
+  } finally { ctx.close(); }
+});
+
+test("back-to-video focuses the other window for an explicitly bound video", async () => {
+  const ctx = await mount({ mode: "tab" });
+  try {
+    const { host, $, click, document } = ctx;
+    click("btn-media-empty-pick");
+    await until(() => $("page-picker-menu").querySelector('[data-tab-id="31"]'), "remote option");
+    document.querySelector('#page-picker-menu [data-tab-id="31"]').click();
+    await until(() => ctx.state.pinnedTabId === 31 && ctx.state.tab?.id === 31 && !ctx.state.pack?.loading, "bound");
+    host.activeTabId = 17;
+    click("btn-back-video");
+    await until(() => host.calls.tabsUpdate.length === 1, "tab activated");
+    assert.equal(JSON.stringify(host.calls.windowsUpdate), '[[2,{"focused":true}]]');
+    assert.equal(JSON.stringify(host.calls.tabsUpdate), '[[31,{"active":true}]]');
+
+    host.failTabsUpdate = true;
+    click("btn-back-video");
+    await until(() => $("media-note").textContent.includes("无法切换到该视频标签"), "failure surfaced");
+  } finally { ctx.close(); }
+});
+
+test("same-window videos keep window-scoped activation", async () => {
+  const ctx = await mount();
+  try {
+    const { host, click } = ctx;
+    await waitForTab(ctx, 17);
+    click("btn-back-video");
+    await until(() => host.calls.tabsUpdate.length === 1, "tab activated");
+    assert.equal(host.calls.windowsUpdate.length, 0);
+    assert.equal(JSON.stringify(host.calls.tabsUpdate), '[[17,{"active":true}]]');
+  } finally { ctx.close(); }
+});
+
+test("queue add stays disabled on ordinary pages even when queueList fails", async () => {
+  const ctx = await mount({ activeTabId: ARTICLE.id, queueListFails: true });
+  try {
+    const { host, $, click } = ctx;
+    await waitForTab(ctx, 18);
+    const add = $("queue-add");
+    assert.equal(add.disabled, true, "disabled at init");
+    click("btn-dock-dub-queue");
+    click("btn-dub-tab-queue");
+    await until(() => host.ops("queueList").length >= 1, "queueList attempted");
+    await until(() => $("queue-status").textContent.includes("queue offline"), "list error shown");
+    assert.equal(add.disabled, true, "still disabled after queueList failure");
+    add.onclick();
+    await delay(30);
+    assert.deepEqual(host.ops("queueAdd"), []);
+    assert.match($("queue-status").textContent, /不是视频页/);
+  } finally { ctx.close(); }
+});
+
+test("queue add on a video page still works", async () => {
+  const ctx = await mount();
+  try {
+    const { host, $, click } = ctx;
+    await waitForTab(ctx, 17);
+    click("btn-dock-dub-queue");
+    click("btn-dub-tab-queue");
+    await until(() => !$("queue-add").disabled, "enabled on video");
+    $("queue-add").click();
+    await until(() => host.ops("queueAdd").length === 1, "queueAdd sent");
+    assert.equal(host.ops("queueAdd")[0].msg.tab.id, 17);
+  } finally { ctx.close(); }
+});
+
+let failed = 0;
+for (const { name, run } of tests) {
+  try {
+    await Promise.race([run(), delay(15000).then(() => { throw new Error("timeout: " + name); })]);
+    console.log(`ok  ${name}`);
+  } catch (error) {
+    failed += 1;
+    console.error(`FAIL ${name}\n`, error);
+  }
+}
+console.log(`\n${tests.length - failed} passed, ${failed} failed`);
+process.exit(failed ? 1 : 0);

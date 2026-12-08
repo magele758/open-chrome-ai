@@ -85,3 +85,57 @@ console.log('PASS staged subtitle readiness and abort while audio is downloading
   for (const p of parts) assert(readPcmWav(await p.blob.arrayBuffer()).every(v => v === 11));
   await concurrent.close();
 }
+
+// Live duration getter: yt-dlp integer estimate is replaced by exact decoded duration.
+{
+  let ready = false;
+  const fetchImpl = async (url, options = {}) => {
+    if (url.endsWith('/health')) return Response.json({ service: 'pagelens-media' });
+    if (options.method === 'DELETE') return Response.json({ ok: true });
+    if (url.endsWith('/jobs')) return Response.json({ id });
+    return Response.json({ status: ready ? 'ready' : 'downloading', duration: ready ? 2016.541 : 2017,
+      subtitles: [{ id: 's', start: 0, end: 1, src: 'Hello.' }],
+      ...(ready ? { parts: [{ index: 0, start: 0, duration: 2016.541 }] } : {}) });
+  };
+  const source = await openInterpretSource({ url: 'https://fixture.test/duration', fetchImpl });
+  assert.equal(source.duration, 2017);
+  const pending = source.audioReady();
+  ready = true; await pending;
+  assert.equal(source.duration, 2016.541);
+  await source.close();
+}
+
+// analyze({ onUpdate }) streams deduplicated partial/diarized states and honors abort.
+{
+  const states = [
+    { status: 'running', partial: { revision: 1, stage: 'partial', duration: 2, spans: [{ start: 0, end: 1 }] } },
+    { status: 'running', partial: { revision: 1, stage: 'partial', duration: 2, spans: [{ start: 0, end: 1 }] } },
+    { status: 'running', partial: { revision: 2, stage: 'diarized', duration: 2, spans: [{ start: 0, end: 2 }] } },
+    { status: 'running', partial: { revision: 2, stage: 'diarized', duration: 2, spans: [{ start: 0, end: 2 }] } },
+    { status: 'ready', result: { duration: 2, spans: [] } },
+  ];
+  let n = 0;
+  const abort = new AbortController();
+  let hold = false;
+  const fetchImpl = async (url, options = {}) => {
+    if (url.endsWith('/health')) return Response.json({ service: 'pagelens-media' });
+    if (options.method === 'DELETE') return Response.json({ ok: true });
+    if (url.endsWith('/jobs')) return Response.json({ id });
+    if (url.endsWith('/analysis')) {
+      if (options.method === 'POST') return Response.json({ ok: true });
+      return Response.json(hold ? states[0] : states[Math.min(n++, states.length - 1)]);
+    }
+    return Response.json({ status: 'ready', duration: 2, parts: [{ index: 0, start: 0, duration: 2 }] });
+  };
+  const source = await openInterpretSource({ url: 'https://fixture.test/stream', fetchImpl, signal: abort.signal });
+  const seen = [];
+  const result = await source.analyze({ onUpdate: p => seen.push([p.revision, p.stage]) });
+  assert.deepEqual(seen, [[1, 'partial'], [2, 'diarized']]);
+  assert.equal(result.duration, 2);
+  hold = true;
+  const pending = source.analyze({ onUpdate: () => {} });
+  setTimeout(() => abort.abort(), 50);
+  await assert.rejects(pending, { name: 'AbortError' });
+  await source.close();
+}
+console.log('PASS live source.duration getter and streaming analyze onUpdate/abort');
