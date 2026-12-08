@@ -475,10 +475,19 @@ async function startVideoToArticle({ style, density, forceRecapture = false } = 
     return;
   }
   const session = typeof getActiveSession === "function" ? getActiveSession() : null;
-  if (session ? session.busy : state.busy) return;
+  if (session ? session.busy : state.busy) {
+    if ($("media-note")) $("media-note").textContent = "当前对话正在生成回复，请等待完成后再点「一键转图文」";
+    return;
+  }
+  const target = (typeof mediaActionTab === "function" ? mediaActionTab() : null) || state.mediaTab || state.tab;
+  const tabId = target?.id ?? null;
   const model = requireModel("text");
   if (!model) {
-    pushError(needModelMessage("text"));
+    const msg = needModelMessage("text");
+    state.videoArticle = { status: "error", stage: "transcript", detail: msg, tabId, abort: null };
+    renderContext();
+    if (state.view !== "chat") setView("chat");
+    pushError(msg);
     return;
   }
   const chosen = writeVideoArticlePreset({
@@ -487,8 +496,6 @@ async function startVideoToArticle({ style, density, forceRecapture = false } = 
   });
   const multimodalCandidate = resolveModel(state.settings, "multimodal");
   const multimodalModel = isModelReady(multimodalCandidate) ? multimodalCandidate : null;
-  const target = (typeof mediaActionTab === "function" ? mediaActionTab() : null) || state.mediaTab || state.tab;
-  const tabId = target?.id ?? null;
   const abort = new AbortController();
   let locked = false;
   const releaseArticleLock = () => {
@@ -507,11 +514,16 @@ async function startVideoToArticle({ style, density, forceRecapture = false } = 
       state.stopIntent = null;
     }
   };
+  if (state.view !== "chat") setView("chat");
   if (session) {
     session.busy = true;
     session.abort = abort;
     session.stopIntent = null;
     if (typeof notifySessionStore === "function") notifySessionStore();
+    locked = true;
+  } else {
+    state.busy = true;
+    state.abort = abort;
     locked = true;
   }
   state.videoArticle = {
@@ -526,102 +538,87 @@ async function startVideoToArticle({ style, density, forceRecapture = false } = 
   };
   renderContext();
 
-  let sourcePack = readArticleSource(target).sourcePack;
-  let caps = completeArticleTranscript(sourcePack);
-  if (!caps?.complete || !caps.text) caps = null;
-  if (!caps?.text) {
-    let extracted = null;
-    if (isTranscribing()) {
-      await waitUntilTranscriptSettles(abort);
-    } else {
-      if (state.videoArticle) state.videoArticle.ownsTranscript = true;
-      try {
-        extracted = await startTranscribe({ ownerAbort: abort, isolated: true });
-      } finally {
-        if (state.videoArticle) state.videoArticle.ownsTranscript = false;
-      }
-    }
-    if (abort.signal.aborted || state.videoArticle?.abort !== abort) {
-      releaseArticleLock();
-      if (state.videoArticle?.abort === abort) {
-        state.videoArticle = { status: "idle", stage: "transcript", detail: "已取消", abort: null };
-        renderContext();
-      }
-      return;
-    }
-    const refreshedSource = readArticleSource(target);
-    if (refreshedSource.sameVideo) {
-      sourcePack = refreshedSource.sourcePack;
-    } else if (extracted?.text) {
-      sourcePack = {
-        url: target?.url || "",
-        title: target?.title || "",
-        captionsStatus: extracted.status,
-        captionsText: extracted.text,
-        captionsCues: extracted.cues,
-        captionsSource: extracted.source,
-        captionsComplete: extracted.complete === true,
-      };
-    } else {
-      sourcePack = refreshedSource.sourcePack;
-    }
-    const refreshed = completeArticleTranscript(sourcePack, extracted);
-    caps = refreshed?.complete && refreshed.text ? refreshed : null;
-    if (caps && sourcePack?.captionsComplete === true && Array.isArray(sourcePack.captionsCues)) {
-      caps = { ...caps, cues: sourcePack.captionsCues, text: sourcePack.captionsText || caps.text };
-    }
-  }
-  if (abort.signal.aborted || state.videoArticle?.abort !== abort) {
-    releaseArticleLock();
-    if (state.videoArticle?.abort === abort) {
-      state.videoArticle = { status: "idle", stage: "transcript", detail: "已取消", abort: null };
-      renderContext();
-    }
-    return;
-  }
-  if (!caps?.text) {
-    releaseArticleLock();
-    state.videoArticle = {
-      status: "error",
-      stage: "transcript",
-      detail: state.transcribe?.error || "没有可转写的完整文稿",
-      abort: null,
-    };
-    renderContext();
-    pushError(state.transcribe?.error || "没有可转成图文的完整文稿。请配置 ASR 并启动本机媒体服务，或确认视频包含字幕。");
-    return;
-  }
-
-  const cues = sourcePack?.captionsComplete === true && Array.isArray(sourcePack.captionsCues)
-    ? sourcePack.captionsCues
-    : (Array.isArray(caps.cues) ? caps.cues : []);
-  const url = sourcePack?.url || target?.url || "";
-  const title = sourcePack?.title || target?.title || "";
-  const videoKey = videoIdentity(url);
-  const mediaUrl = sourcePack?.video?.mediaUrl || sourcePack?.video?.currentSrc || sourcePack?.video?.src || sourcePack?.mediaUrl || "";
-  const durationSec = Number(sourcePack?.video?.duration);
-  const interpretRunning = Boolean(tabId && interpretController.isRunning(tabId));
   const userPrompt = "把当前视频写成带关键帧截图的图文文章。";
   const foreground = () => !session || typeof isSessionActive !== "function" || isSessionActive(session);
   const messages = session ? session.messages : state.messages;
-  if (session && !session.id && typeof ensureSessionId === "function") ensureSessionId(session);
-  const traceSessionId = session ? (session.id || state.sessionId) : state.sessionId;
   let botMsg = null;
+  let videoKey = "";
+  let title = target?.title || "";
+  let url = target?.url || "";
+  let traceSessionId = session ? (session.id || state.sessionId) : state.sessionId;
+  let failedMessage = "";
   const sumStart = Date.now();
-  state.videoArticle = {
-    ...state.videoArticle,
-    videoKey,
-    title,
-    url,
-    style: chosen.style,
-    density: chosen.density,
-  };
   try {
+    let sourcePack = readArticleSource(target).sourcePack;
+    let caps = completeArticleTranscript(sourcePack);
+    if (!caps?.complete || !caps.text) caps = null;
+    if (!caps?.text) {
+      let extracted = null;
+      if (isTranscribing()) {
+        await waitUntilTranscriptSettles(abort);
+      } else {
+        if (state.videoArticle) state.videoArticle.ownsTranscript = true;
+        try {
+          extracted = await startTranscribe({ ownerAbort: abort, isolated: true });
+        } finally {
+          if (state.videoArticle) state.videoArticle.ownsTranscript = false;
+        }
+      }
+      if (abort.signal.aborted || state.videoArticle?.abort !== abort) return;
+      const refreshedSource = readArticleSource(target);
+      if (refreshedSource.sameVideo) {
+        sourcePack = refreshedSource.sourcePack;
+      } else if (extracted?.text) {
+        sourcePack = {
+          url: target?.url || "",
+          title: target?.title || "",
+          captionsStatus: extracted.status,
+          captionsText: extracted.text,
+          captionsCues: extracted.cues,
+          captionsSource: extracted.source,
+          captionsComplete: extracted.complete === true,
+        };
+      } else {
+        sourcePack = refreshedSource.sourcePack;
+      }
+      const refreshed = completeArticleTranscript(sourcePack, extracted);
+      caps = refreshed?.complete && refreshed.text ? refreshed : null;
+      if (caps && sourcePack?.captionsComplete === true && Array.isArray(sourcePack.captionsCues)) {
+        caps = { ...caps, cues: sourcePack.captionsCues, text: sourcePack.captionsText || caps.text };
+      }
+    }
+    if (abort.signal.aborted || state.videoArticle?.abort !== abort) return;
+    if (!caps?.text) {
+      failedMessage = state.transcribe?.error || "没有可转成图文的完整文稿。请配置 ASR 并启动本机媒体服务，或确认视频包含字幕。";
+      pushError(failedMessage);
+      return;
+    }
+
+    const cues = sourcePack?.captionsComplete === true && Array.isArray(sourcePack.captionsCues)
+      ? sourcePack.captionsCues
+      : (Array.isArray(caps.cues) ? caps.cues : []);
+    url = sourcePack?.url || target?.url || "";
+    title = sourcePack?.title || target?.title || "";
+    videoKey = videoIdentity(url);
+    const mediaUrl = sourcePack?.video?.mediaUrl || sourcePack?.video?.currentSrc || sourcePack?.video?.src || sourcePack?.mediaUrl || "";
+    const durationSec = Number(sourcePack?.video?.duration);
+    const interpretRunning = Boolean(tabId && interpretController.isRunning(tabId));
+    if (session && !session.id && typeof ensureSessionId === "function") ensureSessionId(session);
+    traceSessionId = session ? (session.id || state.sessionId) : state.sessionId;
+    state.videoArticle = {
+      ...state.videoArticle,
+      videoKey,
+      title,
+      url,
+      style: chosen.style,
+      density: chosen.density,
+    };
+
     if (session) {
       if (session.abort && session.abort !== abort) {
         locked = false;
         if (state.videoArticle?.abort === abort) {
-          state.videoArticle = { status: "idle", stage: "transcript", detail: "会话已在回答", abort: null };
+          state.videoArticle = { status: "idle", stage: "transcript", detail: "会话已在回答", tabId, abort: null };
           renderContext();
         }
         return;
@@ -737,8 +734,9 @@ async function startVideoToArticle({ style, density, forceRecapture = false } = 
   } catch (error) {
     const aborted = error?.name === "AbortError" || abort.signal.aborted;
     const durMs = Math.max(1, Date.now() - sumStart);
+    if (!aborted) failedMessage = `视频转图文失败：${error?.message || error}`;
     if (botMsg) {
-      botMsg.text = aborted ? VIDEO_ARTICLE_CANCELLED : `视频转图文失败：${error?.message || error}`;
+      botMsg.text = aborted ? VIDEO_ARTICLE_CANCELLED : failedMessage;
       botMsg.error = !aborted;
       botMsg.metrics = {
         durationMs: durMs,
@@ -763,16 +761,17 @@ async function startVideoToArticle({ style, density, forceRecapture = false } = 
       };
       if (typeof maybeUploadTraceToLangfuse === "function") maybeUploadTraceToLangfuse(botMsg.traceLog);
     } else if (!aborted) {
-      pushError(`视频转图文失败：${error?.message || error}`);
+      pushError(failedMessage);
     }
   } finally {
     releaseArticleLock();
     if (state.videoArticle?.abort === abort) {
       const aborted = abort.signal.aborted || botMsg?.metrics?.finishReason === "abort";
+      const errored = !aborted && (Boolean(botMsg?.error) || Boolean(failedMessage));
       state.videoArticle = {
-        status: aborted ? "idle" : (botMsg?.error ? "error" : "done"),
-        stage: aborted ? state.videoArticle.stage : (botMsg?.error ? state.videoArticle.stage : "done"),
-        detail: aborted ? "已取消" : (state.videoArticle.detail || ""),
+        status: aborted ? "idle" : (errored ? "error" : "done"),
+        stage: aborted ? state.videoArticle.stage : (errored ? state.videoArticle.stage : "done"),
+        detail: aborted ? "已取消" : (errored ? (failedMessage || state.videoArticle.detail || "生成失败") : (state.videoArticle.detail || "")),
         style: chosen.style,
         density: chosen.density,
         videoKey,
@@ -782,17 +781,21 @@ async function startVideoToArticle({ style, density, forceRecapture = false } = 
         abort: null,
       };
     }
-    if (foreground() && $("btn-send")) {
-      $("btn-send").textContent = "↑";
-      $("btn-send").title = "发送（Enter）";
-    }
-    if (foreground()) renderMessages();
-    else if (session && typeof isSessionActive === "function" && !isSessionActive(session) && typeof markSessionUnread === "function") {
-      markSessionUnread(session, { error: Boolean(botMsg?.error) });
+    if (botMsg) {
+      if (foreground() && $("btn-send")) {
+        $("btn-send").textContent = "↑";
+        $("btn-send").title = "发送（Enter）";
+      }
+      if (foreground()) renderMessages();
+      else if (session && typeof isSessionActive === "function" && !isSessionActive(session) && typeof markSessionUnread === "function") {
+        markSessionUnread(session, { error: Boolean(botMsg?.error) });
+      }
     }
     renderContext();
-    if (session && typeof persistSessionRecord === "function") await persistSessionRecord(session);
-    else await persistSession();
+    if (botMsg) {
+      if (session && typeof persistSessionRecord === "function") await persistSessionRecord(session);
+      else await persistSession();
+    }
   }
 }
 

@@ -240,7 +240,7 @@
                   <div class="si-src" id="si-src"></div>
                 </div>
 
-                <div class="media-video-article-slot" style="position:relative">
+                <div class="media-video-article-slot">
                 <div class="media-video-actions">
                   <button type="button" class="ctx-action primary" id="btn-summarize-video" title="字幕优先快速总结；无字幕时下载音轨并转写，可与同声传译同时进行。">
                     <svg class="ico"><use href="#i-spark"/></svg>一键总结视频
@@ -258,15 +258,25 @@
                   </button>
                 </div>
                 <div id="video-article-popover" class="video-article-popover hidden" hidden role="dialog" aria-label="图文风格与配图密度">
-                  <div role="radiogroup" aria-label="文章风格">
-                    <button type="button" class="ctx-action is-active" data-v2a-style="deep" aria-pressed="true">深度图文长文</button>
-                    <button type="button" class="ctx-action" data-v2a-style="tutorial" aria-pressed="false">实操步骤教程</button>
-                    <button type="button" class="ctx-action" data-v2a-style="notes" aria-pressed="false">精炼图文笔记</button>
+                  <div class="v2a-pop-group">
+                    <div class="v2a-pop-label">文章风格</div>
+                    <div class="v2a-pop-options" role="radiogroup" aria-label="文章风格">
+                      <button type="button" class="ctx-action is-active" data-v2a-style="deep" aria-pressed="true">深度图文长文</button>
+                      <button type="button" class="ctx-action" data-v2a-style="tutorial" aria-pressed="false">实操步骤教程</button>
+                      <button type="button" class="ctx-action" data-v2a-style="notes" aria-pressed="false">精炼图文笔记</button>
+                    </div>
                   </div>
-                  <div role="radiogroup" aria-label="配图密度">
-                    <button type="button" class="ctx-action" data-v2a-density="compact" aria-pressed="false">精简</button>
-                    <button type="button" class="ctx-action is-active" data-v2a-density="balanced" aria-pressed="true">适中</button>
-                    <button type="button" class="ctx-action" data-v2a-density="rich" aria-pressed="false">详尽</button>
+                  <div class="v2a-pop-group">
+                    <div class="v2a-pop-label">配图密度</div>
+                    <div class="v2a-pop-options" role="radiogroup" aria-label="配图密度">
+                      <button type="button" class="ctx-action" data-v2a-density="compact" aria-pressed="false">精简</button>
+                      <button type="button" class="ctx-action is-active" data-v2a-density="balanced" aria-pressed="true">适中</button>
+                      <button type="button" class="ctx-action" data-v2a-density="rich" aria-pressed="false">详尽</button>
+                    </div>
+                  </div>
+                  <div class="v2a-pop-foot">
+                    <span class="v2a-pop-hint">选项自动保存</span>
+                    <button type="button" class="v2a-pop-run" id="btn-video-article-run-preset">按此配置生成</button>
                   </div>
                 </div>
                 <div id="video-article-progress" class="video-article-progress hidden" hidden>

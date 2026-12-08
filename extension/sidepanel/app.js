@@ -679,9 +679,6 @@ function wire() {
     startTranscribe({ force: capsReady });
   });
   $("btn-summarize-video")?.addEventListener("click", () => startSummarizeVideo());
-  $("btn-video-article")?.addEventListener("click", () => {
-    void startVideoToArticle();
-  });
   const closeVideoArticlePopover = () => {
     const pop = $("video-article-popover");
     const caret = $("btn-video-article-preset");
@@ -691,6 +688,18 @@ function wire() {
     }
     caret?.setAttribute("aria-expanded", "false");
   };
+  const runVideoArticleAction = () => {
+    closeVideoArticlePopover();
+    startVideoToArticle().catch((err) => {
+      console.error("[pagelens] video-article", err);
+      pushError("视频转图文失败：" + (err?.message || err));
+    });
+  };
+  $("btn-video-article")?.addEventListener("click", runVideoArticleAction);
+  $("btn-video-article-run-preset")?.addEventListener("click", (event) => {
+    event.stopPropagation();
+    runVideoArticleAction();
+  });
   $("btn-video-article-preset")?.addEventListener("click", (event) => {
     event.stopPropagation();
     const pop = $("video-article-popover");
@@ -700,6 +709,7 @@ function wire() {
     pop.hidden = !willOpen;
     pop.classList.toggle("hidden", !willOpen);
     caret.setAttribute("aria-expanded", willOpen ? "true" : "false");
+    if (willOpen) pop.scrollIntoView?.({ block: "nearest" });
   });
   document.querySelectorAll("[data-v2a-style]").forEach((btn) => {
     btn.addEventListener("click", (event) => {

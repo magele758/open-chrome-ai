@@ -44,37 +44,51 @@ const VIDEO_ARTICLE_STAGES = ["transcript", "plan", "capture", "write"];
 
 function renderVideoArticleChrome() {
   const articleBtn = $("btn-video-article");
+  const runPresetBtn = $("btn-video-article-run-preset");
   const job = state.videoArticle;
   const articleRunning = job?.status === "running";
   const recording = isTranscribing();
   const mediaId = state.mediaTab?.id || state.tab?.id;
+  const articleErrored = job?.status === "error" && (job.tabId == null || mediaId == null || job.tabId === mediaId);
   const videoCount = Number(state.pack?.videoCount) || (Array.isArray(state.pack?.videos) ? state.pack.videos.length : 0);
   const interpreting = Boolean(mediaId && interpretController.isRunning(mediaId));
   const hasPlayer = Boolean(state.pack?.video) || videoCount > 0 || interpreting || Boolean(state.mediaTab);
   const canShare = Boolean(state.share && state.tab);
+  const actionDisabled = recording || Boolean(state.busy) || (!hasPlayer && !canShare);
   if (articleBtn) {
     articleBtn.innerHTML = articleRunning
       ? "停止生成"
       : '<svg class="ico"><use href="#i-file"/></svg>一键转图文';
     articleBtn.classList.toggle("busy", articleRunning);
-    articleBtn.disabled = articleRunning ? false : (recording || Boolean(state.busy) || (!hasPlayer && !canShare));
+    articleBtn.disabled = articleRunning ? false : actionDisabled;
+  }
+  if (runPresetBtn) {
+    runPresetBtn.disabled = articleRunning || actionDisabled;
   }
   const progress = $("video-article-progress");
   if (progress) {
-    progress.hidden = !articleRunning;
-    progress.classList.toggle("hidden", !articleRunning);
+    const showProgress = articleRunning || articleErrored;
+    progress.hidden = !showProgress;
+    progress.classList.toggle("hidden", !showProgress);
+    progress.classList.toggle("is-error", articleErrored);
     const current = job?.stage;
     const index = VIDEO_ARTICLE_STAGES.indexOf(current);
     progress.querySelectorAll("[data-stage]").forEach((el) => {
       const stageIndex = VIDEO_ARTICLE_STAGES.indexOf(el.dataset.stage);
+      const isErrStage = articleErrored && el.dataset.stage === current;
       const done = current === "done" || (index >= 0 && stageIndex >= 0 && stageIndex < index);
-      const active = !done && (el.dataset.stage === current || (current === "done" && el.dataset.stage === "write"));
+      const active = !done && !isErrStage && (el.dataset.stage === current || (current === "done" && el.dataset.stage === "write"));
       el.classList.toggle("is-done", done);
       el.classList.toggle("is-active", active);
-      el.classList.toggle("is-error", job?.status === "error" && el.dataset.stage === current);
+      el.classList.toggle("is-error", isErrStage);
     });
     const detail = $("video-article-progress-detail");
-    if (detail) detail.textContent = articleRunning ? (job.detail || job.label || "") : "";
+    if (detail) detail.textContent = showProgress ? (job.detail || job.label || "") : "";
+    const cancelBtn = $("btn-video-article-cancel");
+    if (cancelBtn) {
+      cancelBtn.hidden = !articleRunning;
+      cancelBtn.classList.toggle("hidden", !articleRunning);
+    }
   }
   const preset = state.videoArticlePreset || { style: "deep", density: "balanced" };
   const root = progress?.ownerDocument || articleBtn?.ownerDocument || globalThis.document;
