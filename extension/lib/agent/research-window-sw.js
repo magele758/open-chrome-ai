@@ -8,6 +8,7 @@
 
 import { createResearchWindowManager } from "./research-window.js";
 import { isExtensionPanelSender, resolvePanelSenderWindowId } from "../panel-sender.js";
+import { debugLog } from "../debug-log.js";
 
 export const RESEARCH_WINDOW_MSG_PREFIX = "pl.researchWindow.";
 
@@ -144,19 +145,45 @@ export function installResearchWindowService(options = {}) {
   return service;
 
   async function handleMessage(msg, sender) {
-    if (!isSidePanelSender(sender)) return { ok: false, error: SIDE_PANEL_ERROR };
+    const action = typeof msg?.type === "string" && msg.type.startsWith(RESEARCH_WINDOW_MSG_PREFIX)
+      ? msg.type.slice(RESEARCH_WINDOW_MSG_PREFIX.length)
+      : null;
+    const deny = (errorCode, error, bound, lease) => {
+      debugLog("research_window.denied", {
+        level: "warn",
+        component: "research-window",
+        errorCode,
+        action,
+        boundWindowId: bound ?? null,
+        msgWindowId: msg?.ownerWindowId ?? null,
+        leaseOwnerWindowId: lease?.ownerWindowId ?? null,
+        sameDocument: Boolean(lease?.ownerDocumentId && sender?.documentId && lease.ownerDocumentId === sender.documentId),
+        hasTab: Boolean(sender?.tab),
+      });
+      return { ok: false, error };
+    };
+    if (!isSidePanelSender(sender)) return deny("NOT_SIDE_PANEL", SIDE_PANEL_ERROR, null, null);
     const bound = await boundWindowId(sender);
-    if (bound == null || msg.ownerWindowId !== bound) return { ok: false, error: CROSS_WINDOW_ERROR };
+    if (bound == null || msg.ownerWindowId !== bound) {
+      const lease = msg.leaseId != null ? await manager.getLease(msg.leaseId).catch(() => null) : null;
+      return deny("WINDOW_SCOPE", CROSS_WINDOW_ERROR, bound, lease);
+    }
     if (msg.leaseId != null) {
       const lease = await manager.getLease(msg.leaseId);
-      if (lease && lease.ownerWindowId !== bound) return { ok: false, error: CROSS_WINDOW_ERROR };
+      if (lease && lease.ownerWindowId !== bound) {
+        if (lease.ownerDocumentId && sender.documentId && lease.ownerDocumentId === sender.documentId) {
+          await manager.rebindOwnerWindow?.(msg.leaseId, bound);
+        } else {
+          return deny("WINDOW_SCOPE", CROSS_WINDOW_ERROR, bound, lease);
+        }
+      }
     }
-    const action = msg.type.slice(RESEARCH_WINDOW_MSG_PREFIX.length);
     switch (action) {
       case "openTab":
         return envelope(await manager.openTab({
           leaseId: msg.leaseId,
           ownerWindowId: bound,
+          ownerDocumentId: sender.documentId ?? null,
           sessionId: msg.sessionId,
           runId: msg.runId,
           mode: msg.mode,
@@ -168,6 +195,7 @@ export function installResearchWindowService(options = {}) {
         return envelope(await manager.searchTab({
           leaseId: msg.leaseId,
           ownerWindowId: bound,
+          ownerDocumentId: sender.documentId ?? null,
           sessionId: msg.sessionId,
           runId: msg.runId,
           mode: msg.mode,

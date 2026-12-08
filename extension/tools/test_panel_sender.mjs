@@ -14,6 +14,9 @@ import {
   installResearchWindowService,
   RESEARCH_WINDOW_MSG_PREFIX,
 } from "../lib/agent/research-window-sw.js";
+import { createResearchRunClient } from "../lib/agent/research-window.js";
+import { windowMailTools } from "../sidepanel/window-mail.js";
+import { createSurfaceCoordinator, SURFACE_REGISTRY_KEY } from "../sidepanel/surface-mode.js";
 
 const EXT_ID = "ext-1";
 const PANEL_URL = `chrome-extension://${EXT_ID}/sidepanel/index.html`;
@@ -303,6 +306,122 @@ test("research-window RPC authorizes the standalone tab against its bound window
   const forged = await dispatch(message, { ...TAB_SENDER, tab: { id: 7 } });
   assert.equal(forged.ok, false);
   assert.match(forged.error, /仅侧栏或独立标签页/);
+});
+
+test("full-tab moved to another window rebinds its own lease by documentId while rejecting foreign documents", async () => {
+  const movedTabSender = {
+    ...TAB_SENDER,
+    tab: { ...TAB_SENDER.tab, windowId: 5 },
+  };
+  const movedTabContext = { ...TAB_CONTEXT, windowId: 5 };
+  const foreignDocSender = {
+    ...TAB_SENDER,
+    documentId: "doc-foreign",
+    tab: { ...TAB_SENDER.tab, windowId: 5 },
+  };
+  const foreignDocContext = { ...TAB_CONTEXT, documentId: "doc-foreign", windowId: 5 };
+  const { api, dispatch } = chromeFixture([movedTabContext, foreignDocContext]);
+  const lease = { leaseId: "rw-moved", ownerWindowId: 2, ownerDocumentId: TAB_SENDER.documentId };
+  let reboundTo = null;
+  const service = installResearchWindowService({
+    chromeApi: api,
+    manager: {
+      async reconcile() {},
+      async getLease(id) { return id === lease.leaseId ? lease : null; },
+      async rebindOwnerWindow(id, winId) {
+        if (id !== lease.leaseId) return false;
+        lease.ownerWindowId = winId;
+        reboundTo = winId;
+        return true;
+      },
+      async openTab(params) { return { windowId: 99, tabId: 101, params }; },
+    },
+  });
+  await service.reconciled;
+
+  // Foreign document in window 5 must still be denied.
+  const denied = await dispatch({
+    type: `${RESEARCH_WINDOW_MSG_PREFIX}openTab`,
+    ownerWindowId: 5,
+    leaseId: lease.leaseId,
+    url: "https://example.com/",
+  }, foreignDocSender);
+  assert.equal(denied.ok, false);
+  assert.match(denied.error, /无权访问/);
+  assert.equal(reboundTo, null);
+
+  // Same full-tab document moved to window 5 rebinds cleanly and succeeds.
+  const allowed = await dispatch({
+    type: `${RESEARCH_WINDOW_MSG_PREFIX}openTab`,
+    ownerWindowId: 5,
+    leaseId: lease.leaseId,
+    url: "https://example.com/",
+  }, movedTabSender);
+  assert.equal(allowed.ok, true);
+  assert.equal(reboundTo, 5);
+  assert.equal(lease.ownerWindowId, 5);
+  assert.equal(allowed.params.ownerDocumentId, TAB_SENDER.documentId);
+});
+
+test("research client, windowMailTools, and surface coordinator follow live windowId changes", async () => {
+  let liveWindowId = 2;
+  const sent = [];
+  const client = createResearchRunClient({
+    leaseId: "rw-live",
+    ownerWindowId: 2,
+    getOwnerWindowId: async () => liveWindowId,
+    sendMessage: async (msg) => {
+      sent.push(msg);
+      return { ok: true, windowId: 99, tabId: 100 + sent.length };
+    },
+    locks: null,
+  });
+  await client.openTab({ url: "https://a.example/" });
+  liveWindowId = 7;
+  await client.openTab({ url: "https://b.example/" });
+  assert.deepEqual(sent.map(m => m.ownerWindowId), [2, 7]);
+
+  // windowMailTools accepts a live getter for `from`.
+  const mailSent = [];
+  const prevChrome = globalThis.chrome;
+  globalThis.chrome = {
+    runtime: {
+      async sendMessage(msg) {
+        mailSent.push(msg);
+        return { ok: true, entry: { id: "m1", from: msg.from, to: msg.to, text: msg.text } };
+      },
+    },
+  };
+  try {
+    const tools = windowMailTools(() => liveWindowId, () => ({}), "msg-1");
+    const sendTool = tools.find(t => t.name === "send_window_message");
+    await sendTool.execute({ windowId: 3, text: "hi" }, { callId: "c1" });
+    liveWindowId = 9;
+    await sendTool.execute({ windowId: 3, text: "hi2" }, { callId: "c2" });
+    assert.deepEqual(mailSent.map(m => m.from), [7, 9]);
+  } finally {
+    globalThis.chrome = prevChrome;
+  }
+
+  // Surface coordinator updates registry windowId when full-tab moves.
+  const store = {};
+  const coord = createSurfaceCoordinator({
+    mode: "tab",
+    windowId: 2,
+    tabId: 9,
+    instanceId: "inst-1",
+    storage: {
+      session: {
+        async get(k) { return { [k]: store[k] }; },
+        async set(v) { Object.assign(store, v); },
+      },
+    },
+  });
+  await coord.register("sess-1");
+  assert.equal(store[SURFACE_REGISTRY_KEY][0].windowId, 2);
+  await coord.updateWindowId(7);
+  assert.equal(store[SURFACE_REGISTRY_KEY][0].windowId, 7);
+  await coord.dispose();
 });
 
 let failed = 0;

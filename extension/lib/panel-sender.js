@@ -2,6 +2,7 @@ export const PANEL_PATH = "sidepanel/index.html";
 export const FULL_TAB_MODE = "tab";
 export const OPEN_FULL_TAB_MSG = "pl.surface.openFullTab";
 export const FOCUS_SESSION_MSG = "pl.surface.focusSession";
+export const WHOAMI_WINDOW_MSG = "pl.surface.whoami";
 export const OPEN_FULL_TAB_MENU_ID = "pagelens-open-full-tab";
 export const FULLTAB_HANDOFF_KEY = "pl.fullTab.handoff";
 

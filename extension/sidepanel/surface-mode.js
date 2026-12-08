@@ -101,6 +101,7 @@ export function createSurfaceCoordinator({
   const area = storage?.session ?? storage;
   const events = storage?.onChanged ?? area?.onChanged;
   const canWrite = typeof area?.get === "function" && typeof area?.set === "function";
+  let currentWindowId = windowId;
   let activeSessionId = "";
   let lastConflict = null;
   let cachedPeers = [];
@@ -147,7 +148,7 @@ export function createSurfaceCoordinator({
       if (disposed) return null;
       activeSessionId = sessionId ?? activeSessionId;
       const updatedAt = now();
-      const record = { instanceId, mode, windowId, tabId, activeSessionId, updatedAt };
+      const record = { instanceId, mode, windowId: currentWindowId, tabId, activeSessionId, updatedAt };
       const records = liveRecords(value, updatedAt).filter((peer) => peer.instanceId !== instanceId);
       records.push(record);
       await area.set({ [SURFACE_REGISTRY_KEY]: records });
@@ -164,11 +165,11 @@ export function createSurfaceCoordinator({
     return peer.mode === SURFACE_MODES.SIDEPANEL && peer.windowId === targetWindowId;
   }
 
-  async function hasActiveSidepanelInWindow(targetWindowId = windowId) {
+  async function hasActiveSidepanelInWindow(targetWindowId = currentWindowId) {
     return (await getPeers()).some((peer) => isSidepanelInWindow(peer, targetWindowId));
   }
 
-  async function shouldUsePromptRoute(targetWindowId = windowId) {
+  async function shouldUsePromptRoute(targetWindowId = currentWindowId) {
     return mode === SURFACE_MODES.SIDEPANEL || !(await hasActiveSidepanelInWindow(targetWindowId));
   }
 
@@ -191,9 +192,14 @@ export function createSurfaceCoordinator({
     async updateActiveSession(sessionId = "") {
       return writeHeartbeat(sessionId);
     },
+    async updateWindowId(nextWindowId) {
+      if (!Number.isInteger(nextWindowId) || nextWindowId < 0 || nextWindowId === currentWindowId) return null;
+      currentWindowId = nextWindowId;
+      return registered ? writeHeartbeat(activeSessionId) : null;
+    },
     getPeers,
     hasActiveSidepanelInWindow,
-    hasPeerSidepanelSync(targetWindowId = windowId) {
+    hasPeerSidepanelSync(targetWindowId = currentWindowId) {
       // The runtime prompt listener must decide synchronously whether to reply.
       return liveRecords(cachedPeers).some((peer) => isSidepanelInWindow(peer, targetWindowId));
     },

@@ -1,5 +1,8 @@
 import { captureWithRecorder, getTabStream, playThrough } from "../lib/tab-audio-record.js";
 import { createInterpretHost } from "../lib/interpret-host.js";
+import { flushDebugLog, installNativeDebugLogSink, setDebugLogContext } from "../lib/debug-log.js";
+
+setDebugLogContext({ surfaceMode: "offscreen", source: "pagelens-offscreen" });
 
 let session = null;
 
@@ -43,3 +46,9 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 });
 
 createInterpretHost({ isBusy: () => Boolean(session) });
+installNativeDebugLogSink({ source: "pagelens-offscreen" });
+if (typeof window !== "undefined") {
+  window.addEventListener("pagehide", () => {
+    flushDebugLog();
+  });
+}

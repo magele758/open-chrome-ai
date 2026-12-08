@@ -113,6 +113,10 @@ export async function nativeFs(payload, extra = {}) {
   return nativeSend({ op: "fs", ...(payload || {}) }, { timeoutMs });
 }
 
+export async function nativeFsWriteBytes({ root, rel, base64 }, extra = {}) {
+  return nativeFs({ action: "writeBytes", root, rel, base64 }, extra);
+}
+
 // chrome.runtime.id is identical in every Chrome profile that loads this extension.
 // A local-only marker lets the host match the caller even when several profiles are open.
 const SAVED_GROUPS_PROFILE_KEY = "savedTabGroupsProfileMarker";
