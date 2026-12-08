@@ -1,3 +1,4 @@
+import { getArtifact, listSessionArtifacts, saveArtifact } from "../lib/agent/artifact-store.js";
 import {
   DEFAULT_HISTORY_SORT,
   INDEX_KEY,
@@ -24,6 +25,7 @@ import {
   normalizeRun,
   loadAllSessions,
   deleteSession,
+  compactTraceLog,
   sessionFilename,
   sessionHosts,
   sessionNoteRelPath,
@@ -424,4 +426,157 @@ assert(
   (await listSessions()).find((s) => s.id === "reopen-keep-ts")?.updatedAt === historicalTs,
   "index preserves updatedAt on read-only reopen",
 );
+
+const huge = "x".repeat(9000);
+const compacted = compactTraceLog({
+  version: 3,
+  sessionId: "trace-sid",
+  timestamp: "2026-05-01T00:00:00.000Z",
+  model: "demo-model",
+  durationMs: 42,
+  metrics: { totalTokens: 9, durationMs: 42 },
+  error: "e".repeat(2500),
+  page: { url: "https://a.example/p", title: "Page", hostname: "a.example", kind: "page", html: "<html>drop</html>" },
+  userPrompt: "u".repeat(5000),
+  thinking: "t".repeat(5000),
+  botResponse: huge,
+  junk: "drop-me",
+  messages: [{ role: "user", content: "top-level duplicate" }],
+  trace: [{ name: "extract_page", ok: true, preview: "hit" }],
+  steps: [
+    ...Array.from({ length: 61 }, (_, i) => ({ type: "pad", turn: i, name: "pad" })),
+    {
+      type: "turn",
+      turn: 1,
+      name: "think",
+      ok: true,
+      timestamp: 123,
+      messages: [{ role: "user", content: "HUGE conversation" }],
+      tools: [{ name: "dom", schema: "HUGE" }],
+      content: "c".repeat(3000),
+      reasoning: "r".repeat(3000),
+      result: "result-body-" + "z".repeat(3000),
+      toolCalls: [{ id: "c1", name: "extract_page", arguments: "a".repeat(2000), extra: "nope" }],
+    },
+  ],
+});
+assert(compacted.version === 3 && compacted.sessionId === "trace-sid", "trace identity");
+assert(compacted.timestamp === "2026-05-01T00:00:00.000Z", "trace timestamp kept");
+assert(compacted.model === "demo-model" && compacted.durationMs === 42, "trace model kept");
+assert(compacted.metrics.totalTokens === 9, "trace metrics kept");
+assert(compacted.error.length === 2000, "trace error capped");
+assert(compacted.userPrompt.length === 4000, "trace prompt capped");
+assert(compacted.thinking.length === 4000, "trace thinking capped");
+assert(compacted.botResponse.length === 8000, "trace response capped");
+assert(compacted.page.url === "https://a.example/p" && compacted.page.html === undefined, "trace page slim");
+assert(compacted.junk === undefined && compacted.messages === undefined, "trace drops bulky extras");
+assert(compacted.trace[0].name === "extract_page" && compacted.trace[0].preview === "hit", "trace items kept");
+assert(compacted.steps.length === 60, "trace steps capped at 60");
+assert(compacted.steps.every((step) => step.type === "pad" && step.messages === undefined && step.tools === undefined), "steps past 60 and bulky fields are dropped");
+
+const fatStep = compactTraceLog({
+  version: 1,
+  timestamp: "2026-05-01T00:00:00.000Z",
+  metrics: { totalTokens: 4 },
+  steps: [{
+    type: "tool",
+    name: "extract_page",
+    messages: [{ role: "user", content: "secret" }],
+    tools: [{ name: "dom" }],
+    content: "c".repeat(2500),
+    reasoning: "r".repeat(2500),
+    result: "result-body-" + "z".repeat(3000),
+    toolCalls: [{ id: "c1", name: "extract_page", arguments: "a".repeat(1500) }],
+  }],
+}).steps[0];
+assert(fatStep.messages === undefined && fatStep.tools === undefined, "fat step strips duplicates");
+assert(fatStep.content.length === 2000 && fatStep.reasoning.length === 2000, "fat step text capped");
+assert(fatStep.result === undefined && fatStep.resultPreview.startsWith("result-body-"), "result becomes preview");
+assert(fatStep.resultPreview.length === 2000, "result preview capped");
+assert(fatStep.toolCalls[0].id === "c1" && fatStep.toolCalls[0].name === "extract_page", "tool call identity kept");
+assert(fatStep.toolCalls[0].arguments.length === 1000 && fatStep.toolCalls[0].extra === undefined, "tool call args capped");
+
+const tracedMsg = normalizeMessage({
+  role: "bot",
+  text: "ok",
+  traceLog: {
+    version: 1,
+    timestamp: "2026-05-01T00:00:00.000Z",
+    metrics: { totalTokens: 4 },
+    steps: [{ messages: [1], tools: [2], content: "hi", name: "n", toolCalls: [{ id: "c9", name: "read", arguments: "{}" }] }],
+  },
+});
+assert(tracedMsg.traceLog.steps[0].messages === undefined && tracedMsg.traceLog.steps[0].tools === undefined, "normalize strips step bulk");
+assert(tracedMsg.traceLog.steps[0].content === "hi", "normalize keeps short content");
+assert(tracedMsg.traceLog.steps[0].toolCalls[0].id === "c9", "normalize keeps toolCalls");
+assert(tracedMsg.traceLog.metrics.totalTokens === 4 && tracedMsg.traceLog.timestamp === "2026-05-01T00:00:00.000Z", "normalize keeps metrics and timestamp");
+
+const savedTrace = await saveSession({
+  id: "trace-compact",
+  messages: [{
+    role: "user",
+    text: "看轨迹",
+  }, {
+    role: "bot",
+    text: "好",
+    traceLog: {
+      version: 2,
+      metrics: { totalTokens: 3 },
+      steps: [{ messages: [{ role: "user", content: "x" }], tools: [{}], content: "ok", name: "step" }],
+    },
+  }],
+});
+assert(savedTrace.messages[1].traceLog.steps[0].messages === undefined, "saved trace strips messages");
+assert((await loadSession("trace-compact")).messages[1].traceLog.steps[0].content === "ok", "saved trace keeps content");
+
+const beforeFill = await listSessions();
+for (let i = beforeFill.length; i < MAX_SESSIONS; i++) {
+  await saveSession({
+    id: "fill-cap-" + i,
+    messages: [{ role: "user", text: "fill " + i }],
+  });
+}
+const beforeEvict = await listSessions();
+assert(beforeEvict.length === MAX_SESSIONS, "index is full before eviction cascade");
+const oldest = [...beforeEvict].sort((a, b) => (a.updatedAt || 0) - (b.updatedAt || 0))[0];
+const newest = [...beforeEvict].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))[0];
+assert(oldest.id !== newest.id, "eviction endpoints differ");
+const evictArt = await saveArtifact({ sessionId: oldest.id, toolName: "shell", content: "evict-body" });
+const keptArt = await saveArtifact({ sessionId: newest.id, toolName: "shell", content: "keep-body" });
+await saveSession({
+  id: "evict-trigger",
+  messages: [{ role: "user", text: "trigger eviction" }, { role: "bot", text: "ok" }],
+});
+assert((await loadSession(oldest.id)) === null, "oldest session evicted");
+assert((await listSessionArtifacts(oldest.id)).length === 0, "eviction cascades artifacts");
+assert((await getArtifact(evictArt.handle, oldest.id)) == null, "evicted artifact gone");
+assert(!idb.has("pl.art." + evictArt.handle), "evicted artifact idb key gone");
+assert((await listSessionArtifacts(newest.id)).some((item) => item.handle === keptArt.handle), "kept session artifacts stay");
+
+const art = await saveArtifact({ sessionId: "art-sess", toolName: "shell", content: "hello artifact" });
+await saveSession({
+  id: "art-sess",
+  messages: [{ role: "user", text: "有产物" }, { role: "bot", text: "ok" }],
+});
+assert((await getArtifact(art.handle, "art-sess"))?.content === "hello artifact", "artifact readable");
+await deleteSession("art-sess");
+assert((await loadSession("art-sess")) === null, "artifact session deleted");
+assert((await listSessionArtifacts("art-sess")).length === 0, "delete cascades artifacts");
+assert((await getArtifact(art.handle, "art-sess")) == null, "deleted artifact gone");
+assert(!idb.has("pl.art." + art.handle), "deleted artifact idb key gone");
+assert(!idb.has("pl.art.idx.art-sess"), "deleted artifact index gone");
+
+// Forked/copied sessions keep shared artifacts alive when the original session is deleted.
+const sharedArt = await saveArtifact({ sessionId: "fork-src", toolName: "shell", content: "shared artifact body" });
+await saveSession({
+  id: "fork-src",
+  messages: [{ role: "user", text: "fork test" }, { role: "bot", text: "ok" }],
+}, { windowId: 1 });
+globalThis.chrome.windows = { getAll: async () => [{ id: 1 }, { id: 2 }] };
+const forked = await openSessionInWindow("fork-src", 2);
+assert(forked && forked.id !== "fork-src", "session forked into window 2");
+await deleteSession("fork-src");
+assert((await getArtifact(sharedArt.handle, forked.id))?.content === "shared artifact body", "forked session preserves shared artifact after original deleted");
+await deleteSession(forked.id);
+assert((await getArtifact(sharedArt.handle, forked.id)) == null, "shared artifact deleted once last referencing session is removed");
 console.log("PASS sessions");

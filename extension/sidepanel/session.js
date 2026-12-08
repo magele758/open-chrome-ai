@@ -2,6 +2,7 @@ import { renderAttach } from "./composer.js";
 import { $ } from "./dom.js";
 import { capsuleFromMessages, updateHitlBadge } from "./hitl-ui.js";
 import { renderComposerChip } from "./media-chrome.js";
+import { revokeAllArticleObjectUrls } from "./video-article-cards.js";
 import { hostOf, renderMessages } from "./messages.js";
 import { fitInput, setSendButton } from "./model-line.js";
 import { messageScroll } from "./panel-refs.js";
@@ -24,6 +25,7 @@ import { state } from "./state.js";
 import { trustPanel } from "./trust-runtime.js";
 import { createTaintState } from "../lib/agent/trust/taint.js";
 import { restrictedUrl } from "../lib/chrome.js";
+import { WHOAMI_WINDOW_MSG } from "../lib/panel-sender.js";
 import { clearActiveId, mergePage, saveSession, setActiveId } from "../lib/sessions.js";
 
 function setView(view) {
@@ -85,8 +87,28 @@ function ensureSessionId(session = getActiveSession()) {
   return session.id;
 }
 
-async function resolveWindowId() {
-  if (Number.isInteger(state.windowId) && state.windowId >= 0) return state.windowId;
+async function resolveWindowId({ fresh = false } = {}) {
+  // Full-tab pages can be dragged between browser windows at any time, so
+  // always read the live tab window instead of returning a boot-time cache.
+  if (typeof chrome !== "undefined" && typeof chrome.tabs?.getCurrent === "function") {
+    try {
+      const tab = await chrome.tabs.getCurrent();
+      if (Number.isInteger(tab?.windowId) && tab.windowId >= 0) {
+        state.windowId = tab.windowId;
+        return state.windowId;
+      }
+    } catch { /* fall through to sidepanel resolution */ }
+  }
+  if (!fresh && Number.isInteger(state.windowId) && state.windowId >= 0) return state.windowId;
+  if (typeof chrome !== "undefined" && typeof chrome.runtime?.sendMessage === "function") {
+    try {
+      const res = await chrome.runtime.sendMessage({ type: WHOAMI_WINDOW_MSG });
+      if (res?.ok && Number.isInteger(res.windowId) && res.windowId >= 0) {
+        state.windowId = res.windowId;
+        return state.windowId;
+      }
+    } catch { /* fallback to windows.getCurrent in unit tests or early boot */ }
+  }
   const win = await chrome.windows.getCurrent();
   if (!Number.isInteger(win?.id) || win.id < 0) throw new Error("无法确定 PageLens 所属窗口，请重新打开侧栏。");
   state.windowId = win.id;
@@ -146,6 +168,11 @@ function persistSession(options = {}) {
   const pending = persistSessionRecord(getActiveSession(), options);
   persistChain = pending;
   return pending;
+}
+
+function persistMessageSession(msg, options = {}) {
+  const owner = listOpenSessions().find((session) => (session.messages || []).includes(msg));
+  return persistSessionRecord(owner || getActiveSession(), options);
 }
 
 function persistSessionNow(options = {}) {
@@ -238,6 +265,7 @@ async function switchToSlot(slotId, { focusInput = false } = {}) {
   const target = getSessionBySlot(slotId);
   if (!target) return getActiveSession();
   saveActiveComposerDraft();
+  revokeAllArticleObjectUrls();
   const prev = getActiveSession();
   if (prev && prev !== target && !prev.busy) {
     void persistSessionRecord(prev, { ifDirty: true, keepActive: true }).catch(() => {});
@@ -260,6 +288,7 @@ function hydrateRecord(target, sessionData) {
     metrics: m.metrics,
     traceLog: m.traceLog,
     image: null,
+    ...(m.articleMeta && typeof m.articleMeta === "object" ? { articleMeta: { ...m.articleMeta } } : {}),
   }));
   target.id = sessionData?.id ?? null;
   target.createdAt = sessionData?.createdAt ?? null;
@@ -314,6 +343,7 @@ async function openSessionRecord(sessionData) {
 
 function applySession(sessionData) {
   if (!sessionData) return;
+  revokeAllArticleObjectUrls();
   const existing = sessionData.id ? getSessionById(sessionData.id) : null;
   if (existing) {
     activateSessionSlot(existing.slotId);
@@ -345,6 +375,7 @@ function applySession(sessionData) {
 }
 
 async function startNewSession({ forceNew = false } = {}) {
+  revokeAllArticleObjectUrls();
   saveActiveComposerDraft();
   const active = getActiveSession();
   if (active && !active.busy) await persistSessionRecord(active, { ifDirty: true, keepActive: true });
@@ -406,6 +437,7 @@ export {
   currentPageMeta,
   persistChain,
   persistSession,
+  persistMessageSession,
   ensureSessionId,
   resolveWindowId,
   settleBusy,

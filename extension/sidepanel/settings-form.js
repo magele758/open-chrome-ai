@@ -14,7 +14,19 @@ import { testTranscriptions } from "../lib/asr.js";
 import { testConnection } from "../lib/openai.js";
 import { isAsrReady, isModelReady, isTtsReady, presetsFor } from "../lib/storage.js";
 import { beginTabCapture, discardCapture, recordFromCapture } from "../lib/tab-audio.js";
-import { TTS_LANGS, blobToWav, clearTtsRef, getTtsRef, setTtsRef, synthesizeTts, testTts } from "../lib/tts.js";
+import {
+  DEFAULT_TTS_V1_MODEL,
+  TTS_LANGS,
+  blobToWav,
+  clearTtsRef,
+  durationFactorToSpeed,
+  getTtsRef,
+  resolveTtsConcurrency,
+  setTtsRef,
+  synthesizeTts,
+  testTts,
+  ttsProtocol,
+} from "../lib/tts.js";
 
 function renderIrreversibleList() {
   const box = $("irreversible-list");
@@ -47,9 +59,7 @@ function renderSettingsForm() {
       key: "可空",
     }) + asrExtraFields(state.settings.asr),
   );
-  $("block-tts").querySelectorAll(".field, .row-btns, .tts-ref").forEach((n) => n.remove());
-  $("block-tts").insertAdjacentHTML("beforeend", ttsFields(state.settings.tts));
-  refreshTtsRefLabel();
+  renderTtsBlockContent();
   $("mm-same").checked = state.settings.multimodalSameAsText;
   $("mm-fields").innerHTML = fieldBlock("multimodal", state.settings.multimodal);
   $("mm-fields").classList.toggle("hidden", state.settings.multimodalSameAsText);
@@ -91,6 +101,18 @@ function renderSettingsForm() {
   settingsPage?.render();
 }
 
+function renderTtsBlockContent() {
+  $("block-tts").querySelectorAll(".field, .row-btns, .tts-ref").forEach((n) => n.remove());
+  $("block-tts").insertAdjacentHTML("beforeend", ttsFields(state.settings.tts));
+  refreshTtsRefLabel();
+}
+
+function renderTtsBlock() {
+  renderTtsBlockContent();
+  bindSettingFields();
+  bindTtsRefControls();
+}
+
 function asrExtraFields(asr) {
   const languageField = (key, label) => {
     const lang = asr?.[key] || "";
@@ -110,6 +132,7 @@ function ttsFields(tts) {
   const presetOpts = presetsFor("tts").map(
     (p) => `<option value="${p.id}" ${p.id === tts.preset ? "selected" : ""}>${p.name}</option>`,
   ).join("");
+  const isV1 = ttsProtocol(tts) === "openai-speech";
   const langOpts = TTS_LANGS.map(
     (l) => `<option value="${l}" ${l === tts.lang ? "selected" : ""}>${l}</option>`,
   ).join("");
@@ -118,14 +141,28 @@ function ttsFields(tts) {
       <select data-k="tts.preset">${presetOpts}</select>
     </label>
     <label class="field">base_url
-      <input data-k="tts.baseUrl" value="${escapeAttr(tts.baseUrl)}" placeholder="http://127.0.0.1:7860" />
+      <input data-k="tts.baseUrl" value="${escapeAttr(tts.baseUrl)}" placeholder="${isV1 ? "http://127.0.0.1:8022/v1" : "http://127.0.0.1:7860"}" />
     </label>
+    ${isV1 ? `
+    <label class="field">模型名 model
+      <input data-k="tts.model" value="${escapeAttr(tts.model || DEFAULT_TTS_V1_MODEL)}" placeholder="IndexTTS-2.5" />
+    </label>
+    <label class="field">默认音色名 voice（可选）
+      <input data-k="tts.voice" value="${escapeAttr(tts.voice || "")}" placeholder="留空则自动上传下方参考音；也可填服务端已上传音色名如 demo_voice" />
+    </label>` : ""}
     <label class="field">语言
       <select data-k="tts.lang">${langOpts}</select>
     </label>
+    ${isV1 ? `
+    <label class="field">语速 speed（越大越快，与 Gradio duration_factor 相反）
+      <input data-k="tts.speed" type="number" min="0.25" max="4" step="0.05" value="${escapeAttr(Number(tts.speed) > 0 ? tts.speed : durationFactorToSpeed(tts.durationFactor))}" />
+    </label>
+    <label class="field">API Key（可选）
+      <input data-k="tts.apiKey" type="password" value="${escapeAttr(tts.apiKey || "")}" placeholder="可空" />
+    </label>` : `
     <label class="field">时长系数 duration_factor
       <input data-k="tts.durationFactor" type="number" min="0.5" max="2" step="0.05" value="${escapeAttr(tts.durationFactor)}" />
-    </label>
+    </label>`}
     <label class="field">配音准备方式
       <select data-k="tts.preparationMode">
         <option value="progressive" ${tts.preparationMode === 'progressive' ? 'selected' : ''}>快速起播，后台持续翻译与配音（推荐）</option>
@@ -135,12 +172,21 @@ function ttsFields(tts) {
     </label>
     <label class="field">翻译上下文
       <select data-k="tts.contextMode">
-        <option value="sentence" ${tts.contextMode === 'sentence' ? 'selected' : ''}>按语义句翻译，并带上下文</option>
-        <option value="cue" ${tts.contextMode !== 'sentence' ? 'selected' : ''}>按字幕条翻译（默认）</option>
+        <option value="sentence" ${tts.contextMode !== 'cue' ? 'selected' : ''}>按语义句合并翻译，并带上下文（推荐，避免断句）</option>
+        <option value="cue" ${tts.contextMode === 'cue' ? 'selected' : ''}>按字幕条逐条翻译</option>
+      </select>
+    </label>
+    <label class="field">配音播放方式
+      <select data-k="tts.playbackMode">
+        <option value="sync" ${tts.playbackMode !== 'stream' ? 'selected' : ''}>跟随视频时间轴（默认）</option>
+        <option value="stream" ${tts.playbackMode === 'stream' ? 'selected' : ''}>无间隔连续播报（不等待句间空档）</option>
       </select>
     </label>
     <label class="field">连续配音预缓存（秒，快速模式中途缓冲时也使用）
       <input data-k="tts.bufferSeconds" type="number" min="5" max="120" step="5" value="${Number(tts.bufferSeconds) || 30}" />
+    </label>
+    <label class="field">配音并发数（OpenAI /v1 默认 2，其他默认 1）
+      <input data-k="tts.concurrency" type="number" min="1" max="4" step="1" value="${escapeAttr(resolveTtsConcurrency(tts))}" />
     </label>
     <div class="tts-ref">
       <label class="field">参考音色
@@ -175,7 +221,13 @@ async function refreshTtsRefLabel() {
 }
 
 function bindTtsRefControls() {
-  $("tts-ref-file")?.addEventListener("change", async (e) => {
+  const bindOnce = (id, event, handler) => {
+    const el = $(id);
+    if (!el || el.dataset.settingBound) return;
+    el.dataset.settingBound = "true";
+    el.addEventListener(event, handler);
+  };
+  bindOnce("tts-ref-file", "change", async (e) => {
     const file = e.target.files?.[0];
     const el = $("tts-ref-status");
     if (!file) return;
@@ -189,14 +241,14 @@ function bindTtsRefControls() {
       }
     }
   });
-  $("btn-tts-ref-clear")?.addEventListener("click", async () => {
+  bindOnce("btn-tts-ref-clear", "click", async () => {
     await clearTtsRef();
     const input = $("tts-ref-file");
     if (input) input.value = "";
     await refreshTtsRefLabel();
   });
-  $("btn-tts-ref-video")?.addEventListener("click", () => captureVoiceRef());
-  $("btn-tts-preview")?.addEventListener("click", () => previewTts());
+  bindOnce("btn-tts-ref-video", "click", () => captureVoiceRef());
+  bindOnce("btn-tts-preview", "click", () => previewTts());
 }
 
 async function captureVoiceRef() {
@@ -249,7 +301,10 @@ async function previewTts() {
   }
   try {
     const rec = await getTtsRef();
-    if (!rec) throw new Error("请先上传参考音色 wav");
+    const v1 = ttsProtocol(state.settings.tts) === "openai-speech";
+    if (!rec && !(v1 && Boolean(String(state.settings.tts?.voice || "").trim()))) {
+      throw new Error(v1 ? "请先上传参考音色 wav，或填写服务端已上传的音色名 voice" : "请先上传参考音色 wav");
+    }
     const out = await synthesizeTts(state.settings.tts, "你好，这是 PageLens 试听。");
     const url = URL.createObjectURL(out.blob);
     const audio = new Audio(url);
@@ -271,8 +326,8 @@ function bindSettingFields() {
   document.querySelectorAll("[data-k]").forEach((el) => {
     if (el.dataset.settingBound) return;
     el.dataset.settingBound = "true";
-    el.addEventListener("change", () => writeField(el));
-    el.addEventListener("input", () => writeField(el));
+    el.addEventListener("change", () => writeField(el, { committed: true }));
+    el.addEventListener("input", () => writeField(el, { committed: false }));
   });
   document.querySelectorAll("[data-test]").forEach((btn) => {
     if (btn.dataset.settingBound) return;
@@ -296,19 +351,43 @@ function bindSettingFields() {
   }
 }
 
-function writeField(el) {
+function writeField(el, { committed = true } = {}) {
   const [group, key] = el.dataset.k.split(".");
   if (!state.settings[group]) state.settings[group] = {};
   if (key === "durationFactor") state.settings[group][key] = Number(el.value) || 1;
-  else if (key === "summaryInputTokens") state.settings[group][key] = Number(el.value) || 200000;
+  else if (key === "speed") {
+    const n = Number(el.value);
+    state.settings[group][key] = Number.isFinite(n) && n > 0 ? Math.min(4, Math.max(0.25, n)) : 1;
+  } else if (key === "summaryInputTokens") state.settings[group][key] = Number(el.value) || 200000;
   else if (key === "bufferSegments" || key === "bufferSeconds") state.settings[group][key] = Number(el.value) || 5;
-  else state.settings[group][key] = el.value;
+  else if (key === "concurrency") {
+    if (el.value === "" || el.value == null) delete state.settings[group][key];
+    else {
+      const n = Number(el.value);
+      if (Number.isFinite(n) && n > 0) state.settings[group][key] = Math.min(4, Math.max(1, Math.round(n)));
+      else delete state.settings[group][key];
+    }
+  } else state.settings[group][key] = el.value;
   if (key === "preset") {
     const preset = presetsFor(group).find((p) => p.id === el.value);
     if (preset) {
       state.settings[group].baseUrl = preset.baseUrl || "";
-      const input = document.querySelector(`[data-k="${group}.baseUrl"]`);
-      if (input) input.value = preset.baseUrl || "";
+      if (group === "tts") {
+        if (preset.model) state.settings.tts.model = preset.model;
+        if (preset.id === "index-tts-v1" && !(Number(state.settings.tts.speed) > 0)) {
+          state.settings.tts.speed = durationFactorToSpeed(state.settings.tts.durationFactor);
+        }
+        delete state.settings.tts.concurrency;
+        renderTtsBlock();
+      } else {
+        const input = document.querySelector(`[data-k="${group}.baseUrl"]`);
+        if (input) input.value = preset.baseUrl || "";
+      }
+    }
+  } else if (committed && group === "tts" && key === "baseUrl") {
+    const showingV1 = Boolean($("block-tts")?.querySelector('[data-k="tts.model"]'));
+    if (showingV1 !== (ttsProtocol(state.settings.tts) === "openai-speech")) {
+      renderTtsBlock();
     }
   }
 }
@@ -357,6 +436,7 @@ export {
   asrExtraFields,
   ttsFields,
   refreshTtsRefLabel,
+  renderTtsBlock,
   bindTtsRefControls,
   captureVoiceRef,
   previewTts,

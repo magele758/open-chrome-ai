@@ -213,4 +213,62 @@ assert(!maskSecret(SECRET).includes(SECRET.slice(0, 10)), "mask hides the key bo
   assert(/update_settings/.test(systemPrompt(defaultSettings())));
 }
 
+// OpenAI /v1 TTS fields: apiKey is a masked secret; preset, model, voice, and speed plan cleanly.
+{
+  assert(isSensitiveSetting("tts.apiKey"), "tts.apiKey must be sensitive");
+  const ttsKey = AGENT_SETTINGS_SCHEMA.find((f) => f.key === "tts.apiKey");
+  assert(ttsKey?.secret && ttsKey?.sensitive, "tts.apiKey is secret and sensitive");
+  const plan = planSettingsChange(defaultSettings(), {
+    "tts.preset": "index-tts-v1",
+    "tts.model": " IndexTTS-2.5 ",
+    "tts.voice": " narrator ",
+    "tts.speed": 1.25,
+  });
+  assert.deepEqual(plan.errors, []);
+  assert.equal(plan.next.tts.preset, "index-tts-v1");
+  assert.equal(plan.next.tts.model, "IndexTTS-2.5");
+  assert.equal(plan.next.tts.voice, "narrator");
+  assert.equal(plan.next.tts.speed, 1.25);
+  assert(planSettingsChange(defaultSettings(), { "tts.preset": "gradio" }).errors.some((e) => e.startsWith("tts.preset")));
+  assert(planSettingsChange(defaultSettings(), { "tts.speed": 9 }).errors.some((e) => e.startsWith("tts.speed")));
+  assert(planSettingsChange(defaultSettings(), { "tts.speed": 0.1 }).errors.some((e) => e.startsWith("tts.speed")));
+
+  const TTS_SECRET = "sk-tts-zzzyyyxxxwww987654";
+  const store = makeStore({ tts: { preset: "index-tts-v1", apiKey: TTS_SECRET, model: "IndexTTS-2.5", voice: "narrator", speed: 1.25 } });
+  const snapshot = await tool(createSettingsTools(store.ctx()), "get_settings").execute({});
+  assert(!snapshot.includes(TTS_SECRET), "get_settings masks tts.apiKey");
+  const shown = JSON.parse(snapshot).settings.find((s) => s.key === "tts.apiKey");
+  assert(shown.sensitive && !shown.value.includes(TTS_SECRET.slice(0, 8)));
+  const card = JSON.stringify(redactSettingsArgs({ changes: [{ key: "tts.apiKey", value: TTS_SECRET }, { key: "tts.voice", value: "narrator" }] }));
+  assert(!card.includes(TTS_SECRET) && card.includes("narrator"));
+
+  const t = tool(createSettingsTools(store.ctx()), "update_settings");
+  const out = await t.execute({ changes: [{ key: "tts.model", value: "IndexTTS-2.5-custom" }, { key: "tts.apiKey", value: `${TTS_SECRET}-next` }] });
+  assert.equal(store.calls.confirms.length, 1, "tts.apiKey change asks the user");
+  assert(store.calls.confirms[0].sensitive, "tts.apiKey change is sensitive");
+  const blob = JSON.stringify(store.calls.confirms[0]) + out;
+  assert(!blob.includes(TTS_SECRET), "tts.apiKey is masked in the confirm dialog and result");
+  assert.equal(store.stored.tts.apiKey, `${TTS_SECRET}-next`);
+  assert.equal(store.stored.tts.model, "IndexTTS-2.5-custom");
+  assert.equal(store.stored.tts.voice, "narrator");
+  assert.equal(store.stored.tts.speed, 1.25);
+}
+
+// tts.concurrency is an integer in [1, 4].
+{
+  const field = AGENT_SETTINGS_SCHEMA.find((f) => f.key === "tts.concurrency");
+  assert.equal(field?.type, "number");
+  assert.equal(field?.integer, true);
+  assert.equal(field?.min, 1);
+  assert.equal(field?.max, 4);
+  for (const n of [1, 2, 3, 4]) {
+    const plan = planSettingsChange(defaultSettings(), { "tts.concurrency": n });
+    assert.deepEqual(plan.errors, [], `tts.concurrency ${n} plans cleanly`);
+    assert.equal(plan.next.tts.concurrency, n);
+  }
+  for (const bad of [0, 5, 1.5]) {
+    assert(planSettingsChange(defaultSettings(), { "tts.concurrency": bad }).errors.some((e) => e.startsWith("tts.concurrency")), `rejects ${bad}`);
+  }
+}
+
 console.log("test_settings_tools: ok");
