@@ -432,4 +432,68 @@ assert.equal(frozen.blob[0], 10);
 assert.equal((await getArticleAsset(mutable.id)).tSec, 11);
 
 await idbDeletePrefix("pl.v2a.");
+
+{
+  let failWrites = false;
+  const data = new Map();
+  globalThis.indexedDB = {
+    open() {
+      const tx = { oncomplete: null, onerror: null, onabort: null, error: null };
+      const store = {
+        get(key) {
+          const req = { result: data.get(key), onsuccess: null, onerror: null };
+          queueMicrotask(() => req.onsuccess?.());
+          return req;
+        },
+        put(value, key) {
+          if (failWrites) {
+            tx.error = Object.assign(new Error("quota"), { name: "QuotaExceededError" });
+            queueMicrotask(() => tx.onabort?.());
+            return { onsuccess: null, onerror: null };
+          }
+          data.set(key, value);
+          queueMicrotask(() => tx.oncomplete?.());
+          return { onsuccess: null };
+        },
+        delete(key) {
+          data.delete(key);
+          return { onsuccess: null };
+        },
+        getAll() {
+          const req = { result: [], onsuccess: null };
+          queueMicrotask(() => req.onsuccess?.());
+          return req;
+        },
+        getAllKeys() {
+          const req = { result: [], onsuccess: null };
+          queueMicrotask(() => req.onsuccess?.());
+          return req;
+        },
+      };
+      tx.objectStore = () => store;
+      const db = {
+        objectStoreNames: { contains: () => true },
+        createObjectStore() { return store; },
+        transaction() { return tx; },
+        close() {},
+      };
+      const req = { result: db, error: null, onsuccess: null, onerror: null, onupgradeneeded: null };
+      queueMicrotask(() => req.onsuccess?.());
+      return req;
+    },
+  };
+  failWrites = true;
+  const failed = await saveArticleAsset({ id: "v2a_unstored", sessionId: "sess-fail", blob: new Uint8Array([1, 2, 3]), tSec: 3 });
+  assert.equal(failed, null);
+  assert.equal(await getArticleAsset("v2a_unstored"), null);
+  failWrites = false;
+  const keptAsset = await saveArticleAsset({ id: "v2a_editfail", blob: new Uint8Array([4]), tSec: 4, mime: "image/webp" });
+  assert.equal(keptAsset?.tSec, 4);
+  failWrites = true;
+  assert.equal(await replaceArticleAsset(keptAsset.id, { blob: new Uint8Array([9, 9]), tSec: 9 }), null);
+  const reread = await getArticleAsset(keptAsset.id);
+  assert.equal(reread.tSec, 4);
+  assert.equal(reread.blob[0], 4);
+}
+
 console.log("video article assets ok");

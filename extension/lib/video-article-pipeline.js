@@ -416,6 +416,7 @@ export async function runVideoToArticle({
         caption: figure.captionHint || frame.captionHint || "",
         source: frame.source || result?.channel || "capture",
       });
+      if (!saved?.id) continue;
       captured.push({ figure, asset: saved, reused: false });
     }
     if (captureAborted) {

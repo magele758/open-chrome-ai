@@ -1097,6 +1097,68 @@ class FrameTest(unittest.TestCase):
                 server.shutdown()
                 server.server_close()
 
+    @needs_media_tools
+    def test_is_blank_image_file_rejects_black_and_keeps_visible(self):
+        with tempfile.TemporaryDirectory() as root:
+            black = Path(root) / 'black.jpg'
+            visible = Path(root) / 'visible.jpg'
+            subprocess.run([
+                helper.executable('ffmpeg'), '-v', 'error', '-f', 'lavfi', '-i', 'color=c=black:s=64x36:d=0.1',
+                '-frames:v', '1', str(black),
+            ], check=True)
+            subprocess.run([
+                helper.executable('ffmpeg'), '-v', 'error', '-f', 'lavfi', '-i', 'testsrc=size=64x36:duration=0.1',
+                '-frames:v', '1', str(visible),
+            ], check=True)
+            self.assertTrue(helper.is_blank_image_file(black))
+            self.assertFalse(helper.is_blank_image_file(visible))
+
+    def test_extract_frames_falls_back_to_jpeg_when_libwebp_missing(self):
+        info = {
+            'duration': 10,
+            'formats': [{
+                'url': 'https://cdn.example/720.mp4',
+                'ext': 'mp4',
+                'protocol': 'https',
+                'vcodec': 'avc1',
+                'height': 720,
+            }],
+        }
+        seen_exts = []
+
+        def fake_run(job, args):
+            out = Path(args[-1])
+            seen_exts.append(out.suffix)
+            if out.suffix == '.webp':
+                raise RuntimeError("Unknown encoder 'libwebp'")
+            out.write_bytes(tiny_jpeg(320, 180))
+            return b''
+
+        with patch.object(helper, 'ffmpeg_has_webp_encoder', return_value=False):
+            job, names = self._run_frames(info, [2.0], fake_run, fmt='webp')
+        self.assertEqual(seen_exts, ['.webp', '.jpg'])
+        self.assertEqual(job['status'], 'ready', job.get('error'))
+        self.assertEqual(job['frameFormat'], 'jpeg')
+        self.assertEqual(job['frameExt'], 'jpg')
+        self.assertEqual(job['frames'][0]['mime'], 'image/jpeg')
+        self.assertIn('frame-00000.jpg', names)
+
+    def test_run_classifies_ssl_certificate_error(self):
+        class FakeProc:
+            returncode = 1
+            pid = 12345
+            def communicate(self, timeout=None):
+                return (
+                    b'',
+                    b'yt_dlp.networking.exceptions.CertificateVerifyError: [SSL: CERTIFICATE_VERIFY_FAILED] unable to get local issuer certificate',
+                )
+
+        job = {'cancel': threading.Event(), 'process': None}
+        with patch.object(helper.subprocess, 'Popen', return_value=FakeProc()):
+            with self.assertRaises(RuntimeError) as ctx:
+                helper.run(job, ['yt-dlp', 'https://example.com/v'])
+        self.assertIn('HTTPS 证书校验失败', str(ctx.exception))
+
 
 if __name__ == '__main__':
     unittest.main()

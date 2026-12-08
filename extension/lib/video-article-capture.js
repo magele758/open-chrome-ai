@@ -308,6 +308,376 @@ function expandFramesToTimestamps(frames, times) {
   return expandCompactedFrames(frames, (times || []).map((targetSec) => ({ targetSec })));
 }
 
+const ZIGZAG = [
+  0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5,
+  12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28,
+  35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51,
+  58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+];
+
+function buildHuffman(counts, symbols) {
+  const minCode = new Array(17).fill(0);
+  const maxCode = new Array(17).fill(-1);
+  const valPtr = new Array(17).fill(0);
+  let code = 0;
+  let si = 0;
+  for (let len = 1; len <= 16; len += 1) {
+    valPtr[len] = si;
+    minCode[len] = code;
+    const count = counts[len - 1] || 0;
+    si += count;
+    if (count) maxCode[len] = code + count - 1;
+    code = (code + count) << 1;
+  }
+  return { symbols, minCode, maxCode, valPtr };
+}
+
+function idct(block) {
+  const out = new Float64Array(64);
+  for (let y = 0; y < 8; y += 1) {
+    for (let x = 0; x < 8; x += 1) {
+      let sum = 0;
+      for (let v = 0; v < 8; v += 1) {
+        const cv = v ? 1 : 0.7071067811865476;
+        const cosY = Math.cos(((2 * y + 1) * v * Math.PI) / 16);
+        for (let u = 0; u < 8; u += 1) {
+          const cu = u ? 1 : 0.7071067811865476;
+          sum += cu * cv * block[v * 8 + u] * Math.cos(((2 * x + 1) * u * Math.PI) / 16) * cosY;
+        }
+      }
+      out[y * 8 + x] = sum / 4;
+    }
+  }
+  return out;
+}
+
+function decodeJpegRgba(bytes) {
+  if (!bytes || bytes.length < 4 || bytes[0] !== 0xff || bytes[1] !== 0xd8) return null;
+  const quant = [null, null, null, null];
+  const huffDC = [null, null, null, null];
+  const huffAC = [null, null, null, null];
+  let width = 0;
+  let height = 0;
+  let frame = [];
+  let i = 2;
+  const read16 = () => {
+    const value = (bytes[i] << 8) | bytes[i + 1];
+    i += 2;
+    return value;
+  };
+  while (i < bytes.length) {
+    if (bytes[i] !== 0xff) return null;
+    while (i < bytes.length && bytes[i] === 0xff) i += 1;
+    if (i >= bytes.length) return null;
+    const marker = bytes[i];
+    i += 1;
+    if (marker === 0xd9) return null;
+    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue;
+    if (i + 2 > bytes.length) return null;
+    const length = read16();
+    const start = i;
+    const end = start + length - 2;
+    if (end > bytes.length) return null;
+    if (marker === 0xdb) {
+      let p = start;
+      while (p < end) {
+        const info = bytes[p];
+        p += 1;
+        const id = info & 0x0f;
+        const precision = info >> 4;
+        const table = new Float64Array(64);
+        if (precision === 0) {
+          for (let k = 0; k < 64; k += 1) table[ZIGZAG[k]] = bytes[p + k];
+          p += 64;
+        } else {
+          for (let k = 0; k < 64; k += 1) table[ZIGZAG[k]] = (bytes[p + k * 2] << 8) | bytes[p + k * 2 + 1];
+          p += 128;
+        }
+        quant[id] = table;
+      }
+    } else if (marker === 0xc4) {
+      let p = start;
+      while (p < end) {
+        const info = bytes[p];
+        p += 1;
+        const counts = Array.from(bytes.subarray(p, p + 16));
+        p += 16;
+        const total = counts.reduce((sum, n) => sum + n, 0);
+        const symbols = Array.from(bytes.subarray(p, p + total));
+        p += total;
+        const table = buildHuffman(counts, symbols);
+        if (info >> 4) huffAC[info & 0x0f] = table;
+        else huffDC[info & 0x0f] = table;
+      }
+    } else if (marker === 0xc0) {
+      height = (bytes[start + 1] << 8) | bytes[start + 2];
+      width = (bytes[start + 3] << 8) | bytes[start + 4];
+      const count = bytes[start + 5];
+      frame = [];
+      let p = start + 6;
+      for (let c = 0; c < count; c += 1) {
+        const samp = bytes[p + 1];
+        frame.push({ id: bytes[p], h: samp >> 4, v: samp & 0x0f, qid: bytes[p + 2], pred: 0 });
+        p += 3;
+      }
+    } else if (marker === 0xda) {
+      const ns = bytes[start];
+      const scan = [];
+      let p = start + 1;
+      for (let c = 0; c < ns; c += 1) {
+        const id = bytes[p];
+        const sel = bytes[p + 1];
+        const comp = frame.find((item) => item.id === id);
+        if (!comp) return null;
+        scan.push({
+          comp,
+          dc: huffDC[sel >> 4],
+          ac: huffAC[sel & 0x0f],
+          quant: quant[comp.qid],
+        });
+        p += 2;
+      }
+      return paintScan(bytes, end, width, height, scan);
+    }
+    i = end;
+  }
+  return null;
+}
+
+function paintScan(bytes, offset, width, height, scan) {
+  let pos = offset;
+  let bitBuf = 0;
+  let bitCount = 0;
+  function readBit() {
+    if (bitCount === 0) {
+      if (pos >= bytes.length) return 0;
+      let value = bytes[pos];
+      pos += 1;
+      if (value === 0xff) {
+        if (pos >= bytes.length) return 0;
+        const next = bytes[pos];
+        pos += 1;
+        if (next !== 0x00) return 0;
+      }
+      bitBuf = value;
+      bitCount = 8;
+    }
+    bitCount -= 1;
+    return (bitBuf >> bitCount) & 1;
+  }
+  function receive(len) {
+    let value = 0;
+    for (let n = 0; n < len; n += 1) value = (value << 1) | readBit();
+    return value;
+  }
+  function extend(value, len) {
+    if (!len) return 0;
+    if (value < (1 << (len - 1))) return value + ((-1) << len) + 1;
+    return value;
+  }
+  function decodeSymbol(table) {
+    if (!table) return 0;
+    let code = 0;
+    for (let len = 1; len <= 16; len += 1) {
+      code = (code << 1) | readBit();
+      if (code <= table.maxCode[len]) return table.symbols[table.valPtr[len] + code - table.minCode[len]];
+    }
+    return 0;
+  }
+  function decodeBlock(item) {
+    const quant = item.quant;
+    const coef = new Float64Array(64);
+    const dcCat = decodeSymbol(item.dc);
+    item.comp.pred += extend(receive(dcCat), dcCat);
+    coef[0] = item.comp.pred * (quant ? quant[0] : 1);
+    let k = 1;
+    while (k < 64) {
+      const symbol = decodeSymbol(item.ac);
+      if (!symbol) break;
+      const run = symbol >> 4;
+      const size = symbol & 0x0f;
+      if (!size) { k += 16; continue; }
+      k += run;
+      if (k >= 64) break;
+      const slot = ZIGZAG[k];
+      coef[slot] = extend(receive(size), size) * (quant ? quant[slot] : 1);
+      k += 1;
+    }
+    return idct(coef);
+  }
+
+  const maxH = Math.max(...scan.map((item) => item.comp.h));
+  const maxV = Math.max(...scan.map((item) => item.comp.v));
+  const mcuCols = Math.ceil(width / (maxH * 8));
+  const mcuRows = Math.ceil(height / (maxV * 8));
+  for (const item of scan) {
+    item.pixels = new Float64Array(mcuCols * item.comp.h * 8 * mcuRows * item.comp.v * 8);
+    item.stride = mcuCols * item.comp.h * 8;
+  }
+  for (let my = 0; my < mcuRows; my += 1) {
+    for (let mx = 0; mx < mcuCols; mx += 1) {
+      for (const item of scan) {
+        for (let by = 0; by < item.comp.v; by += 1) {
+          for (let bx = 0; bx < item.comp.h; bx += 1) {
+            const block = decodeBlock(item);
+            const ox = (mx * item.comp.h + bx) * 8;
+            const oy = (my * item.comp.v + by) * 8;
+            for (let y = 0; y < 8; y += 1) {
+              const row = (oy + y) * item.stride + ox;
+              for (let x = 0; x < 8; x += 1) item.pixels[row + x] = block[y * 8 + x];
+            }
+          }
+        }
+      }
+    }
+  }
+  const rgba = new Uint8ClampedArray(width * height * 4);
+  const yItem = scan[0];
+  const cbItem = scan[1] || null;
+  const crItem = scan[2] || null;
+  const sample = (item, x, y) => {
+    const cw = mcuCols * item.comp.h * 8;
+    const ch = mcuRows * item.comp.v * 8;
+    const sx = Math.min(cw - 1, Math.max(0, Math.floor((x * cw) / width)));
+    const sy = Math.min(ch - 1, Math.max(0, Math.floor((y * ch) / height)));
+    return item.pixels[sy * item.stride + sx];
+  };
+  for (let y = 0; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1) {
+      const Y = sample(yItem, x, y) + 128;
+      const Cb = cbItem ? sample(cbItem, x, y) : 0;
+      const Cr = crItem ? sample(crItem, x, y) : 0;
+      const r = Y + 1.402 * Cr;
+      const g = Y - 0.344136 * Cb - 0.714136 * Cr;
+      const b = Y + 1.772 * Cb;
+      const o = (y * width + x) * 4;
+      rgba[o] = Math.max(0, Math.min(255, Math.round(r)));
+      rgba[o + 1] = Math.max(0, Math.min(255, Math.round(g)));
+      rgba[o + 2] = Math.max(0, Math.min(255, Math.round(b)));
+      rgba[o + 3] = 255;
+    }
+  }
+  return { width, height, rgba };
+}
+
+
+async function bytesOfBlob(blob) {
+  if (!blob) return null;
+  if (blob instanceof Uint8Array) return blob;
+  if (typeof blob.arrayBuffer === 'function') return new Uint8Array(await blob.arrayBuffer());
+  return null;
+}
+
+async function decodeImageViaCreateImageBitmap(blob) {
+  if (typeof createImageBitmap !== 'function') return null;
+  let bitmap = null;
+  try {
+    bitmap = await createImageBitmap(blob);
+    const srcW = bitmap.width || 0;
+    const srcH = bitmap.height || 0;
+    if (srcW <= 0 || srcH <= 0) return null;
+    const scale = Math.min(1, 64 / Math.max(srcW, srcH));
+    const width = Math.max(1, Math.round(srcW * scale));
+    const height = Math.max(1, Math.round(srcH * scale));
+    let canvas = null;
+    if (typeof OffscreenCanvas === 'function') {
+      canvas = new OffscreenCanvas(width, height);
+    } else if (typeof document !== 'undefined' && typeof document.createElement === 'function') {
+      canvas = document.createElement('canvas');
+      canvas.width = width;
+      canvas.height = height;
+    }
+    const ctx = canvas?.getContext?.('2d', { willReadFrequently: true }) || canvas?.getContext?.('2d');
+    if (!ctx) return null;
+    ctx.drawImage(bitmap, 0, 0, width, height);
+    const img = ctx.getImageData(0, 0, width, height);
+    return { width, height, rgba: img.data };
+  } catch {
+    return null;
+  } finally {
+    bitmap?.close?.();
+  }
+}
+
+async function decodeImageViaFfmpegPipe(bytes) {
+  if (typeof process === 'undefined' || !process?.versions?.node) return null;
+  try {
+    const mod = 'node:' + 'child_process';
+    const { execFileSync } = await import(mod);
+    const raw = execFileSync(
+      'ffmpeg',
+      ['-nostdin', '-v', 'error', '-i', 'pipe:0', '-vf', 'scale=32:18,format=gray', '-f', 'rawvideo', 'pipe:1'],
+      { input: Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength), timeout: 5000, maxBuffer: 64 * 1024, stdio: ['pipe', 'pipe', 'pipe'] },
+    );
+    if (!raw || raw.length < 32 * 18) return null;
+    const width = 32;
+    const height = 18;
+    const rgba = new Uint8ClampedArray(width * height * 4);
+    for (let i = 0; i < width * height; i += 1) {
+      const v = raw[i];
+      const o = i * 4;
+      rgba[o] = v;
+      rgba[o + 1] = v;
+      rgba[o + 2] = v;
+      rgba[o + 3] = 255;
+    }
+    return { width, height, rgba };
+  } catch {
+    return null;
+  }
+}
+
+async function decodeImageRgba(blob, decodeImageImpl) {
+  if (typeof decodeImageImpl === 'function') {
+    try {
+      const custom = await decodeImageImpl(blob);
+      if (custom?.rgba && custom.width > 0 && custom.height > 0) return custom;
+    } catch { /* fall through */ }
+  }
+  const fromBitmap = await decodeImageViaCreateImageBitmap(blob);
+  if (fromBitmap) return fromBitmap;
+  const bytes = await bytesOfBlob(blob);
+  if (!bytes || bytes.length < 4) return null;
+  if (bytes[0] === 0xff && bytes[1] === 0xd8) {
+    return decodeJpegRgba(bytes);
+  }
+  const isWebp = bytes.length >= 12
+    && bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46
+    && bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50;
+  const isPng = bytes.length >= 8
+    && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47;
+  if (isWebp || isPng) {
+    return decodeImageViaFfmpegPipe(bytes);
+  }
+  return null;
+}
+
+async function rejectBlankHelperFrames(frames, { decodeImageImpl } = {}) {
+  const out = [];
+  for (const frame of frames || []) {
+    if (frame?.blank === true || frame?.isBlackOrBlank === true) {
+      out.push({ ...frame, ok: false, blank: true, isBlackOrBlank: true, blob: undefined, error: frame.error || 'blank-frame' });
+      continue;
+    }
+    if (!frame?.blob) {
+      out.push(frame);
+      continue;
+    }
+    let decoded = null;
+    try {
+      decoded = await decodeImageRgba(frame.blob, decodeImageImpl);
+    } catch {
+      decoded = null;
+    }
+    if (decoded && analyzeFrameRgba(decoded.rgba, decoded.width, decoded.height).isBlackOrBlank) {
+      out.push({ ...frame, ok: false, blank: true, isBlackOrBlank: true, blob: undefined, error: frame.error || 'blank-frame' });
+    } else {
+      out.push(frame);
+    }
+  }
+  return out;
+}
+
 async function materializeHelperFrames(jobId, described, { width, format, fetchImpl, signal, times = [] } = {}) {
   const frames = [];
   const list = Array.isArray(described) ? described : [];
@@ -544,7 +914,9 @@ export async function videoArticlePageTask(request = {}) {
       ctx.drawImage(el, 0, 0, canvas.width, canvas.height);
       const sampleW = Math.min(canvas.width, 48);
       const sampleH = Math.min(canvas.height, 48);
-      const stats = sampleStats(ctx.getImageData(0, 0, sampleW, sampleH));
+      const originX = Math.max(0, Math.floor((canvas.width - sampleW) / 2));
+      const originY = Math.max(0, Math.floor((canvas.height - sampleH) / 2));
+      const stats = sampleStats(ctx.getImageData(originX, originY, sampleW, sampleH));
       if (stats.black && (el.__plEncrypted === true || el.__plDrmBlack === true || Boolean(el.mediaKeys))) {
         return { ok: false, errorCode: 'DRM_PROTECTED', error: drmMessage, tSec };
       }
@@ -617,6 +989,59 @@ export async function videoArticlePageTask(request = {}) {
     if (typeof el.requestVideoFrameCallback !== 'function' && timeMatches(el.currentTime) && !el.seeking) finish();
   });
 
+  const pageHref = () => {
+    try {
+      if (typeof location === 'undefined' || !location) return '';
+      return String(location.href || '');
+    } catch { return ''; }
+  };
+  const identityOf = (value) => {
+    try {
+      const u = new URL(String(value || ''));
+      const host = u.hostname.replace(/^www\./, '').toLowerCase();
+      if (host === 'youtube.com' || host === 'm.youtube.com' || host === 'music.youtube.com') {
+        const v = u.searchParams.get('v');
+        if (v) return `yt:${v}`;
+        const parts = u.pathname.split('/').filter(Boolean);
+        if (['shorts', 'embed', 'live'].includes(parts[0]) && parts[1]) return `yt:${parts[1]}`;
+      }
+      if (host === 'youtu.be') {
+        const id = u.pathname.split('/').filter(Boolean)[0];
+        if (id) return `yt:${id}`;
+      }
+      if (host.endsWith('bilibili.com') || host === 'b23.tv') {
+        const rawPart = u.searchParams.get('p');
+        let part = '';
+        if (rawPart && /^[1-9]\d*$/.test(rawPart)) {
+          const n = Number(rawPart);
+          if (Number.isSafeInteger(n) && n > 1) part = `:p${n}`;
+        }
+        const bv = u.pathname.match(/BV[\w]+/);
+        if (bv) return `bili:${bv[0]}${part}`;
+        const av = u.pathname.match(/\/av(\d+)/i);
+        if (av) return `bili:av${av[1]}${part}`;
+      }
+      u.hash = '';
+      for (const key of ['t', 'start', 't_s', 'utm_source', 'utm_medium', 'utm_campaign', 'si']) {
+        u.searchParams.delete(key);
+      }
+      return u.toString();
+    } catch { return ''; }
+  };
+  const sourceStillHere = () => {
+    const expectedKey = String(request.videoKey || '').trim();
+    const expectedUrl = String(request.pageUrl || '').trim();
+    if (!expectedKey && !expectedUrl) return true;
+    const href = pageHref();
+    if (!href) return true;
+    const actual = identityOf(href);
+    const expected = expectedKey && /^(?:yt|bili):/.test(expectedKey)
+      ? expectedKey
+      : (identityOf(expectedKey || expectedUrl) || expectedKey);
+    if (!actual || !expected) return true;
+    return actual === expected;
+  };
+
   const applyRestore = (el, snapshot) => {
     try {
       if (Number.isFinite(snapshot.currentTime)) el.currentTime = snapshot.currentTime;
@@ -628,6 +1053,9 @@ export async function videoArticlePageTask(request = {}) {
   };
 
   if (mode === 'restore') {
+    if (!sourceStillHere()) {
+      return { ok: false, errorCode: 'SOURCE_MISMATCH', error: '当前标签已不是这篇文章的视频' };
+    }
     const el = pickVideo();
     if (!el) return { ok: false, error: 'no-video' };
     applyRestore(el, request.snapshot || {});
@@ -657,42 +1085,6 @@ export async function videoArticlePageTask(request = {}) {
 
   if (immediateDrm(el)) return { ok: false, errorCode: 'DRM_PROTECTED', error: drmMessage, drm: true };
 
-  const pageHref = () => {
-    try {
-      if (typeof location === 'undefined' || !location) return '';
-      return String(location.href || '');
-    } catch { return ''; }
-  };
-  const identityOf = (value) => {
-    try {
-      const u = new URL(String(value || ''));
-      const host = u.hostname.replace(/^www\./, '').toLowerCase();
-      if (host === 'youtube.com' || host === 'm.youtube.com' || host === 'music.youtube.com') {
-        const v = u.searchParams.get('v');
-        if (v) return `yt:${v}`;
-        const parts = u.pathname.split('/').filter(Boolean);
-        if (['shorts', 'embed', 'live'].includes(parts[0]) && parts[1]) return `yt:${parts[1]}`;
-      }
-      if (host === 'youtu.be') {
-        const id = u.pathname.split('/').filter(Boolean)[0];
-        if (id) return `yt:${id}`;
-      }
-      u.hash = '';
-      return u.toString();
-    } catch { return ''; }
-  };
-  const sourceStillHere = () => {
-    const expectedKey = String(request.videoKey || '').trim();
-    const expectedUrl = String(request.pageUrl || '').trim();
-    if (!expectedKey && !expectedUrl) return true;
-    const href = pageHref();
-    if (!href) return true;
-    const actual = identityOf(href);
-    const expected = expectedKey || identityOf(expectedUrl);
-    if (!actual || !expected) return true;
-    return actual === expected;
-  };
-
   if (mode === 'current') {
     if (!sourceStillHere()) {
       return { ok: false, errorCode: 'SOURCE_MISMATCH', error: '当前标签已不是这篇文章的视频' };
@@ -705,6 +1097,9 @@ export async function videoArticlePageTask(request = {}) {
   }
 
   if (mode !== 'capture') return { ok: false, error: 'bad-mode' };
+  if (!sourceStillHere()) {
+    return { ok: false, errorCode: 'SOURCE_MISMATCH', error: '当前标签已不是这篇文章的视频' };
+  }
 
   const snapshot = {
     currentTime: el.currentTime,
@@ -743,7 +1138,13 @@ export async function videoArticlePageTask(request = {}) {
     for (let index = 0; index < timestamps.length; index++) {
       const target = Number(timestamps[index]);
       for (const sample of sampleTimes(target, index)) {
+        if (!sourceStillHere()) {
+          return { ok: false, errorCode: 'SOURCE_MISMATCH', error: '当前标签已不是这篇文章的视频', frames };
+        }
         await seekVideo(el, sample);
+        if (!sourceStillHere()) {
+          return { ok: false, errorCode: 'SOURCE_MISMATCH', error: '当前标签已不是这篇文章的视频', frames };
+        }
         const frame = drawFrame(el, sample);
         if (frame.errorCode === 'DRM_PROTECTED') return { ok: false, errorCode: 'DRM_PROTECTED', error: drmMessage };
         if (frame.errorCode === 'CANVAS_TAINTED') return { ok: false, errorCode: 'CANVAS_TAINTED', error: frame.error, frames };
@@ -754,7 +1155,7 @@ export async function videoArticlePageTask(request = {}) {
     if (blackOnly && el.__plEncrypted === true) return { ok: false, errorCode: 'DRM_PROTECTED', error: drmMessage };
     return { ok: frames.some((frame) => frame.ok !== false), duration: el.duration, frames };
   } finally {
-    if (request.restore) applyRestore(el, snapshot);
+    if (request.restore && sourceStillHere()) applyRestore(el, snapshot);
   }
 }
 
@@ -945,6 +1346,7 @@ export async function captureFramesViaBrowser({
     mode: 'capture',
     timestamps: times,
     windows: Array.isArray(windows) ? windows : [],
+    pageUrl: url || '',
     width,
     quality: browserQuality(quality),
     format: mime,
@@ -1036,8 +1438,12 @@ export async function captureFramesViaBrowser({
       playbackRate: source?.playbackRate,
       muted: source?.muted === true,
     };
+    const beforeCapture = await articleTabMatchesSource({ tabId, url, chromeApi });
+    if (!beforeCapture.ok) return sourceMismatchResult(beforeCapture, 'browser-b1');
     onProgress?.({ channel: 'browser-b1', completed: 0, total: times.length });
     const page = await runPage(chromeApi, tabId, { ...pageRequest, restore: true });
+    const afterCapture = await articleTabMatchesSource({ tabId, url, chromeApi });
+    if (!afterCapture.ok) return sourceMismatchResult(afterCapture, 'browser-b1');
     const settled = settleBrowserCapture(page, 'browser-b1', mime, times, signal);
     if (settled?.ok) onProgress?.({ channel: 'browser-b1', completed: times.length, total: times.length });
     return settled;
@@ -1047,7 +1453,7 @@ export async function captureFramesViaBrowser({
   } finally {
     if (snapshot) {
       const still = await articleTabMatchesSource({ tabId, url, chromeApi });
-      if (still.ok) await runPage(chromeApi, tabId, { mode: 'restore', snapshot }).catch(() => {});
+      if (still.ok) await runPage(chromeApi, tabId, { mode: 'restore', snapshot, pageUrl: url || '' }).catch(() => {});
     }
   }
 }
@@ -1261,9 +1667,17 @@ export async function captureKeyframes({
   if (wantHelper) {
     const helperRaw = await attempt(() => captureHelper(helperOptions));
     const helper = helperRaw?.frames
-      ? { ...helperRaw, frames: expandCompactedFrames(helperRaw.frames, list) }
+      ? {
+          ...helperRaw,
+          frames: await rejectBlankHelperFrames(expandCompactedFrames(helperRaw.frames, list), { decodeImageImpl: deps.decodeImageImpl }),
+        }
       : helperRaw;
     const keptFrames = (helper?.frames || []).some((frame) => frameHasBlob(frame));
+    if (helper && helper.ok && !keptFrames) {
+      helper.ok = false;
+      helper.fallbackReason = helper.fallbackReason || 'blank-frame';
+      helper.error = helper.error || '画面是空白帧';
+    }
     if (helper?.aborted || (signal?.aborted && keptFrames)) {
       return attachRequests({ ...helper, ok: keptFrames, aborted: true }, list);
     }

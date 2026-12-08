@@ -1107,4 +1107,291 @@ assert.equal(cancelDeletes.length, 1);
   }
 }
 
+{
+  const video = makeVideo({ _t: 1, paused: true });
+  const restore = installDocument(video);
+  const original = 'https://www.youtube.com/watch?v=abcdefghijk';
+  const replacement = 'https://www.youtube.com/watch?v=lmnopqrstuv';
+  let current = original;
+  try {
+    const api = {
+      tabs: { async get() { return { id: 5, url: current }; } },
+      scripting: {
+        async executeScript({ func, args }) {
+          if (args?.[0]?.mode === 'capture') current = replacement;
+          return [{ result: await func(...(args || [])) }];
+        },
+      },
+    };
+    const captured = await captureFramesViaBrowser({
+      tabId: 5,
+      url: original,
+      timestamps: [12],
+      allowInPlace: true,
+      chromeApi: api,
+    });
+    assert.equal(captured.ok, false);
+    assert.equal(captured.errorCode, 'SOURCE_MISMATCH');
+    assert.equal((captured.frames || []).some((frame) => frame.blob), false);
+  } finally {
+    restore();
+  }
+}
+
+{
+  const video = makeVideo({ _t: 6, paused: true });
+  const restore = installDocument(video);
+  const url = 'https://www.bilibili.com/video/BV1xx411c7mD/?spm_id_from=333.1007';
+  const previous = globalThis.location;
+  globalThis.location = { href: url };
+  try {
+    const api = {
+      tabs: { async get() { return { id: 5, url }; } },
+      scripting: {
+        async executeScript({ func, args }) {
+          return [{ result: await func(...(args || [])) }];
+        },
+      },
+    };
+    const frame = await captureCurrentPlayerFrame({
+      tabId: 5,
+      url,
+      videoKey: 'bili:BV1xx411c7mD',
+      chromeApi: api,
+    });
+    assert.equal(frame.ok, true, frame.error);
+    assert.ok(frame.blob);
+  } finally {
+    if (previous === undefined) delete globalThis.location;
+    else globalThis.location = previous;
+    restore();
+  }
+}
+
+{
+  const video = makeVideo({ videoWidth: 320, videoHeight: 180, _t: 2, paused: true });
+  const restore = installDocument(video);
+  globalThis.document.createElement = (tag) => {
+    if (tag !== 'canvas') return {};
+    return {
+      width: 1,
+      height: 1,
+      getContext() {
+        return {
+          drawImage() {},
+          getImageData(x, y, w, h) {
+            const data = new Uint8ClampedArray(Math.max(4, w * h * 4));
+            data.fill(x === 0 && y === 0 ? 0 : 200);
+            return { data };
+          },
+        };
+      },
+      toDataURL(type = 'image/webp') {
+        return `data:${type};base64,${Buffer.from('letter').toString('base64')}`;
+      },
+    };
+  };
+  try {
+    const harness = chromeFor(video);
+    const shot = await captureFramesViaBrowser({
+      tabId: 5,
+      url: 'https://video.test/watch',
+      timestamps: [8],
+      allowInPlace: true,
+      width: 320,
+      chromeApi: harness.api,
+    });
+    assert.equal(shot.ok, true);
+    assert.ok(shot.frames[0].blob);
+  } finally {
+    restore();
+  }
+}
+
+{
+  const blackJpeg = Buffer.from('/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAoHBwgHBgoICAgLCgoLDhgQDg0NDh0VFhEYIx8lJCIfIiEmKzcvJik0KSEiMEExNDk7Pj4+JS5ESUM8SDc9Pjv/2wBDAQoLCw4NDhwQEBw7KCIoOzs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozv/wAARCAAYACADASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDxmiiigAooooAKKKKACiiigD//2Q==', 'base64');
+  const grayJpeg = Buffer.from('/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAoHBwgHBgoICAgLCgoLDhgQDg0NDh0VFhEYIx8lJCIfIiEmKzcvJik0KSEiMEExNDk7Pj4+JS5ESUM8SDc9Pjv/2wBDAQoLCw4NDhwQEBw7KCIoOzs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozv/wAARCAAYACADASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDqqKKKACiiigAooooAKKKKAP/Z', 'base64');
+  const browserCalls = [];
+  const replaced = await captureKeyframes({
+    url: 'https://video.test/watch',
+    tabId: 5,
+    requests: [{ id: 'black-jpeg', targetSec: 4 }],
+    deps: {
+      captureFramesViaMediaHelper: async () => ({
+        ok: true,
+        channel: 'media-helper',
+        frames: [{ index: 0, ok: true, tSec: 4, mime: 'image/jpeg', blob: new Blob([blackJpeg], { type: 'image/jpeg' }) }],
+      }),
+      captureFramesViaBrowser: async () => {
+        browserCalls.push('black');
+        return { ok: true, channel: 'browser-b1', frames: [{ index: 0, ok: true, tSec: 4, blob: new Blob(['visible']) }] };
+      },
+    },
+  });
+  assert.deepEqual(browserCalls, ['black']);
+  assert.equal(await replaced.frames[0].blob.text(), 'visible');
+  const kept = await captureKeyframes({
+    url: 'https://video.test/watch',
+    tabId: 5,
+    requests: [{ id: 'gray-jpeg', targetSec: 5 }],
+    deps: {
+      captureFramesViaMediaHelper: async () => ({
+        ok: true,
+        channel: 'media-helper',
+        frames: [{ index: 0, ok: true, tSec: 5, mime: 'image/jpeg', blob: new Blob([grayJpeg], { type: 'image/jpeg' }) }],
+      }),
+      captureFramesViaBrowser: async () => {
+        browserCalls.push('gray');
+        return { ok: false, frames: [] };
+      },
+    },
+  });
+  assert.deepEqual(browserCalls, ['black']);
+  assert.equal(kept.ok, true);
+  assert.ok(kept.frames[0].blob);
+}
+
+{
+  // Round 6 regression 1: default WebP black frame is rejected and falls back to browser capture.
+  const blackWebp = Buffer.from('UklGRjIAAABXRUJQVlA4ICYAAADQAgCdASogABIAPm00lkekIyIhKAgAgA2JaQAAPaOgAP77nMAAAA==', 'base64');
+  const grayWebp = Buffer.from('UklGRjIAAABXRUJQVlA4ICYAAADQAgCdASogABIAPm00l0gkIyIhKAgAgA2JaQAAPaOgAP7N8AAAAA==', 'base64');
+  const browserCalls = [];
+  const replaced = await captureKeyframes({
+    url: 'https://video.test/watch',
+    tabId: 5,
+    format: 'webp',
+    requests: [{ id: 'black-webp', targetSec: 4 }],
+    deps: {
+      captureFramesViaMediaHelper: async () => ({
+        ok: true,
+        channel: 'media-helper',
+        frames: [{ index: 0, ok: true, tSec: 4, mime: 'image/webp', blob: new Blob([blackWebp], { type: 'image/webp' }) }],
+      }),
+      captureFramesViaBrowser: async () => {
+        browserCalls.push('black-webp');
+        return { ok: true, channel: 'browser-b0', frames: [{ index: 0, ok: true, tSec: 4, blob: new Blob(['visible-webp']) }] };
+      },
+    },
+  });
+  assert.deepEqual(browserCalls, ['black-webp']);
+  assert.equal(await replaced.frames[0].blob.text(), 'visible-webp');
+
+  const helperOnlyBlack = await captureKeyframes({
+    url: 'https://video.test/watch',
+    tabId: 5,
+    preferChannel: 'media-helper',
+    format: 'webp',
+    requests: [{ id: 'black-webp-only', targetSec: 4 }],
+    deps: {
+      captureFramesViaMediaHelper: async () => ({
+        ok: true,
+        channel: 'media-helper',
+        frames: [{ index: 0, ok: true, tSec: 4, mime: 'image/webp', blob: new Blob([blackWebp], { type: 'image/webp' }) }],
+      }),
+    },
+  });
+  assert.equal(helperOnlyBlack.ok, false);
+  assert.equal(helperOnlyBlack.fallbackReason, 'blank-frame');
+
+  const keptWebp = await captureKeyframes({
+    url: 'https://video.test/watch',
+    tabId: 5,
+    format: 'webp',
+    requests: [{ id: 'gray-webp', targetSec: 5 }],
+    deps: {
+      captureFramesViaMediaHelper: async () => ({
+        ok: true,
+        channel: 'media-helper',
+        frames: [{ index: 0, ok: true, tSec: 5, mime: 'image/webp', blob: new Blob([grayWebp], { type: 'image/webp' }) }],
+      }),
+      captureFramesViaBrowser: async () => {
+        browserCalls.push('gray-webp');
+        return { ok: false, frames: [] };
+      },
+    },
+  });
+  assert.deepEqual(browserCalls, ['black-webp']);
+  assert.equal(keptWebp.ok, true);
+  assert.ok(keptWebp.frames[0].blob);
+}
+
+{
+  // Round 6 regression 2: equivalent generic URLs differing only by tracking/timestamp query params must match.
+  const video = makeVideo({ _t: 9, paused: true });
+  const restore = installDocument(video);
+  const originalWithTracking = 'https://courses.example.com/lesson/42?utm_source=newsletter&t=15&si=abc#intro';
+  const strippedUrl = 'https://courses.example.com/lesson/42';
+  const previous = globalThis.location;
+  globalThis.location = { href: strippedUrl };
+  try {
+    const api = {
+      tabs: { async get() { return { id: 5, url: strippedUrl }; } },
+      scripting: {
+        async executeScript({ func, args }) {
+          return [{ result: await func(...(args || [])) }];
+        },
+      },
+    };
+    const frame = await captureCurrentPlayerFrame({
+      tabId: 5,
+      url: originalWithTracking,
+      chromeApi: api,
+    });
+    assert.equal(frame.ok, true, frame.error);
+    assert.ok(frame.blob);
+  } finally {
+    if (previous === undefined) delete globalThis.location;
+    else globalThis.location = previous;
+    restore();
+  }
+}
+
+{
+  // Round 6 regression 3: in-place restore must NOT mutate replacement video if tab navigated right before restore script executes.
+  const videoA = makeVideo({ _t: 14, paused: false, playbackRate: 1.5, muted: false });
+  const videoB = makeVideo({ _t: 55, paused: true, playbackRate: 1.0, muted: true });
+  let activeVideo = videoA;
+  const restoreDoc = installDocument(videoA);
+  const origQsa = globalThis.document.querySelectorAll;
+  globalThis.document.querySelectorAll = (sel) => (sel === 'video' ? [activeVideo] : origQsa(sel));
+  const originalUrl = 'https://www.youtube.com/watch?v=abcdefghijk';
+  const replacementUrl = 'https://www.youtube.com/watch?v=lmnopqrstuv';
+  const previousLoc = globalThis.location;
+  globalThis.location = { href: originalUrl };
+  try {
+    const api = {
+      tabs: {
+        async get() {
+          // Simulates race: tabs.get still sees originalUrl just before navigation completes in the page.
+          return { id: 5, url: originalUrl };
+        },
+      },
+      scripting: {
+        async executeScript({ func, args }) {
+          if (args?.[0]?.mode === 'restore') {
+            activeVideo = videoB;
+            globalThis.location = { href: replacementUrl };
+          }
+          return [{ result: await func(...(args || [])) }];
+        },
+      },
+    };
+    await captureFramesViaBrowser({
+      tabId: 5,
+      url: originalUrl,
+      timestamps: [20],
+      allowInPlace: true,
+      chromeApi: api,
+    });
+    assert.equal(videoB.currentTime, 55, 'replacement video currentTime must remain untouched');
+    assert.equal(videoB.playbackRate, 1.0, 'replacement video playbackRate must remain untouched');
+    assert.equal(videoB.muted, true, 'replacement video muted must remain untouched');
+    assert.equal(videoB.paused, true, 'replacement video paused must remain untouched');
+  } finally {
+    if (previousLoc === undefined) delete globalThis.location;
+    else globalThis.location = previousLoc;
+    restoreDoc();
+  }
+}
+
 console.log('test_video_article_capture: ok');

@@ -223,6 +223,10 @@ def run(job, args):
                       '（或改用 PAGELENS_COOKIES_FILE=cookies.txt）。')
         elif 'javascript' in detail or 'challenge' in detail or 'ejs' in detail:
             reason = 'YouTube JavaScript 解析失败。请更新 yt-dlp[default]，并安装 Node.js 或 Deno。'
+        elif 'certificate verify failed' in detail or 'sslerror' in detail or 'certificateverifyerror' in detail:
+            reason = '下载服务 HTTPS 证书校验失败（通常是本机代理或环境变量导致）。请重启本机媒体服务后重试。'
+        elif 'unknown encoder' in detail and 'libwebp' in detail:
+            reason = 'ffmpeg 缺少 libwebp 编码器。'
         else:
             reason = '媒体提取失败：链接已失效或格式不受支持。请更新 yt-dlp 后重试。'
         event = {'event': 'media.command-error', 'tool': Path(args[0]).name, 'exit': proc.returncode}
@@ -971,8 +975,51 @@ def safe_ffmpeg_header_blob(headers):
     return '\r\n'.join(lines) + '\r\n'
 
 
+_WEBP_ENCODER_CACHE = {}
+
+
 def ffmpeg_bin():
     return find_executable('ffmpeg') or 'ffmpeg'
+
+
+def ffmpeg_has_webp_encoder():
+    binary = ffmpeg_bin()
+    if binary in _WEBP_ENCODER_CACHE:
+        return _WEBP_ENCODER_CACHE[binary]
+    try:
+        proc = subprocess.run([binary, '-hide_banner', '-encoders'], check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5)
+        supported = proc.returncode == 0 and b'libwebp' in (proc.stdout or b'')
+    except Exception:
+        supported = False
+    _WEBP_ENCODER_CACHE[binary] = supported
+    return supported
+
+
+def is_blank_image_file(path):
+    """Return True when a real decoded image is effectively solid black or solid white."""
+    binary = find_executable('ffmpeg')
+    if not binary:
+        return False
+    try:
+        proc = subprocess.run(
+            [binary, '-nostdin', '-v', 'error', '-i', str(path), '-vf', 'scale=32:18,format=gray', '-f', 'rawvideo', 'pipe:1'],
+            check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=5,
+        )
+        raw = proc.stdout or b''
+        if proc.returncode != 0 or len(raw) < 16:
+            return False
+        total = len(raw)
+        mean = sum(raw) / total
+        variance = sum((px - mean) ** 2 for px in raw) / total
+        std = math.sqrt(variance)
+        dark_ratio = sum(1 for px in raw if px <= 16) / total
+        bright_ratio = sum(1 for px in raw if px >= 240) / total
+        return std < 8.0 and (dark_ratio > 0.88 or bright_ratio > 0.88)
+    except Exception:
+        return False
 
 
 def build_frame_ffmpeg_args(src, out_path, timestamp, width, quality, fmt, headers=None):
@@ -1265,22 +1312,50 @@ def extract_frames(job, url, media_url, timestamps, width, quality, fmt):
                 src = direct_url if mode == 'direct' else str(source_path)
                 header_arg = safe_headers if mode == 'direct' else None
                 out_path.unlink(missing_ok=True)
-                run(job, build_frame_ffmpeg_args(src, out_path, actual, width, quality, fmt, headers=header_arg))
+                try:
+                    run(job, build_frame_ffmpeg_args(src, out_path, actual, width, quality, fmt, headers=header_arg))
+                except Exception as exc:
+                    msg = str(exc).lower()
+                    if fmt == 'webp' and not job['cancel'].is_set() and ('libwebp' in msg or 'encoder' in msg) and not ffmpeg_has_webp_encoder():
+                        fmt = 'jpeg'
+                        ext = frame_extension(fmt)
+                        mime = FRAME_MIME[ext]
+                        job['frameFormat'] = fmt
+                        job['frameExt'] = ext
+                        out_path = root / f'frame-{index:05d}.{ext}'
+                        out_path.unlink(missing_ok=True)
+                        run(job, build_frame_ffmpeg_args(src, out_path, actual, width, quality, fmt, headers=header_arg))
+                    else:
+                        raise
                 if not out_path.is_file() or out_path.stat().st_size <= 0:
                     raise RuntimeError('关键帧为空')
                 pixel_w, pixel_h = read_image_size(out_path, job)
-                entry = {
-                    'index': index,
-                    'requestedSec': round(float(requested), 3),
-                    'actualSec': round(float(actual), 3),
-                    'width': pixel_w,
-                    'height': pixel_h,
-                    'bytes': out_path.stat().st_size,
-                    'mime': mime,
-                    'ok': True,
-                }
-                success += 1
-                consecutive_failures = 0
+                if is_blank_image_file(out_path):
+                    out_path.unlink(missing_ok=True)
+                    entry = {
+                        'index': index,
+                        'requestedSec': round(float(requested), 3),
+                        'actualSec': round(float(actual), 3),
+                        'width': pixel_w,
+                        'height': pixel_h,
+                        'ok': False,
+                        'blank': True,
+                        'error': 'blank-frame',
+                    }
+                    consecutive_failures = 0
+                else:
+                    entry = {
+                        'index': index,
+                        'requestedSec': round(float(requested), 3),
+                        'actualSec': round(float(actual), 3),
+                        'width': pixel_w,
+                        'height': pixel_h,
+                        'bytes': out_path.stat().st_size,
+                        'mime': mime,
+                        'ok': True,
+                    }
+                    success += 1
+                    consecutive_failures = 0
             except Exception as exc:
                 if job['cancel'].is_set():
                     raise

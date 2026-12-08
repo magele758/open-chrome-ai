@@ -186,9 +186,11 @@ export async function saveArticleAsset(input = {}) {
     createdAt: previous && typeof previous === "object" && Number(previous.createdAt) ? Number(previous.createdAt) : now,
     updatedAt: now,
   };
-  await idbSet(assetKey(id), record);
+  if (await idbSet(assetKey(id), record) === false) return null;
+  const stored = await getArticleAsset(id);
+  if (!stored) return null;
   if (record.sessionId) await linkAssetToSession(record.sessionId, id);
-  return record;
+  return stored;
 }
 
 export async function getArticleAsset(id) {
@@ -243,8 +245,12 @@ export async function replaceArticleAsset(id, patch = {}) {
     next.blob = src.blob ?? null;
     next.bytes = byteSize(src.blob);
   }
-  await idbSet(assetKey(existing.id), next);
-  return next;
+  if (await idbSet(assetKey(existing.id), next) === false) return null;
+  const stored = await getArticleAsset(existing.id);
+  if (!stored) return null;
+  if ("tSec" in src && stored.tSec !== next.tSec) return null;
+  if ("blob" in src && byteSize(stored.blob) !== byteSize(next.blob)) return null;
+  return stored;
 }
 
 async function unlinkAsset(assetId) {
