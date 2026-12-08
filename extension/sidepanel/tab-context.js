@@ -82,7 +82,7 @@ async function refreshTab() {
   const interpretingOnPage = interpretController.isRunning(tab?.id);
 
   if (!recording && !interpretingOnPage && tab?.id !== prevId) state.transcribe = null;
-  if (recording && changed) {
+  if (recording && changed && !state.videoArticle?.ownsTranscript) {
     state.workAbort?.abort();
     state.workAbort = null;
   }

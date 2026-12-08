@@ -37,7 +37,57 @@ function mediaShouldShow() {
   const hasPlayer = Boolean(state.pack?.video) || videoCount > 0 || isVideoUrl(state.tab?.url) || Boolean(state.mediaTab);
   const running = interpretController.getRunningTasks?.() || [];
   const compact = Boolean(compactSessionOpen || compactPlaying || compactPendingAutoplay);
-  return hasPlayer || running.length > 0 || compact || Boolean(state.videoSummary) || isMediaPlaybackActive();
+  return hasPlayer || running.length > 0 || compact || Boolean(state.videoSummary) || isMediaPlaybackActive() || state.videoArticle?.status === "running";
+}
+
+const VIDEO_ARTICLE_STAGES = ["transcript", "plan", "capture", "write"];
+
+function renderVideoArticleChrome() {
+  const articleBtn = $("btn-video-article");
+  const job = state.videoArticle;
+  const articleRunning = job?.status === "running";
+  const recording = isTranscribing();
+  const mediaId = state.mediaTab?.id || state.tab?.id;
+  const videoCount = Number(state.pack?.videoCount) || (Array.isArray(state.pack?.videos) ? state.pack.videos.length : 0);
+  const interpreting = Boolean(mediaId && interpretController.isRunning(mediaId));
+  const hasPlayer = Boolean(state.pack?.video) || videoCount > 0 || interpreting || Boolean(state.mediaTab);
+  const canShare = Boolean(state.share && state.tab);
+  if (articleBtn) {
+    articleBtn.innerHTML = articleRunning
+      ? "停止生成"
+      : '<svg class="ico"><use href="#i-file"/></svg>一键转图文';
+    articleBtn.classList.toggle("busy", articleRunning);
+    articleBtn.disabled = articleRunning ? false : (recording || Boolean(state.busy) || (!hasPlayer && !canShare));
+  }
+  const progress = $("video-article-progress");
+  if (progress) {
+    progress.hidden = !articleRunning;
+    progress.classList.toggle("hidden", !articleRunning);
+    const current = job?.stage;
+    const index = VIDEO_ARTICLE_STAGES.indexOf(current);
+    progress.querySelectorAll("[data-stage]").forEach((el) => {
+      const stageIndex = VIDEO_ARTICLE_STAGES.indexOf(el.dataset.stage);
+      const done = current === "done" || (index >= 0 && stageIndex >= 0 && stageIndex < index);
+      const active = !done && (el.dataset.stage === current || (current === "done" && el.dataset.stage === "write"));
+      el.classList.toggle("is-done", done);
+      el.classList.toggle("is-active", active);
+      el.classList.toggle("is-error", job?.status === "error" && el.dataset.stage === current);
+    });
+    const detail = $("video-article-progress-detail");
+    if (detail) detail.textContent = articleRunning ? (job.detail || job.label || "") : "";
+  }
+  const preset = state.videoArticlePreset || { style: "deep", density: "balanced" };
+  const root = progress?.ownerDocument || articleBtn?.ownerDocument || globalThis.document;
+  root?.querySelectorAll?.("[data-v2a-style]").forEach((el) => {
+    const on = el.getAttribute("data-v2a-style") === preset.style;
+    el.classList.toggle("is-active", on);
+    el.setAttribute("aria-pressed", on ? "true" : "false");
+  });
+  root?.querySelectorAll?.("[data-v2a-density]").forEach((el) => {
+    const on = el.getAttribute("data-v2a-density") === preset.density;
+    el.classList.toggle("is-active", on);
+    el.setAttribute("aria-pressed", on ? "true" : "false");
+  });
 }
 
 function applyMediaLayout() {
@@ -123,10 +173,18 @@ function pageContextBits() {
   return bits;
 }
 
+function interpretFeedback() {
+  const mediaId = state.mediaTab?.id || state.tab?.id;
+  const si = interpretController.getState?.(mediaId);
+  const interpreting = Boolean(interpretController.isRunning(mediaId));
+  const error = (mediaId && state.interpretErrors?.[mediaId]?.message) || (si?.status === "error" ? si.error : "");
+  const pending = Boolean(mediaId && state.interpretPending?.[mediaId]);
+  return { mediaId, si, interpreting, error: interpreting ? "" : error || "", pending };
+}
+
 function videoContextBits() {
   const video = state.pack?.videoIsPrimary && state.pack?.video;
-  const mediaId = state.mediaTab?.id || state.tab?.id;
-  const si = interpretController.getState?.(mediaId) || state.interpret;
+  const { si, error: interpretError } = interpretFeedback();
   const tr = state.transcribe;
   const bits = [];
   if (video) {
@@ -150,7 +208,7 @@ function videoContextBits() {
   }
   if (tr?.status === "extracting" || tr?.status === "uploading") bits.push(tr.hint || "正在识别完整音轨");
   if (tr?.status === "error" && tr.error) bits.push(formatStatusError(tr.error));
-  if (si?.status === "error" && si.error) bits.push(formatStatusError(si.error));
+  if (interpretError && si?.status !== "running") bits.push(formatStatusError(interpretError));
   const src = state.pack?.captionsSource;
   if (video && (src === "asr-full" || src === "asr" || src === "asr-cache" || src === "interpret" || src === "subtitles" || src === "subtitles-full") && (!tr || tr.status === "done" || tr.status === "idle")) {
     bits.push("可以直接问总结或章节");
@@ -283,6 +341,7 @@ function onComposerChipAction() {
 function renderMediaChrome() {
   applyMediaLayout();
   paintVideoSummary();
+  renderVideoArticleChrome();
   renderComposerChip();
   const title = currentMediaTitle();
   if ($("media-active-title")) {
@@ -293,26 +352,37 @@ function renderMediaChrome() {
     $("media-collapsed-title").textContent = title;
     $("media-collapsed-title").title = title;
   }
-  const mediaId = state.mediaTab?.id || state.tab?.id;
-  const interpreting = interpretController.isRunning(mediaId);
+  const { mediaId, interpreting, error: interpretError, pending: interpretPending } = interpretFeedback();
   const compactActive = Boolean(compactPlaying || compactPendingAutoplay);
   const running = interpretController.getRunningTasks?.() || [];
   const progress = videoContextBits();
-  const status = interpreting ? "同传中" : compactPendingAutoplay ? "纯享准备中" : compactPlaying ? "纯享播放中" : running.length ? "后台处理中" : "就绪";
+  const showError = Boolean(!interpreting && !compactActive && interpretError);
+  const showPending = Boolean(!showError && !interpreting && interpretPending);
+  const status = interpreting
+    ? "同传中"
+    : showError
+      ? "同传失败"
+      : showPending
+        ? "启动中…"
+        : compactPendingAutoplay ? "纯享准备中" : compactPlaying ? "纯享播放中" : running.length ? "后台处理中" : "就绪";
   const zone = $("media-zone");
   if (zone) {
     const show = mediaShouldShow();
     const mediaState = interpreting
       ? "interpreting"
-      : compactPendingAutoplay
-        ? "preparing"
-        : compactPlaying
-          ? "playing"
-          : running.length
-            ? "running"
-            : show
-              ? "ready"
-              : "idle";
+      : showError
+        ? "error"
+        : showPending
+          ? "preparing"
+          : compactPendingAutoplay
+            ? "preparing"
+            : compactPlaying
+              ? "playing"
+              : running.length
+                ? "running"
+                : show
+                  ? "ready"
+                  : "idle";
     const playbackOpen = Boolean(interpreting || compactActive || compactSessionOpen);
     const paused = Boolean(!interpreting && !compactActive && compactSessionOpen);
     zone.dataset.mediaAvailable = show ? "true" : "false";
@@ -328,6 +398,20 @@ function renderMediaChrome() {
       : status;
   }
   renderMediaProgress();
+  const note = $("media-note");
+  if (note) {
+    if (!interpreting && interpretError) {
+      note.textContent = `同传失败：${formatStatusError(interpretError)}`;
+      note.dataset.kind = "interpret-error";
+      note.classList.add("is-error");
+      note.setAttribute("role", "alert");
+    } else if (note.dataset.kind === "interpret-error") {
+      note.textContent = "";
+      delete note.dataset.kind;
+      note.classList.remove("is-error");
+      note.setAttribute("role", "status");
+    }
+  }
   if ($("media-heading")) {
     $("media-heading").textContent = state.mediaExpanded
       ? "音视频工具"
@@ -384,9 +468,23 @@ function toggleMiniPlayback() {
 
 async function activateMediaTab(tabId) {
   try {
-    await tabInWindow(tabId, state.windowId);
+    if (state.surfaceMode === "tab" && state.pinnedTabId === tabId) {
+      const tab = await chrome.tabs.get(tabId);
+      if (tab?.windowId != null && tab.windowId !== state.windowId) {
+        await chrome.windows?.update?.(tab.windowId, { focused: true });
+      }
+    } else {
+      await tabInWindow(tabId, state.windowId);
+    }
     await chrome.tabs.update(tabId, { active: true });
-  } catch { /* Tab closed or moved to another window. */ }
+  } catch {
+    const note = $("media-note");
+    if (note) {
+      note.textContent = "无法切换到该视频标签，可能已关闭";
+      if (note.dataset.kind === "interpret-error") delete note.dataset.kind;
+      note.classList.remove("is-error");
+    }
+  }
 }
 
 async function toggleVideoPicker() {
@@ -497,13 +595,16 @@ function renderTranscribeAction() {
   }
   $("btn-generate-full")?.classList.toggle("hidden", !hasPlayer);
   $("btn-clear-dub-cache")?.classList.toggle("hidden", !hasPlayer);
+  const interpretStarting = Boolean(mediaId && state.interpretPending?.[mediaId]) && !interpreting;
   if (siBtn) {
     siBtn.innerHTML = interpreting
       ? "停止同传"
-      : '<svg class="ico"><use href="#i-lang"/></svg>同声传译';
+      : interpretStarting
+        ? "启动中…"
+        : '<svg class="ico"><use href="#i-lang"/></svg>同声传译';
     siBtn.title = interpreting ? "停止同传" : "按声音识别并翻译，可与一键总结同时进行。";
-    siBtn.classList.toggle("busy", Boolean(interpreting));
-    siBtn.disabled = !hasPlayer && !canShare && !interpreting;
+    siBtn.classList.toggle("busy", Boolean(interpreting || interpretStarting));
+    siBtn.disabled = interpretStarting || (!hasPlayer && !canShare && !interpreting);
   }
   const compactBtn = $("btn-compact-player");
   const compactBarBtn = $("btn-compact-bar");
@@ -639,6 +740,7 @@ function renderTranscribeAction() {
       $("si-src").textContent = si?.hint || "";
     }
   }
+  renderVideoArticleChrome();
   if (typeof renderMediaChrome === "function") renderMediaChrome();
 }
 

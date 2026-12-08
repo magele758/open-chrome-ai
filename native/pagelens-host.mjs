@@ -6,6 +6,7 @@
 
 import { writeLearningClip } from "./learn-clip.mjs";
 import { handleSavedTabGroups } from "./saved-tab-groups.mjs";
+import { appendEventBatch } from "./event-log.mjs";
 import { draftPort } from "./mx-draft-port.mjs";
 import { spawn } from "node:child_process";
 import crypto from "node:crypto";
@@ -30,10 +31,13 @@ import { shellPolicyBlock } from "../extension/lib/agent/shell-policy.js";
 import { loadProductDirectory, readProductSizeChartChunk } from "./product-directory.mjs";
 import { pickProductDirectory } from "./product-directory-picker.mjs";
 import {
+  detectImageMagic,
   expandUserPath,
   fileExt,
+  IMAGE_FILE_EXT,
   isSkillFile,
   looksAbsolutePath,
+  MAX_FS_IMAGE_BYTES,
   MAX_FS_TEXT,
   MAX_SKILL_COUNT,
   MAX_SKILL_DEPTH,
@@ -306,6 +310,24 @@ function scanSkillTreeFromPath(root, { maxSkills = MAX_SKILL_COUNT, maxDepth = M
   return { files, truncated };
 }
 
+function decodeImageBase64(raw) {
+  if (typeof raw !== "string") throw new Error("base64 必须是字符串。");
+  const s = raw.trim();
+  if (!s) throw new Error("base64 不能为空。");
+  const maxChars = Math.ceil(MAX_FS_IMAGE_BYTES / 3) * 4;
+  if (s.length > maxChars) throw new Error(`图片太大（>${MAX_FS_IMAGE_BYTES} 字节）。`);
+  if (s.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(s)) throw new Error("base64 不合法。");
+  const buf = Buffer.from(s, "base64");
+  if (!buf.length || buf.toString("base64") !== s) throw new Error("base64 不合法。");
+  return buf;
+}
+
+function imageMagicForExt(ext) {
+  if (ext === "jpg" || ext === "jpeg") return "jpeg";
+  if (ext === "png" || ext === "webp") return ext;
+  return "";
+}
+
 function productDirectoryResponse(directory) {
   if (Buffer.byteLength(JSON.stringify(directory), "utf8") > MAX_PORT_MESSAGE_BYTES) {
     return { ok: false, error: "商品目录资料超过 Chrome 单次读取上限，请分成较小的目录读取。" };
@@ -326,7 +348,7 @@ export function handleFs(req) {
       const { folder, expectedPath, offset, revision, asset } = req;
       return readProductSizeChartChunk({ root: resolveAbs(req.root), folder, expectedPath, offset, revision, asset });
     }
-    if (agentScope && ["writeText", "deleteFile", "ensureDir", "claimInboxJob"].includes(action)) {
+    if (agentScope && ["writeText", "writeBytes", "deleteFile", "ensureDir", "claimInboxJob"].includes(action)) {
       return { ok: false, op: "fs", action, error: "已拦截：agent 不能通过此接口写文件。" };
     }
     if (action === "stat") {
@@ -430,6 +452,32 @@ export function handleFs(req) {
       fs.mkdirSync(path.dirname(abs), { recursive: true });
       fs.writeFileSync(abs, body, "utf8");
       return { ok: true, op: "fs", action, path: parts.join("/"), bytes: body.length };
+    }
+    if (action === "writeBytes") {
+      const rel = String(req.rel || "").trim();
+      const parts = splitRelParts(rel);
+      const name = parts[parts.length - 1];
+      const ext = fileExt(name);
+      if (!IMAGE_FILE_EXT.has(ext)) {
+        return { ok: false, op: "fs", action, error: `只能写入 ${[...IMAGE_FILE_EXT].join("、")} 图片。` };
+      }
+      let buf;
+      try {
+        buf = decodeImageBase64(req.base64);
+      } catch (err) {
+        return { ok: false, op: "fs", action, error: err.message || String(err) };
+      }
+      if (buf.length === 0 || buf.length > MAX_FS_IMAGE_BYTES) {
+        return { ok: false, op: "fs", action, error: buf.length === 0 ? "图片为空。" : `图片太大（>${MAX_FS_IMAGE_BYTES} 字节）。` };
+      }
+      const magic = detectImageMagic(buf);
+      if (!magic || magic !== imageMagicForExt(ext)) {
+        return { ok: false, op: "fs", action, error: "图片内容与扩展名不符。" };
+      }
+      const abs = safeJoinRoot(req.root, rel);
+      fs.mkdirSync(path.dirname(abs), { recursive: true });
+      fs.writeFileSync(abs, buf);
+      return { ok: true, op: "fs", action, path: parts.join("/"), bytes: buf.length };
     }
     if (action === "claimInboxJob") {
       const rel = String(req.rel || "");
@@ -603,6 +651,7 @@ export async function handleRequest(req, { pickDirectory = pickProductDirectory,
   const op = String(req?.op || "").trim();
   if (op === "learn_clip") return writeLearningClip(req.clip);
   if (op === "saved_tab_groups") return handleSavedTabGroups(req);
+  if (op === "events.append") return appendEventBatch(req);
   if (op === "hub") {
     const registry = hubRegistry || getDefaultHubRegistry();
     const method = String(req.method || req.action || "").trim();

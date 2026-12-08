@@ -1,0 +1,1110 @@
+import assert from 'node:assert/strict';
+import { MEDIA_HELPER } from '../lib/full-transcript.js';
+import {
+  analyzeFrameRgba,
+  blockDiffRatio,
+  captureCurrentPlayerFrame,
+  captureFramesViaBrowser,
+  captureFramesViaMediaHelper,
+  captureKeyframes,
+  captureSingleKeyframe,
+  hammingDistance64,
+  isDuplicateFrame,
+  selectBestFrames,
+  videoArticlePageTask,
+} from '../lib/video-article-capture.js';
+
+function paint(width, height, pixel) {
+  const rgba = new Uint8ClampedArray(width * height * 4);
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const value = pixel(x, y);
+      const index = (y * width + x) * 4;
+      rgba[index] = rgba[index + 1] = rgba[index + 2] = value;
+      rgba[index + 3] = 255;
+    }
+  }
+  return rgba;
+}
+
+function grid(fill, edits = []) {
+  const cells = Array(64).fill(fill);
+  for (const [index, value] of edits) cells[index] = value;
+  return cells;
+}
+
+function makeVideo(overrides = {}) {
+  const listeners = new Map();
+  const video = {
+    videoWidth: 64,
+    videoHeight: 36,
+    duration: 120,
+    readyState: 4,
+    seeking: false,
+    paused: true,
+    muted: false,
+    playbackRate: 1,
+    mediaKeys: null,
+    webkitKeys: null,
+    __plDrmBlack: false,
+    __plEncrypted: false,
+    seekCount: 0,
+    _t: 0,
+    listeners,
+    addEventListener(name, fn) {
+      const list = listeners.get(name) || [];
+      list.push(fn);
+      listeners.set(name, list);
+    },
+    removeEventListener(name, fn) {
+      listeners.set(name, (listeners.get(name) || []).filter((item) => item !== fn));
+    },
+    emit(name) {
+      for (const fn of [...(listeners.get(name) || [])]) fn();
+    },
+    pause() { this.paused = true; },
+    play() { this.paused = false; return Promise.resolve(); },
+    requestVideoFrameCallback(callback) {
+      queueMicrotask(() => callback(0, { mediaTime: this.currentTime }));
+      return 1;
+    },
+    ...overrides,
+  };
+  Object.defineProperty(video, 'currentTime', {
+    configurable: true,
+    get() { return this._t; },
+    set(value) {
+      this.seeking = true;
+      this._t = Number(value);
+      this.seekCount += 1;
+      this.seeking = false;
+      queueMicrotask(() => this.emit('seeked'));
+    },
+  });
+  return video;
+}
+
+function installDocument(video, { pixels, securityError = false, videos } = {}) {
+  const list = videos || [video];
+  const previous = globalThis.document;
+  globalThis.document = {
+    querySelectorAll(selector) {
+      return selector === 'video' ? list : [];
+    },
+    createElement(tag) {
+      if (tag !== 'canvas') return {};
+      return {
+        width: 1,
+        height: 1,
+        getContext() {
+          return {
+            drawImage() {},
+            getImageData(_x, _y, w, h) {
+              if (securityError) {
+                const error = new Error('The canvas has been tainted by cross-origin data.');
+                error.name = 'SecurityError';
+                throw error;
+              }
+              return { data: pixels || new Uint8ClampedArray(Math.max(4, w * h * 4)).fill(180) };
+            },
+          };
+        },
+        toDataURL(type = 'image/webp') {
+          return `data:${type};base64,${Buffer.from('frame').toString('base64')}`;
+        },
+      };
+    },
+  };
+  return () => {
+    if (previous === undefined) delete globalThis.document;
+    else globalThis.document = previous;
+  };
+}
+
+function chromeFor(video, { cloneId = 77, userTab = 5, url = 'https://video.test/watch', onScript } = {}) {
+  const created = [];
+  const removed = [];
+  const scripts = [];
+  const api = {
+    tabs: {
+      async get(id) { return { id, url }; },
+      async create(options) {
+        created.push(options);
+        return { id: cloneId };
+      },
+      async remove(id) { removed.push(id); },
+    },
+    scripting: {
+      async executeScript({ target, func, args }) {
+        scripts.push({ tabId: target.tabId, mode: args?.[0]?.mode });
+        if (onScript) {
+          const canned = await onScript({ target, args });
+          if (canned !== undefined) return [{ result: canned }];
+        }
+        return [{ result: await func(...(args || [])) }];
+      },
+    },
+  };
+  return { api, created, removed, scripts, video };
+}
+
+const black = analyzeFrameRgba(paint(32, 24, () => 0), 32, 24);
+assert.equal(black.meanLuma, 0);
+assert.equal(black.stdLuma, 0);
+assert.equal(black.darkRatio, 1);
+assert.equal(black.brightRatio, 0);
+assert.equal(black.isBlackOrBlank, true);
+assert.equal(black.isBlurry, false, 'solid blank is not classified as blurry');
+assert.equal(typeof black.dHash64, 'bigint');
+assert.equal(black.blockGrid.length, 64);
+
+const white = analyzeFrameRgba(paint(16, 16, () => 255), 16, 16);
+assert.equal(white.brightRatio, 1);
+assert.equal(white.isBlackOrBlank, true);
+assert.equal(white.isBlurry, false);
+
+const gray = analyzeFrameRgba(paint(16, 16, () => 128), 16, 16);
+assert.ok(Math.abs(gray.meanLuma - 128) < 1e-9);
+assert.equal(gray.isBlackOrBlank, false);
+assert.equal(gray.isBlurry, true);
+assert.ok(gray.sharpness < 12);
+
+const blurry = analyzeFrameRgba(paint(64, 48, (x) => 30 + (x / 63) * 170), 64, 48);
+assert.equal(blurry.isBlackOrBlank, false);
+assert.equal(blurry.isBlurry, true, `gradient sharpness ${blurry.sharpness}`);
+assert.ok(blurry.sharpness < 12);
+
+const sharp = analyzeFrameRgba(paint(64, 48, (x) => (Math.floor(x / 8) % 2 === 0 ? 20 : 220)), 64, 48);
+assert.equal(sharp.isBlackOrBlank, false);
+assert.equal(sharp.isBlurry, false, `bar sharpness ${sharp.sharpness}`);
+assert.ok(sharp.sharpness >= 12);
+
+const codeA = analyzeFrameRgba(paint(64, 64, () => 30), 64, 64);
+const codeEdit = analyzeFrameRgba(paint(64, 64, (x, y) => (y < 8 && x < 16 ? 200 : 30)), 64, 64);
+const codeFlicker = analyzeFrameRgba(paint(64, 64, (x, y) => (y < 8 && x < 8 ? 80 : 30)), 64, 64);
+const editRatio = blockDiffRatio(codeA.blockGrid, codeEdit.blockGrid);
+const flickerRatio = blockDiffRatio(codeA.blockGrid, codeFlicker.blockGrid);
+assert.ok(editRatio >= 0.03 && editRatio < 0.08, `two-block edit ratio ${editRatio}`);
+assert.ok(flickerRatio < 0.03, `single-cell flicker ratio ${flickerRatio}`);
+assert.equal(blockDiffRatio(codeA.blockGrid, codeA.blockGrid), 0);
+assert.equal(isDuplicateFrame(codeA, codeA, { visualNeed: 'terminal' }), true);
+assert.equal(isDuplicateFrame(codeA, codeA, { visualNeed: 'chart' }), true);
+assert.equal(isDuplicateFrame(codeA, codeEdit, { visualNeed: 'code' }), false);
+assert.equal(isDuplicateFrame(codeA, codeEdit, { visualNeed: 'slide' }), false);
+assert.equal(isDuplicateFrame(codeA, codeFlicker, { visualNeed: 'code' }), true);
+
+const flat = Array(64).fill(0);
+const barely = Array(64).fill(0);
+barely[4] = 10;
+assert.equal(blockDiffRatio(flat, barely), 0);
+barely[4] = 20;
+assert.equal(blockDiffRatio(flat, barely), 1 / 64);
+
+const natural = analyzeFrameRgba(paint(90, 80, (x) => (x < 45 ? 180 : 40)), 90, 80);
+const naturalNear = analyzeFrameRgba(paint(90, 80, (x, y) => (y < 10 && x >= 40 && x < 50 ? 180 : (x < 45 ? 180 : 40))), 90, 80);
+const naturalFar = analyzeFrameRgba(paint(90, 80, (x) => (x < 45 ? 40 : 180)), 90, 80);
+const nearDistance = hammingDistance64(natural.dHash64, naturalNear.dHash64);
+const farDistance = hammingDistance64(natural.dHash64, naturalFar.dHash64);
+assert.equal(hammingDistance64(natural.dHash64, natural.dHash64), 0);
+assert.ok(nearDistance <= 6, `near-scene distance ${nearDistance}`);
+assert.ok(farDistance > 6, `inverted-scene distance ${farDistance}`);
+assert.equal(isDuplicateFrame(natural, naturalNear, { visualNeed: 'face' }), true);
+assert.equal(isDuplicateFrame(natural, naturalNear, { visualNeed: 'product' }), true);
+assert.equal(isDuplicateFrame(natural, naturalFar, { visualNeed: 'demo' }), false);
+assert.equal(hammingDistance64(0n, 1n), 1);
+assert.equal(hammingDistance64(0n, (1n << 64n) - 1n), 64);
+assert.equal(hammingDistance64(null, 1n), 64);
+
+const sameBlocks = { blockGrid: Array(64).fill(1), dHash64: 0n };
+const differentHash = { blockGrid: Array(64).fill(1), dHash64: (1n << 64n) - 1n };
+assert.equal(isDuplicateFrame(sameBlocks, differentHash, { visualNeed: 'code' }), true);
+assert.equal(isDuplicateFrame(sameBlocks, differentHash, { visualNeed: 'slide' }), true);
+assert.equal(isDuplicateFrame(sameBlocks, differentHash, { visualNeed: 'face' }), false);
+assert.equal(isDuplicateFrame({ dHash64: 0n }, { dHash64: 0b111111n }, { visualNeed: 'demo' }), true);
+assert.equal(isDuplicateFrame({ dHash64: 0n }, { dHash64: 0b1111111n }, { visualNeed: 'demo' }), false);
+
+const gridA = grid(10);
+const gridClose = grid(10, [[0, 40], [1, 40], [2, 40]]);
+const gridFar = grid(10, [[0, 40], [1, 40], [2, 40], [3, 40], [4, 40], [5, 40], [6, 40], [7, 40]]);
+const gridChart = gridFar.map((value, index) => (index >= 8 && index < 11 ? 90 : value));
+const pool = [
+  { ok: false, tSec: 1, sharpness: 999, dHash64: 1n, blockGrid: gridA },
+  { windowId: 'soft', tSec: 200, isBlurry: true, sharpness: 4, dHash64: 0xaaaaaaaaaaaaaaaan, blockGrid: gridA, visualNeed: 'demo' },
+  { windowId: 'soft', tSec: 202, isBlackOrBlank: true, sharpness: 1, dHash64: 99n, blockGrid: gridA },
+  { windowId: 'soft', tSec: 201, isBlurry: true, sharpness: 9, dHash64: 0xaaaaaaaaaaaaaaaan, blockGrid: gridA, visualNeed: 'demo' },
+  { windowId: 'empty', tSec: 300, isBlackOrBlank: true, sharpness: 30, dHash64: 5n, blockGrid: gridA },
+  { tSec: 500, isBlurry: true, sharpness: 11, dHash64: 0x1234n, blockGrid: gridA, visualNeed: 'demo' },
+  { tSec: 900, analysis: { isBlackOrBlank: true, sharpness: 80, dHash64: 1n, blockGrid: gridA } },
+  { tSec: 0, visualNeed: 'code', sharpness: 40, dHash64: 0n, blockGrid: gridA },
+  { tSec: 5, visualNeed: 'code', sharpness: 40, dHash64: 99n, blockGrid: gridClose },
+  { tSec: 6, visualNeed: 'slide', sharpness: 40, dHash64: 77n, blockGrid: gridFar },
+  { tSec: 7, visualNeed: 'chart', sharpness: 70, dHash64: 88n, blockGrid: gridChart },
+  { tSec: 10, visualNeed: 'demo', sharpness: 50, dHash64: (1n << 64n) - 1n, blockGrid: gridA },
+  { tSec: 40, visualNeed: 'demo', sharpness: 50, dHash64: (1n << 64n) - 1n, blockGrid: gridA },
+  { tSec: 60, visualNeed: 'face', sharpness: 20, dHash64: (1n << 64n) - 1n, blockGrid: gridA },
+  { tSec: 100, visualNeed: 'product', sharpness: 80, dHash64: 0xff00ff00ff00ff00n, blockGrid: gridA },
+];
+const picked = selectBestFrames(pool, { maxFrames: 10, minGapSec: 15 });
+assert.deepEqual(picked.map((frame) => frame.tSec), [0, 6, 40, 100, 201]);
+assert.equal(picked.find((frame) => frame.tSec === 201).isBlurry, true);
+assert.deepEqual(picked.map((frame) => frame.tSec), [...picked.map((frame) => frame.tSec)].sort((a, b) => a - b));
+const capped = selectBestFrames(pool, { maxFrames: 3, minGapSec: 15 });
+assert.deepEqual(capped.map((frame) => frame.tSec), [0, 40, 100]);
+
+const successCalls = [];
+const successProgress = [];
+let jobPolls = 0;
+let deletedOk = 0;
+let deleteSignalOk = null;
+const userForSuccess = new AbortController();
+const successResult = await captureFramesViaMediaHelper({
+  url: 'https://video.test/watch',
+  mediaUrl: 'https://cdn.test/video.mp4',
+  timestamps: [1.25, 8],
+  width: 960,
+  quality: 82,
+  format: 'webp',
+  signal: userForSuccess.signal,
+  onProgress: (event) => successProgress.push(event),
+  fetchImpl: async (url, options = {}) => {
+    const method = options.method || 'GET';
+    const href = String(url);
+    successCalls.push({ href, method, body: options.body, signal: options.signal });
+    if (href.endsWith('/health')) return Response.json({ ok: true, service: 'pagelens-media', frames: true });
+    if (method === 'POST') return Response.json({ id: 'job-ok' });
+    if (method === 'DELETE') {
+      deletedOk += 1;
+      deleteSignalOk = options.signal;
+      return Response.json({ ok: true });
+    }
+    if (href.endsWith('/frame/0')) return new Response(Uint8Array.from([9, 8, 7]), { headers: { 'content-type': 'image/webp' } });
+    if (href.endsWith('/jobs/job-ok')) {
+      jobPolls += 1;
+      if (jobPolls === 1) return Response.json({ status: 'running', completed: 1, total: 2, duration: 88 });
+      return Response.json({
+        status: 'ready',
+        duration: 88,
+        completed: 2,
+        total: 2,
+        frames: [
+          { index: 0, ok: true, t: 1.25, width: 960, height: 540, mime: 'image/webp' },
+          { index: 1, ok: false, error: 'decode-failed' },
+        ],
+      });
+    }
+    throw new Error(`unexpected ${method} ${href}`);
+  },
+});
+assert.equal(successResult.ok, true);
+assert.equal(successResult.channel, 'media-helper');
+assert.equal(successResult.duration, 88);
+assert.equal(successResult.frames.length, 2);
+assert.equal(successResult.frames[0].ok, true);
+assert.equal(successResult.frames[0].tSec, 1.25);
+assert.equal(successResult.frames[0].blob.size, 3);
+assert.equal(successResult.frames[0].mime, 'image/webp');
+assert.equal(successResult.frames[1].ok, false);
+assert.equal(successResult.frames[1].error, 'decode-failed');
+assert.equal(deletedOk, 1);
+assert.ok(deleteSignalOk);
+assert.notEqual(deleteSignalOk, userForSuccess.signal);
+assert.equal(deleteSignalOk.aborted, false);
+assert.equal(successCalls.filter((call) => call.href.endsWith('/frame/1')).length, 0);
+const posted = successCalls.find((call) => call.method === 'POST');
+assert.equal(posted.href, `${MEDIA_HELPER}/jobs`);
+const postedBody = JSON.parse(posted.body);
+assert.equal(postedBody.purpose, 'frames');
+assert.deepEqual(postedBody.timestamps, [1.25, 8]);
+assert.equal(postedBody.width, 960);
+assert.equal(postedBody.quality, 82);
+assert.equal(postedBody.format, 'webp');
+assert.equal(postedBody.mediaUrl, 'https://cdn.test/video.mp4');
+assert.ok(successProgress.some((event) => event.channel === 'media-helper' && event.completed === 1 && event.total === 2));
+assert.ok(successProgress.some((event) => event.channel === 'media-helper' && event.completed === 2 && event.total === 2));
+
+let ensured = 0;
+let postsWhileDown = 0;
+const unavailable = await captureFramesViaMediaHelper({
+  url: 'https://video.test/watch',
+  timestamps: [1],
+  fetchImpl: async (url) => {
+    if (String(url).endsWith('/health')) return Response.json({ ok: true, service: 'pagelens-media', frames: false });
+    postsWhileDown += 1;
+    return Response.json({ id: 'nope' });
+  },
+  ensureHelperImpl: async () => { ensured += 1; return { ok: true }; },
+});
+assert.equal(unavailable.ok, false);
+assert.equal(unavailable.fallbackReason, 'helper-unavailable');
+assert.equal(ensured, 0);
+assert.equal(postsWhileDown, 0);
+
+let healthTries = 0;
+let ensuredAfterDown = 0;
+const recovered = await captureFramesViaMediaHelper({
+  url: 'https://video.test/watch',
+  timestamps: [3],
+  ensureHelperImpl: async () => { ensuredAfterDown += 1; return { ok: true }; },
+  fetchImpl: async (url, options = {}) => {
+    const href = String(url);
+    if (href.endsWith('/health')) {
+      healthTries += 1;
+      if (healthTries === 1) throw new TypeError('Failed to fetch');
+      return Response.json({ service: 'pagelens-media', frames: true });
+    }
+    if (options.method === 'POST') return Response.json({ id: 'job-re' });
+    if (options.method === 'DELETE') return Response.json({ ok: true });
+    if (href.endsWith('/frame/0')) return new Response(Uint8Array.from([1]), { headers: { 'content-type': 'image/webp' } });
+    return Response.json({ status: 'ready', duration: 4, completed: 1, total: 1, frames: [{ index: 0, ok: true, t: 3 }] });
+  },
+});
+assert.equal(recovered.ok, true);
+assert.equal(healthTries, 2);
+assert.equal(ensuredAfterDown, 1);
+
+let deletedError = 0;
+const failedJob = await captureFramesViaMediaHelper({
+  url: 'https://video.test/watch',
+  timestamps: [4],
+  fetchImpl: async (url, options = {}) => {
+    const href = String(url);
+    if (href.endsWith('/health')) return Response.json({ frames: true, service: 'pagelens-media' });
+    if (options.method === 'POST') return Response.json({ id: 'job-bad' });
+    if (options.method === 'DELETE') { deletedError += 1; return Response.json({ ok: true }); }
+    return Response.json({ status: 'error', error: 'ffmpeg failed' });
+  },
+});
+assert.equal(failedJob.ok, false);
+assert.equal(failedJob.fallbackReason, 'helper-error');
+assert.match(failedJob.error, /ffmpeg failed/);
+assert.equal(deletedError, 1);
+
+const abortUser = new AbortController();
+let deletedAbort = 0;
+let abortDeleteSignal = null;
+await assert.rejects(captureFramesViaMediaHelper({
+  url: 'https://video.test/watch',
+  timestamps: [2],
+  signal: abortUser.signal,
+  fetchImpl: async (url, options = {}) => {
+    const href = String(url);
+    if (options.method === 'DELETE') {
+      deletedAbort += 1;
+      abortDeleteSignal = options.signal;
+      return Response.json({ ok: true });
+    }
+    if (href.endsWith('/health')) return Response.json({ frames: true, service: 'pagelens-media' });
+    if (options.method === 'POST') return Response.json({ id: 'job-abort' });
+    if (href.includes('/frame/')) throw new Error('frame fetched after abort');
+    abortUser.abort();
+    return Response.json({ status: 'running', completed: 0, total: 1, duration: 3 });
+  },
+}), /abort/i);
+assert.equal(deletedAbort, 1);
+assert.notEqual(abortDeleteSignal, abortUser.signal);
+assert.equal(abortDeleteSignal.aborted, false);
+
+const ensuredFailed = await captureFramesViaMediaHelper({
+  url: 'https://video.test/watch',
+  timestamps: [1],
+  ensureHelperImpl: async () => ({ ok: false }),
+  fetchImpl: async () => { throw new TypeError('Failed to fetch'); },
+});
+assert.equal(ensuredFailed.fallbackReason, 'helper-unavailable');
+
+const chain = [];
+const chained = await captureKeyframes({
+  url: 'https://video.test/watch',
+  tabId: 5,
+  requests: [{ id: 'shot-1', targetSec: 12.5, visualNeed: 'code', captionHint: 'the loop' }],
+  deps: {
+    captureFramesViaMediaHelper: async () => ({ ok: false, fallbackReason: 'helper-unavailable' }),
+    captureFramesViaBrowser: async (options) => {
+      chain.push(options.allowInPlace === true);
+      if (!options.allowInPlace) return { ok: false, fallbackReason: 'video-not-ready' };
+      return {
+        ok: true,
+        channel: 'browser-b1',
+        duration: 9,
+        frames: [{ index: 0, ok: true, tSec: options.timestamps[0], blob: new Blob(['b1']) }],
+      };
+    },
+  },
+});
+assert.deepEqual(chain, [false, true]);
+assert.equal(chained.ok, true);
+assert.equal(chained.channel, 'browser-b1');
+assert.equal(chained.frames[0].requestId, 'shot-1');
+assert.equal(chained.frames[0].visualNeed, 'code');
+assert.equal(chained.frames[0].captionHint, 'the loop');
+
+const blockedCalls = [];
+const blocked = await captureKeyframes({
+  url: 'https://video.test/watch',
+  tabId: 5,
+  interpretRunning: true,
+  requests: [{ id: 'live', targetSec: 4, visualNeed: 'demo' }],
+  deps: {
+    captureFramesViaMediaHelper: async () => ({ ok: false, fallbackReason: 'helper-unavailable' }),
+    captureFramesViaBrowser: async (options) => {
+      blockedCalls.push(options.allowInPlace === true);
+      assert.equal(options.interpretRunning, true);
+      return { ok: false, fallbackReason: 'video-not-ready' };
+    },
+  },
+});
+assert.deepEqual(blockedCalls, [false]);
+assert.equal(blocked.ok, false);
+assert.equal(blocked.errorCode, 'INTERPRET_RUNNING');
+
+let drmBrowserCalls = 0;
+const drmChain = await captureKeyframes({
+  url: 'https://video.test/watch',
+  tabId: 5,
+  requests: [{ targetSec: 6 }],
+  deps: {
+    captureFramesViaMediaHelper: async () => ({ ok: false, fallbackReason: 'helper-unavailable' }),
+    captureFramesViaBrowser: async (options) => {
+      drmBrowserCalls += 1;
+      assert.equal(options.allowInPlace, false);
+      return { ok: false, errorCode: 'DRM_PROTECTED', error: '该视频受版权保护，无法截图' };
+    },
+  },
+});
+assert.equal(drmBrowserCalls, 1);
+assert.equal(drmChain.ok, false);
+assert.equal(drmChain.errorCode, 'DRM_PROTECTED');
+
+let browserWhenHelperOk = 0;
+const helperFirst = await captureKeyframes({
+  url: 'https://video.test/watch',
+  requests: [{ id: 'wide', targetSec: 1, visualNeed: 'demo', captionHint: 'wide' }],
+  deps: {
+    captureFramesViaMediaHelper: async () => ({
+      ok: true,
+      channel: 'media-helper',
+      duration: 4,
+      frames: [{ index: 0, ok: true, tSec: 1, blob: new Blob(['a']) }],
+    }),
+    captureFramesViaBrowser: async () => { browserWhenHelperOk += 1; return { ok: false }; },
+  },
+});
+assert.equal(browserWhenHelperOk, 0);
+assert.equal(helperFirst.channel, 'media-helper');
+assert.equal(helperFirst.frames[0].requestId, 'wide');
+assert.equal(helperFirst.frames[0].captionHint, 'wide');
+
+const single = await captureSingleKeyframe({
+  url: 'https://video.test/watch',
+  tSec: 8,
+  requestId: 'one',
+  visualNeed: 'product',
+  captionHint: 'label',
+  deps: {
+    captureFramesViaMediaHelper: async (options) => {
+      assert.deepEqual(options.timestamps, [8]);
+      return { ok: true, channel: 'media-helper', duration: 20, frames: [{ index: 0, ok: true, tSec: 8, blob: new Blob(['s']) }] };
+    },
+  },
+});
+assert.equal(single.ok, true);
+assert.equal(single.tSec, 8);
+assert.equal(single.frame.requestId, 'one');
+assert.equal(single.frame.visualNeed, 'product');
+assert.equal(single.frame.captionHint, 'label');
+
+const refused = await captureFramesViaBrowser({
+  tabId: 5,
+  timestamps: [1],
+  allowInPlace: true,
+  interpretRunning: true,
+  chromeApi: new Proxy({}, { get() { throw new Error('chrome touched while interpretation is running'); } }),
+});
+assert.equal(refused.ok, false);
+assert.equal(refused.errorCode, 'INTERPRET_RUNNING');
+assert.equal(refused.fallbackReason, 'interpret-running');
+
+{
+  const video = makeVideo({ _t: 2, paused: true, muted: false });
+  video.requestVideoFrameCallback = undefined;
+  const restore = installDocument(video);
+  try {
+    const harness = chromeFor(video);
+    const captured = await captureFramesViaBrowser({
+      tabId: 5,
+      url: 'https://video.test/watch',
+      timestamps: [9],
+      allowInPlace: true,
+      chromeApi: harness.api,
+    });
+    assert.equal(captured.ok, true);
+    assert.equal(captured.channel, 'browser-b1');
+    assert.equal(captured.frames[0].tSec, 9);
+    assert.equal(video.currentTime, 2);
+    assert.equal(video.paused, true);
+    assert.equal(video.muted, false);
+  } finally {
+    restore();
+  }
+}
+
+{
+  const video = makeVideo({ _t: 12, paused: false, muted: false });
+  const restore = installDocument(video);
+  try {
+    const harness = chromeFor(video);
+    const captured = await captureFramesViaBrowser({
+      tabId: 5,
+      url: 'https://video.test/watch',
+      timestamps: [40],
+      allowInPlace: true,
+      width: 320,
+      quality: 0.8,
+      format: 'image/webp',
+      chromeApi: harness.api,
+    });
+    assert.equal(captured.ok, true);
+    assert.equal(captured.channel, 'browser-b1');
+    assert.equal(captured.frames[0].tSec, 40);
+    assert.equal(await captured.frames[0].blob.text(), 'frame');
+    assert.equal(video.currentTime, 12);
+    assert.equal(video.paused, false);
+    assert.equal(video.muted, false);
+    assert.equal(harness.created.length, 0);
+  } finally {
+    restore();
+  }
+}
+
+{
+  const video = makeVideo({ _t: 8, paused: false, muted: true });
+  const restore = installDocument(video, { securityError: true });
+  try {
+    const harness = chromeFor(video);
+    const tainted = await captureFramesViaBrowser({
+      tabId: 5,
+      url: 'https://video.test/watch',
+      timestamps: [15],
+      allowInPlace: true,
+      chromeApi: harness.api,
+    });
+    assert.equal(tainted.ok, false);
+    assert.equal(tainted.errorCode, 'CANVAS_TAINTED');
+    assert.equal(video.currentTime, 8);
+    assert.equal(video.paused, false);
+    assert.equal(video.muted, true);
+    assert.equal(harness.created.length, 0);
+  } finally {
+    restore();
+  }
+}
+
+{
+  const video = makeVideo();
+  video.mediaKeys = {};
+  const restore = installDocument(video);
+  try {
+    const seen = await videoArticlePageTask({ mode: 'probe' });
+    assert.equal(seen.errorCode, 'DRM_PROTECTED');
+    assert.equal(video.seekCount, 0);
+    const harness = chromeFor(video);
+    const reported = await captureFramesViaBrowser({
+      tabId: 5,
+      url: 'https://video.test/watch',
+      timestamps: [10],
+      chromeApi: harness.api,
+    });
+    assert.equal(reported.ok, false);
+    assert.equal(reported.errorCode, 'DRM_PROTECTED');
+    assert.equal(harness.created.length, 0);
+    assert.equal(video.seekCount, 0);
+  } finally {
+    restore();
+  }
+}
+
+{
+  const video = makeVideo();
+  video.__plEncrypted = true;
+  const restore = installDocument(video, { pixels: new Uint8ClampedArray(64).fill(0) });
+  try {
+    const blackDrm = await videoArticlePageTask({
+      mode: 'capture',
+      timestamps: [5],
+      width: 32,
+      quality: 0.8,
+      format: 'image/webp',
+      restore: true,
+    });
+    assert.equal(blackDrm.ok, false);
+    assert.equal(blackDrm.errorCode, 'DRM_PROTECTED');
+    assert.equal(video.currentTime, 0);
+  } finally {
+    restore();
+  }
+}
+
+{
+  const video = makeVideo({ _t: 7, paused: true, muted: false });
+  const restore = installDocument(video);
+  try {
+    const harness = chromeFor(video);
+    const current = await captureCurrentPlayerFrame({ tabId: 5, width: 320, chromeApi: harness.api });
+    assert.equal(current.ok, true);
+    assert.equal(current.tSec, 7);
+    assert.equal(await current.blob.text(), 'frame');
+    assert.equal(current.mime, 'image/webp');
+    assert.ok(current.width > 0);
+    assert.ok(current.height > 0);
+    assert.equal(video.currentTime, 7);
+    assert.equal(video.seekCount, 0);
+    assert.equal(video.paused, true);
+    assert.equal(video.muted, false);
+  } finally {
+    restore();
+  }
+}
+
+{
+  const video = makeVideo();
+  const restore = installDocument(video);
+  try {
+    const harness = chromeFor(video);
+    const background = await captureFramesViaBrowser({
+      tabId: 5,
+      url: 'https://video.test/watch',
+      timestamps: [18, 36],
+      width: 320,
+      chromeApi: harness.api,
+    });
+    assert.equal(background.ok, true);
+    assert.equal(background.channel, 'browser-b0');
+    assert.equal(background.frames.length, 2);
+    assert.deepEqual(background.frames.map((frame) => frame.tSec), [18, 36]);
+    assert.equal(harness.created.length, 1);
+    assert.equal(harness.created[0].active, false);
+    assert.equal(harness.created[0].url, 'https://video.test/watch');
+    assert.deepEqual(harness.removed, [77]);
+  } finally {
+    restore();
+  }
+}
+
+{
+  const video = makeVideo();
+  const restore = installDocument(video);
+  try {
+    const harness = chromeFor(video);
+    const background = await captureFramesViaBrowser({
+      tabId: 5,
+      url: 'https://video.test/watch',
+      timestamps: [22],
+      interpretRunning: true,
+      chromeApi: harness.api,
+    });
+    assert.equal(background.ok, true);
+    assert.equal(background.channel, 'browser-b0');
+    assert.ok(harness.scripts.length > 0);
+    assert.ok(harness.scripts.every((script) => script.tabId === 77));
+    assert.deepEqual(harness.removed, [77]);
+  } finally {
+    restore();
+  }
+}
+
+{
+  const video = makeVideo({ duration: 15 });
+  const restore = installDocument(video);
+  try {
+    const harness = chromeFor(video, {
+      onScript: ({ target, args }) => {
+        if (target.tabId === 5 && args?.[0]?.mode === 'probe') {
+          return { ok: true, duration: 120, currentTime: 1, paused: true, playbackRate: 1, muted: false, readyState: 4, drm: false, mediaKeys: false };
+        }
+        return undefined;
+      },
+    });
+    video.mediaKeys = {};
+    const drm = await captureFramesViaBrowser({
+      tabId: 5,
+      url: 'https://video.test/watch',
+      timestamps: [9],
+      chromeApi: harness.api,
+    });
+    assert.equal(drm.ok, false);
+    assert.equal(drm.errorCode, 'DRM_PROTECTED');
+    assert.deepEqual(harness.removed, [77]);
+    assert.equal(video.seekCount, 0);
+  } finally {
+    restore();
+  }
+}
+
+{
+  const video = makeVideo({ duration: 12 });
+  const restore = installDocument(video);
+  try {
+    const harness = chromeFor(video);
+    const notReady = await captureFramesViaBrowser({
+      tabId: 5,
+      url: 'https://video.test/watch',
+      timestamps: [3],
+      referenceDuration: 400,
+      readyTimeoutMs: 180,
+      chromeApi: harness.api,
+    });
+    assert.equal(notReady.ok, false);
+    assert.equal(notReady.fallbackReason, 'video-not-ready');
+    assert.deepEqual(harness.removed, [77]);
+  } finally {
+    restore();
+  }
+}
+
+const partialCalls = [];
+const partial = await captureKeyframes({
+  url: 'https://video.test/watch',
+  tabId: 5,
+  requests: [
+    { id: 'keep', targetSec: 10, captionHint: 'kept' },
+    { id: 'miss', targetSec: 20, captionHint: 'missing' },
+  ],
+  deps: {
+    captureFramesViaMediaHelper: async () => ({
+      ok: true,
+      channel: 'media-helper',
+      frames: [
+        { index: 0, ok: true, tSec: 10, blob: new Blob(['kept']) },
+        { index: 1, ok: false, tSec: 20, error: 'decode-failed' },
+      ],
+    }),
+    captureFramesViaBrowser: async (options) => {
+      partialCalls.push(options.timestamps.slice());
+      return {
+        ok: true,
+        channel: 'browser-b0',
+        frames: [{ index: 0, ok: true, tSec: 14.9, blob: new Blob(['filled']) }],
+      };
+    },
+  },
+});
+assert.deepEqual(partialCalls, [[20]]);
+assert.equal(partial.ok, true);
+assert.equal(partial.frames[0].requestId, 'keep');
+assert.equal(await partial.frames[0].blob.text(), 'kept');
+assert.equal(partial.frames[1].requestId, 'miss');
+assert.equal(partial.frames[1].tSec, 14.9);
+assert.equal(await partial.frames[1].blob.text(), 'filled');
+
+const actualClient = await captureFramesViaMediaHelper({
+  url: 'https://video.test/watch',
+  timestamps: [20],
+  fetchImpl: async (url, options = {}) => {
+    const href = String(url);
+    const method = options.method || 'GET';
+    if (href.endsWith('/health')) return Response.json({ ok: true, frames: true, service: 'pagelens-media' });
+    if (method === 'POST') return Response.json({ id: 'job-actual' });
+    if (method === 'DELETE') return Response.json({ ok: true });
+    if (href.endsWith('/frame/0')) return new Response(Uint8Array.from([4]), { headers: { 'content-type': 'image/webp' } });
+    return Response.json({
+      status: 'ready',
+      duration: 15,
+      frames: [{ index: 0, ok: true, requestedSec: 20, actualSec: 14.9, width: 320, height: 180 }],
+    });
+  },
+});
+assert.equal(actualClient.ok, true);
+assert.equal(actualClient.frames[0].tSec, 14.9);
+
+{
+  const video = makeVideo({ _t: 1, paused: true });
+  const restore = installDocument(video);
+  try {
+    const harness = chromeFor(video, { url: 'https://www.youtube.com/watch?v=videoBbbbbb' });
+    const mismatch = await captureFramesViaBrowser({
+      tabId: 5,
+      url: 'https://www.youtube.com/watch?v=videoAaaaaa',
+      timestamps: [3],
+      allowInPlace: true,
+      chromeApi: harness.api,
+    });
+    assert.equal(mismatch.ok, false);
+    assert.equal(mismatch.fallbackReason, 'source-mismatch');
+    assert.equal(video.seekCount || 0, 0);
+  } finally {
+    restore();
+  }
+}
+
+const tenBlob = new Blob(['ten']);
+const thirtyBlob = new Blob(['thirty']);
+const duplicates = await captureKeyframes({
+  url: 'https://video.test/watch',
+  requests: [
+    { id: 'a', targetSec: 10 },
+    { id: 'b', targetSec: 10 },
+    { id: 'c', targetSec: 30 },
+  ],
+  deps: {
+    captureFramesViaMediaHelper: async () => ({
+      ok: true,
+      channel: 'media-helper',
+      frames: [
+        { index: 0, ok: true, requestedSec: 10, tSec: 10, blob: tenBlob },
+        { index: 1, ok: true, requestedSec: 30, tSec: 30, blob: thirtyBlob },
+      ],
+    }),
+    captureFramesViaBrowser: async () => {
+      throw new Error('duplicate timestamps should reuse the helper frame');
+    },
+  },
+});
+assert.equal(duplicates.frames.length, 3);
+assert.equal(duplicates.frames[0].requestId, 'a');
+assert.equal(duplicates.frames[1].requestId, 'b');
+assert.equal(duplicates.frames[2].requestId, 'c');
+assert.equal(await duplicates.frames[1].blob.text(), 'ten');
+assert.equal(await duplicates.frames[2].blob.text(), 'thirty');
+
+const cancelController = new AbortController();
+const cancelDeletes = [];
+const cancelFrames = [];
+let cancelPolls = 0;
+const cancelled = await captureFramesViaMediaHelper({
+  url: 'https://video.test/watch',
+  timestamps: [10, 30],
+  signal: cancelController.signal,
+  fetchImpl: async (url, options = {}) => {
+    const href = String(url);
+    const method = options.method || 'GET';
+    if (href.endsWith('/health')) return Response.json({ ok: true, frames: true, service: 'pagelens-media' });
+    if (method === 'POST') return Response.json({ id: 'job-keep' });
+    if (method === 'DELETE') {
+      cancelDeletes.push(href);
+      return Response.json({ ok: true });
+    }
+    if (href.endsWith('/frame/0')) {
+      cancelFrames.push(0);
+      return new Response(Uint8Array.from([10]), { headers: { 'content-type': 'image/webp' } });
+    }
+    cancelPolls += 1;
+    if (cancelPolls === 1) cancelController.abort();
+    return Response.json({
+      status: 'extracting',
+      frames: [{ index: 0, ok: true, requestedSec: 10, actualSec: 10, width: 8, height: 8 }],
+    });
+  },
+});
+assert.equal(cancelled.aborted, true);
+assert.equal(cancelled.frames[0].tSec, 10);
+assert.equal(cancelled.frames[0].blob.size, 1);
+assert.deepEqual(cancelFrames, [0]);
+assert.equal(cancelDeletes.length, 1);
+
+{
+  const small = makeVideo({ _t: 4, videoWidth: 160, videoHeight: 90, offsetWidth: 160, offsetHeight: 90 });
+  const large = makeVideo({ _t: 9, videoWidth: 1280, videoHeight: 720, offsetWidth: 1280, offsetHeight: 720 });
+  small.isConnected = true;
+  large.isConnected = true;
+  const previousPlayer = globalThis.__plSelectedPlayer;
+  globalThis.__plSelectedPlayer = small;
+  const restore = installDocument(small, { videos: [large, small] });
+  try {
+    const current = await videoArticlePageTask({ mode: 'current' });
+    assert.equal(current.tSec, 4);
+    assert.equal(large.seekCount || 0, 0);
+    const captured = await videoArticlePageTask({ mode: 'capture', timestamps: [3] });
+    assert.equal(captured.ok, true);
+    assert.ok((small.seekCount || 0) > 0);
+    assert.equal(large.seekCount || 0, 0);
+  } finally {
+    restore();
+    if (previousPlayer === undefined) delete globalThis.__plSelectedPlayer;
+    else globalThis.__plSelectedPlayer = previousPlayer;
+  }
+}
+
+{
+  const original = 'https://www.youtube.com/watch?v=abcdefghijk';
+  const replacement = 'https://www.youtube.com/watch?v=lmnopqrstuv';
+  let current = original;
+  const calls = [];
+  const chromeApi = {
+    tabs: { get: async (id) => ({ id, url: current }) },
+    scripting: {
+      executeScript: async ({ args }) => {
+        const request = args?.[0] || {};
+        calls.push([request.mode, current]);
+        if (request.mode === 'probe') {
+          return [{ result: { ok: true, currentTime: 42, paused: false, muted: true, playbackRate: 2 } }];
+        }
+        if (request.mode === 'capture') {
+          current = replacement;
+          throw new Error('Frame navigated');
+        }
+        return [{ result: { ok: true } }];
+      },
+    },
+  };
+  const navigated = await captureFramesViaBrowser({
+    tabId: 1,
+    url: original,
+    timestamps: [12],
+    allowInPlace: true,
+    chromeApi,
+  });
+  assert.equal(navigated.ok, false);
+  assert.deepEqual(calls, [
+    ['probe', original],
+    ['capture', original],
+  ]);
+}
+
+{
+  const video = makeVideo({ _t: 12, paused: false });
+  const restore = installDocument(video, { pixels: new Uint8ClampedArray(64).fill(0) });
+  try {
+    const harness = chromeFor(video);
+    const blank = await captureFramesViaBrowser({
+      tabId: 5,
+      url: 'https://video.test/watch',
+      timestamps: [40],
+      allowInPlace: true,
+      chromeApi: harness.api,
+    });
+    assert.equal(blank.ok, false);
+    assert.equal((blank.frames || []).some((frame) => frame.blob), false);
+  } finally {
+    restore();
+  }
+}
+
+{
+  const video = makeVideo({ _t: 12, paused: true });
+  const restore = installDocument(video, {
+    pixels: new Uint8ClampedArray(64).fill(0),
+  });
+  const canvas = globalThis.document.createElement('canvas');
+  const previous = canvas.getContext('2d').getImageData;
+  canvas.getContext = undefined;
+  globalThis.document.createElement = (tag) => {
+    if (tag !== 'canvas') return {};
+    return {
+      width: 1,
+      height: 1,
+      getContext() {
+        return {
+          drawImage() {},
+          getImageData(_x, _y, w, h) {
+            const data = new Uint8ClampedArray(Math.max(4, w * h * 4));
+            data.fill(Math.abs(video.currentTime - 40) < 0.05 ? 0 : 180);
+            return { data };
+          },
+        };
+      },
+      toDataURL(type = 'image/webp') {
+        return `data:${type};base64,${Buffer.from('frame').toString('base64')}`;
+      },
+    };
+  };
+  try {
+    const harness = chromeFor(video);
+    const picked = await captureFramesViaBrowser({
+      tabId: 5,
+      url: 'https://video.test/watch',
+      timestamps: [40],
+      windows: [{ start: 38, end: 46 }],
+      allowInPlace: true,
+      chromeApi: harness.api,
+    });
+    assert.equal(picked.ok, true);
+    assert.notEqual(picked.frames[0].tSec, 40);
+    assert.ok(picked.frames[0].blob);
+    assert.equal(video.currentTime, 12);
+  } finally {
+    void previous;
+    restore();
+  }
+}
+
+{
+  const controller = new AbortController();
+  const video = makeVideo({ _t: 3, paused: true });
+  const restore = installDocument(video);
+  try {
+    const harness = chromeFor(video, {
+      onScript({ args }) {
+        if (args?.[0]?.mode === 'capture') controller.abort();
+      },
+    });
+    const kept = await captureFramesViaBrowser({
+      tabId: 5,
+      url: 'https://video.test/watch',
+      timestamps: [10, 30],
+      allowInPlace: true,
+      signal: controller.signal,
+      chromeApi: harness.api,
+    });
+    assert.equal(kept.aborted, true);
+    assert.equal(kept.ok, true);
+    assert.ok(kept.frames.filter((frame) => frame.blob).length >= 1);
+  } finally {
+    restore();
+  }
+}
+
+{
+  const rejected = await captureKeyframes({
+    url: 'https://video.test/watch',
+    tabId: 5,
+    preferChannel: 'browser-b0',
+    requests: [{ id: 'black', targetSec: 10 }],
+    deps: {
+      captureFramesViaBrowser: async () => ({
+        ok: true,
+        channel: 'browser-b0',
+        frames: [{ index: 0, ok: true, blank: true, tSec: 10, blob: new Blob([0]) }],
+      }),
+    },
+  });
+  assert.equal(rejected.ok, false);
+  assert.equal(rejected.frames.some((frame) => frame.blob), false);
+}
+
+{
+  const video = makeVideo({ _t: 4, paused: true });
+  const restore = installDocument(video);
+  const original = 'https://www.youtube.com/watch?v=abcdefghijk';
+  const replacement = 'https://www.youtube.com/watch?v=lmnopqrstuv';
+  let current = original;
+  const previousLocation = globalThis.location;
+  try {
+    const api = {
+      tabs: {
+        async get() { return { id: 5, url: current }; },
+      },
+      scripting: {
+        async executeScript({ func, args }) {
+          current = replacement;
+          globalThis.location = { href: replacement };
+          return [{ result: await func(...(args || [])) }];
+        },
+      },
+    };
+    const frame = await captureCurrentPlayerFrame({
+      tabId: 5,
+      url: original,
+      videoKey: 'yt:abcdefghijk',
+      chromeApi: api,
+    });
+    assert.equal(frame.ok, false);
+    assert.equal(frame.errorCode, 'SOURCE_MISMATCH');
+    assert.equal(frame.blob, undefined);
+  } finally {
+    if (previousLocation === undefined) delete globalThis.location;
+    else globalThis.location = previousLocation;
+    restore();
+  }
+}
+
+console.log('test_video_article_capture: ok');
