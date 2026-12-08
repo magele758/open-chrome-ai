@@ -59,8 +59,16 @@ export async function coseGetAccounts() {
   };
 }
 
-/** MAIN world. */
+/** MAIN world. Must remain free of outer module closures for executeScript serialization. */
 export async function cosePublish(opts) {
+  if (opts?.disableLegacyAutoWrite === true) {
+    return {
+      ok: false,
+      code: "LEGACY_AUTO_WRITE_DISABLED",
+      state: "needs_review",
+      error: "旧 $cose.addTask 页面桥已退出自动写入，请改用 article_fill_draft 工作流。",
+    };
+  }
   const api = globalThis.$cose;
   if (!api || typeof api.addTask !== "function") {
     return { ok: false, error: "当前页没有 COSE。打开任意 https 网页后再试。" };
@@ -82,6 +90,21 @@ export async function cosePublish(opts) {
       error: "没有匹配的平台。",
       available: (accounts || []).map((a) => a.uid || a.type),
     };
+  }
+  if (opts?.blockWechatAccounts === true) {
+    const wechatAccount = selected.find((a) =>
+      /微信|公众号|wechat|weixin/i.test(`${a.type || ""} ${a.uid || ""} ${a.title || ""} ${a.displayName || ""}`),
+    );
+    if (wechatAccount) {
+      return {
+        ok: false,
+        code: "LEGACY_AUTO_WRITE_DISABLED",
+        state: "needs_review",
+        verified: false,
+        published: false,
+        error: "微信公众号账号禁止经旧 cose_publish 自动写入，请改用 article_wechat_draft 工作流。",
+      };
+    }
   }
   selected.forEach((a) => {
     a.checked = true;
@@ -110,5 +133,9 @@ export async function cosePublish(opts) {
   return {
     ok: true,
     platforms: selected.map((a) => a.uid || a.type),
+    verified: false,
+    state: "needs_review",
+    legacyBridge: true,
+    warning: "旧 $cose.addTask 回调仅表示任务已派发，不代表草稿保存或发表已核验",
   };
 }

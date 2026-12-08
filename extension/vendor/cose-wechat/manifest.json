@@ -1,0 +1,30 @@
+{
+  "name": "cose-wechat",
+  "apiVersion": 1,
+  "license": "Apache-2.0",
+  "sourceRepo": "https://github.com/magele758/cose",
+  "upstreamRepo": "https://github.com/doocs/cose",
+  "sourceCommit": "c1a4d7da6d07ce6215736fd217e47518d45fe63e",
+  "entry": "packages/core/src/lib-wechat.js",
+  "file": "cose-wechat.mjs",
+  "sha256": "69a3652e6fb90710190777fae5c89eff64856acfadf09c3f89fb1d76d422885f",
+  "bytes": 137230,
+  "exports": [
+    "COSE_WECHAT_LIB_API_VERSION",
+    "WechatPlatform",
+    "syncWechatContent",
+    "detectWechatAccount",
+    "WECHAT_STEP_TIMEOUTS",
+    "buildWechatSummary",
+    "buildWechatSummaryInfo",
+    "countVisibleTextLength",
+    "ensureWechatSummaryBeforeSave",
+    "fillWechatContent",
+    "pickWechatBodyProseMirrorCandidate",
+    "stripLeadingH1",
+    "stripLeadingHeading",
+    "stripLongBlockquotes",
+    "typeIntoTextareaViaDebugger",
+    "detectWechatUser"
+  ]
+}

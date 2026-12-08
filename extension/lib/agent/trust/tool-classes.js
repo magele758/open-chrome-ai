@@ -134,6 +134,8 @@ const TOOL_CATEGORY = {
   handle_dialog: "input",
   run_js: "input",
   cose_publish: "publish",
+  article_wechat_draft: "input",
+  article_wechat_status: "read",
   download_file: "download",
   save_page_mhtml: "download",
   upload_file: "upload",
@@ -212,6 +214,8 @@ export function isToolPrivileged(toolName, args = {}, origin = {}) {
   if (toolName === "run_parallel_tasks" || toolName === "delegate_window_task" || toolName === "send_window_message") return true;
   if (toolName === "run_shell") return true;
   if (toolName === "cose_publish") return true;
+  if (toolName === "article_wechat_draft") return true;
+  if (toolName === "article_wechat_status" && args?.reverify === true) return true;
   if (toolName === "close_tab" || toolName === "close_task_group" || toolName === "close_tab_group" || toolName === "delete_saved_tab_group") return true;
   if (toolName === "save_tab_group" && args?.closeAfterSave === true) return true;
   if (toolName === "write_library") return true;

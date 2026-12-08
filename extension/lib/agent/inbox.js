@@ -40,6 +40,12 @@ import { mxManageUrl } from "../../skills/tiktok-mx-draft/tiktok-mx-seller-reque
 import { developmentInboxJob } from "./inbox-development.js";
 import { cancelAgentPrompt, settleHeadless, startAgentPrompt, takeCompletion, takeExpired } from "./inbox-agent.js";
 import { detectThrottleSignal, getOriginPacer } from "./origin-pacer.js";
+import {
+  ARTICLE_ERROR_CODES,
+  ARTICLE_INBOX_ACTIONS,
+  WECHAT_ORIGIN,
+} from "../../flows/article-publish/contracts.js";
+import { reconcileWechatDraftStatus, runWechatDraftWorkflow } from "../../flows/article-publish/runtime.js";
 
 export const INBOX_ROOT = "~/.pagelens/agent-inbox";
 export const OUTBOX_ROOT = "~/.pagelens/agent-outbox";
@@ -150,13 +156,24 @@ async function deleteRel(root, rel) {
 
 function noteOriginThrottle(job, result) {
   if (result?.ok !== false) return;
-  const joined = [result?.code, result?.error, result?.failCriteria].filter(Boolean).join(" ");
-  const signal = result?.code === "SELLER_LOGIN_REQUIRED"
+  const code = result?.code;
+  const actionName = String(job?.action || "");
+  const joined = [code, result?.error, result?.failCriteria].filter(Boolean).join(" ");
+  const signal = code === "SELLER_LOGIN_REQUIRED"
     ? { kind: "login", code: "SELLER_LOGIN_REQUIRED" }
-    : detectThrottleSignal(joined);
+    : code === ARTICLE_ERROR_CODES.WECHAT_LOGIN_REQUIRED
+      ? { kind: "login", code: ARTICLE_ERROR_CODES.WECHAT_LOGIN_REQUIRED }
+      : detectThrottleSignal(joined);
   if (!signal) return;
+  const wechatSignal = code === ARTICLE_ERROR_CODES.WECHAT_LOGIN_REQUIRED
+    || (code === ARTICLE_ERROR_CODES.CAPTCHA_REQUIRED && (
+      actionName === ARTICLE_INBOX_ACTIONS.FILL_DRAFT
+      || actionName === ARTICLE_INBOX_ACTIONS.STATUS
+      || actionName === "wechat_fill_draft"
+    ));
   const origin = result?.tabUrl || job?.url
-    || (String(job?.action || "").includes("mx") ? "https://seller.tiktokshopglobalselling.com" : "");
+    || (actionName.includes("mx") ? "https://seller.tiktokshopglobalselling.com" : "")
+    || (wechatSignal ? WECHAT_ORIGIN : "");
   if (!origin) return;
   try { getOriginPacer().recordSignal(origin, signal).catch(() => {}); } catch { /* ignore */ }
 }
@@ -166,11 +183,11 @@ async function finishJob(root, jobName, job, result, claimedRel) {
   noteOriginThrottle(job, result);
   const id = String(job?.id || jobName.replace(/\.json$/i, ""));
   const out = {
-    id,
     ok: Boolean(result?.ok),
     finishedAt: new Date().toISOString(),
     action: job?.action || null,
     ...result,
+    id,
     consumerExtensionId: chrome.runtime?.id,
   };
   await writeJson(root, `${PROCESSED_REL}/${jobName}`, redactJobToken(job));
@@ -346,7 +363,7 @@ function wechatInsertHtml(spec) {
   return { ok, method: "insertHTML", length: String(body.innerText || "").trim().length };
 }
 
-async function resolveHtml(job) {
+async function resolveHtml(job, fsApi = nativeFs) {
   let html = String(job.html || "");
   let text = String(job.text || "");
   if (job.htmlFile) {
@@ -355,7 +372,7 @@ async function resolveHtml(job) {
     const slash = norm.lastIndexOf("/");
     const dir = slash >= 0 ? norm.slice(0, slash) : ".";
     const base = slash >= 0 ? norm.slice(slash + 1) : norm;
-    const res = await nativeFs({ action: "readText", root: dir || ".", rel: base });
+    const res = await fsApi({ action: "readText", root: dir || ".", rel: base });
     if (!res?.ok) throw new Error(res?.error || `htmlFile read failed: ${raw}`);
     if (res.truncated) throw new Error(`htmlFile truncated: ${raw}`);
     html = res.text;
@@ -594,17 +611,25 @@ async function resolveMarkdown(job) {
   return markdown;
 }
 
-async function runCosePublish(job, tab, markdown) {
+async function runCosePublish(job, tab, markdown, settings) {
+  const disableLegacyAutoWrite =
+    job.disableLegacyAutoWrite === true || settings?.disableLegacyCoseAutoWrite === true;
   const res = await injectMain(tab.id, cosePublish, [
     {
       title: job.title,
       markdown,
       platforms: job.platforms || ["wechat"],
       desc: job.desc,
+      ...(disableLegacyAutoWrite ? { disableLegacyAutoWrite: true } : {}),
     },
   ]);
   return {
     ok: Boolean(res?.ok),
+    verified: false,
+    state: res?.state || "needs_review",
+    legacyBridge: true,
+    ...(res?.code ? { code: res.code } : {}),
+    ...(res?.warning ? { warning: res.warning } : {}),
     cose: res,
     tabId: tab.id,
     tabUrl: tab.url,
@@ -682,7 +707,89 @@ async function runPageAction(action, job, tab, content, s) {
     return runPasteHtml(job, tab, content, s);
   }
   if (action === "wechat_fill_draft") return runWechatFillDraft(job, tab, content, s);
-  return runCosePublish(job, tab, content.markdown);
+  return runCosePublish(job, tab, content.markdown, s);
+}
+
+function articleInputError(message) {
+  const error = new Error(message);
+  error.code = ARTICLE_ERROR_CODES.INVALID_INPUT;
+  return error;
+}
+
+async function readInboxText(fsApi, root, rel) {
+  const res = await fsApi({ action: "readText", root: root || ".", rel });
+  if (!res?.ok) throw articleInputError(res?.error || `read failed: ${root}/${rel}`);
+  if (res.truncated) throw articleInputError(`truncated: ${root}/${rel}`);
+  return String(res.text ?? "");
+}
+
+function fillArticleField(input, key, value) {
+  if (value == null || value === "") return;
+  if (input[key] == null || input[key] === "") input[key] = value;
+}
+
+async function resolveArticleDraftInput(job, fsApi) {
+  const input = { ...job };
+  delete input.token;
+  delete input.authorization;
+  if (job.htmlFile) {
+    let content;
+    try {
+      content = await resolveHtml(job, fsApi);
+    } catch (err) {
+      throw articleInputError(err?.message || String(err));
+    }
+    if (content.html && (input.wechatHtml == null || input.wechatHtml === "")) input.wechatHtml = content.html;
+  }
+  if (job.bundlePath) {
+    const root = String(job.bundlePath).trim().replace(/\\/g, "/").replace(/\/+$/, "");
+    const raw = await readInboxText(fsApi, root, "article.json");
+    let article;
+    try {
+      article = JSON.parse(raw);
+    } catch (err) {
+      throw articleInputError(`bundle article.json is not JSON: ${err?.message || err}`);
+    }
+    if (!article || typeof article !== "object" || Array.isArray(article)) {
+      throw articleInputError("bundle article.json must be an object");
+    }
+    const rawRelHtml = String(article.renders?.wechatHtml?.path || "renders/wechat.html").trim();
+    if (
+      !rawRelHtml ||
+      rawRelHtml.startsWith("/") ||
+      rawRelHtml.includes("\\") ||
+      /^[a-zA-Z]:/.test(rawRelHtml) ||
+      rawRelHtml.split("/").some((seg) => seg === "..")
+    ) {
+      throw articleInputError(`bundle renders.wechatHtml.path 非法或越界: ${rawRelHtml}`);
+    }
+    const relHtml = rawRelHtml.replace(/^\/+/, "");
+    const html = await readInboxText(fsApi, root, relHtml);
+    const meta = article.meta && typeof article.meta === "object" ? article.meta : {};
+    fillArticleField(input, "title", article.title || meta.title);
+    fillArticleField(input, "digest", article.digest || meta.digest120 || meta.digest40 || meta.digest);
+    fillArticleField(input, "author", article.author || meta.author);
+    fillArticleField(input, "articleId", article.articleId || article.article_id || article.id);
+    fillArticleField(input, "expectedAccountId", article.expectedAccountId || article.accountId || article.account_id);
+    fillArticleField(input, "expectedAccountName", article.expectedAccountName || article.accountName || article.account_name);
+    if (input.expectedImages == null || input.expectedImages === "") {
+      const images = article.expectedImages ?? article.expected_images ?? (Array.isArray(article.images) ? article.images.filter((i) => i?.role === "body").length : undefined);
+      if (images != null && images !== "") input.expectedImages = images;
+    }
+    fillArticleField(input, "coverPolicy", article.coverPolicy || article.cover_policy);
+    fillArticleField(input, "mode", article.mode || article.variants?.wechat?.mode);
+    if (html && (input.wechatHtml == null || input.wechatHtml === "")) input.wechatHtml = html;
+  }
+  if (input.mode == null || input.mode === "") input.mode = "draft";
+  return input;
+}
+
+function directedArticleError(action) {
+  return {
+    ok: false,
+    code: ARTICLE_ERROR_CODES.INVALID_INPUT,
+    error: `${action} requires a directed inbox request without a token`,
+  };
 }
 
 /**
@@ -700,6 +807,10 @@ export async function executeJob(
     auditLog = getAuditLog(),
     approvals = null,
     directed = false,
+    runArticleDraft = null,
+    reconcileArticleStatus = null,
+    nativeFs: readFs = nativeFs,
+    signal = null,
   } = {},
 ) {
   const action = String(job?.action || "").trim();
@@ -709,6 +820,9 @@ export async function executeJob(
   const sellerAction = action === "ptc_mx_seller_action";
   if (sellerAction && (!directed || job.token != null))
     return { ok: false, error: "TikTok MX seller action requires a directed inbox request without a token" };
+  const articleFill = action === ARTICLE_INBOX_ACTIONS.FILL_DRAFT;
+  const articleStatus = action === ARTICLE_INBOX_ACTIONS.STATUS;
+  if ((articleFill || articleStatus) && (!directed || job.token != null)) return directedArticleError(action);
   let auth = null;
   if (job?.token != null && action !== "bridge_call") {
     const res = await authorizeJobToken(job, action, loadTokens, now);
@@ -722,6 +836,26 @@ export async function executeJob(
     if (!bridge) return { ok: false, error: "PageLens bridge unavailable" };
     const run = action === "ptc_inspect_mx_draft" ? inspectDraftJob : runNativeDraft;
     return { ok: true, result: await run(job, bridge) };
+  }
+  if (articleFill || articleStatus) {
+    if (typeof job.id !== "string" || !job.id.trim()) {
+      return { ok: false, code: ARTICLE_ERROR_CODES.INVALID_INPUT, error: `${action} requires a job id` };
+    }
+    try {
+      if (articleStatus) {
+        const reconcile = reconcileArticleStatus || reconcileWechatDraftStatus;
+        return await reconcile(job, { nativeFs: readFs, ...(signal ? { signal } : {}) });
+      }
+      const input = await resolveArticleDraftInput(job, readFs);
+      const s = settings || (await loadSettings().catch(() => null));
+      const run = runArticleDraft || runWechatDraftWorkflow;
+      return await run(input, { nativeFs: readFs, cdpEnabled: s?.cdpInput !== false, ...(signal ? { signal } : {}) });
+    } catch (err) {
+      if (err?.code === ARTICLE_ERROR_CODES.INVALID_INPUT) {
+        return { ok: false, code: ARTICLE_ERROR_CODES.INVALID_INPUT, error: err.message || String(err) };
+      }
+      throw err;
+    }
   }
   if (action === "clipboard_write") return runClipboardWrite(job);
   if (needsConfirmation(action)) {
@@ -815,6 +949,7 @@ export async function executeJob(
 const FOLLOW_UP_ACTIONS = new Set([
   "bridge_call", "fill_mx_draft", "read_mx_draft", "refresh_mx_draft_list",
   "dev_status", "ptc_create_mx_draft", "ptc_inspect_mx_draft", "ptc_repair_mx_draft", "ptc_mx_seller_action",
+  ARTICLE_INBOX_ACTIONS.FILL_DRAFT, ARTICLE_INBOX_ACTIONS.STATUS,
 ]);
 
 let polling = false;

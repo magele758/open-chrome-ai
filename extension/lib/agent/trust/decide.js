@@ -95,6 +95,7 @@ export function decideToolCall({
   delegationDepth = 0,
 } = {}) {
   if (!targetUrl && (ORIGIN_SCOPED_NAV_TOOLS.has(toolName) || toolName === "download_file")) targetUrl = String(args?.url || "").trim();
+  if (!targetUrl && (toolName === "article_wechat_draft" || toolName === "article_wechat_status")) targetUrl = "https://mp.weixin.qq.com/";
   let level = taintLevel(taint);
   if (injectionSuspected) level = TAINT_HIGH;
   const injection = injectionSuspected || (typeof taint === "object" ? taint?.injection : null);

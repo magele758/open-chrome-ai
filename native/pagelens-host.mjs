@@ -422,6 +422,14 @@ export function handleFs(req) {
       if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) {
         return { ok: false, op: "fs", action, code: "ENOENT", error: `文件不存在：${abs}` };
       }
+      if (req.root && rel) {
+        const realBase = fs.realpathSync(resolveAbs(req.root));
+        const realAbs = fs.realpathSync(abs);
+        const realPrefix = realBase.endsWith(path.sep) ? realBase : realBase + path.sep;
+        if (realAbs !== realBase && !realAbs.startsWith(realPrefix)) {
+          return { ok: false, op: "fs", action, code: "PATH_ESCAPE", error: "符号链接指向目录外，已拒绝读取。" };
+        }
+      }
       const text = fs.readFileSync(abs, "utf8");
       if (text.length > MAX_FS_TEXT) {
         return {
