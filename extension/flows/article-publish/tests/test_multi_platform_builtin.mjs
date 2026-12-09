@@ -6,12 +6,12 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { JSDOM } from "jsdom";
 import { createBridge } from "../../../lib/bridge/index.js";
 import { ERROR_CODES } from "../../../lib/bridge/protocol.js";
 import { generateToken, hashToken, SCOPE_PRESETS } from "../../../lib/bridge/auth.js";
 import { createOffscreenDoc } from "../../../lib/offscreen-doc.js";
 import { createAgentTools } from "../../../lib/agent/tools.js";
+import { matchIrreversible } from "../../../lib/agent/trust/irreversible.js";
 import { verifyVendoredPlatformsBundle } from "../../../../scripts/sync-cose-platforms-lib.mjs";
 import {
   ARTICLE_CLI_EXIT_CODES,
@@ -138,14 +138,23 @@ describe("built-in multi-platform publisher", { concurrency: 1 }, () => {
   });
 
   test("Doocs source returns markdown, rendered HTML, and an inferred title", async () => {
-    const dom = new JSDOM("<!doctype html><div class='CodeMirror'></div>", { url: "http://localhost:8080/" });
-    dom.window.document.querySelector(".CodeMirror").CodeMirror = {
-      getValue: () => "# 从编辑器来的标题\n\n这是一段足够长的 markdown 正文。",
+    const cmEl = {
+      CodeMirror: {
+        getValue: () => "# 从编辑器来的标题\n\n这是一段足够长的 markdown 正文。",
+      },
+    };
+    const fakeDocument = {
+      querySelector(sel) {
+        return sel === ".CodeMirror" ? cmEl : null;
+      },
+      querySelectorAll(sel) {
+        return sel === ".CodeMirror" ? [cmEl] : [];
+      },
     };
     const prevDocument = globalThis.document;
     const prevStorage = globalThis.localStorage;
-    globalThis.document = dom.window.document;
-    globalThis.localStorage = dom.window.localStorage;
+    globalThis.document = fakeDocument;
+    globalThis.localStorage = { length: 0, getItem: () => null, key: () => null };
     try {
       const markdown = plReadDoocsMarkdown();
       assert.match(markdown.markdown, /从编辑器来的标题/);
@@ -155,7 +164,6 @@ describe("built-in multi-platform publisher", { concurrency: 1 }, () => {
       else globalThis.document = prevDocument;
       if (prevStorage === undefined) delete globalThis.localStorage;
       else globalThis.localStorage = prevStorage;
-      dom.window.close();
     }
 
     const article = await readArticleFromDoocsTab({}, {
@@ -567,6 +575,10 @@ describe("built-in multi-platform publisher", { concurrency: 1 }, () => {
       assert.ok(accounts.loggedInPlatforms.includes("zhihu"));
       assert.match(accounts.summary, /知乎/);
       assert.match(accounts.summary, /测试知乎/);
+
+      // Sidepanel irreversible guard: draft mode passes; publish mode hits publish_send.
+      assert.equal(matchIrreversible("article_multi_draft", { platforms: ["知乎"], mode: "draft" }), null);
+      assert.equal(matchIrreversible("article_multi_draft", { platforms: ["知乎"], mode: "publish" })?.id, "publish_send");
     } finally {
       if (prevChrome === undefined) delete globalThis.chrome;
       else globalThis.chrome = prevChrome;

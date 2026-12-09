@@ -191,7 +191,6 @@ function envelope(fields) {
     status: ARTICLE_STATES.FAILED,
     code: null,
     error: null,
-    published: false,
     verified: false,
     ...fields,
     published: false,

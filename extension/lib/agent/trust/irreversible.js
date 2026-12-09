@@ -96,6 +96,9 @@ export function matchIrreversible(toolName, args = {}, settings = {}, ctx = {}) 
   const isClick = CLICK_TOOLS.has(toolName) && (toolName !== "act_element" || String(args?.action || "") === "click");
 
   if (toolName === "cose_publish") hits.push(item("publish_send", "COSE 发布到外部平台"));
+  if (toolName === "article_multi_draft" && args?.mode === "publish") {
+    hits.push(item("publish_send", "内置多平台公开发布"));
+  }
   if (isClick && buttonText && PUBLISH_TEXT_RE.test(buttonText)) hits.push(item("publish_send", `点击「${buttonText.slice(0, 40)}」`));
 
   if (toolName === "close_task_group") hits.push(item("delete", "批量关闭任务分组标签"));
