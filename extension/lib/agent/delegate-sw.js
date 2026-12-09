@@ -10,6 +10,7 @@ import { streamTurn } from "../openai.js";
 import { systemPrompt } from "../prompts.js";
 import { isModelReady, loadSettings, resolveModel } from "../storage.js";
 import { createAgentTools, createTaskTabGroups, resolveActiveTools } from "./tools.js";
+import { listBuiltinPlatforms } from "../../flows/article-publish/multi-platform-runtime.js";
 import { describeCapsule, hostMatchesDomain } from "./trust/capsule.js";
 import { chromeStorageAdapter, createApprovalQueue } from "./trust/approval-queue.js";
 import { DelegateError, createDelegateManager, sessionTaskStorage, setDelegateManager } from "./delegate.js";
@@ -126,10 +127,21 @@ export async function createSwRun({ task, settings, signal }) {
   const wechatWriteAuthorized = wechatOriginAuthorized && hasBoundWindow && Boolean(
     task.capsule?.actions?.some?.((action) => action === "input" || action === "publish" || action === "send"),
   );
+  const multiPlatformAuthorized = wechatOriginAuthorized || listBuiltinPlatforms().some((p) => {
+    let host = "";
+    try { host = new URL(p.url || p.publishUrl || "").hostname; } catch { /* no host */ }
+    return task.capsule?.platforms?.includes?.(p.id) ||
+      (host && task.capsule?.origins?.some?.((domain) => hostMatchesDomain(host, domain)));
+  });
+  const multiPlatformWriteAuthorized = multiPlatformAuthorized && hasBoundWindow && Boolean(
+    task.capsule?.actions?.some?.((action) => action === "input" || action === "publish" || action === "send"),
+  );
   const filterArticleTools = (list) =>
     (Array.isArray(list) ? list : []).filter((t) => {
       if (t?.name === "article_wechat_draft") return wechatWriteAuthorized;
       if (t?.name === "article_wechat_status") return wechatOriginAuthorized;
+      if (t?.name === "article_multi_draft") return multiPlatformWriteAuthorized;
+      if (t?.name === "article_platform_accounts") return multiPlatformAuthorized;
       return true;
     });
   const safeTools = filterArticleTools(filterDelegateTools(tools));

@@ -300,8 +300,8 @@ test("CLI cmdPublish reads default extensionId from PAGELENS_HOME/config.json an
     process.env.PAGELENS_REPO = tempHome;
     await writeFile(path.join(tempHome, "config.json"), JSON.stringify({ extensionId: extId }), "utf8");
 
-    // 1. Dry-run defaults to WeChat + fromDoocs without requiring --html-file or --extension-id
-    const { opts: dryOpts } = parseCliArgs(["publish", "--platforms", "微信公众号,知乎", "--confirm-other", "--dry-run"]);
+    // 1. --legacy-cose dry-run still splits WeChat fill_draft from Doocs COSE, and resolves extensionId from config
+    const { opts: dryOpts } = parseCliArgs(["publish", "--platforms", "微信公众号,知乎", "--confirm-other", "--legacy-cose", "--dry-run"]);
     const dryRes = await cmdPublish(dryOpts);
     assert.equal(dryRes.exitCode, ARTICLE_CLI_EXIT_CODES.OK);
     assert.equal(dryRes.output.extensionId, extId);

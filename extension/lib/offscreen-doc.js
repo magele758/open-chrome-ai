@@ -1,14 +1,25 @@
 /**
- * Service-worker side lifecycle of the shared offscreen audio document, which
- * hosts both tab recording (`offscreen/audio.js`) and video interpretation
- * (`interpret-host.js`). Chrome allows one offscreen document per extension, so
- * neither feature may close it while the other is still using it.
+ * Service-worker side lifecycle of the single shared offscreen document, which
+ * hosts tab recording (`offscreen/audio.js`), video interpretation
+ * (`interpret-host.js`), and credentialed DOM_SCRAPING fetches for platform
+ * login detection. Chrome allows one offscreen document per extension, so no
+ * caller may close it while another feature is still using it.
  */
 import { INTERPRET_HOST } from "./interpret-messages.js";
 
 export const AUDIO_PAGE = "offscreen/audio.html";
 
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+function withTimeout(promise, timeoutMs, label) {
+  const ms = Number(timeoutMs);
+  const limit = Number.isFinite(ms) && ms > 0 ? ms : 15000;
+  let timer = null;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`Offscreen message timeout (${label})`)), limit);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
 
 export function createOffscreenDoc({ chromeApi, sleep = wait } = {}) {
   const api = () => chromeApi || globalThis.chrome;
@@ -54,8 +65,8 @@ export function createOffscreenDoc({ chromeApi, sleep = wait } = {}) {
         try {
           await api().offscreen.createDocument({
             url: AUDIO_PAGE,
-            reasons: ["USER_MEDIA", "AUDIO_PLAYBACK"],
-            justification: "录制标签声音用于转写；在后台调度同声传译并播放配音",
+            reasons: ["USER_MEDIA", "AUDIO_PLAYBACK", "DOM_SCRAPING"],
+            justification: "录制标签声音用于转写；在后台调度同声传译并播放配音；在文档上下文携带登录态检测平台账号",
           });
           return;
         } catch (err) {
@@ -85,14 +96,34 @@ export function createOffscreenDoc({ chromeApi, sleep = wait } = {}) {
     });
   }
 
+  /**
+   * Credentialed fetch bridge for the shared document.
+   * ensure + send stay on the lifecycle queue so a close cannot land mid-flight.
+   * This path never closes the document; release() still refuses while audio or
+   * interpretation is busy.
+   */
+  function coseFetch(type, payload, timeoutMs = 15000) {
+    if (!type) return Promise.reject(new Error("缺少 offscreen 消息 type"));
+    return exclusive(async () => {
+      await ensure();
+      return withTimeout(send({ type, payload: payload ?? null }), timeoutMs, type);
+    });
+  }
+
   return {
     state,
     exists: async () => (await state()) === "audio",
     ensure: () => exclusive(ensure),
     withDocument: fn => exclusive(async () => { await ensure(); return fn(); }),
     send,
+    coseFetch,
     release,
   };
 }
 
 export const offscreenDoc = createOffscreenDoc();
+
+/** ensure() the shared document, then send `{ type, payload }` without closing it. */
+export function sendCoseOffscreen(type, payload, timeoutMs = 15000) {
+  return offscreenDoc.coseFetch(type, payload, timeoutMs);
+}

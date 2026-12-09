@@ -9,6 +9,9 @@ import {
   ARTICLE_CLI_EXIT_CODES,
   ARTICLE_ERROR_CODES,
   ARTICLE_STATES,
+  BUILTIN_MULTI_PLATFORM_IDS,
+  MULTI_PLATFORM_STATES,
+  canonicalPlatformId,
 } from "./contracts.js";
 
 export const DEFAULT_DOOCS_URL_INCLUDES = "localhost:8080";
@@ -70,6 +73,43 @@ export function splitArticlePlatforms(raw, { defaultToWechat = true } = {}) {
   };
 }
 
+const BUILTIN_PLATFORM_ID_SET = new Set(BUILTIN_MULTI_PLATFORM_IDS);
+
+/**
+ * Split a user platform list into WeChat, built-in multi-platform ids, and names
+ * this extension cannot publish. Empty input defaults to WeChat.
+ */
+export function classifyRequestedPlatforms(raw, { defaultToWechat = true } = {}) {
+  let platforms = normalizePlatformList(raw);
+  if (!platforms.length && defaultToWechat) platforms = ["微信公众号"];
+  const canonicalIds = [];
+  const builtinPlatformIds = [];
+  const unsupportedPlatforms = [];
+  const seenCanonical = new Set();
+  const seenBuiltin = new Set();
+  let hasWechat = false;
+  for (const name of platforms) {
+    const id = canonicalPlatformId(name);
+    if (!id) {
+      unsupportedPlatforms.push(name);
+      continue;
+    }
+    if (!seenCanonical.has(id)) {
+      seenCanonical.add(id);
+      canonicalIds.push(id);
+    }
+    if (id === "wechat") {
+      hasWechat = true;
+      continue;
+    }
+    if (BUILTIN_PLATFORM_ID_SET.has(id) && !seenBuiltin.has(id)) {
+      seenBuiltin.add(id);
+      builtinPlatformIds.push(id);
+    }
+  }
+  return { platforms, canonicalIds, hasWechat, builtinPlatformIds, unsupportedPlatforms };
+}
+
 /**
  * Classify the Doocs/COSE publish dialog before any checkbox write.
  * `checkCount === 0` or sync copy means a publish task is already in flight.
@@ -111,6 +151,134 @@ export function plReadDoocsTitle(selector = "#output") {
   const docTitle = clean(document.title || "");
   if (docTitle) return { title: docTitle, source: "document.title" };
   return { title: "", source: "" };
+}
+
+/**
+ * Injected into the Doocs tab (localhost:8080). Best-effort raw Markdown from
+ * CodeMirror 5/6, a textarea editor, or known localStorage keys.
+ * Self-contained: chrome.scripting re-parses this function in the page.
+ */
+export function plReadDoocsMarkdown() {
+  const asText = (value) => String(value ?? "");
+  const nonempty = (value) => {
+    const text = asText(value).replace(/\u0000/g, "");
+    return text.trim() ? text.trim() : "";
+  };
+  const looksLikeMarkdown = (value) => {
+    const text = nonempty(value);
+    if (!text || text.length > 2000000) return false;
+    if (/^https?:\/\S+$/i.test(text)) return false;
+    if (/^[[{]/.test(text)) {
+      try {
+        const parsed = JSON.parse(text);
+        if (parsed && typeof parsed === "object") return false;
+      } catch {
+        // A markdown list or link may start with '['.
+      }
+    }
+    if (/^<!doctype html|^<html[\s>]/i.test(text)) return false;
+    if (/(?:^|\n)\s{0,3}#{1,6}\s+\S/.test(text)) return true;
+    if (/(?:^|\n)\s*(?:[-*+]|\d+\.)\s+\S/.test(text)) return true;
+    if (/\[[^\]\n]{1,200}\]\([^)\s]+\)/.test(text)) return true;
+    if (/```/.test(text)) return true;
+    if (/\*\*[^*\n]+\*\*/.test(text)) return true;
+    if (/(?:^|\n)\s{0,3}>\s+\S/.test(text)) return true;
+    return text.length >= 40 && /[\n\u4e00-\u9fff]/.test(text);
+  };
+  const finish = (markdown, source) => {
+    const text = nonempty(markdown);
+    if (!text || text.length > 2000000) return null;
+    return { markdown: text, source: String(source || "") };
+  };
+  try {
+    let cm5Best = null;
+    for (const el of [...document.querySelectorAll(".CodeMirror")]) {
+      let value = "";
+      try {
+        value = el?.CodeMirror?.getValue?.() || "";
+      } catch {
+        value = "";
+      }
+      const hit = finish(value, "codemirror");
+      if (hit && (!cm5Best || hit.markdown.length > cm5Best.markdown.length)) cm5Best = hit;
+    }
+    if (cm5Best) return cm5Best;
+
+    let cm6Best = null;
+    for (const el of [...document.querySelectorAll(".cm-content")]) {
+      let value = "";
+      let source = "cm-content";
+      try {
+        const fromDoc = el?.cmView?.view?.state?.doc?.toString?.() || "";
+        if (nonempty(fromDoc)) {
+          value = fromDoc;
+          source = "codemirror6";
+        }
+      } catch {
+        value = "";
+      }
+      if (!nonempty(value)) value = el?.innerText || el?.textContent || "";
+      const hit = finish(value, source);
+      if (hit && (!cm6Best || hit.markdown.length > cm6Best.markdown.length)) cm6Best = hit;
+    }
+    if (cm6Best) return cm6Best;
+
+    let mdArea = null;
+    let editorArea = null;
+    for (const el of [...document.querySelectorAll("textarea")]) {
+      const value = nonempty(el?.value || el?.textContent || "");
+      if (!value) continue;
+      const hint = `${el.id || ""} ${el.className || ""} ${el.getAttribute?.("name") || ""} ${el.getAttribute?.("placeholder") || ""}`;
+      let inEditor = false;
+      try {
+        inEditor = Boolean(el.closest?.(".CodeMirror, .cm-editor"));
+      } catch {
+        inEditor = false;
+      }
+      const editorish = inEditor || /markdown|codemirror|editor|input_content|md-input/i.test(hint);
+      const source = el.id ? `textarea#${el.id}` : "textarea";
+      if (looksLikeMarkdown(value) && (!mdArea || value.length > mdArea.markdown.length)) {
+        mdArea = { markdown: value, source };
+      } else if (editorish && (!editorArea || value.length > editorArea.markdown.length)) {
+        editorArea = { markdown: value, source };
+      }
+    }
+    if (mdArea) return mdArea;
+    if (editorArea) return editorArea;
+
+    const readKey = (key) => {
+      try {
+        return localStorage.getItem(key);
+      } catch {
+        return null;
+      }
+    };
+    for (const key of ["__MD__input_content", "md_content"]) {
+      const hit = finish(readKey(key), `localStorage:${key}`);
+      if (hit) return hit;
+    }
+    let stored = null;
+    const keyRe = /input_content|md.*content/i;
+    const total = Number(localStorage?.length) || 0;
+    for (let i = 0; i < total; i += 1) {
+      let key = "";
+      try {
+        key = localStorage.key(i) || "";
+      } catch {
+        continue;
+      }
+      if (!key || key === "__MD__input_content" || key === "md_content" || !keyRe.test(key)) continue;
+      const value = nonempty(readKey(key));
+      if (!looksLikeMarkdown(value)) continue;
+      if (!stored || value.length > stored.markdown.length) {
+        stored = { markdown: value, source: `localStorage:${key}` };
+      }
+    }
+    if (stored) return stored;
+  } catch {
+    // A missing DOM or blocked storage must not throw into the page injector.
+  }
+  return { markdown: "", source: "" };
 }
 
 function cleanInferredTitle(raw) {
@@ -187,6 +355,19 @@ export async function readArticleFromDoocsTab(
     // Title inference is best-effort; explicit title still works.
   }
 
+  let markdown = "";
+  let markdownSource = "";
+  try {
+    const mdRes = await inject(tab.id, plReadDoocsMarkdown, []);
+    const text = String(mdRes?.markdown || "").trim();
+    if (text) {
+      markdown = text;
+      markdownSource = String(mdRes?.source || "");
+    }
+  } catch {
+    // Markdown is optional; rendered HTML remains the WeChat source of truth.
+  }
+
   return {
     tabId: tab.id,
     tabUrl: String(tab.url || ""),
@@ -194,6 +375,8 @@ export async function readArticleFromDoocsTab(
     wechatHtml: String(rendered.html),
     inferredTitle,
     titleSource,
+    markdown,
+    markdownSource,
     stats: rendered.stats || null,
   };
 }
@@ -508,8 +691,59 @@ return { dialogOpen: [...document.querySelectorAll(${JSON.stringify(DOOCS_DIALOG
   };
 }
 
+const PLATFORM_SUMMARY_LABELS = Object.freeze({
+  wechat: "微信公众号",
+  zhihu: "知乎",
+  xiaohongshu: "小红书",
+  bilibili: "B站",
+  douyin: "抖音",
+  juejin: "掘金",
+  csdn: "CSDN",
+  toutiao: "头条",
+  wangyihao: "网易号",
+});
+
+function builtinPlatformLabel(entry) {
+  const title = String(entry?.title || "").trim();
+  if (title) return title;
+  const id = String(entry?.id || "").trim();
+  return PLATFORM_SUMMARY_LABELS[id] || id || "平台";
+}
+
+function summarizeBuiltinMultiResult(entry) {
+  if (!entry || typeof entry !== "object") return "";
+  const name = builtinPlatformLabel(entry);
+  const status = String(entry.status || "");
+  const message = String(entry.message || "").trim();
+  if (entry.loginRequired === true || status === MULTI_PLATFORM_STATES.LOGIN_REQUIRED) {
+    return message ? `${name}未登录，请在 Chrome 登录后再试：${message}` : `${name}未登录，请在 Chrome 登录后再试`;
+  }
+  if (entry.published === true || status === MULTI_PLATFORM_STATES.PUBLISHED) {
+    return message ? `${name}已发布（${message}）` : `${name}已发布`;
+  }
+  if (status === MULTI_PLATFORM_STATES.DRAFT_SAVED) {
+    return message ? `${name}草稿已保存（${message}）` : `${name}草稿已保存`;
+  }
+  if (status === MULTI_PLATFORM_STATES.EDITOR_FILLED) {
+    return message ? `${name}已填入编辑器（${message}）` : `${name}已填入编辑器`;
+  }
+  if (status === MULTI_PLATFORM_STATES.UNSUPPORTED) {
+    return message ? `${name}暂不支持内置发布：${message}` : `${name}暂不支持内置发布`;
+  }
+  if (status === MULTI_PLATFORM_STATES.FAILED || entry.ok === false) {
+    return `${name}未完成：${message || "请检查页面"}`;
+  }
+  if (entry.ok === true) return message ? `${name}：${message}` : `${name}已处理`;
+  return `${name}：${message || status || "状态未知"}`;
+}
+
 /** Generate a single plain-Chinese summary line that any bot can relay directly to the user. */
-export function summarizeArticlePublishResult({ platforms = [], wechat = null, otherPlatforms = null } = {}) {
+export function summarizeArticlePublishResult({
+  platforms = [],
+  wechat = null,
+  multiResults = null,
+  otherPlatforms = null,
+} = {}) {
   const parts = [];
   if (wechat) {
     const status = String(wechat.status || wechat.state || wechat.result?.status || wechat.result?.state || "");
@@ -538,6 +772,13 @@ export function summarizeArticlePublishResult({ platforms = [], wechat = null, o
       );
     } else {
       parts.push(`微信公众号草稿失败：${wechat.error || code || status || "未知错误"}`);
+    }
+  }
+
+  if (Array.isArray(multiResults)) {
+    for (const entry of multiResults) {
+      const line = summarizeBuiltinMultiResult(entry);
+      if (line) parts.push(line);
     }
   }
 

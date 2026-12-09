@@ -177,3 +177,61 @@ published_verified    公开发表已核验（微信流程禁止；CLI 不当成
 本地预检在写出 Inbox 之前就以退出码 1 结束，没有 Outbox。
 
 `draft` 与 `check` 的 stdout 是一份 JSON：`ok`、`exitCode`、`extensionId`、`jobId`、`jobPath`、`outboxFile`、`receipt`。`ok: true` 只在退出码 0 时出现。`--dry-run` 则是 `dryRun: true` 加 `job`，且 `ok: true`，退出码 0。
+
+## 内置九平台
+
+PageLens 直接发布这 9 个平台，默认不调用外部 COSE 扩展：
+
+| 平台 | 默认 | `--mode publish` |
+|---|---|---|
+| 微信公众号 | 只存草稿，并独立回读 `draft_verified` | 若平台列表里只有微信，CLI 本地拒绝，`WECHAT_PUBLISH_FORBIDDEN`。混合发布时微信仍强制草稿 |
+| 知乎、小红书、B站、抖音 | 草稿（`skipPublish: true`） | 允许自动提交 |
+| 掘金、CSDN、头条、网易号 | 只填编辑器 | 仍然只填编辑器（`skipPublish: true`） |
+
+只请求微信时，`publish` 继续投递下面的 `article_fill_draft`。只要列表里有任一非微信内置平台，就改投一条 `article_multi_publish`。`--legacy-cose` 才回到 Doocs COSE 弹窗。
+
+MCP：`article_publish_draft`、`article_publish_accounts`、`article_publish_status`。侧栏：`article_multi_draft`、`article_platform_accounts`。CLI：`publish`、`accounts`、`draft`、`check`、`status`。
+
+## `article_multi_publish` 请求
+
+`publish` 在包含内置非微信平台、且没有 `--legacy-cose` 时写入。无 token，`followUp` 恒为 `true`。
+
+```json
+{
+  "id": "8b1d1b3e-aaaa-4222-8333-444444444444",
+  "createdAt": "2026-12-09T00:00:00.000Z",
+  "action": "article_multi_publish",
+  "followUp": true,
+  "mode": "draft",
+  "platforms": ["微信公众号", "知乎", "掘金"],
+  "title": "文章标题",
+  "fromDoocs": true,
+  "tabUrlIncludes": "localhost:8080",
+  "sourceSelector": "#output",
+  "htmlFile": "/absolute/renders/wechat.html",
+  "markdownFile": "/absolute/article.md",
+  "bundlePath": "/absolute/my-article"
+}
+```
+
+未提供 `--html-file`、`--markdown-file`、`--bundle` 时 CLI 自动写 `fromDoocs: true`。扩展用它读取渲染 HTML、Markdown 和标题；`markdownFile` 与 `htmlFile` 由扩展自己读，CLI 不把正文塞进模型。混合平台且 `--mode publish` 时 `mode` 为 `publish`：运行时仍把微信改成草稿，且只对知乎、小红书、B站、抖音关闭 `skipPublish`。
+
+共享 Inbox（`directed: false`）或 Job 上带 `token` 会被拒绝，`code` 为 `INVALID_INPUT`，不会开平台页。
+
+回执带 `summary`（中文）、`wechat`（若请求了微信）和 `results`（每个非微信平台一条）。CLI 映射为：全部成功退出 0；微信 `WECHAT_LOGIN_REQUIRED` 退出 3；`CAPTCHA_REQUIRED` / `ORIGIN_HALTED` 退出 2；`needs_review`、`editor_ready`、`publish_unconfirmed`、`interrupted` 或等待超时退出 4；其余失败退出 1。
+
+## `article_accounts` 请求
+
+`accounts` 写入。只读，不发布。
+
+```json
+{
+  "id": "8b1d1b3e-bbbb-4222-8333-444444444444",
+  "createdAt": "2026-12-09T00:00:00.000Z",
+  "action": "article_accounts",
+  "followUp": true,
+  "platforms": ["知乎", "掘金"]
+}
+```
+
+省略 `platforms` 时扩展检查全部 9 个平台。回执的 `summary`、`loggedInPlatforms`、`notLoggedInPlatforms` 说明谁已登录。成功退出 0；等待超时退出 4。同样拒绝共享 Inbox 和 token。

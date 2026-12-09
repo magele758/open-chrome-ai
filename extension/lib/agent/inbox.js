@@ -46,6 +46,7 @@ import {
   WECHAT_ORIGIN,
 } from "../../flows/article-publish/contracts.js";
 import { reconcileWechatDraftStatus, runWechatDraftWorkflow } from "../../flows/article-publish/runtime.js";
+import { checkMultiPlatformAccounts, runMultiPlatformPublish } from "../../flows/article-publish/multi-platform-runtime.js";
 import {
   DEFAULT_DOOCS_SELECTOR,
   DEFAULT_DOOCS_URL_INCLUDES,
@@ -802,6 +803,53 @@ async function resolveArticleDraftInput(job, fsApi, readDoocs = null) {
   return input;
 }
 
+function splitInboxPath(raw) {
+  const norm = String(raw).trim().replace(/\\/g, "/");
+  const slash = norm.lastIndexOf("/");
+  return { dir: (slash >= 0 ? norm.slice(0, slash) : ".") || ".", base: slash >= 0 ? norm.slice(slash + 1) : norm };
+}
+
+async function resolveArticleMultiInput(job, fsApi, readDoocs = null) {
+  const reader = readDoocs || readArticleFromDoocsTab;
+  let captured = null;
+  const readSource = async (args) => {
+    captured = await reader(args);
+    return captured;
+  };
+  const input = await resolveArticleDraftInput(job, fsApi, readSource);
+  if (job.markdownFile) {
+    const { dir, base } = splitInboxPath(job.markdownFile);
+    const md = await readInboxText(fsApi, dir, base);
+    fillArticleField(input, "markdown", md);
+  }
+  if (job.bundlePath && (input.markdown == null || input.markdown === "")) {
+    const root = String(job.bundlePath).trim().replace(/\\/g, "/").replace(/\/+$/, "");
+    for (const rel of ["article.md", "markdown.md"]) {
+      try {
+        const md = await readInboxText(fsApi, root, rel);
+        if (md) {
+          fillArticleField(input, "markdown", md);
+          break;
+        }
+      } catch { /* optional bundle file */ }
+    }
+  }
+  const shouldReadDoocs = job.fromDoocs === true || job.sourceTabId != null;
+  if (shouldReadDoocs && !captured && (input.markdown == null || input.markdown === "")) {
+    await readSource({
+      sourceTabId: job.sourceTabId,
+      tabUrlIncludes: job.tabUrlIncludes || DEFAULT_DOOCS_URL_INCLUDES,
+      sourceSelector: job.sourceSelector || DEFAULT_DOOCS_SELECTOR,
+    });
+  }
+  if (captured) {
+    fillArticleField(input, "wechatHtml", captured.wechatHtml);
+    fillArticleField(input, "markdown", captured.markdown);
+    fillArticleField(input, "title", captured.inferredTitle);
+  }
+  return input;
+}
+
 function directedArticleError(action) {
   return {
     ok: false,
@@ -828,6 +876,8 @@ export async function executeJob(
     runArticleDraft = null,
     reconcileArticleStatus = null,
     readArticleFromDoocs = null,
+    runArticleMultiPublish = null,
+    checkArticleAccounts = null,
     nativeFs: readFs = nativeFs,
     signal = null,
   } = {},
@@ -841,7 +891,11 @@ export async function executeJob(
     return { ok: false, error: "TikTok MX seller action requires a directed inbox request without a token" };
   const articleFill = action === ARTICLE_INBOX_ACTIONS.FILL_DRAFT;
   const articleStatus = action === ARTICLE_INBOX_ACTIONS.STATUS;
-  if ((articleFill || articleStatus) && (!directed || job.token != null)) return directedArticleError(action);
+  const articleMulti = action === ARTICLE_INBOX_ACTIONS.MULTI_PUBLISH;
+  const articleAccounts = action === ARTICLE_INBOX_ACTIONS.ACCOUNTS;
+  if ((articleFill || articleStatus || articleMulti || articleAccounts) && (!directed || job.token != null)) {
+    return directedArticleError(action);
+  }
   let auth = null;
   if (job?.token != null && action !== "bridge_call") {
     const res = await authorizeJobToken(job, action, loadTokens, now);
@@ -855,6 +909,26 @@ export async function executeJob(
     if (!bridge) return { ok: false, error: "PageLens bridge unavailable" };
     const run = action === "ptc_inspect_mx_draft" ? inspectDraftJob : runNativeDraft;
     return { ok: true, result: await run(job, bridge) };
+  }
+  if (articleMulti || articleAccounts) {
+    if (typeof job.id !== "string" || !job.id.trim()) {
+      return { ok: false, code: ARTICLE_ERROR_CODES.INVALID_INPUT, error: `${action} requires a job id` };
+    }
+    try {
+      if (articleAccounts) {
+        const check = checkArticleAccounts || checkMultiPlatformAccounts;
+        return await check(job.platforms || null, { ...(signal ? { signal } : {}) });
+      }
+      const input = await resolveArticleMultiInput(job, readFs, readArticleFromDoocs);
+      const s = settings || (await loadSettings().catch(() => null));
+      const run = runArticleMultiPublish || runMultiPlatformPublish;
+      return await run(input, { cdpEnabled: s?.cdpInput !== false, ...(signal ? { signal } : {}) });
+    } catch (err) {
+      if (err?.code === ARTICLE_ERROR_CODES.INVALID_INPUT) {
+        return { ok: false, code: ARTICLE_ERROR_CODES.INVALID_INPUT, error: err.message || String(err) };
+      }
+      throw err;
+    }
   }
   if (articleFill || articleStatus) {
     if (typeof job.id !== "string" || !job.id.trim()) {
@@ -969,6 +1043,7 @@ const FOLLOW_UP_ACTIONS = new Set([
   "bridge_call", "fill_mx_draft", "read_mx_draft", "refresh_mx_draft_list",
   "dev_status", "ptc_create_mx_draft", "ptc_inspect_mx_draft", "ptc_repair_mx_draft", "ptc_mx_seller_action",
   ARTICLE_INBOX_ACTIONS.FILL_DRAFT, ARTICLE_INBOX_ACTIONS.STATUS,
+  ARTICLE_INBOX_ACTIONS.MULTI_PUBLISH, ARTICLE_INBOX_ACTIONS.ACCOUNTS,
 ]);
 
 let polling = false;

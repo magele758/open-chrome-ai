@@ -68,12 +68,16 @@ export function matchTokenIrreversible(toolName, args = {}, settings = {}, { tar
     if (!normalizeIrreversibleActions(settings?.irreversibleActions).publish_send) return null;
     return { id: "publish_send", label: "保存 Shopee 店铺尺码表", reason: "新建并保存 Shopee 店铺尺码表" };
   }
-  if (toolName === "article_publish_draft" && args?.confirmOtherPlatforms === true) {
+  if (toolName === "article_publish_draft") {
     const { otherPlatforms } = splitArticlePlatforms(args?.platforms, { defaultToWechat: true });
-    if (otherPlatforms.length) {
+    const sendsOutside = otherPlatforms.length > 0 && (args?.confirmOtherPlatforms === true || args?.mode === "publish");
+    if (sendsOutside) {
       if (!normalizeIrreversibleActions(settings?.irreversibleActions).publish_send) return null;
       const { id, label } = IRREVERSIBLE_ITEMS.find((i) => i.id === "publish_send");
-      return { id, label, reason: `通过 Doocs COSE 同步到外部平台：${otherPlatforms.join("、")}` };
+      const reason = args?.confirmOtherPlatforms === true
+        ? `通过 Doocs COSE 同步到外部平台：${otherPlatforms.join("、")}`
+        : `向外部平台发布：${otherPlatforms.join("、")}`;
+      return { id, label, reason };
     }
   }
   const name = IRREVERSIBLE_ALIASES[toolName] || toolName;
@@ -156,11 +160,13 @@ const BRIDGE_READ_ONLY_TOOLS = new Set([
   "events_unsubscribe",
   "events_poll",
   "article_publish_status",
+  "article_publish_accounts",
 ]);
 
 const TASK_TRUST_ALIASES = Object.freeze({
   article_publish_draft: "article_wechat_draft",
   article_publish_status: "article_wechat_status",
+  article_publish_accounts: "article_platform_accounts",
   set_input_value: "fill",
   paste_rich_trusted: "paste_into_page",
   activate_tab: "switch_tab",

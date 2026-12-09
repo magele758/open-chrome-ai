@@ -91,6 +91,12 @@ import {
   readArticleFromDoocsTab,
   summarizeArticlePublishResult,
 } from "../../flows/article-publish/doocs-source.js";
+import {
+  checkMultiPlatformAccounts,
+  listBuiltinPlatforms,
+  runMultiPlatformPublish,
+} from "../../flows/article-publish/multi-platform-runtime.js";
+import { canonicalPlatformId } from "../../flows/article-publish/contracts.js";
 import { searchArtifacts, readArtifactPage } from "./artifact-store.js";
 
 const NOTES_KEY = "pagelensNotes";
@@ -1657,6 +1663,117 @@ export function createAgentTools(ctx) {
       },
     },
     {
+      name: "article_multi_draft",
+      description:
+        "一站式内置多平台文章草稿/同步工具：支持 微信公众号（独立回读核验，永远只存草稿、不发表）以及 PageLens 内置的 知乎、小红书、B站、抖音、掘金、CSDN、头条、网易号，无需安装外部 COSE 扩展。若用户已在 localhost:8080（Doocs MD）排好版，直接 fromDoocs=true 即可自动读取渲染 HTML、Markdown 与标题，无需把正文放进对话。mode 默认 draft；mode=publish 仅对支持自动发布的非微信平台生效，微信始终保持草稿。",
+      parameters: obj(
+        {
+          platforms: {
+            type: "array",
+            items: { type: "string" },
+            description: "目标平台列表，如 ['微信公众号','知乎','掘金']，默认 ['微信公众号']",
+          },
+          mode: { type: "string", enum: ["draft", "publish"], description: "draft（默认）或 publish；微信公众号始终只存草稿" },
+          fromDoocs: { type: "boolean", description: "从已打开的 localhost:8080 Doocs 标签读取内容；未传正文时默认 true" },
+          sourceTabId: { type: "integer", minimum: 1, description: "显式指定读取内容的标签 id，可选" },
+          tabUrlIncludes: { type: "string", description: `定位 Doocs 标签页的 URL 子串，默认 ${DEFAULT_DOOCS_URL_INCLUDES}` },
+          sourceSelector: { type: "string", description: `提取渲染 HTML 的 CSS 选择器，默认 ${DEFAULT_DOOCS_SELECTOR}` },
+          title: { type: "string", description: "文章标题；从 Doocs 读取时可省略" },
+          wechatHtml: { type: "string", description: "已渲染的微信 HTML（可选）" },
+          html: { type: "string", description: "wechatHtml 缺省时的 HTML" },
+          markdown: { type: "string", description: "Markdown 正文（可选）" },
+          digest: { type: "string", description: "摘要，可选" },
+          author: { type: "string", description: "作者，可选" },
+          articleId: { type: "string", description: "稳定文章 id，可选" },
+          expectedAccountId: { type: "string", description: "期望公众号账号 id，可选" },
+          expectedAccountName: { type: "string", description: "期望公众号名称，可选" },
+          coverPolicy: { type: "string", enum: ["optional", "required"], description: "封面策略，默认 optional" },
+        },
+        [],
+      ),
+      async execute(args) {
+        try {
+          const input = { ...(args || {}) };
+          if (!Array.isArray(input.platforms) || !input.platforms.length) input.platforms = ["微信公众号"];
+          input.mode = input.mode === "publish" ? "publish" : "draft";
+          const hasContent = Boolean(String(input.wechatHtml || input.html || input.markdown || "").trim());
+          const shouldReadDoocs =
+            input.fromDoocs === true ||
+            input.sourceTabId != null ||
+            (!hasContent && input.fromDoocs !== false);
+          let source = null;
+          if (shouldReadDoocs) {
+            source = await readArticleFromDoocsTab(
+              {
+                sourceTabId: input.sourceTabId,
+                tabUrlIncludes: input.tabUrlIncludes || DEFAULT_DOOCS_URL_INCLUDES,
+                sourceSelector: input.sourceSelector || DEFAULT_DOOCS_SELECTOR,
+              },
+              { tabs: chrome.tabs, inject },
+            );
+            if (!String(input.wechatHtml || input.html || "").trim() && source.wechatHtml) input.wechatHtml = source.wechatHtml;
+            if (!String(input.markdown || "").trim() && source.markdown) input.markdown = source.markdown;
+            if (!String(input.title || "").trim() && source.inferredTitle) input.title = source.inferredTitle;
+          }
+          const result = await runMultiPlatformPublish(input, {
+            cdp: cdpEnabled ? cdp : undefined,
+            cdpEnabled,
+            tabGate,
+            originPacer,
+            windowId: ctx.getWindowId?.(),
+            requireWindowId: ctx.requireWindowId === true,
+            signal: ctx.getAbortSignal?.(),
+          });
+          return toToolText({
+            ...result,
+            ...(source
+              ? {
+                  source: {
+                    tabId: source.tabId,
+                    tabUrl: source.tabUrl,
+                    selector: source.selector,
+                    inferredTitle: source.inferredTitle || null,
+                    stats: source.stats,
+                  },
+                }
+              : {}),
+          });
+        } catch (err) {
+          return toToolText({
+            ok: false,
+            published: false,
+            code: err?.code || "INVALID_INPUT",
+            error: err?.message || String(err),
+          });
+        }
+      },
+    },
+    {
+      name: "article_platform_accounts",
+      description: "只读检查 微信公众号 及内置 8 个平台（知乎、小红书、B站、抖音、掘金、CSDN、头条、网易号）的登录状态，不改页面、不发布。",
+      parameters: obj({
+        platforms: { type: "array", items: { type: "string" }, description: "要检查的平台，省略则检查全部" },
+      }),
+      async execute(args) {
+        try {
+          return toToolText(
+            await checkMultiPlatformAccounts(Array.isArray(args?.platforms) && args.platforms.length ? args.platforms : null, {
+              originPacer,
+              windowId: ctx.getWindowId?.(),
+              requireWindowId: ctx.requireWindowId === true,
+              signal: ctx.getAbortSignal?.(),
+            }),
+          );
+        } catch (err) {
+          return toToolText({
+            ok: false,
+            code: err?.code || "INVALID_INPUT",
+            error: err?.message || String(err),
+          });
+        }
+      },
+    },
+    {
       name: "library_info",
       description: "查看文稿文件夹是否已选择、是否已授权。这里只放剪藏和对话笔记；下载的字幕在 ~/.cache/pagelens-docs。",
       parameters: obj({}),
@@ -2234,6 +2351,8 @@ export const TOOL_DOMAINS = {
     "cose_publish",
     "article_wechat_draft",
     "article_wechat_status",
+    "article_multi_draft",
+    "article_platform_accounts",
     "remember",
     "recall",
     "notify",
@@ -2299,6 +2418,13 @@ export async function resolveHitlTargetUrl(toolName, args = {}, { getTabId, getT
   if (ORIGIN_SCOPED_NAV_TOOLS.has(toolName)) return String(args?.url || "").trim();
   if (toolName === "download_file") return String(args?.url || "").trim();
   if (toolName === "article_wechat_draft" || toolName === "article_wechat_status") return "https://mp.weixin.qq.com/";
+  if (toolName === "article_multi_draft" || toolName === "article_platform_accounts") {
+    const wanted = Array.isArray(args?.platforms) && args.platforms.length ? args.platforms : ["微信公众号"];
+    const ids = wanted.map((p) => canonicalPlatformId(p)).filter(Boolean);
+    if (ids.includes("wechat")) return "https://mp.weixin.qq.com/";
+    const first = listBuiltinPlatforms().find((p) => p.id === ids[0]);
+    return String(first?.url || first?.publishUrl || "");
+  }
   if (!TAB_TARGET_TOOLS.has(toolName)) return "";
   const raw = args?.tabId;
   const tabId = raw != null && raw !== "" ? Number(raw) : getTabId?.();

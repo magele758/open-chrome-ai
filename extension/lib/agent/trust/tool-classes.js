@@ -34,6 +34,7 @@ export const READ_ONLY_TOOLS = new Set([
   "recently_closed_tabs",
   "recall",
   "library_info",
+  "article_platform_accounts",
   "hub_list_agents",
   "hub_get_status",
   "hub_find_reference",
@@ -136,6 +137,8 @@ const TOOL_CATEGORY = {
   cose_publish: "publish",
   article_wechat_draft: "input",
   article_wechat_status: "read",
+  article_multi_draft: "input",
+  article_platform_accounts: "read",
   download_file: "download",
   save_page_mhtml: "download",
   upload_file: "upload",
@@ -166,6 +169,7 @@ const TOOL_CATEGORY = {
 /** 工具对应的动作类别；只读工具返回 "read"，未知工具返回 "" */
 export function toolCategory(toolName, args = {}) {
   if (READ_ONLY_TOOLS.has(toolName)) return "read";
+  if (toolName === "article_multi_draft" && args?.mode === "publish") return "publish";
   if (toolName === "save_tab_group" && args?.closeAfterSave === true) return "close";
   if (toolName === "chrome_call") {
     return /remove|delete|clear/i.test(String(args?.method || "")) ? "delete" : /update|create|move/i.test(String(args?.method || "")) ? "write" : "read";
@@ -214,7 +218,7 @@ export function isToolPrivileged(toolName, args = {}, origin = {}) {
   if (toolName === "run_parallel_tasks" || toolName === "delegate_window_task" || toolName === "send_window_message") return true;
   if (toolName === "run_shell") return true;
   if (toolName === "cose_publish") return true;
-  if (toolName === "article_wechat_draft") return true;
+  if (toolName === "article_wechat_draft" || toolName === "article_multi_draft") return true;
   if (toolName === "article_wechat_status" && args?.reverify === true) return true;
   if (toolName === "close_tab" || toolName === "close_task_group" || toolName === "close_tab_group" || toolName === "delete_saved_tab_group") return true;
   if (toolName === "save_tab_group" && args?.closeAfterSave === true) return true;

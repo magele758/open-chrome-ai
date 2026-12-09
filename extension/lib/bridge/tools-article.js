@@ -2,14 +2,15 @@
  * Unified Bridge / MCP article publishing tools for external bots
  * (grok-bot, Agent Home, Coding Agents via PageLens MCP).
  *
- * Exposes two simple high-level tools:
- *   - article_publish_draft: reads rendered HTML from localhost:8080 (Doocs MD) or direct HTML,
- *     routes WeChat to the Phase 1 verified draft-only workflow (NEVER clicks 发表), and routes
- *     other platforms (知乎/小红书/B站/抖音...) to safeguarded Doocs COSE sync.
- *   - article_publish_status: read-only WeChat draft ledger / independent readback reconciliation.
+ *   - article_publish_draft: reads rendered HTML / Markdown from localhost:8080 (Doocs MD)
+ *     or direct input. WeChat always stays on the verified draft-only workflow (NEVER clicks 发表).
+ *     The other eight built-in platforms run inside PageLens. Legacy Doocs COSE is used only when
+ *     legacyDoocsCose is set, or when a test injects doocsBridgeCall.
+ *   - article_publish_accounts: read-only login check for WeChat plus the eight built-in platforms.
+ *   - article_publish_status: read-only WeChat draft ledger, plus a multi-platform run when one exists.
  */
 
-import { WECHAT_ORIGIN } from "../../flows/article-publish/contracts.js";
+import { BUILTIN_MULTI_PLATFORM_IDS, WECHAT_ORIGIN, canonicalPlatformId } from "../../flows/article-publish/contracts.js";
 import {
   DEFAULT_DOOCS_SELECTOR,
   DEFAULT_DOOCS_URL_INCLUDES,
@@ -18,9 +19,119 @@ import {
   splitArticlePlatforms,
   summarizeArticlePublishResult,
 } from "../../flows/article-publish/doocs-source.js";
+import {
+  checkMultiPlatformAccounts,
+  getMultiPlatformRunStatus,
+  listBuiltinPlatforms,
+  runMultiPlatformPublish,
+} from "../../flows/article-publish/multi-platform-runtime.js";
 import { reconcileWechatDraftStatus, runWechatDraftWorkflow } from "../../flows/article-publish/runtime.js";
 import { plWaitFor } from "./editor-fns.js";
 import { BridgeError, ERROR_CODES, toBridgeError } from "./protocol.js";
+
+const BUILTIN_NON_WECHAT = new Set(BUILTIN_MULTI_PLATFORM_IDS);
+
+function classifyRequestedPlatforms(raw) {
+  const split = splitArticlePlatforms(raw, { defaultToWechat: true });
+  const builtinNonWechat = [];
+  const unknownPlatforms = [];
+  const seen = new Set();
+  for (const label of split.otherPlatforms) {
+    const id = canonicalPlatformId(label);
+    if (id && BUILTIN_NON_WECHAT.has(id)) {
+      if (!seen.has(id)) {
+        seen.add(id);
+        builtinNonWechat.push({ id, label });
+      }
+    } else {
+      unknownPlatforms.push(label);
+    }
+  }
+  return { ...split, builtinNonWechat, unknownPlatforms };
+}
+
+function articleOptionals(args) {
+  return {
+    ...(args.digest != null ? { digest: args.digest } : {}),
+    ...(args.author != null ? { author: args.author } : {}),
+    ...(args.articleId != null ? { articleId: args.articleId } : {}),
+    ...(args.expectedAccountId != null ? { expectedAccountId: args.expectedAccountId } : {}),
+    ...(args.expectedAccountName != null ? { expectedAccountName: args.expectedAccountName } : {}),
+    ...(args.expectedImages != null ? { expectedImages: args.expectedImages } : {}),
+    ...(args.coverPolicy != null ? { coverPolicy: args.coverPolicy } : {}),
+  };
+}
+
+function sourcePayload(doocsSource) {
+  if (!doocsSource) return {};
+  return {
+    source: {
+      tabId: doocsSource.tabId,
+      tabUrl: doocsSource.tabUrl,
+      selector: doocsSource.selector,
+      inferredTitle: doocsSource.inferredTitle || null,
+      stats: doocsSource.stats,
+    },
+  };
+}
+
+function wechatDraftVerified(result) {
+  return result?.ok === true && (result.status === "draft_verified" || result.state === "draft_verified");
+}
+
+function extractWechatResult(multi) {
+  if (!multi || typeof multi !== "object") return null;
+  if (multi.wechat && typeof multi.wechat === "object") return multi.wechat;
+  const results = Array.isArray(multi.results) ? multi.results : [];
+  return results.find((item) => {
+    const id = item?.id || item?.platformId || canonicalPlatformId(item?.platform || item?.name || "");
+    return id === "wechat";
+  }) || null;
+}
+
+function multiRunIsPresent(status) {
+  if (!status || typeof status !== "object") return false;
+  if (status.found === true || status.run) return true;
+  return Array.isArray(status.runs) && status.runs.length > 0;
+}
+
+function accountSummary(loggedIn, notLoggedIn) {
+  const inn = loggedIn.length ? `已登录：${loggedIn.join("、")}` : "没有已登录的平台";
+  const out = notLoggedIn.length ? `未登录：${notLoggedIn.join("、")}` : "没有未登录的平台";
+  return `${inn}；${out}`;
+}
+
+function normalizeAccountCheck(raw) {
+  const builtinPlatforms = listBuiltinPlatforms();
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    const accounts = Array.isArray(raw.accounts) ? raw.accounts : [];
+    const loggedInPlatforms = Array.isArray(raw.loggedInPlatforms)
+      ? raw.loggedInPlatforms
+      : accounts.filter((item) => item?.loggedIn === true).map((item) => item.id || item.platform).filter(Boolean);
+    const notLoggedInPlatforms = Array.isArray(raw.notLoggedInPlatforms)
+      ? raw.notLoggedInPlatforms
+      : accounts.filter((item) => item?.loggedIn === false).map((item) => item.id || item.platform).filter(Boolean);
+    return {
+      ok: raw.ok !== false,
+      accounts,
+      loggedInPlatforms,
+      notLoggedInPlatforms,
+      builtinPlatforms: Array.isArray(raw.builtinPlatforms) && raw.builtinPlatforms.length ? raw.builtinPlatforms : builtinPlatforms,
+      summary: raw.summary || accountSummary(loggedInPlatforms, notLoggedInPlatforms),
+    };
+  }
+  const accounts = Array.isArray(raw) ? raw : [];
+  const loggedInPlatforms = accounts.filter((item) => item?.loggedIn === true).map((item) => item.id || item.platform).filter(Boolean);
+  const notLoggedInPlatforms = accounts.filter((item) => item?.loggedIn === false).map((item) => item.id || item.platform).filter(Boolean);
+  return {
+    ok: true,
+    accounts,
+    loggedInPlatforms,
+    notLoggedInPlatforms,
+    builtinPlatforms,
+    summary: accountSummary(loggedInPlatforms, notLoggedInPlatforms),
+  };
+}
 
 function parseJsonToolText(text) {
   let parsed;
@@ -89,6 +200,236 @@ export function createArticleBridgeTools(env, { obj, trusted, withBusyRetry, pag
     };
   }
 
+  function publisherDeps(ctx) {
+    return {
+      cdp: ctx.settings?.cdpInput !== false ? env.cdp : undefined,
+      cdpEnabled: ctx.settings?.cdpInput !== false,
+      signal: ctx.signal,
+    };
+  }
+
+  async function readDoocsOnce(args, ctx) {
+    try {
+      return await readArticleFromDoocsTab(
+        {
+          sourceTabId: args.sourceTabId,
+          tabUrlIncludes: args.tabUrlIncludes || DEFAULT_DOOCS_URL_INCLUDES,
+          sourceSelector: args.sourceSelector || DEFAULT_DOOCS_SELECTOR,
+        },
+        {
+          tabs: env.tabs,
+          inject: env.inject,
+          authorizeTab: ctx.authorizeTab,
+        },
+      );
+    } catch (err) {
+      if (err instanceof BridgeError) throw err;
+      throw new BridgeError(ERROR_CODES.BAD_ARGS, err?.message || String(err));
+    }
+  }
+
+  function authorizeBuiltinTargets(ctx, ids) {
+    const catalog = listBuiltinPlatforms();
+    for (const id of ids) {
+      const platform = catalog.find((item) => item.id === id);
+      const url = platform?.publishUrl || platform?.url;
+      if (url) ctx.authorizeUrl(url);
+    }
+  }
+
+  async function executeLegacyDoocsPublish(args, ctx) {
+    const mode = args.mode === "publish" ? "publish" : "draft";
+    const { platforms, hasWechat, otherPlatforms } = splitArticlePlatforms(args.platforms, {
+      defaultToWechat: true,
+    });
+    if (!platforms.length) {
+      throw new BridgeError(ERROR_CODES.BAD_ARGS, "至少需要指定一个目标平台。");
+    }
+
+    const directHtml = String(args.wechatHtml ?? args.html ?? "").trim();
+    const shouldReadDoocs = hasWechat && (
+      args.fromDoocs === true || (!directHtml && args.fromDoocs !== false) || args.sourceTabId != null
+    );
+
+    let doocsSource = null;
+    let wechatResult = null;
+    let otherResult = null;
+
+    if (hasWechat) {
+      ctx.authorizeUrl(`${WECHAT_ORIGIN}/`);
+      let wechatHtml = directHtml;
+      let title = String(args.title || "").trim();
+
+      if (shouldReadDoocs) {
+        doocsSource = await readDoocsOnce(args, ctx);
+        if (!wechatHtml) wechatHtml = doocsSource.wechatHtml;
+        if (!title && doocsSource.inferredTitle) title = doocsSource.inferredTitle;
+      }
+
+      if (!title) {
+        throw new BridgeError(ERROR_CODES.BAD_ARGS, "缺少文章标题：请传 title，或在 Doocs 正文里包含一级标题。");
+      }
+      if (!wechatHtml) {
+        throw new BridgeError(ERROR_CODES.BAD_ARGS, "缺少已渲染正文：请先打开 localhost:8080 渲染文章，或传入 wechatHtml。");
+      }
+
+      const runWechat = env.runArticleDraft || runWechatDraftWorkflow;
+      wechatResult = await runWechat(
+        { mode: "draft", title, wechatHtml, ...articleOptionals(args) },
+        publisherDeps(ctx),
+      );
+    }
+
+    if (otherPlatforms.length) {
+      const bridgeCall = env.doocsBridgeCall || createInternalDoocsBridgeCall(ctx);
+      try {
+        otherResult = await runDoocsOtherPlatformsSync(
+          {
+            platforms: otherPlatforms,
+            confirm: args.confirmOtherPlatforms === true,
+            openDialog: args.openOtherDialog === true,
+            waitSec: args.waitSec ?? 15,
+            tabUrlIncludes: args.tabUrlIncludes || DEFAULT_DOOCS_URL_INCLUDES,
+            sourceTabId: args.sourceTabId ?? doocsSource?.tabId ?? null,
+          },
+          { bridgeCall, sleep },
+        );
+      } catch (err) {
+        if (err instanceof BridgeError) throw err;
+        otherResult = {
+          ok: false,
+          verified: false,
+          state: "failed",
+          legacyBridge: true,
+          wanted: otherPlatforms,
+          error: err?.message || String(err),
+        };
+      }
+    }
+
+    const wechatOk = !hasWechat || wechatDraftVerified(wechatResult);
+    const otherOk = !otherPlatforms.length || (
+      otherResult?.ok === true || otherResult?.dispatched === true || otherResult?.confirmed === true
+    );
+    const summary = summarizeArticlePublishResult({
+      platforms,
+      wechat: wechatResult,
+      otherPlatforms: otherResult,
+    });
+
+    return {
+      ok: wechatOk && otherOk,
+      summary,
+      platforms,
+      mode,
+      ...sourcePayload(doocsSource),
+      ...(wechatResult ? { wechat: wechatResult } : {}),
+      ...(otherResult ? { otherPlatforms: otherResult } : {}),
+    };
+  }
+
+  async function executeBuiltinPublish(args, ctx) {
+    const mode = args.mode === "publish" ? "publish" : "draft";
+    const { platforms, hasWechat, wechatLabels, builtinNonWechat, unknownPlatforms } = classifyRequestedPlatforms(args.platforms);
+    if (!platforms.length) {
+      throw new BridgeError(ERROR_CODES.BAD_ARGS, "至少需要指定一个目标平台。");
+    }
+
+    const directHtml = String(args.wechatHtml ?? args.html ?? "").trim();
+    const directMarkdown = String(args.markdown ?? "").trim();
+    const shouldReadDoocs = args.fromDoocs === true
+      || args.sourceTabId != null
+      || (!directHtml && !directMarkdown && args.fromDoocs !== false);
+
+    const doocsSource = shouldReadDoocs ? await readDoocsOnce(args, ctx) : null;
+    let title = String(args.title || "").trim();
+    let wechatHtml = directHtml;
+    let markdown = directMarkdown;
+    if (doocsSource) {
+      if (!wechatHtml) wechatHtml = String(doocsSource.wechatHtml || "");
+      if (!markdown && doocsSource.markdown) markdown = String(doocsSource.markdown);
+      if (!title && doocsSource.inferredTitle) title = doocsSource.inferredTitle;
+    }
+
+    const builtinIds = [
+      ...(hasWechat ? ["wechat"] : []),
+      ...builtinNonWechat.map((item) => item.id),
+    ];
+    let wechatResult = null;
+    let multiResult = null;
+
+    if (builtinIds.length) {
+      const directWechatOnly = builtinIds.length === 1
+        && builtinIds[0] === "wechat"
+        && typeof env.runMultiPlatformPublish !== "function";
+      if (!title) {
+        throw new BridgeError(ERROR_CODES.BAD_ARGS, "缺少文章标题：请传 title，或在 Doocs 正文里包含一级标题。");
+      }
+      if (hasWechat && !wechatHtml) {
+        throw new BridgeError(ERROR_CODES.BAD_ARGS, "缺少已渲染正文：请先打开 localhost:8080 渲染文章，或传入 wechatHtml。");
+      }
+      if (!hasWechat && !wechatHtml && !markdown) {
+        throw new BridgeError(ERROR_CODES.BAD_ARGS, "缺少正文：请先打开 localhost:8080 渲染文章，或传入 markdown / wechatHtml。");
+      }
+
+      if (directWechatOnly) {
+        ctx.authorizeUrl(`${WECHAT_ORIGIN}/`);
+        const runWechat = env.runArticleDraft || runWechatDraftWorkflow;
+        wechatResult = await runWechat(
+          { mode: "draft", title, wechatHtml, ...articleOptionals(args) },
+          publisherDeps(ctx),
+        );
+      } else {
+        authorizeBuiltinTargets(ctx, builtinIds);
+        const labels = [
+          ...(hasWechat ? [wechatLabels[0] || "微信公众号"] : []),
+          ...builtinNonWechat.map((item) => item.label),
+        ];
+        const run = env.runMultiPlatformPublish || runMultiPlatformPublish;
+        multiResult = await run(
+          {
+            platforms: labels,
+            mode,
+            title,
+            ...(wechatHtml ? { wechatHtml, html: wechatHtml } : {}),
+            ...(markdown ? { markdown } : {}),
+            ...articleOptionals(args),
+          },
+          {
+            ...publisherDeps(ctx),
+            runWechatDraft: async (input, deps) => {
+              const inner = env.runArticleDraft || runWechatDraftWorkflow;
+              return inner({ ...input, mode: "draft" }, deps);
+            },
+            authorizeUrl: (url) => ctx.authorizeUrl(url),
+          },
+        );
+        wechatResult = hasWechat ? extractWechatResult(multiResult) : null;
+      }
+    }
+
+    const unsupportedPlatforms = unknownPlatforms;
+    const wechatOk = !hasWechat || (wechatResult ? wechatDraftVerified(wechatResult) : multiResult?.ok === true);
+    const othersOk = !builtinNonWechat.length || multiResult?.ok === true;
+    const summaryBase = typeof multiResult?.summary === "string" && multiResult.summary
+      ? multiResult.summary
+      : summarizeArticlePublishResult({ platforms, wechat: wechatResult });
+    const summary = unsupportedPlatforms.length
+      ? `${summaryBase && summaryBase !== "未执行任何平台发布任务。" ? `${summaryBase}；` : ""}未支持的平台：${unsupportedPlatforms.join("、")}`
+      : summaryBase;
+
+    return {
+      ok: wechatOk && othersOk && unsupportedPlatforms.length === 0,
+      summary,
+      platforms,
+      mode,
+      ...sourcePayload(doocsSource),
+      ...(wechatResult ? { wechat: wechatResult } : {}),
+      ...(Array.isArray(multiResult?.results) ? { results: multiResult.results } : {}),
+      ...(unsupportedPlatforms.length ? { unsupportedPlatforms } : {}),
+    };
+  }
+
   return [
     {
       name: "article_publish_draft",
@@ -97,12 +438,17 @@ export function createArticleBridgeTools(env, { obj, trusted, withBusyRetry, pag
       focus: "emulated",
       needsTab: false,
       description:
-        "一站式发文章草稿（对话首选）：默认直接从已打开的 localhost:8080（Doocs MD）读取已渲染内联 HTML 与标题，无需经过大模型传正文。自动分流：微信公众号走独立回读核验草稿流程（永久不点击发表）；知乎/小红书/B站/抖音等其他平台走受保护的 Doocs COSE 同步（默认预检，传 confirmOtherPlatforms=true 才真正点确认）。",
+        "一站式发文章（对话首选）：默认从已打开的 localhost:8080（Doocs MD）读取已渲染 HTML、Markdown 与标题，无需经过大模型传正文。微信公众号走独立回读核验，永远只存草稿、不点击发表。知乎、小红书、B站、抖音、掘金、CSDN、头条、网易号默认在 PageLens 内直接完成，不需要外部 COSE 扩展。mode 默认 draft；mode=publish 只对支持自动发布的非微信平台生效。仅当 legacyDoocsCose=true（或调用方注入了旧 Doocs 桥）时，其他平台才走 Doocs COSE 弹窗。",
       parameters: obj({
         platforms: {
           type: "array",
           items: { type: "string" },
-          description: "目标平台列表，默认 [\"微信公众号\"]；可同时填如 [\"微信公众号\", \"知乎\", \"小红书\", \"B站\"]",
+          description: "目标平台列表，默认 [\"微信公众号\"]；可同时填如 [\"微信公众号\", \"知乎\", \"小红书\", \"B站\", \"掘金\"]",
+        },
+        mode: {
+          type: "string",
+          enum: ["draft", "publish"],
+          description: "draft（默认）只存草稿；publish 仅对支持自动发布的非微信平台生效，微信公众号始终只存草稿",
         },
         title: { type: "string", description: "文章标题；从 Doocs 读取时可省略（自动取正文首个标题）" },
         fromDoocs: {
@@ -120,6 +466,11 @@ export function createArticleBridgeTools(env, { obj, trusted, withBusyRetry, pag
         },
         wechatHtml: { type: "string", description: "直接传入已渲染的微信内联 HTML（可选，不得含 style/script）" },
         html: { type: "string", description: "wechatHtml 的别名（可选）" },
+        markdown: { type: "string", description: "直接传入 Markdown 正文，供知乎、掘金、CSDN 等内置平台使用（可选）" },
+        legacyDoocsCose: {
+          type: "boolean",
+          description: "为 true 时改走旧的 Doocs COSE 弹窗同步。默认 false：八个内置平台在 PageLens 内完成；不在内置列表里的平台会记入 unsupportedPlatforms",
+        },
         digest: { type: "string", description: "微信公众号摘要（可选）" },
         author: { type: "string", description: "微信公众号作者（可选）" },
         articleId: { type: "string", description: "稳定文章 ID，用于草稿账本去重对账（可选）" },
@@ -143,136 +494,9 @@ export function createArticleBridgeTools(env, { obj, trusted, withBusyRetry, pag
         },
       }),
       async execute(args, ctx) {
-        const { platforms, hasWechat, otherPlatforms } = splitArticlePlatforms(args.platforms, {
-          defaultToWechat: true,
-        });
-        if (!platforms.length) {
-          throw new BridgeError(ERROR_CODES.BAD_ARGS, "至少需要指定一个目标平台。");
-        }
-
-        const directHtml = String(args.wechatHtml ?? args.html ?? "").trim();
-        const shouldReadDoocs = hasWechat && (
-          args.fromDoocs === true || (!directHtml && args.fromDoocs !== false) || args.sourceTabId != null
-        );
-
-        let doocsSource = null;
-        let wechatResult = null;
-        let otherResult = null;
-
-        if (hasWechat) {
-          ctx.authorizeUrl(`${WECHAT_ORIGIN}/`);
-          let wechatHtml = directHtml;
-          let title = String(args.title || "").trim();
-
-          if (shouldReadDoocs) {
-            try {
-              doocsSource = await readArticleFromDoocsTab(
-                {
-                  sourceTabId: args.sourceTabId,
-                  tabUrlIncludes: args.tabUrlIncludes || DEFAULT_DOOCS_URL_INCLUDES,
-                  sourceSelector: args.sourceSelector || DEFAULT_DOOCS_SELECTOR,
-                },
-                {
-                  tabs: env.tabs,
-                  inject: env.inject,
-                  authorizeTab: ctx.authorizeTab,
-                },
-              );
-            } catch (err) {
-              if (err instanceof BridgeError) throw err;
-              throw new BridgeError(ERROR_CODES.BAD_ARGS, err?.message || String(err));
-            }
-            if (!wechatHtml) wechatHtml = doocsSource.wechatHtml;
-            if (!title && doocsSource.inferredTitle) title = doocsSource.inferredTitle;
-          }
-
-          if (!title) {
-            throw new BridgeError(ERROR_CODES.BAD_ARGS, "缺少文章标题：请传 title，或在 Doocs 正文里包含一级标题。");
-          }
-          if (!wechatHtml) {
-            throw new BridgeError(ERROR_CODES.BAD_ARGS, "缺少已渲染正文：请先打开 localhost:8080 渲染文章，或传入 wechatHtml。");
-          }
-
-          const runWechat = env.runArticleDraft || runWechatDraftWorkflow;
-          wechatResult = await runWechat(
-            {
-              mode: "draft",
-              title,
-              wechatHtml,
-              ...(args.digest != null ? { digest: args.digest } : {}),
-              ...(args.author != null ? { author: args.author } : {}),
-              ...(args.articleId != null ? { articleId: args.articleId } : {}),
-              ...(args.expectedAccountId != null ? { expectedAccountId: args.expectedAccountId } : {}),
-              ...(args.expectedAccountName != null ? { expectedAccountName: args.expectedAccountName } : {}),
-              ...(args.expectedImages != null ? { expectedImages: args.expectedImages } : {}),
-              ...(args.coverPolicy != null ? { coverPolicy: args.coverPolicy } : {}),
-            },
-            {
-              cdp: ctx.settings?.cdpInput !== false ? env.cdp : undefined,
-              cdpEnabled: ctx.settings?.cdpInput !== false,
-              signal: ctx.signal,
-            },
-          );
-        }
-
-        if (otherPlatforms.length) {
-          const bridgeCall = env.doocsBridgeCall || createInternalDoocsBridgeCall(ctx);
-          try {
-            otherResult = await runDoocsOtherPlatformsSync(
-              {
-                platforms: otherPlatforms,
-                confirm: args.confirmOtherPlatforms === true,
-                openDialog: args.openOtherDialog === true,
-                waitSec: args.waitSec ?? 15,
-                tabUrlIncludes: args.tabUrlIncludes || DEFAULT_DOOCS_URL_INCLUDES,
-                sourceTabId: args.sourceTabId ?? doocsSource?.tabId ?? null,
-              },
-              { bridgeCall, sleep },
-            );
-          } catch (err) {
-            if (err instanceof BridgeError) throw err;
-            otherResult = {
-              ok: false,
-              verified: false,
-              state: "failed",
-              legacyBridge: true,
-              wanted: otherPlatforms,
-              error: err?.message || String(err),
-            };
-          }
-        }
-
-        const wechatOk = !hasWechat || (
-          wechatResult?.ok === true &&
-          (wechatResult?.status === "draft_verified" || wechatResult?.state === "draft_verified")
-        );
-        const otherOk = !otherPlatforms.length || (
-          otherResult?.ok === true || otherResult?.dispatched === true || otherResult?.confirmed === true
-        );
-        const summary = summarizeArticlePublishResult({
-          platforms,
-          wechat: wechatResult,
-          otherPlatforms: otherResult,
-        });
-
-        return {
-          ok: wechatOk && otherOk,
-          summary,
-          platforms,
-          ...(doocsSource
-            ? {
-                source: {
-                  tabId: doocsSource.tabId,
-                  tabUrl: doocsSource.tabUrl,
-                  selector: doocsSource.selector,
-                  inferredTitle: doocsSource.inferredTitle || null,
-                  stats: doocsSource.stats,
-                },
-              }
-            : {}),
-          ...(wechatResult ? { wechat: wechatResult } : {}),
-          ...(otherResult ? { otherPlatforms: otherResult } : {}),
-        };
+        const useLegacy = args.legacyDoocsCose === true || typeof env.doocsBridgeCall === "function";
+        if (useLegacy) return executeLegacyDoocsPublish(args, ctx);
+        return executeBuiltinPublish(args, ctx);
       },
     },
     {
@@ -291,10 +515,35 @@ export function createArticleBridgeTools(env, { obj, trusted, withBusyRetry, pag
         ctx.authorizeUrl(`${WECHAT_ORIGIN}/`);
         const reconcile = env.reconcileArticleStatus || reconcileWechatDraftStatus;
         const result = await reconcile(args || {}, { signal: ctx.signal });
-        return {
+        const payload = {
           ...result,
           summary: summarizeArticlePublishResult({ wechat: result }),
         };
+        try {
+          const multiRun = (env.getMultiPlatformRunStatus || getMultiPlatformRunStatus)(args || {});
+          if (multiRunIsPresent(multiRun)) payload.multiRun = multiRun;
+        } catch {
+          // WeChat status stays readable when the multi-platform ledger is unavailable.
+        }
+        return payload;
+      },
+    },
+    {
+      name: "article_publish_accounts",
+      scope: "page:read",
+      focus: "none",
+      needsTab: false,
+      description: "只读检查微信公众号和八个内置平台（知乎、小红书、B站、抖音、掘金、CSDN、头条、网易号）的登录状态。不改页面，不发布。",
+      parameters: obj({
+        platforms: {
+          type: "array",
+          items: { type: "string" },
+          description: "要检查登录状态的平台列表，省略则检查微信公众号 + 全部 8 个内置平台",
+        },
+      }),
+      async execute(args) {
+        const raw = await (env.checkMultiPlatformAccounts || checkMultiPlatformAccounts)(args?.platforms);
+        return normalizeAccountCheck(raw);
       },
     },
   ];
