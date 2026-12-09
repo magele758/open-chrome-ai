@@ -559,13 +559,15 @@ async function executeLoop({
               return { allow: false, reason: err.message };
             }
           }
+          let sourceTabUrl = "";
           if (args?.sourceTabId != null && args?.sourceTabId !== "") {
             const sourceTid = Number(args.sourceTabId);
             if (!Number.isInteger(sourceTid) || sourceTid < 1) {
               return { allow: false, reason: "sourceTabId 必须是正整数。" };
             }
             try {
-              await tabInWindow(sourceTid, scopeWindowId);
+              const sourceTab = await tabInWindow(sourceTid, scopeWindowId);
+              sourceTabUrl = String(sourceTab?.url || "");
             } catch (err) {
               return { allow: false, reason: err.message };
             }
@@ -593,6 +595,7 @@ async function executeLoop({
             hitlMode,
             sessionOverride,
             targetUrl,
+            sourceTabUrl,
             userUrl: hitlUserUrl,
             approvedOrigins: session.hitlApprovedOrigins,
             injectionSuspected: session.injectionSuspected,

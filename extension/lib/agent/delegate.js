@@ -367,11 +367,20 @@ export function createDelegateManager({
         }
       }
       const elementText = args?.index != null && run.refLabel ? run.refLabel(refTab, args.index) : "";
+      let sourceTabUrl = "";
+      if (args?.sourceTabId != null && args?.sourceTabId !== "" && typeof run.getTabUrl === "function") {
+        try {
+          sourceTabUrl = String((await run.getTabUrl(Number(args.sourceTabId))) || "");
+        } catch {
+          sourceTabUrl = "";
+        }
+      }
       const d = decideToolCall({
         toolName,
         args,
         hitlMode,
         targetUrl,
+        sourceTabUrl,
         userUrl: task.sourceUrl,
         capsule: task.capsule,
         taint: getTaint(),

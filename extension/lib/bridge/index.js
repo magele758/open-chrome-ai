@@ -287,6 +287,25 @@ export function createBridge(env = createDefaultEnv()) {
     }
     if (restrictedUrl(tab.url)) throw new BridgeError(ERROR_CODES.TAB_RESTRICTED, `受限页：${tab.url || "(空)"}`);
     if (!urlAllowed(tab.url, settings, auth)) throw originDenied(`标签 ${tabId}`, tab.url, auth);
+    if (auth?.record?.kind === "task") {
+      const bind = auth.record.bind || {};
+      if (Number.isInteger(bind.windowId) && tab.windowId !== bind.windowId) {
+        throw new BridgeError(ERROR_CODES.TASK_SCOPE_VIOLATION, `标签 ${tabId} 不在任务 token 绑定的窗口（${bind.windowId}）内。`, {
+          retryable: false,
+          details: { tabId, windowId: tab.windowId, boundWindowId: bind.windowId },
+        });
+      }
+      const boundTabs = new Set([
+        ...(Array.isArray(bind.tabIds) ? bind.tabIds : []),
+        ...(getAdoptedTabs(auth.record.id) || []),
+      ]);
+      if (boundTabs.size > 0 && !boundTabs.has(tab.id)) {
+        throw new BridgeError(ERROR_CODES.TASK_SCOPE_VIOLATION, `标签 ${tabId} 不在任务 token 绑定的标签范围内。`, {
+          retryable: false,
+          details: { tabId, boundTabIds: [...boundTabs] },
+        });
+      }
+    }
     return tab;
   }
 
@@ -520,6 +539,12 @@ export function createBridge(env = createDefaultEnv()) {
           : null,
         authorizeTab: (id) => authorizeTab(id, settings, auth),
         authorizeUrl: (url) => authorizeUrl(url, settings, auth),
+        taskBind: auth?.record?.kind === "task"
+          ? {
+              ...(auth.record.bind || {}),
+              adoptedTabIds: getAdoptedTabs(auth.record.id) || [],
+            }
+          : null,
         checkTabLease: (id) => {
           leases.check(id, owner(auth));
           const activeFlow = flowRuns.get(id);
@@ -552,6 +577,18 @@ export function createBridge(env = createDefaultEnv()) {
             const hinted = await tool.trustHint(req.args, ctx);
             if (typeof hinted === "string") elementText = hinted;
           }
+          let sourceTabUrl = "";
+          if (req.args?.sourceTabId != null && req.args?.sourceTabId !== "") {
+            const sid = Number(req.args.sourceTabId);
+            if (Number.isInteger(sid) && sid > 0) {
+              try {
+                const st = await env.tabs.get(sid);
+                sourceTabUrl = String(st?.url || "");
+              } catch {
+                sourceTabUrl = "";
+              }
+            }
+          }
           if (auth.record.kind === "task") {
             enforceTaskTokenGuards(auth.record, req, {
               now: env.now(),
@@ -560,6 +597,7 @@ export function createBridge(env = createDefaultEnv()) {
               settings,
               tab: ctx.tab,
               targetUrl: ctx.tab?.url || String(req.args?.url || ""),
+              sourceTabUrl,
               sourceUrl: ctx.tab?.url || "",
               elementText,
               callCount: effectiveTaskCalls(auth.record),
@@ -570,6 +608,7 @@ export function createBridge(env = createDefaultEnv()) {
             record: auth.record,
             settings,
             targetUrl: ctx.tab?.url || "",
+            sourceTabUrl,
             elementText,
             approvals,
             sessionId: auth.sessionId,

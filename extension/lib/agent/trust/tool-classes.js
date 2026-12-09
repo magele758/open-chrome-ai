@@ -226,6 +226,7 @@ export function isToolPrivileged(toolName, args = {}, origin = {}) {
   if (toolName === "run_shell") return true;
   if (toolName === "cose_publish") return true;
   if (toolName === "article_wechat_draft" || toolName === "article_multi_draft" || toolName === "article_publish_draft") return true;
+  if (toolName === "article_platform_accounts" || toolName === "article_publish_accounts") return true;
   if ((toolName === "article_wechat_status" || toolName === "article_publish_status") && args?.reverify === true) return true;
   if (toolName === "close_tab" || toolName === "close_task_group" || toolName === "close_tab_group" || toolName === "delete_saved_tab_group") return true;
   if (toolName === "save_tab_group" && args?.closeAfterSave === true) return true;

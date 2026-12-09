@@ -118,9 +118,17 @@ function doocsPageUrl(args) {
   return parseExplicitSourceUrl(rawHost);
 }
 
-function checkArticleSourceEgress(toolName, args, allowed, where) {
+function checkArticleSourceEgress(toolName, args, allowed, where, { sourceTabUrl = "" } = {}) {
   if (!willReadArticleSourceTab(toolName, args)) return { ok: true };
-  if (args?.sourceTabId != null) return { ok: true };
+  if (args?.sourceTabId != null) {
+    if (!sourceTabUrl) {
+      return hit("input", "", "按标签 ID 读取源页时无法确认来源站点，已拦截");
+    }
+    if (!allowed(sourceTabUrl)) {
+      return hit("input", sourceTabUrl, `源标签页 ${where(sourceTabUrl)} 不在声明的目的地里`);
+    }
+    return { ok: true };
+  }
   const srcUrl = doocsPageUrl(args);
   if (!srcUrl) {
     return hit("input", "", "源页面匹配规则过于宽泛，无法确定来源站点");
@@ -168,8 +176,8 @@ function platformDestinationAllowed(id, allowed) {
  * each target platform domain must be allowed. Native execute still authorizeUrl's the
  * real publish URL.
  */
-function checkArticlePublishEgress(toolName, args, allowed, where, { doocsFallback }) {
-  const sourceCheck = checkArticleSourceEgress(toolName, args, allowed, where);
+function checkArticlePublishEgress(toolName, args, allowed, where, { doocsFallback, sourceTabUrl = "" }) {
+  const sourceCheck = checkArticleSourceEgress(toolName, args, allowed, where, { sourceTabUrl });
   if (!sourceCheck.ok) return sourceCheck;
 
   const { hasWechat, otherPlatforms } = splitArticlePlatforms(args?.platforms, { defaultToWechat: true });
@@ -219,7 +227,7 @@ function hit(channel, destination, reason) {
  * @param {object} args
  * @param {{ targetUrl?: string, policy: ReturnType<typeof buildEgressPolicy> }} ctx
  */
-export function checkEgress(toolName, args = {}, { targetUrl = "", policy } = {}) {
+export function checkEgress(toolName, args = {}, { targetUrl = "", sourceTabUrl = "", policy } = {}) {
   const allowed = (url) => Boolean(policy?.isAllowed(url));
   const where = (url) => urlHost(url) || String(url || "未知目的地").slice(0, 80);
   switch (toolName) {
@@ -270,7 +278,7 @@ export function checkEgress(toolName, args = {}, { targetUrl = "", policy } = {}
       return bad ? hit("publish", "", `发布平台 ${bad} 不在声明的目的地里`) : { ok: true };
     }
     case "article_wechat_draft": {
-      const sourceCheck = checkArticleSourceEgress("article_wechat_draft", args, allowed, where);
+      const sourceCheck = checkArticleSourceEgress("article_wechat_draft", args, allowed, where, { sourceTabUrl });
       if (!sourceCheck.ok) return sourceCheck;
       const url = targetUrl || "https://mp.weixin.qq.com/";
       return allowed(url) ? { ok: true } : hit("input", url, "微信公众号草稿写入不在声明的目的地里");
@@ -281,9 +289,9 @@ export function checkEgress(toolName, args = {}, { targetUrl = "", policy } = {}
       return allowed(url) ? { ok: true } : hit("article_status", url, "微信公众号草稿状态查询/回读不在声明的目的地里");
     }
     case "article_publish_draft":
-      return checkArticlePublishEgress("article_publish_draft", args, allowed, where, { doocsFallback: true });
+      return checkArticlePublishEgress("article_publish_draft", args, allowed, where, { doocsFallback: true, sourceTabUrl });
     case "article_multi_draft":
-      return checkArticlePublishEgress("article_multi_draft", args, allowed, where, { doocsFallback: false });
+      return checkArticlePublishEgress("article_multi_draft", args, allowed, where, { doocsFallback: false, sourceTabUrl });
     case "article_publish_accounts": {
       const requested = Array.isArray(args?.platforms) ? args.platforms : [];
       if (!requested.length) {

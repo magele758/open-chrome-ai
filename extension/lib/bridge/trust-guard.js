@@ -90,8 +90,8 @@ export function matchTokenIrreversible(toolName, args = {}, settings = {}, { tar
  *   | { ok: false, code: "EGRESS_NOT_ALLOWED", egress: object }
  *   | { ok: false, code: "CONFIRMATION_REQUIRED", irreversible: object }}
  */
-export function checkTokenCall(toolName, args = {}, { record, settings = {}, targetUrl = "", elementText = "" } = {}) {
-  const egress = checkEgress(EGRESS_ALIASES[toolName] || toolName, args, { targetUrl, policy: tokenEgressPolicy(record) });
+export function checkTokenCall(toolName, args = {}, { record, settings = {}, targetUrl = "", sourceTabUrl = "", elementText = "" } = {}) {
+  const egress = checkEgress(EGRESS_ALIASES[toolName] || toolName, args, { targetUrl, sourceTabUrl, policy: tokenEgressPolicy(record) });
   if (!egress.ok) return { ok: false, code: ERROR_CODES.EGRESS_NOT_ALLOWED, egress };
   const irreversible = toolWillReject(toolName, args) ? null : matchTokenIrreversible(toolName, args, settings, { targetUrl, elementText });
   if (!irreversible) return { ok: true, irreversible: null };
@@ -103,8 +103,8 @@ export function checkTokenCall(toolName, args = {}, { record, settings = {}, tar
  * 判定并落实：放行返回 { confirmed, irreversible, optOut }；否则抛 BridgeError。
  * approvals：approval-queue（enqueue / consumeApproved / consumeRejected）。
  */
-export async function enforceTokenGuards(toolName, args = {}, { record, settings = {}, targetUrl = "", elementText = "", approvals, sessionId = "" } = {}) {
-  const verdict = checkTokenCall(toolName, args, { record, settings, targetUrl, elementText });
+export async function enforceTokenGuards(toolName, args = {}, { record, settings = {}, targetUrl = "", sourceTabUrl = "", elementText = "", approvals, sessionId = "" } = {}) {
+  const verdict = checkTokenCall(toolName, args, { record, settings, targetUrl, sourceTabUrl, elementText });
   if (verdict.ok) return { confirmed: false, irreversible: verdict.irreversible?.id || null, optOut: verdict.optOut === true };
 
   if (verdict.code === ERROR_CODES.EGRESS_NOT_ALLOWED) {
@@ -438,8 +438,10 @@ export function enforceTaskTokenGuards(record, request, ctx = {}) {
   const boundWindowId = Number.isInteger(bind.windowId) ? bind.windowId : null;
   const allowNewTabs = bind.allowNewTabs === true;
 
-  if (toolName === "open_tab" || toolName === "create_window") {
-    if (!allowNewTabs) {
+  if (toolName === "open_tab" || toolName === "create_window" || toolName === "article_publish_draft") {
+    const createsTabs = toolName !== "article_publish_draft"
+      || !(args?.legacyDoocsCose === true && args?.confirmOtherPlatforms === false);
+    if (createsTabs && !allowNewTabs) {
       throw new BridgeError(ERROR_CODES.TASK_SCOPE_VIOLATION, `任务 token 未允许新建标签或窗口（allowNewTabs=false）：${toolName}`, {
         retryable: false,
         details: { tool: toolName, allowNewTabs: false },
@@ -485,6 +487,7 @@ export function enforceTaskTokenGuards(record, request, ctx = {}) {
       toolName: mappedTool,
       args,
       targetUrl,
+      sourceTabUrl: String(ctx.sourceTabUrl || ""),
       userUrl: sourceUrl,
       capsule: record.capsule || null,
       taint: record.taint || "data",

@@ -164,21 +164,32 @@ export function parseExplicitSourceUrl(raw) {
   }
 }
 
+function effectivePort(u) {
+  return u.port || (u.protocol === "https:" ? "443" : "80");
+}
+
 /**
  * Strictly match a browser tab URL against a source tab pattern by host/port/path prefix,
- * preventing query-string spoofing (e.g. https://evil.com/?localhost:8080) or wildcard matches.
+ * preventing query-string spoofing (e.g. https://evil.com/?localhost:8080), wildcard matches,
+ * or cross-port matches when a pattern uses a default port.
  */
 export function tabMatchesSourcePattern(tabUrl, rawPattern) {
   const explicit = parseExplicitSourceUrl(rawPattern);
   if (!explicit) return false;
   try {
+    const trimmed = String(rawPattern || "").trim();
+    const hasScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed);
     const target = new URL(String(tabUrl || ""));
     const pattern = new URL(explicit);
     if (!/^https?:$/.test(target.protocol) || !/^https?:$/.test(pattern.protocol)) return false;
-    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(String(rawPattern || "").trim()) && target.protocol !== pattern.protocol) {
+    if (hasScheme) {
+      if (target.protocol !== pattern.protocol) return false;
+      if (effectivePort(target) !== effectivePort(pattern)) return false;
+    } else if (pattern.port) {
+      if (target.port !== pattern.port) return false;
+    } else if (target.port !== "") {
       return false;
     }
-    if (pattern.port && target.port !== pattern.port) return false;
     if (target.hostname.toLowerCase() !== pattern.hostname.toLowerCase()) return false;
     if (pattern.pathname && pattern.pathname !== "/" && !target.pathname.startsWith(pattern.pathname)) return false;
     return true;
@@ -187,9 +198,15 @@ export function tabMatchesSourcePattern(tabUrl, rawPattern) {
   }
 }
 
-/** Whether an article draft tool invocation will read DOM content from an open browser tab. */
+/** Whether an article draft tool invocation will read or drive DOM content on an open source tab. */
 export function willReadArticleSourceTab(toolName, args = {}) {
   if (args?.fromDoocs === true || args?.sourceTabId != null) return true;
+  if (
+    toolName === "article_publish_draft"
+    && (args?.legacyDoocsCose === true || typeof args?.confirmOtherPlatforms === "boolean")
+  ) {
+    return true;
+  }
   if (toolName === "article_wechat_draft") {
     return Boolean(args?.tabUrlIncludes) || Boolean(args?.sourceSelector);
   }

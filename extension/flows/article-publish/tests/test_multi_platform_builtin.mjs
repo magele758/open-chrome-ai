@@ -905,6 +905,7 @@ describe("built-in multi-platform publisher", { concurrency: 1 }, () => {
         kind: "task",
         origins: ["https://www.zhihu.com", "https://zhuanlan.zhihu.com"],
         egress: [],
+        bind: { allowNewTabs: true },
         capsule: zhihuOnlyCapsule,
         taint: "data",
         delegationDepth: 1,
@@ -915,6 +916,25 @@ describe("built-in multi-platform publisher", { concurrency: 1 }, () => {
     assert.equal(zhihuAllowed.ok, true);
     assert.equal(zhihuAllowed.decision?.decision, "allow");
 
+    // Task Token with allowNewTabs=false cannot invoke article_publish_draft (opens editor tabs)
+    assert.throws(
+      () => enforceTaskTokenGuards(
+        {
+          id: "tok-no-new-tabs",
+          kind: "task",
+          origins: ["https://www.zhihu.com", "https://zhuanlan.zhihu.com"],
+          egress: [],
+          bind: { allowNewTabs: false },
+          capsule: zhihuOnlyCapsule,
+          taint: "data",
+          delegationDepth: 1,
+        },
+        { tool: "article_publish_draft", args: { platforms: ["知乎"], title: "T", markdown: "# hi" } },
+        {},
+      ),
+      (err) => err?.code === ERROR_CODES.TASK_SCOPE_VIOLATION,
+    );
+
     // Task Token article_publish_draft with mode="publish" on Zhihu requires confirmation
     assert.throws(
       () => enforceTaskTokenGuards(
@@ -923,6 +943,7 @@ describe("built-in multi-platform publisher", { concurrency: 1 }, () => {
           kind: "task",
           origins: ["https://www.zhihu.com", "https://zhuanlan.zhihu.com"],
           egress: [],
+          bind: { allowNewTabs: true },
           capsule: normalizeCapsule({ principal: "agent", origins: ["zhihu.com"], platforms: ["zhihu"], actions: ["input", "publish"] }),
           taint: "data",
           delegationDepth: 1,
@@ -971,12 +992,133 @@ describe("built-in multi-platform publisher", { concurrency: 1 }, () => {
     assert.ok(flatDoocsUrls.includes("https://mp.weixin.qq.com/"));
     assert.ok(flatDoocsUrls.includes("http://localhost:8080/"));
 
-    // P1-1: cross-origin / arbitrary source tab scraping under TAINT_HIGH must NEVER auto-allow
-    const { tabMatchesSourcePattern } = await import("../contracts.js");
+    // P1-1 & P1-5: cross-origin / cross-port / arbitrary source tab scraping must NEVER auto-allow
+    const { tabMatchesSourcePattern, willReadArticleSourceTab } = await import("../contracts.js");
     assert.equal(tabMatchesSourcePattern("http://localhost:8080/md", "localhost:8080"), true);
+    assert.equal(tabMatchesSourcePattern("http://localhost:80/", "http://localhost"), true);
+    assert.equal(tabMatchesSourcePattern("http://localhost:9999/", "http://localhost"), false);
+    assert.equal(tabMatchesSourcePattern("http://localhost:9999/", "localhost"), false);
+    assert.equal(tabMatchesSourcePattern("https://doocs.example:8443/md", "doocs.example"), false);
+    assert.equal(tabMatchesSourcePattern("https://doocs.example/md", "doocs.example"), true);
     assert.equal(tabMatchesSourcePattern("https://evil.com/?localhost:8080", "localhost:8080"), false);
     assert.equal(tabMatchesSourcePattern("https://mail.google.com/", "/"), false);
     assert.equal(tabMatchesSourcePattern("https://mail.google.com/", "https://"), false);
+
+    // P1-4: legacyDoocsCose with inline content still marks source-tab access
+    assert.equal(
+      willReadArticleSourceTab("article_publish_draft", { legacyDoocsCose: true, markdown: "# inline", tabUrlIncludes: "evil.example" }),
+      true,
+    );
+    assert.throws(
+      () => enforceTaskTokenGuards(
+        {
+          id: "tok-legacy-inline",
+          kind: "task",
+          origins: ["https://mp.weixin.qq.com", "https://evil.example"],
+          egress: [],
+          bind: { allowNewTabs: true },
+          capsule: wechatOnlyCapsule,
+          taint: "high",
+          delegationDepth: 1,
+        },
+        {
+          tool: "article_publish_draft",
+          args: { platforms: ["微信公众号"], title: "T", markdown: "# hi", legacyDoocsCose: true, tabUrlIncludes: "https://evil.example" },
+        },
+        {},
+      ),
+      (err) => err?.code === ERROR_CODES.TASK_SCOPE_VIOLATION,
+    );
+
+    // P1-2 (egress on sourceTabId): blocks cross-origin sourceTabId even under sessionOverride & autonomous mode
+    const sourceTabOverrideBlocked = decideToolCall({
+      toolName: "article_multi_draft",
+      args: { platforms: ["微信公众号"], sourceTabId: 99, sourceSelector: "body" },
+      targetUrl: "https://mp.weixin.qq.com/",
+      sourceTabUrl: "https://mail.google.com/mail/u/0/",
+      userUrl: "https://mp.weixin.qq.com/",
+      capsule: wechatOnlyCapsule,
+      taint: "high",
+      attended: true,
+      sessionOverride: true,
+      hitlMode: "autonomous",
+    });
+    assert.equal(sourceTabOverrideBlocked.needsConfirmation, true);
+    assert.equal(sourceTabOverrideBlocked.egress?.code, ERROR_CODES.EGRESS_NOT_ALLOWED);
+
+    const sourceTabMissingUrlBlocked = decideToolCall({
+      toolName: "article_multi_draft",
+      args: { platforms: ["微信公众号"], sourceTabId: 99 },
+      targetUrl: "https://mp.weixin.qq.com/",
+      sourceTabUrl: "",
+      userUrl: "https://mp.weixin.qq.com/",
+      capsule: wechatOnlyCapsule,
+      taint: "clean",
+      attended: false,
+    });
+    assert.equal(sourceTabMissingUrlBlocked.decision, "deny");
+    assert.equal(sourceTabMissingUrlBlocked.code, ERROR_CODES.EGRESS_NOT_ALLOWED);
+
+    // P1-1 (isToolPrivileged): TAINT_CLEAN wildcard delegation cannot bypass capsule for article_platform_accounts
+    const cleanWildcardAccountDenied = decideToolCall({
+      toolName: "article_platform_accounts",
+      args: { platforms: ["知乎"] },
+      capsule: wechatOnlyCapsule,
+      tokenEgress: ["*"],
+      taint: "clean",
+      attended: false,
+      userUrl: "https://mp.weixin.qq.com/",
+    });
+    assert.equal(cleanWildcardAccountDenied.inCapsule, false);
+    assert.equal(cleanWildcardAccountDenied.decision, "deny");
+
+    // P0: window-bound sidepanel article_multi_draft discovers Doocs tab in its bound window via chrome.tabs.query
+    {
+      const prevChrome = globalThis.chrome;
+      const queryCalls = [];
+      let injectedTabId = null;
+      globalThis.chrome = {
+        runtime: { id: EXT, getManifest: () => ({ version: "0.0.0" }) },
+        storage: { local: { get: async () => ({}), set: async () => {} } },
+        tabs: {
+          query: async (q) => {
+            queryCalls.push(q);
+            const all = [
+              { id: 50, windowId: 99, url: "http://localhost:8080/other-window", active: true },
+              { id: 51, windowId: 7, url: "http://localhost:8080/bound-window", active: false },
+            ];
+            return q?.windowId != null ? all.filter((t) => t.windowId === q.windowId) : all;
+          },
+          get: async (id) => (id === 51
+            ? { id: 51, windowId: 7, url: "http://localhost:8080/bound-window" }
+            : { id: 50, windowId: 99, url: "http://localhost:8080/other-window" }),
+        },
+        scripting: {
+          executeScript: async ({ target, func }) => {
+            injectedTabId = target.tabId;
+            if (func?.name === "plReadRenderedHtml") {
+              return [{ result: { ok: true, html: "<section><h1>窗口内文章</h1><p>正文内容</p></section>", stats: { chars: 12 } } }];
+            }
+            return [{ result: { title: "窗口内文章", source: "h1" } }];
+          },
+        },
+      };
+      try {
+        const { createAgentTools } = await import("../../../lib/agent/tools.js");
+        const list = createAgentTools({
+          getTabId: () => 51,
+          getWindowId: () => 7,
+          requireWindowId: true,
+        });
+        const draftTool = list.find((t) => t.name === "article_multi_draft");
+        const out = JSON.parse(await draftTool.execute({ platforms: ["不支持平台测试"], fromDoocs: true }));
+        assert.equal(queryCalls.some((q) => q && q.windowId === 7), true);
+        assert.equal(injectedTabId, 51);
+        assert.equal(out.source?.tabId, 51);
+      } finally {
+        globalThis.chrome = prevChrome;
+      }
+    }
 
     const scrapeByUrl = decideToolCall({
       toolName: "article_multi_draft",
@@ -1002,7 +1144,7 @@ describe("built-in multi-platform publisher", { concurrency: 1 }, () => {
     assert.equal(scrapeByTabId.inCapsule, false);
     assert.equal(scrapeByTabId.needsConfirmation, true);
 
-    // Task Token bind.tabIds strictly enforces sourceTabId
+    // Task Token bind.tabIds strictly enforces sourceTabId (even when allowNewTabs=true)
     assert.throws(
       () => enforceTaskTokenGuards(
         {
@@ -1010,7 +1152,7 @@ describe("built-in multi-platform publisher", { concurrency: 1 }, () => {
           kind: "task",
           origins: ["https://mp.weixin.qq.com", "http://localhost:8080"],
           egress: [],
-          bind: { tabIds: [10] },
+          bind: { tabIds: [10], allowNewTabs: true },
           capsule: wechatOnlyCapsule,
           taint: "clean",
           delegationDepth: 1,
@@ -1020,6 +1162,69 @@ describe("built-in multi-platform publisher", { concurrency: 1 }, () => {
       ),
       (err) => err?.code === ERROR_CODES.TASK_SCOPE_VIOLATION,
     );
+
+    // Task Token bind.windowId & bind.tabIds enforced end-to-end inside bridge.call article_publish_draft
+    {
+      const taskTok = generateToken();
+      const seenDeps = [];
+      const taskRecord = {
+        id: "tok_task_bound_win",
+        kind: "task",
+        name: "task-worker",
+        hash: await hashToken(taskTok),
+        scopes: [...SCOPE_PRESETS.operate],
+        origins: ["http://localhost:8080", "https://mp.weixin.qq.com", "https://zhuanlan.zhihu.com"],
+        egress: [],
+        bind: { windowId: 7, tabIds: [10], allowNewTabs: true },
+        taint: "clean",
+        delegationDepth: 1,
+        createdAt: 1000,
+        expiresAt: null,
+        revokedAt: null,
+      };
+      const tabs = [
+        { id: 9, windowId: 99, url: "http://localhost:8080/other-win", active: true },
+        { id: 10, windowId: 7, url: "http://localhost:8080/bound-win", active: false },
+        { id: 11, windowId: 7, url: "http://localhost:8080/unbound-tab", active: true },
+      ];
+      const injectedIds = [];
+      const b = createBridge({
+        getSettings: async () => ({ agentBridgeEnabled: true, agentBridgeOrigins: taskRecord.origins, cdpInput: false }),
+        tabs: {
+          query: async () => tabs,
+          get: async (id) => tabs.find((t) => t.id === id) || null,
+          create: async () => ({ id: 99, windowId: 7 }),
+          update: async () => null,
+        },
+        inject: async (tid, fn) => {
+          injectedIds.push(tid);
+          if (fn?.name === "plReadRenderedHtml") {
+            return { ok: true, html: "<section><h1>绑定标题</h1><p>绑定正文</p></section>", stats: { chars: 10 } };
+          }
+          return { title: "绑定标题", source: "h1" };
+        },
+        runJs: async () => ({ ok: true, result: null }),
+        cdp: { send: async () => ({}) },
+        clipboard: { write: async () => ({}) },
+        platform: () => "mac",
+        sleep: async () => {},
+        now: () => 2000,
+        extensionVersion: () => "0.12.1",
+        getAgentTokens: async () => [taskRecord],
+        async runMultiPlatformPublish(input, deps) {
+          seenDeps.push({ input, deps });
+          return { ok: true, mode: input.mode, summary: "知乎已存草稿", results: [{ id: "zhihu", ok: true, status: "draft_saved" }] };
+        },
+      });
+      const res = await b.call(
+        { id: "task-bound-1", tool: "article_publish_draft", args: { platforms: ["知乎"], fromDoocs: true } },
+        { session: { token: taskTok, sessionId: "s-task-1", agentName: "task-worker" } },
+      );
+      assert.equal(res.ok, true, JSON.stringify(res));
+      assert.ok(injectedIds.every((id) => id === 10), `must only read bound tab 10, saw ${injectedIds}`);
+      assert.equal(seenDeps[0]?.deps?.windowId, 7);
+      assert.equal(seenDeps[0]?.deps?.requireWindowId, true);
+    }
 
     // P1-2: capsule isolation for article_platform_accounts / article_publish_accounts under wildcard delegation & tainted Task Token
     const wildcardAccountDenied = decideToolCall({

@@ -1611,7 +1611,7 @@ export function createAgentTools(ctx) {
                 listTabs: enforceWindow
                   ? async () => {
                       if (scopedWindow == null) return [];
-                      return tabQuery(scopedWindow);
+                      return chrome.tabs.query(tabQuery(scopedWindow));
                     }
                   : null,
               },
@@ -1744,7 +1744,7 @@ export function createAgentTools(ctx) {
                 listTabs: enforceWindow
                   ? async () => {
                       if (scopedWindow == null) return [];
-                      return tabQuery(scopedWindow);
+                      return chrome.tabs.query(tabQuery(scopedWindow));
                     }
                   : null,
               },

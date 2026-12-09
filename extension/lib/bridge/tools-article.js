@@ -154,7 +154,7 @@ export function createArticleBridgeTools(env, { obj, trusted, withBusyRetry, pag
     return async function internalBridgeCall(tool, args = {}) {
       if (tool === "list_tabs") {
         const needle = String(args.query || "").toLowerCase();
-        const tabs = await env.tabs.query({});
+        const tabs = scopedTaskTabs(await env.tabs.query({}), ctx.taskBind);
         const out = [];
         for (const tab of tabs || []) {
           if (!tab?.url) continue;
@@ -201,11 +201,27 @@ export function createArticleBridgeTools(env, { obj, trusted, withBusyRetry, pag
   }
 
   function publisherDeps(ctx) {
+    const boundWindowId = Number.isInteger(ctx.taskBind?.windowId) ? ctx.taskBind.windowId : undefined;
     return {
       cdp: ctx.settings?.cdpInput !== false ? env.cdp : undefined,
       cdpEnabled: ctx.settings?.cdpInput !== false,
+      ...(boundWindowId != null ? { windowId: boundWindowId, requireWindowId: true } : {}),
       signal: ctx.signal,
     };
+  }
+
+  function scopedTaskTabs(tabs, taskBind) {
+    if (!taskBind || !Array.isArray(tabs)) return Array.isArray(tabs) ? tabs : [];
+    const boundWindowId = Number.isInteger(taskBind.windowId) ? taskBind.windowId : null;
+    const boundTabs = new Set([
+      ...(Array.isArray(taskBind.tabIds) ? taskBind.tabIds : []),
+      ...(Array.isArray(taskBind.adoptedTabIds) ? taskBind.adoptedTabIds : []),
+    ]);
+    return tabs.filter((t) => {
+      if (boundWindowId != null && t?.windowId !== boundWindowId) return false;
+      if (boundTabs.size > 0 && !boundTabs.has(t?.id)) return false;
+      return true;
+    });
   }
 
   async function readDoocsOnce(args, ctx) {
@@ -220,6 +236,7 @@ export function createArticleBridgeTools(env, { obj, trusted, withBusyRetry, pag
           tabs: env.tabs,
           inject: env.inject,
           authorizeTab: ctx.authorizeTab,
+          listTabs: async () => scopedTaskTabs(await env.tabs.query({}), ctx.taskBind),
         },
       );
     } catch (err) {
