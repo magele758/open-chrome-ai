@@ -12,6 +12,7 @@ import {
   BUILTIN_MULTI_PLATFORM_IDS,
   MULTI_PLATFORM_STATES,
   canonicalPlatformId,
+  tabMatchesSourcePattern,
 } from "./contracts.js";
 
 export const DEFAULT_DOOCS_URL_INCLUDES = "localhost:8080";
@@ -318,7 +319,7 @@ export async function readArticleFromDoocsTab(
       ? await listTabs(urlPart)
       : await tabs?.query?.({});
     const matches = (Array.isArray(allTabs) ? allTabs : []).filter((t) =>
-      String(t?.url || "").includes(urlPart),
+      tabMatchesSourcePattern(t?.url, urlPart),
     );
     tab = matches.find((t) => t.active) || matches[0] || null;
     if (tab && authorizeTab) tab = await authorizeTab(tab.id);
@@ -499,7 +500,7 @@ export async function runDoocsOtherPlatformsSync(
   let tabId = Number.isInteger(Number(sourceTabId)) && Number(sourceTabId) > 0 ? Number(sourceTabId) : null;
   if (!tabId) {
     const tabs = await bridgeCall("list_tabs", { query: urlPart });
-    const tab = (Array.isArray(tabs) ? tabs : []).find((t) => String(t?.url || "").includes(urlPart));
+    const tab = (Array.isArray(tabs) ? tabs : []).find((t) => tabMatchesSourcePattern(t?.url, urlPart));
     if (!tab?.id) throw inputError(`没有找到 URL 含 ${urlPart} 的 Doocs 标签页。`);
     tabId = tab.id;
   }

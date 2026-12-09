@@ -96,7 +96,12 @@ import {
   listBuiltinPlatforms,
   runMultiPlatformPublish,
 } from "../../flows/article-publish/multi-platform-runtime.js";
-import { BUILTIN_MULTI_PLATFORM_IDS, canonicalPlatformId } from "../../flows/article-publish/contracts.js";
+import {
+  BUILTIN_MULTI_PLATFORM_IDS,
+  canonicalPlatformId,
+  parseExplicitSourceUrl,
+  willReadArticleSourceTab,
+} from "../../flows/article-publish/contracts.js";
 import { searchArtifacts, readArtifactPage } from "./artifact-store.js";
 
 const NOTES_KEY = "pagelensNotes";
@@ -1585,6 +1590,9 @@ export function createAgentTools(ctx) {
             Boolean(input.sourceSelector);
           let source = null;
           if (shouldReadDoocs) {
+            const boundWindowId = ctx.getWindowId?.();
+            const scopedWindow = Number.isInteger(boundWindowId) && boundWindowId >= 0 ? boundWindowId : null;
+            const enforceWindow = ctx.requireWindowId === true || scopedWindow != null;
             source = await readArticleFromDoocsTab(
               {
                 sourceTabId: input.sourceTabId,
@@ -1594,6 +1602,18 @@ export function createAgentTools(ctx) {
               {
                 tabs: chrome.tabs,
                 inject,
+                authorizeTab: enforceWindow
+                  ? async (tid) => {
+                      if (scopedWindow == null) throw new Error("缺少已绑定任务窗口，禁止跨窗口读取源标签。");
+                      return tabInWindow(tid, scopedWindow);
+                    }
+                  : null,
+                listTabs: enforceWindow
+                  ? async () => {
+                      if (scopedWindow == null) return [];
+                      return tabQuery(scopedWindow);
+                    }
+                  : null,
               },
             );
             if (!hasHtml) input.wechatHtml = source.wechatHtml;
@@ -1703,13 +1723,31 @@ export function createAgentTools(ctx) {
             (!hasContent && input.fromDoocs !== false);
           let source = null;
           if (shouldReadDoocs) {
+            const boundWindowId = ctx.getWindowId?.();
+            const scopedWindow = Number.isInteger(boundWindowId) && boundWindowId >= 0 ? boundWindowId : null;
+            const enforceWindow = ctx.requireWindowId === true || scopedWindow != null;
             source = await readArticleFromDoocsTab(
               {
                 sourceTabId: input.sourceTabId,
                 tabUrlIncludes: input.tabUrlIncludes || DEFAULT_DOOCS_URL_INCLUDES,
                 sourceSelector: input.sourceSelector || DEFAULT_DOOCS_SELECTOR,
               },
-              { tabs: chrome.tabs, inject },
+              {
+                tabs: chrome.tabs,
+                inject,
+                authorizeTab: enforceWindow
+                  ? async (tid) => {
+                      if (scopedWindow == null) throw new Error("缺少已绑定任务窗口，禁止跨窗口读取源标签。");
+                      return tabInWindow(tid, scopedWindow);
+                    }
+                  : null,
+                listTabs: enforceWindow
+                  ? async () => {
+                      if (scopedWindow == null) return [];
+                      return tabQuery(scopedWindow);
+                    }
+                  : null,
+              },
             );
             if (!String(input.wechatHtml || input.html || "").trim() && source.wechatHtml) input.wechatHtml = source.wechatHtml;
             if (!String(input.markdown || "").trim() && source.markdown) input.markdown = source.markdown;
@@ -2441,9 +2479,11 @@ export async function resolveHitlTargetUrl(toolName, args = {}, { getTabId, getT
  * 每项为 `{ label, urls }`；调用方需确保每一项至少有一个 http(s) URL 落入授权范围。
  */
 export async function resolveHitlTargetUrls(toolName, args = {}, opts = {}) {
-  if (toolName === "article_multi_draft") {
+  if (toolName === "article_multi_draft" || toolName === "article_wechat_draft") {
     const catalog = new Map(listBuiltinPlatforms().map((p) => [p.id, p]));
-    const wanted = Array.isArray(args?.platforms) && args.platforms.length ? args.platforms : ["微信公众号"];
+    const wanted = toolName === "article_wechat_draft"
+      ? ["微信公众号"]
+      : (Array.isArray(args?.platforms) && args.platforms.length ? args.platforms : ["微信公众号"]);
     const checks = [];
     for (const rawLabel of wanted) {
       const id = canonicalPlatformId(rawLabel);
@@ -2455,12 +2495,7 @@ export async function resolveHitlTargetUrls(toolName, args = {}, opts = {}) {
       const urls = desc?.publishUrl ? [desc.publishUrl] : [];
       checks.push({ label: String(rawLabel), urls });
     }
-    const hasContent = Boolean(String(args?.wechatHtml || args?.html || args?.markdown || "").trim());
-    const shouldReadDoocs =
-      args?.fromDoocs === true ||
-      args?.sourceTabId != null ||
-      (!hasContent && args?.fromDoocs !== false);
-    if (shouldReadDoocs) {
+    if (willReadArticleSourceTab(toolName, args)) {
       let doocsUrl = "";
       if (args?.sourceTabId != null && typeof opts.getTabUrl === "function") {
         try {
@@ -2468,9 +2503,8 @@ export async function resolveHitlTargetUrls(toolName, args = {}, opts = {}) {
         } catch {
           doocsUrl = "";
         }
-      } else {
-        const rawHost = String(args?.tabUrlIncludes || DEFAULT_DOOCS_URL_INCLUDES).trim() || DEFAULT_DOOCS_URL_INCLUDES;
-        doocsUrl = /^[a-z][a-z0-9+.-]*:\/\//i.test(rawHost) ? rawHost : `http://${rawHost}/`;
+      } else if (args?.sourceTabId == null) {
+        doocsUrl = parseExplicitSourceUrl(args?.tabUrlIncludes || DEFAULT_DOOCS_URL_INCLUDES);
       }
       checks.push({ label: "Doocs", urls: doocsUrl ? [doocsUrl] : [] });
     }

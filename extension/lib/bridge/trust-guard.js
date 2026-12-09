@@ -160,7 +160,6 @@ const BRIDGE_READ_ONLY_TOOLS = new Set([
   "events_unsubscribe",
   "events_poll",
   "article_publish_status",
-  "article_publish_accounts",
 ]);
 
 const TASK_TRUST_ALIASES = Object.freeze({
@@ -365,6 +364,9 @@ function collectReferencedTabIds(args, ctx) {
   const out = [];
   if (Number.isInteger(ctx?.tab?.id)) out.push(ctx.tab.id);
   if (Number.isInteger(args?.tabId)) out.push(args.tabId);
+  if (args?.sourceTabId != null && args?.sourceTabId !== "" && Number.isInteger(Number(args.sourceTabId))) {
+    out.push(Number(args.sourceTabId));
+  }
   if (Number.isInteger(args?.source?.tabId)) out.push(args.source.tabId);
   if (Number.isInteger(args?.groupWithTab)) out.push(args.groupWithTab);
   if (Array.isArray(args?.tabIds)) {

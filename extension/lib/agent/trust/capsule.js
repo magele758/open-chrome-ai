@@ -2,7 +2,13 @@
  * 意图胶囊：在任何页面内容进入上下文之前，从委托人（用户 prompt / 持 token 的外部 Agent）的指令里
  * 确定性地抽出授权范围。页面、PDF、字幕、工具结果永远不进入这里。
  */
-import { canonicalPlatformId } from "../../../flows/article-publish/contracts.js";
+import {
+  BUILTIN_MULTI_PLATFORM_IDS,
+  DEFAULT_ARTICLE_SOURCE_HOST,
+  canonicalPlatformId,
+  parseExplicitSourceUrl,
+  willReadArticleSourceTab,
+} from "../../../flows/article-publish/contracts.js";
 import { ACTION_CATEGORIES, toolCategory, urlHost, urlOrigin } from "./tool-classes.js";
 
 export const CAPSULE_VERSION = 1;
@@ -342,15 +348,39 @@ export function capsuleCovers(capsule, { toolName, args = {}, targetUrl = "", so
   const category = toolCategory(toolName, args);
   const has = (a) => capsule.actions.includes(a);
   const target = targetUrl || String(args?.url || "");
-  if (toolName === "article_multi_draft" || toolName === "article_publish_draft") {
-    const requested = Array.isArray(args?.platforms) && args.platforms.length ? args.platforms : ["微信公众号"];
-    const needsPublish = category === "publish";
+  if (toolName === "article_platform_accounts" || toolName === "article_publish_accounts") {
+    const requested = Array.isArray(args?.platforms) && args.platforms.length
+      ? args.platforms
+      : ["wechat", ...BUILTIN_MULTI_PLATFORM_IDS];
+    const missing = requested.filter((p) => !platformInCapsule(capsule, p));
+    return missing.length
+      ? { covered: false, why: `平台 ${missing.join("、")} 账号状态检查未授权` }
+      : { covered: true, why: "检查授权平台账号状态" };
+  }
+  if (toolName === "article_multi_draft" || toolName === "article_publish_draft" || toolName === "article_wechat_draft") {
+    const isWechatOnly = toolName === "article_wechat_draft";
+    const requested = isWechatOnly
+      ? ["微信公众号"]
+      : (Array.isArray(args?.platforms) && args.platforms.length ? args.platforms : ["微信公众号"]);
+    const needsPublish = !isWechatOnly && category === "publish";
     if (needsPublish ? !has("publish") : (!has("input") && !has("publish") && !has("send"))) {
       return { covered: false, why: needsPublish ? "未授权发布" : "未授权文章草稿写入" };
     }
     const missing = requested.filter((p) => !platformInCapsule(capsule, p));
     if (missing.length) {
       return { covered: false, why: `平台 ${missing.join("、")} 未授权` };
+    }
+    if (willReadArticleSourceTab(toolName, args)) {
+      if (args?.sourceTabId != null) {
+        return { covered: false, why: "按标签 ID 读取源页不在授权胶囊内" };
+      }
+      const srcUrl = parseExplicitSourceUrl(args?.tabUrlIncludes || DEFAULT_ARTICLE_SOURCE_HOST);
+      if (!srcUrl) {
+        return { covered: false, why: "源页面匹配规则不明确，不在授权胶囊内" };
+      }
+      if (!originInCapsule(capsule, srcUrl) && !sameOrigin(srcUrl, sourceUrl)) {
+        return { covered: false, why: `源页面 ${urlHost(srcUrl)} 不在授权胶囊内` };
+      }
     }
     return { covered: true, why: needsPublish ? "发布到授权平台" : "写入授权平台草稿" };
   }

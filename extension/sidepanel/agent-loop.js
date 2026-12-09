@@ -559,6 +559,17 @@ async function executeLoop({
               return { allow: false, reason: err.message };
             }
           }
+          if (args?.sourceTabId != null && args?.sourceTabId !== "") {
+            const sourceTid = Number(args.sourceTabId);
+            if (!Number.isInteger(sourceTid) || sourceTid < 1) {
+              return { allow: false, reason: "sourceTabId 必须是正整数。" };
+            }
+            try {
+              await tabInWindow(sourceTid, scopeWindowId);
+            } catch (err) {
+              return { allow: false, reason: err.message };
+            }
+          }
           const targetUrl = await resolveHitlTargetUrl(tool.name, args, {
             getTabId: () => (researchClient ? (researchClient.getActiveTabId() ?? taskTabId) : taskTabId),
             getTabUrl: async (tabId) => {

@@ -139,3 +139,60 @@ export const ARTICLE_INBOX_MAX_HTML_CHARS = 400_000;
 export const ARTICLE_INBOX_MAX_JOB_CHARS = 380_000;
 export const ARTICLE_INBOX_MAX_UTF8_BYTES = 900_000;
 export const WECHAT_DEFAULT_MIN_BODY_RATIO = 0.8;
+export const DEFAULT_ARTICLE_SOURCE_HOST = "localhost:8080";
+
+/**
+ * Parse an explicit http(s) source tab pattern (e.g. "localhost:8080" or "https://doocs.example/md").
+ * Rejects wildcard/bare substrings like "/", "http", "https://", "com" that would match arbitrary tabs.
+ */
+export function parseExplicitSourceUrl(raw) {
+  const s = String(raw || "").trim();
+  if (!s || /^https?:?\/{0,2}$/i.test(s) || /^\/+$/.test(s)) return "";
+  const candidate = /^[a-z][a-z0-9+.-]*:\/\//i.test(s) ? s : `http://${s}`;
+  try {
+    const u = new URL(candidate);
+    if (!/^https?:$/.test(u.protocol)) return "";
+    const host = u.hostname.toLowerCase();
+    if (!host) return "";
+    if (host === "localhost" || host === "127.0.0.1" || host === "[::1]" || /^\d+\.\d+\.\d+\.\d+$/.test(host)) {
+      return u.href;
+    }
+    if (!host.includes(".") || host.startsWith(".") || host.endsWith(".")) return "";
+    return u.href;
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * Strictly match a browser tab URL against a source tab pattern by host/port/path prefix,
+ * preventing query-string spoofing (e.g. https://evil.com/?localhost:8080) or wildcard matches.
+ */
+export function tabMatchesSourcePattern(tabUrl, rawPattern) {
+  const explicit = parseExplicitSourceUrl(rawPattern);
+  if (!explicit) return false;
+  try {
+    const target = new URL(String(tabUrl || ""));
+    const pattern = new URL(explicit);
+    if (!/^https?:$/.test(target.protocol) || !/^https?:$/.test(pattern.protocol)) return false;
+    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(String(rawPattern || "").trim()) && target.protocol !== pattern.protocol) {
+      return false;
+    }
+    if (pattern.port && target.port !== pattern.port) return false;
+    if (target.hostname.toLowerCase() !== pattern.hostname.toLowerCase()) return false;
+    if (pattern.pathname && pattern.pathname !== "/" && !target.pathname.startsWith(pattern.pathname)) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Whether an article draft tool invocation will read DOM content from an open browser tab. */
+export function willReadArticleSourceTab(toolName, args = {}) {
+  if (args?.fromDoocs === true || args?.sourceTabId != null) return true;
+  if (toolName === "article_wechat_draft") {
+    return Boolean(args?.tabUrlIncludes) || Boolean(args?.sourceSelector);
+  }
+  const hasContent = Boolean(String(args?.wechatHtml ?? args?.html ?? args?.markdown ?? "").trim());
+  return !hasContent && args?.fromDoocs !== false;
+}

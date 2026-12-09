@@ -5,7 +5,12 @@
  * 纯函数，侧栏拦截器与 bridge 共用；超出即 EGRESS_NOT_ALLOWED。
  */
 import { isUrlAllowed } from "../bridge/policy.js";
-import { BUILTIN_MULTI_PLATFORM_IDS, canonicalPlatformId } from "../../flows/article-publish/contracts.js";
+import {
+  BUILTIN_MULTI_PLATFORM_IDS,
+  canonicalPlatformId,
+  parseExplicitSourceUrl,
+  willReadArticleSourceTab,
+} from "../../flows/article-publish/contracts.js";
 import { DEFAULT_DOOCS_URL_INCLUDES, splitArticlePlatforms } from "../../flows/article-publish/doocs-source.js";
 import { hostMatchesDomain, platformDomains } from "./trust/capsule.js";
 import { TAINT_HIGH, taintLevel } from "./trust/taint.js";
@@ -110,7 +115,20 @@ const BUILTIN_NON_WECHAT = new Set(BUILTIN_MULTI_PLATFORM_IDS);
 
 function doocsPageUrl(args) {
   const rawHost = String(args?.tabUrlIncludes || DEFAULT_DOOCS_URL_INCLUDES).trim() || DEFAULT_DOOCS_URL_INCLUDES;
-  return /^[a-z][a-z0-9+.-]*:\/\//i.test(rawHost) ? rawHost : `http://${rawHost}`;
+  return parseExplicitSourceUrl(rawHost);
+}
+
+function checkArticleSourceEgress(toolName, args, allowed, where) {
+  if (!willReadArticleSourceTab(toolName, args)) return { ok: true };
+  if (args?.sourceTabId != null) return { ok: true };
+  const srcUrl = doocsPageUrl(args);
+  if (!srcUrl) {
+    return hit("input", "", "源页面匹配规则过于宽泛，无法确定来源站点");
+  }
+  if (!allowed(srcUrl)) {
+    return hit("input", srcUrl, `源页面 ${where(srcUrl)} 不在声明的目的地里`);
+  }
+  return { ok: true };
 }
 
 function classifyNonWechatPlatforms(otherPlatforms) {
@@ -150,7 +168,10 @@ function platformDestinationAllowed(id, allowed) {
  * each target platform domain must be allowed. Native execute still authorizeUrl's the
  * real publish URL.
  */
-function checkArticlePublishEgress(args, allowed, where, { doocsFallback }) {
+function checkArticlePublishEgress(toolName, args, allowed, where, { doocsFallback }) {
+  const sourceCheck = checkArticleSourceEgress(toolName, args, allowed, where);
+  if (!sourceCheck.ok) return sourceCheck;
+
   const { hasWechat, otherPlatforms } = splitArticlePlatforms(args?.platforms, { defaultToWechat: true });
   if (hasWechat && !allowed("https://mp.weixin.qq.com/")) {
     return hit("input", "https://mp.weixin.qq.com/", "微信公众号草稿写入不在声明的目的地里");
@@ -160,7 +181,7 @@ function checkArticlePublishEgress(args, allowed, where, { doocsFallback }) {
   const { builtin, unknown } = classifyNonWechatPlatforms(otherPlatforms);
   const publishMode = args?.mode === "publish";
   const doocsUrl = doocsPageUrl(args);
-  const doocsAllowed = allowed(doocsUrl);
+  const doocsAllowed = Boolean(doocsUrl) && allowed(doocsUrl);
   const explicitLegacyDoocs = args?.legacyDoocsCose === true || typeof args?.confirmOtherPlatforms === "boolean";
 
   if (doocsFallback && explicitLegacyDoocs && !publishMode) {
@@ -249,6 +270,8 @@ export function checkEgress(toolName, args = {}, { targetUrl = "", policy } = {}
       return bad ? hit("publish", "", `发布平台 ${bad} 不在声明的目的地里`) : { ok: true };
     }
     case "article_wechat_draft": {
+      const sourceCheck = checkArticleSourceEgress("article_wechat_draft", args, allowed, where);
+      if (!sourceCheck.ok) return sourceCheck;
       const url = targetUrl || "https://mp.weixin.qq.com/";
       return allowed(url) ? { ok: true } : hit("input", url, "微信公众号草稿写入不在声明的目的地里");
     }
@@ -258,9 +281,9 @@ export function checkEgress(toolName, args = {}, { targetUrl = "", policy } = {}
       return allowed(url) ? { ok: true } : hit("article_status", url, "微信公众号草稿状态查询/回读不在声明的目的地里");
     }
     case "article_publish_draft":
-      return checkArticlePublishEgress(args, allowed, where, { doocsFallback: true });
+      return checkArticlePublishEgress("article_publish_draft", args, allowed, where, { doocsFallback: true });
     case "article_multi_draft":
-      return checkArticlePublishEgress(args, allowed, where, { doocsFallback: false });
+      return checkArticlePublishEgress("article_multi_draft", args, allowed, where, { doocsFallback: false });
     case "article_publish_accounts": {
       const requested = Array.isArray(args?.platforms) ? args.platforms : [];
       if (!requested.length) {
