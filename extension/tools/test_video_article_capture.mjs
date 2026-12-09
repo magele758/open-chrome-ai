@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { MEDIA_HELPER } from '../lib/full-transcript.js';
 import {
   analyzeFrameRgba,
@@ -1255,64 +1256,94 @@ assert.equal(cancelDeletes.length, 1);
   // Round 6 regression 1: default WebP black frame is rejected and falls back to browser capture.
   const blackWebp = Buffer.from('UklGRjIAAABXRUJQVlA4ICYAAADQAgCdASogABIAPm00lkekIyIhKAgAgA2JaQAAPaOgAP77nMAAAA==', 'base64');
   const grayWebp = Buffer.from('UklGRjIAAABXRUJQVlA4ICYAAADQAgCdASogABIAPm00l0gkIyIhKAgAgA2JaQAAPaOgAP7N8AAAAA==', 'base64');
-  const browserCalls = [];
-  const replaced = await captureKeyframes({
-    url: 'https://video.test/watch',
-    tabId: 5,
-    format: 'webp',
-    requests: [{ id: 'black-webp', targetSec: 4 }],
-    deps: {
-      captureFramesViaMediaHelper: async () => ({
-        ok: true,
-        channel: 'media-helper',
-        frames: [{ index: 0, ok: true, tSec: 4, mime: 'image/webp', blob: new Blob([blackWebp], { type: 'image/webp' }) }],
-      }),
-      captureFramesViaBrowser: async () => {
-        browserCalls.push('black-webp');
-        return { ok: true, channel: 'browser-b0', frames: [{ index: 0, ok: true, tSec: 4, blob: new Blob(['visible-webp']) }] };
+  const hasFfmpeg = spawnSync('ffmpeg', ['-version'], { stdio: 'ignore' }).status === 0;
+  const prevBitmap = globalThis.createImageBitmap;
+  const prevOffscreen = globalThis.OffscreenCanvas;
+  if (!hasFfmpeg) {
+    globalThis.createImageBitmap = async (blob) => {
+      const buf = Buffer.from(await blob.arrayBuffer());
+      const luma = buf.equals(blackWebp) ? 0 : 128;
+      return { width: 32, height: 18, _luma: luma, close() {} };
+    };
+    globalThis.OffscreenCanvas = class {
+      constructor(width, height) {
+        this.width = width;
+        this.height = height;
+        this._luma = 128;
+      }
+      getContext() {
+        return {
+          drawImage: (bitmap) => { this._luma = bitmap._luma; },
+          getImageData: () => ({ data: paint(this.width, this.height, () => this._luma) }),
+        };
+      }
+    };
+  }
+  try {
+    const browserCalls = [];
+    const replaced = await captureKeyframes({
+      url: 'https://video.test/watch',
+      tabId: 5,
+      format: 'webp',
+      requests: [{ id: 'black-webp', targetSec: 4 }],
+      deps: {
+        captureFramesViaMediaHelper: async () => ({
+          ok: true,
+          channel: 'media-helper',
+          frames: [{ index: 0, ok: true, tSec: 4, mime: 'image/webp', blob: new Blob([blackWebp], { type: 'image/webp' }) }],
+        }),
+        captureFramesViaBrowser: async () => {
+          browserCalls.push('black-webp');
+          return { ok: true, channel: 'browser-b0', frames: [{ index: 0, ok: true, tSec: 4, blob: new Blob(['visible-webp']) }] };
+        },
       },
-    },
-  });
-  assert.deepEqual(browserCalls, ['black-webp']);
-  assert.equal(await replaced.frames[0].blob.text(), 'visible-webp');
+    });
+    assert.deepEqual(browserCalls, ['black-webp']);
+    assert.equal(await replaced.frames[0].blob.text(), 'visible-webp');
 
-  const helperOnlyBlack = await captureKeyframes({
-    url: 'https://video.test/watch',
-    tabId: 5,
-    preferChannel: 'media-helper',
-    format: 'webp',
-    requests: [{ id: 'black-webp-only', targetSec: 4 }],
-    deps: {
-      captureFramesViaMediaHelper: async () => ({
-        ok: true,
-        channel: 'media-helper',
-        frames: [{ index: 0, ok: true, tSec: 4, mime: 'image/webp', blob: new Blob([blackWebp], { type: 'image/webp' }) }],
-      }),
-    },
-  });
-  assert.equal(helperOnlyBlack.ok, false);
-  assert.equal(helperOnlyBlack.fallbackReason, 'blank-frame');
-
-  const keptWebp = await captureKeyframes({
-    url: 'https://video.test/watch',
-    tabId: 5,
-    format: 'webp',
-    requests: [{ id: 'gray-webp', targetSec: 5 }],
-    deps: {
-      captureFramesViaMediaHelper: async () => ({
-        ok: true,
-        channel: 'media-helper',
-        frames: [{ index: 0, ok: true, tSec: 5, mime: 'image/webp', blob: new Blob([grayWebp], { type: 'image/webp' }) }],
-      }),
-      captureFramesViaBrowser: async () => {
-        browserCalls.push('gray-webp');
-        return { ok: false, frames: [] };
+    const helperOnlyBlack = await captureKeyframes({
+      url: 'https://video.test/watch',
+      tabId: 5,
+      preferChannel: 'media-helper',
+      format: 'webp',
+      requests: [{ id: 'black-webp-only', targetSec: 4 }],
+      deps: {
+        captureFramesViaMediaHelper: async () => ({
+          ok: true,
+          channel: 'media-helper',
+          frames: [{ index: 0, ok: true, tSec: 4, mime: 'image/webp', blob: new Blob([blackWebp], { type: 'image/webp' }) }],
+        }),
       },
-    },
-  });
-  assert.deepEqual(browserCalls, ['black-webp']);
-  assert.equal(keptWebp.ok, true);
-  assert.ok(keptWebp.frames[0].blob);
+    });
+    assert.equal(helperOnlyBlack.ok, false);
+    assert.equal(helperOnlyBlack.fallbackReason, 'blank-frame');
+
+    const keptWebp = await captureKeyframes({
+      url: 'https://video.test/watch',
+      tabId: 5,
+      format: 'webp',
+      requests: [{ id: 'gray-webp', targetSec: 5 }],
+      deps: {
+        captureFramesViaMediaHelper: async () => ({
+          ok: true,
+          channel: 'media-helper',
+          frames: [{ index: 0, ok: true, tSec: 5, mime: 'image/webp', blob: new Blob([grayWebp], { type: 'image/webp' }) }],
+        }),
+        captureFramesViaBrowser: async () => {
+          browserCalls.push('gray-webp');
+          return { ok: false, frames: [] };
+        },
+      },
+    });
+    assert.deepEqual(browserCalls, ['black-webp']);
+    assert.equal(keptWebp.ok, true);
+    assert.ok(keptWebp.frames[0].blob);
+  } finally {
+    if (!hasFfmpeg) {
+      globalThis.createImageBitmap = prevBitmap;
+      globalThis.OffscreenCanvas = prevOffscreen;
+    }
+  }
 }
 
 {

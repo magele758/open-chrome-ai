@@ -1,3 +1,4 @@
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -9,6 +10,9 @@ from unittest.mock import Mock, patch
 import wave
 
 from audio_analysis import align_speaker_labels, analyze, partition, _select_device, _write_json_atomic
+
+HAS_AUDIO_DEPS = all(importlib.util.find_spec(pkg) is not None for pkg in ('numpy', 'torch'))
+needs_audio_deps = unittest.skipUnless(HAS_AUDIO_DEPS, 'requires numpy and torch')
 
 class TimelineTest(unittest.TestCase):
     def test_speakers_overlap_and_gaps(self):
@@ -103,6 +107,7 @@ class AnalysisTest(unittest.TestCase):
         for first, second in zip(payload['spans'], payload['spans'][1:]):
             self.assertEqual(first['end'], second['start'])
 
+    @needs_audio_deps
     def test_progress_emits_three_contiguous_revisions_with_aligned_speakers(self):
         def classify(item, *, top_k):
             self.assertIsNone(top_k)
@@ -135,6 +140,7 @@ class AnalysisTest(unittest.TestCase):
         self.assertEqual(json.loads(self.progress.read_text()), final)
         self.assertEqual(stages[-1], final)
 
+    @needs_audio_deps
     def test_positional_factories_no_progress_and_cache_hit_replays_final(self):
         classifier = Mock(return_value=[])
         diarizer_factory = Mock(return_value=self.fake_diarizer)
@@ -151,6 +157,7 @@ class AnalysisTest(unittest.TestCase):
             self.assertEqual(json.loads(self.progress.read_text()), final)
             unused_factory.assert_not_called()
 
+    @needs_audio_deps
     def test_accelerated_diarization_move_or_inference_falls_back_once(self):
         for failure in ('move', 'inference'):
             with self.subTest(failure=failure), patch.dict(os.environ, PAGELENS_AUDIO_DEVICE='mps',
@@ -180,6 +187,7 @@ class AnalysisTest(unittest.TestCase):
                 self.assertEqual(attempts, expected_attempts + [('cpu', 32000), ('cpu', 160000)])
                 self.assertEqual(final['spans'][0]['speaker'], 'SPEAKER_00')
 
+    @needs_audio_deps
     def test_default_ast_batches_and_can_retry_item_by_item_on_cpu(self):
         for failure in (None, 'move', 'inference'):
             with self.subTest(failure=failure), patch.dict(os.environ, PAGELENS_AUDIO_DEVICE='cuda',
@@ -212,6 +220,7 @@ class AnalysisTest(unittest.TestCase):
                 self.assertTrue(all(isinstance(call.args[0], dict) for call in cpu_classifier.call_args_list))
                 self.assertEqual(final['stage'], 'complete')
 
+    @needs_audio_deps
     def test_demucs_falls_back_on_accelerator_error_and_caches_background(self):
         import torch
 
