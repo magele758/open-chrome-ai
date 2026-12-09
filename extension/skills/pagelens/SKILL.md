@@ -33,6 +33,7 @@ MCP 配置（用户在 PageLens 设置 → 外部 Agent 建 token 后生成）�
 
 | 用户要的事 | 做法 |
 |---|---|
+| 发文章到公众号草稿 / 多平台分发（Doocs `localhost:8080` 或内联 HTML） | 直接调 **`article_publish_draft`**（默认自动读 `localhost:8080` `#output` 内联排版与标题；微信走独立回读核验草稿、永久不点发表；知乎/小红书/B站等非微信平台加 `confirmOtherPlatforms: true` 才点 COSE 确定）。查/复核草稿用 **`article_publish_status`** |
 | 打开、切换、读取、点击、填写、截图、下载 | 直接调 MCP 工具 |
 | 总结视频、配音、按页面内容写稿再发出去 | `run_agent_task`，自己轮询 |
 | 富文本编辑器（公众号、知乎等）贴正文 | 直接走下面的粘贴流程，成功与否靠回读 |

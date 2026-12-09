@@ -85,6 +85,12 @@ import {
   probeCompanions,
 } from "./companions.js";
 import { reconcileWechatDraftStatus, runWechatDraftWorkflow } from "../../flows/article-publish/runtime.js";
+import {
+  DEFAULT_DOOCS_SELECTOR,
+  DEFAULT_DOOCS_URL_INCLUDES,
+  readArticleFromDoocsTab,
+  summarizeArticlePublishResult,
+} from "../../flows/article-publish/doocs-source.js";
 import { searchArtifacts, readArtifactPage } from "./artifact-store.js";
 
 const NOTES_KEY = "pagelensNotes";
@@ -1540,11 +1546,16 @@ export function createAgentTools(ctx) {
     },
     {
       name: "article_wechat_draft",
-      description: "仅保存微信公众号草稿并独立回读核验 appmsgid，永久不点击发表。",
+      description:
+        "仅保存微信公众号草稿并独立回读核验 appmsgid，永久不点击发表。若用户已在 localhost:8080（Doocs MD）排好版，直接传 fromDoocs=true 即可自动读取 #output 内联 HTML 与标题，无需把大段 HTML 放进对话。",
       parameters: obj(
         {
-          title: { type: "string", description: "文章标题" },
-          wechatHtml: { type: "string", description: "已渲染的微信 HTML。不要传 Markdown，也不要带 style 或 script" },
+          title: { type: "string", description: "文章标题；fromDoocs=true 或 sourceTabId 时可省略（自动取正文首个标题）" },
+          fromDoocs: { type: "boolean", description: "从已打开的 localhost:8080 Doocs 标签直接读取已渲染内联 HTML；wechatHtml 缺省时默认 true" },
+          sourceTabId: { type: "integer", minimum: 1, description: "显式指定读取渲染 HTML 的标签 id，可选" },
+          tabUrlIncludes: { type: "string", description: `定位 Doocs 标签页的 URL 子串，默认 ${DEFAULT_DOOCS_URL_INCLUDES}` },
+          sourceSelector: { type: "string", description: `提取渲染 HTML 的 CSS 选择器，默认 ${DEFAULT_DOOCS_SELECTOR}` },
+          wechatHtml: { type: "string", description: "已渲染的微信 HTML（可选；不要传 Markdown，也不要带 style 或 script）" },
           html: { type: "string", description: "wechatHtml 缺省时的 HTML" },
           digest: { type: "string", description: "摘要，可选" },
           author: { type: "string", description: "作者，可选" },
@@ -1555,24 +1566,57 @@ export function createAgentTools(ctx) {
           coverPolicy: { type: "string", enum: ["optional", "required"], description: "封面策略，默认 optional" },
           id: { type: "string", description: "可选任务 id" },
         },
-        ["title"],
+        [],
       ),
       async execute(args) {
         try {
-          return toToolText(
-            await runWechatDraftWorkflow(
-              { ...(args || {}), mode: "draft" },
+          const input = { ...(args || {}), mode: "draft" };
+          const hasHtml = Boolean(String(input.wechatHtml ?? input.html ?? "").trim());
+          const shouldReadDoocs =
+            input.fromDoocs === true ||
+            input.sourceTabId != null ||
+            Boolean(input.tabUrlIncludes) ||
+            Boolean(input.sourceSelector);
+          let source = null;
+          if (shouldReadDoocs) {
+            source = await readArticleFromDoocsTab(
               {
-                cdp: cdpEnabled ? cdp : undefined,
-                cdpEnabled,
-                tabGate,
-                originPacer,
-                windowId: ctx.getWindowId?.(),
-                requireWindowId: ctx.requireWindowId === true,
-                signal: ctx.getAbortSignal?.(),
+                sourceTabId: input.sourceTabId,
+                tabUrlIncludes: input.tabUrlIncludes || DEFAULT_DOOCS_URL_INCLUDES,
+                sourceSelector: input.sourceSelector || DEFAULT_DOOCS_SELECTOR,
               },
-            ),
-          );
+              {
+                tabs: chrome.tabs,
+                inject,
+              },
+            );
+            if (!hasHtml) input.wechatHtml = source.wechatHtml;
+            if (!String(input.title || "").trim() && source.inferredTitle) input.title = source.inferredTitle;
+          }
+          const result = await runWechatDraftWorkflow(input, {
+            cdp: cdpEnabled ? cdp : undefined,
+            cdpEnabled,
+            tabGate,
+            originPacer,
+            windowId: ctx.getWindowId?.(),
+            requireWindowId: ctx.requireWindowId === true,
+            signal: ctx.getAbortSignal?.(),
+          });
+          return toToolText({
+            ...result,
+            summary: summarizeArticlePublishResult({ wechat: result }),
+            ...(source
+              ? {
+                  source: {
+                    tabId: source.tabId,
+                    tabUrl: source.tabUrl,
+                    selector: source.selector,
+                    inferredTitle: source.inferredTitle || null,
+                    stats: source.stats,
+                  },
+                }
+              : {}),
+          });
         } catch (err) {
           return toToolText({
             ok: false,

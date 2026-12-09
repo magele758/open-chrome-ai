@@ -23,6 +23,13 @@ import {
   ARTICLE_STATES,
   WECHAT_MAX_DIGEST_CODEPOINTS,
 } from "../../../../extension/flows/article-publish/contracts.js";
+import {
+  DEFAULT_DOOCS_SELECTOR,
+  DEFAULT_DOOCS_URL_INCLUDES,
+  splitArticlePlatforms,
+  summarizeArticlePublishResult,
+} from "../../../../extension/flows/article-publish/doocs-source.js";
+import { runDoocsPublish } from "../../../../tools/doocs-publish.mjs";
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const DEV_STATUS_ACTION = "dev_status";
@@ -91,6 +98,15 @@ function resolveExtensionId(flagValue) {
       if (error?.code !== "ENOENT") {
         // Unreadable or invalid JSON: keep searching the remaining candidates.
       }
+    }
+  }
+  const homeConfigPath = path.join(pagelensHome(), "config.json");
+  try {
+    const cfg = JSON.parse(fsSync.readFileSync(homeConfigPath, "utf8"));
+    if (cfg?.extensionId && EXTENSION_ID_RE.test(cfg.extensionId)) return cfg.extensionId;
+  } catch (error) {
+    if (error?.code !== "ENOENT") {
+      // Unreadable or invalid JSON: keep searching the remaining candidates.
     }
   }
   const inboxRoot = path.join(pagelensHome(), "agent-inbox");
@@ -189,6 +205,12 @@ export function buildDraftJobPayload(input = {}) {
       ? undefined
       : String(input.wechatHtml ?? input.html),
     htmlFile: input.htmlFile == null ? undefined : String(input.htmlFile),
+    fromDoocs: input.fromDoocs === true ? true : undefined,
+    sourceTabId: Number.isInteger(Number(input.sourceTabId)) && Number(input.sourceTabId) > 0
+      ? Number(input.sourceTabId)
+      : undefined,
+    tabUrlIncludes: input.tabUrlIncludes == null ? undefined : String(input.tabUrlIncludes),
+    sourceSelector: input.sourceSelector == null ? undefined : String(input.sourceSelector),
     digest,
     author: input.author == null ? undefined : String(input.author),
     expectedAccountId: input.accountId == null && input.expectedAccountId == null
@@ -224,26 +246,40 @@ export function buildStatusJobPayload(input = {}) {
 }
 
 function printHelp() {
-  console.log(`PageLens → 微信公众号草稿 CLI
+  console.log(`PageLens → 一站式文章草稿与多平台分发 CLI
 
 用法:
   article-publish.mjs --help
+  article-publish.mjs publish [--platforms 微信公众号,知乎,小红书,B站] [--from-doocs | --html-file <path> | --bundle <dir>] [--confirm-other] [选项]
   article-publish.mjs status [--extension-id <id>] [--probe [dev_status|article_status]] [--wait-ms ${DEFAULT_STATUS_WAIT_MS}] [--dry-run]
-  article-publish.mjs draft --title <t> (--html-file <path> | --bundle <dir>) [draft 选项]
+  article-publish.mjs draft [--title <t>] (--from-doocs | --html-file <path> | --bundle <dir>) [draft 选项]
   article-publish.mjs check [--run-id <id>] [--article-id <id>] [--appmsgid <id>] [--reverify] [check 选项]
 
+publish 选项（一句话多平台默认入口）:
+  --platforms <list>      平台列表，默认 微信公众号；支持混合如 微信公众号,知乎,小红书,B站
+                          微信公众号自动走独立回读核验草稿；其余平台走受保护的 Doocs COSE 同步
+  --from-doocs            从已打开的 localhost:8080 Doocs 页面自动读取 #output 内联 HTML 与标题（publish 未传 --html-file/--bundle 时默认开启）
+  --tab-url-includes <s>  定位 Doocs 标签页的 URL 子串，默认 ${DEFAULT_DOOCS_URL_INCLUDES}
+  --source-selector <s>   提取渲染 HTML 的选择器，默认 ${DEFAULT_DOOCS_SELECTOR}
+  --source-tab-id <id>    显式指定读取渲染 HTML 的标签 ID
+  --confirm-other         对知乎/小红书/B站/抖音等非微信平台真正点击 Doocs COSE「确定」同步（默认仅预检）
+  --open-other-dialog     仅预检非微信平台时打开 Doocs 弹窗核对勾选项
+  --wait <sec>            非微信平台点击确定后观察同步状态的秒数（默认 15）
+
 draft 选项:
+  --title <t>             文章标题（使用 --from-doocs 时可省略，自动取正文首个标题）
+  --from-doocs            从已打开的 localhost:8080 Doocs 页面读取 #output 内联 HTML
   --digest <d>            摘要（超过 ${WECHAT_MAX_DIGEST_CODEPOINTS} 个码点会截断并在 job.warnings 记录）
   --author <a>            作者
   --account-id <id>       期望公众号账号 id（写入 expectedAccountId）
   --account-name <name>   期望公众号名称（写入 expectedAccountName）
   --article-id <id>       稳定文章 id
-  --expected-images <n>   期望图片数；省略时按 HTML 中 <img> 计数
+  --expected-images <n>   期望图片数；省略时按 HTML 中 <img> 计数（--from-doocs 时由扩展实时计算）
   --cover-policy <policy> optional | required（默认 optional）
   --bundle <dir>          用 <dir>/article.json 与 <dir>/renders/wechat.html 补齐缺失字段
-  --extension-id <id>     32 位扩展 id（a-p）；否则 PAGELENS_EXTENSION_ID、extension/local-development.json、唯一 inbox 目录
+  --extension-id <id>     32 位扩展 id（a-p）；否则 PAGELENS_EXTENSION_ID、local-development.json、~/.pagelens/config.json、唯一 inbox 目录
   --wait-ms <ms>          等待 Outbox 的毫秒数（默认 ${DEFAULT_DRAFT_WAIT_MS}）。超时退出 4，不自动重试
-  --dry-run               只打印将投递的 Job JSON 与目标路径，不写文件
+  --dry-run               只打印将投递的计划与 Job JSON，不写文件
   --mode publish          永久拒绝，退出 1，code=WECHAT_PUBLISH_FORBIDDEN
 
 check 选项:
@@ -257,13 +293,13 @@ check 选项:
   PAGELENS_REPO           查找 extension/local-development.json 的仓库根
 
 退出码:
-  0  status=draft_verified（唯一可接受的成功；须为独立回读）
+  0  微信公众号草稿 status=draft_verified（以及非微信平台无冲突/报错）
   1  其他失败。含本地预检 WECHAT_PUBLISH_FORBIDDEN / INVALID_HTML_INPUT / INVALID_INPUT
-  2  code=CAPTCHA_REQUIRED 或 ORIGIN_HALTED。立即停机，不要绕过验证码
+  2  code=CAPTCHA_REQUIRED 或 ORIGIN_HALTED（或非微信平台勾选项不匹配）。立即停机
   3  code=WECHAT_LOGIN_REQUIRED。立即停机，请用户重新登录微信公众平台
-  4  status=needs_review|editor_ready|publish_unconfirmed|interrupted，或等待超时。立即停机并汇报，禁止盲目重提
+  4  status=needs_review|editor_ready|publish_unconfirmed|interrupted、弹窗冲突或等待超时。立即停机并汇报，禁止盲目重提
 
-本命令不会携带 token，不会连接 Chrome 9222，也不会点击「发表」。`);
+本命令不会携带 token，不会连接 Chrome 9222，微信公众号永久不会点击「发表」。`);
 }
 
 function fail(code, error, extra = {}) {
@@ -535,7 +571,7 @@ async function cmdStatus(opts) {
   return { exitCode, output: report };
 }
 
-async function cmdDraft(opts) {
+export async function cmdDraft(opts) {
   const mode = flagString(opts.mode, "mode") ?? "draft";
   const modeCheck = assertDraftMode(mode);
   if (!modeCheck.ok) return fail(modeCheck.code, modeCheck.error);
@@ -546,20 +582,30 @@ async function cmdDraft(opts) {
     if (!bundleMode.ok) return fail(bundleMode.code, bundleMode.error);
   }
 
+  const fromDoocs = opts["from-doocs"] === true || opts["from-doocs"] === "true";
+  const sourceTabId = flagCount(opts["source-tab-id"], "source-tab-id");
+  const useDoocsSource = fromDoocs || sourceTabId != null;
+
   const title = flagString(opts.title, "title") ?? bundle?.title;
-  if (!title) return fail(ARTICLE_ERROR_CODES.INVALID_INPUT, "draft requires --title or bundle article.json title");
+  if (!title && !useDoocsSource) {
+    return fail(ARTICLE_ERROR_CODES.INVALID_INPUT, "draft requires --title or bundle article.json title");
+  }
 
   const htmlFileFlag = flagString(opts["html-file"], "html-file");
   const htmlPath = htmlFileFlag ? path.resolve(htmlFileFlag) : bundle?.htmlPath;
-  if (!htmlPath) return fail(ARTICLE_ERROR_CODES.INVALID_INPUT, "draft requires --html-file or --bundle <dir>/renders/wechat.html");
-  let html;
-  try {
-    html = await fs.readFile(htmlPath, "utf8");
-  } catch (error) {
-    return fail(ARTICLE_ERROR_CODES.INVALID_INPUT, `Cannot read HTML file ${htmlPath}: ${error.message}`);
+  if (!htmlPath && !useDoocsSource) {
+    return fail(ARTICLE_ERROR_CODES.INVALID_INPUT, "draft requires --html-file, --bundle <dir>, or --from-doocs");
   }
-  const htmlCheck = validateHtml(html);
-  if (!htmlCheck.ok) return fail(htmlCheck.code, htmlCheck.error);
+  let html;
+  if (htmlPath) {
+    try {
+      html = await fs.readFile(htmlPath, "utf8");
+    } catch (error) {
+      return fail(ARTICLE_ERROR_CODES.INVALID_INPUT, `Cannot read HTML file ${htmlPath}: ${error.message}`);
+    }
+    const htmlCheck = validateHtml(html);
+    if (!htmlCheck.ok) return fail(htmlCheck.code, htmlCheck.error);
+  }
 
   let coverPolicy = flagString(opts["cover-policy"], "cover-policy") ?? bundle?.coverPolicy ?? "optional";
   if (coverPolicy !== "optional" && coverPolicy !== "required") {
@@ -577,7 +623,7 @@ async function cmdDraft(opts) {
     }
     expectedImages = Number(String(bundle.expectedImages).trim());
   }
-  if (expectedImages == null) expectedImages = countImages(html);
+  if (expectedImages == null && html != null) expectedImages = countImages(html);
 
   const extensionId = resolveExtensionId(opts["extension-id"]);
   const jobId = randomUUID();
@@ -588,6 +634,10 @@ async function cmdDraft(opts) {
     title,
     html,
     htmlFile: htmlPath,
+    fromDoocs: useDoocsSource && !htmlPath,
+    sourceTabId,
+    tabUrlIncludes: useDoocsSource ? (flagString(opts["tab-url-includes"], "tab-url-includes") ?? DEFAULT_DOOCS_URL_INCLUDES) : undefined,
+    sourceSelector: useDoocsSource ? (flagString(opts["source-selector"], "source-selector") ?? DEFAULT_DOOCS_SELECTOR) : undefined,
     digest: flagString(opts.digest, "digest") ?? bundle?.digest,
     author: flagString(opts.author, "author") ?? bundle?.author,
     articleId: flagString(opts["article-id"], "article-id") ?? bundle?.articleId,
@@ -637,7 +687,125 @@ async function cmdDraft(opts) {
       jobId,
       jobPath: written.jobPath,
       outboxFile: written.outboxFile,
+      summary: summarizeArticlePublishResult({ wechat: receipt }),
       receipt,
+    },
+  };
+}
+
+export async function cmdPublish(opts, deps = {}) {
+  const { platforms, hasWechat, otherPlatforms } = splitArticlePlatforms(opts.platforms, {
+    defaultToWechat: true,
+  });
+  const dryRun = opts["dry-run"] === true || opts["dry-run"] === "true";
+  const confirmOther = opts["confirm-other"] === true || opts["confirm-other"] === "true";
+  const openOtherDialog = opts["open-other-dialog"] === true || opts["open-other-dialog"] === "true";
+  const hasExplicitFile = Boolean(opts["html-file"] || opts.bundle);
+  const fromDoocs = opts["from-doocs"] === "false"
+    ? false
+    : opts["from-doocs"] === true || opts["from-doocs"] === "true" || !hasExplicitFile;
+
+  const runDraft = deps.runDraft || cmdDraft;
+  const runOther = deps.runOther || (async (doocsArgs) => {
+    const lines = [];
+    const code = await runDoocsPublish(doocsArgs, {
+      ...(deps.doocsDeps || {}),
+      write: (line) => lines.push(line),
+    });
+    let payload = null;
+    for (let i = lines.length - 1; i >= 0; i -= 1) {
+      try {
+        payload = JSON.parse(lines[i]);
+        break;
+      } catch {
+        // Ignore non-JSON log lines.
+      }
+    }
+    return { exitCode: code, payload: payload || { ok: code === 0 } };
+  });
+
+  const extensionId = resolveExtensionId(opts["extension-id"]);
+  let wechatRun = null;
+  let otherRun = null;
+
+  if (hasWechat) {
+    wechatRun = await runDraft({
+      ...opts,
+      "extension-id": extensionId,
+      ...(fromDoocs && !hasExplicitFile ? { "from-doocs": true } : {}),
+    });
+  }
+
+  if (otherPlatforms.length) {
+    if (dryRun) {
+      otherRun = {
+        exitCode: ARTICLE_CLI_EXIT_CODES.OK,
+        payload: {
+          ok: true,
+          dryRun: true,
+          confirmed: false,
+          legacyBridge: true,
+          wanted: otherPlatforms,
+          confirmOther,
+          tabUrlIncludes: flagString(opts["tab-url-includes"], "tab-url-includes") ?? DEFAULT_DOOCS_URL_INCLUDES,
+          note: confirmOther
+            ? "dry-run：正式执行时将打开 Doocs 弹窗勾选这些平台并点击确定。"
+            : "dry-run：未开启 --confirm-other，正式执行时仅做预检。",
+        },
+      };
+    } else {
+      otherRun = await runOther({
+        platforms: otherPlatforms.join(","),
+        ...(confirmOther ? { confirm: true } : {}),
+        ...(openOtherDialog ? { "open-dialog": true } : {}),
+        ...(opts.wait ? { wait: String(opts.wait) } : { wait: "15" }),
+        ...(opts["tab-url-includes"] ? { "tab-url-includes": String(opts["tab-url-includes"]) } : {}),
+        "extension-id": extensionId,
+      });
+    }
+  }
+
+  if (dryRun) {
+    const exitCode = wechatRun ? wechatRun.exitCode : ARTICLE_CLI_EXIT_CODES.OK;
+    return {
+      exitCode,
+      output: {
+        ok: exitCode === ARTICLE_CLI_EXIT_CODES.OK,
+        dryRun: true,
+        extensionId,
+        platforms,
+        ...(wechatRun ? { wechat: wechatRun.output } : {}),
+        ...(otherRun ? { otherPlatforms: otherRun.payload } : {}),
+      },
+    };
+  }
+
+  const wechatReceipt = wechatRun?.output?.receipt || wechatRun?.output || null;
+  const otherPayload = otherRun?.payload || null;
+  const otherDispatched = Boolean(otherPayload?.confirmed === true);
+  const otherOk = !otherRun || otherRun.exitCode === ARTICLE_CLI_EXIT_CODES.OK || otherDispatched;
+  const wechatOk = !wechatRun || wechatRun.exitCode === ARTICLE_CLI_EXIT_CODES.OK;
+
+  let exitCode = ARTICLE_CLI_EXIT_CODES.OK;
+  if (!wechatOk) exitCode = wechatRun.exitCode;
+  else if (!otherOk) exitCode = otherRun.exitCode || ARTICLE_CLI_EXIT_CODES.FAILED;
+
+  const summary = summarizeArticlePublishResult({
+    platforms,
+    wechat: wechatReceipt,
+    otherPlatforms: otherPayload ? { ...otherPayload, dispatched: otherDispatched } : null,
+  });
+
+  return {
+    exitCode,
+    output: {
+      ok: exitCode === ARTICLE_CLI_EXIT_CODES.OK,
+      exitCode,
+      extensionId,
+      platforms,
+      summary,
+      ...(wechatRun ? { wechat: wechatRun.output } : {}),
+      ...(otherPayload ? { otherPlatforms: { ...otherPayload, dispatched: otherDispatched } } : {}),
     },
   };
 }
@@ -693,7 +861,8 @@ async function main() {
     process.exit(ARTICLE_CLI_EXIT_CODES.OK);
   }
   let result;
-  if (cmd === "status") result = await cmdStatus(opts);
+  if (cmd === "publish") result = await cmdPublish(opts);
+  else if (cmd === "status") result = await cmdStatus(opts);
   else if (cmd === "draft") result = await cmdDraft(opts);
   else if (cmd === "check") result = await cmdCheck(opts);
   else {

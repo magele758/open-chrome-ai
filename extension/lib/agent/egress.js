@@ -5,6 +5,7 @@
  * 纯函数，侧栏拦截器与 bridge 共用；超出即 EGRESS_NOT_ALLOWED。
  */
 import { isUrlAllowed } from "../bridge/policy.js";
+import { DEFAULT_DOOCS_URL_INCLUDES, splitArticlePlatforms } from "../../flows/article-publish/doocs-source.js";
 import { hostMatchesDomain, platformDomains } from "./trust/capsule.js";
 import { TAINT_HIGH, taintLevel } from "./trust/taint.js";
 import { urlHost, urlOrigin } from "./trust/tool-classes.js";
@@ -169,9 +170,24 @@ export function checkEgress(toolName, args = {}, { targetUrl = "", policy } = {}
       const url = targetUrl || "https://mp.weixin.qq.com/";
       return allowed(url) ? { ok: true } : hit("input", url, "微信公众号草稿写入不在声明的目的地里");
     }
-    case "article_wechat_status": {
+    case "article_wechat_status":
+    case "article_publish_status": {
       const url = targetUrl || "https://mp.weixin.qq.com/";
       return allowed(url) ? { ok: true } : hit("article_status", url, "微信公众号草稿状态查询/回读不在声明的目的地里");
+    }
+    case "article_publish_draft": {
+      const { hasWechat, otherPlatforms } = splitArticlePlatforms(args?.platforms, { defaultToWechat: true });
+      if (hasWechat && !allowed("https://mp.weixin.qq.com/")) {
+        return hit("input", "https://mp.weixin.qq.com/", "微信公众号草稿写入不在声明的目的地里");
+      }
+      if (otherPlatforms.length && args?.confirmOtherPlatforms === true) {
+        const rawHost = String(args?.tabUrlIncludes || DEFAULT_DOOCS_URL_INCLUDES).trim() || DEFAULT_DOOCS_URL_INCLUDES;
+        const doocsUrl = /^[a-z][a-z0-9+.-]*:\/\//i.test(rawHost) ? rawHost : `http://${rawHost}`;
+        if (!allowed(doocsUrl)) {
+          return hit("publish", doocsUrl, `Doocs 多平台发布页 ${where(doocsUrl)} 不在声明的目的地里`);
+        }
+      }
+      return { ok: true };
     }
     default:
       if (INPUT_DATA_TOOLS.has(toolName)) {

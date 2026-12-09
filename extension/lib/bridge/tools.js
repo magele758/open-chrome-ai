@@ -18,6 +18,7 @@ import { BridgeError, ERROR_CODES, makeArtifact, toBridgeError } from "./protoco
 import { isUrlAllowed } from "./policy.js";
 import { plEditor, plReadRenderedHtml, plSelectContents, plSetInputValue, plWaitFor } from "./editor-fns.js";
 import { createBrowserTools, createSnapshotRefs } from "./tools-browser.js";
+import { createArticleBridgeTools } from "./tools-article.js";
 import { createDelegateTools } from "./tools-delegate.js";
 import { createFlowTools } from "./tools-flow.js";
 
@@ -637,6 +638,7 @@ export function createBridgeTools(env) {
   });
 
   for (const def of createBrowserTools(env, { obj, TAB_ID, refs, trusted, wrapCdpTool })) add(def);
+  for (const def of createArticleBridgeTools(env, { obj, trusted, withBusyRetry, page })) add(def);
   for (const def of createDelegateTools(env, { obj, TAB_ID })) add(def);
   for (const def of createFlowTools(env, { obj, TAB_ID })) add(def);
 

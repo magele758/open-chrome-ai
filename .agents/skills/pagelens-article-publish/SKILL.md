@@ -1,17 +1,32 @@
 ---
 name: pagelens-article-publish
-description: "Use the PageLens Chrome extension to save a WeChat Official Account (微信公众号) article as a draft and accept only an independent readback of draft_verified. Trigger when the user asks to 用 PageLens 写微信公众号草稿, 保存公众号草稿, 微信只存草稿, 回读草稿, article_fill_draft, article_status, or pagelens-article-publish. Never click 发表."
+description: "Use PageLens to save a WeChat Official Account (微信公众号) article as a verified draft (draft_verified, never click 发表) and optionally sync other platforms (知乎, 小红书, B站, 抖音) via Doocs COSE in one step. Works via PageLens MCP (article_publish_draft / article_publish_status) or the zero-dependency CLI (publish / draft / check). Trigger when the user asks to 发公众号草稿, 存微信公众号草稿, 把 localhost:8080 的文章发到公众号/知乎/小红书/B站, 用 PageLens 发文章, 回读草稿, article_publish_draft, article_fill_draft, article_status, or pagelens-article-publish. Never click 发表."
 ---
 
-# PageLens 微信公众号草稿
+# PageLens 一站式文章草稿与多平台分发
 
-只用本技能目录里的零依赖 CLI [`scripts/article-publish.mjs`](scripts/article-publish.mjs) 驱动本机已安装的 PageLens。扩展通过定向文件 Inbox 收任务，把回执写到 Outbox。
+## 选最短路径（二选一）
+
+1. **当前环境已连 `pagelens` MCP（如 grok-bot、Agent Home、配了 MCP 的 Coding Agent）**：直接调 MCP 工具 **`article_publish_draft`**（查状态用 **`article_publish_status`**）。
+   - 默认自动从已打开的 `localhost:8080`（Doocs MD）读取 `#output` 内联 HTML 与标题，正文不经过大模型上下文。
+   - `platforms` 默认 `["微信公众号"]`；可一次传多平台如 `["微信公众号", "知乎", "小红书", "B站"]`。
+   - 微信公众号永远只存草稿并做独立回读核验（`draft_verified`）；非微信平台默认预检，传 `confirmOtherPlatforms: true` 才真正点 Doocs COSE 确定同步。
+2. **纯命令行 / 未配 MCP 的 Coding Agent**：直接用本技能目录里的零依赖 CLI [`scripts/article-publish.mjs`](scripts/article-publish.mjs)（仓库根快捷入口 `tools/publish-article.mjs`）：
 
 ```bash
-CLI=".agents/skills/pagelens-article-publish/scripts/article-publish.mjs"
+CLI="$HOME/.agents/skills/pagelens-article-publish/scripts/article-publish.mjs"
+
+# 一句话从已打开的 localhost:8080 存微信公众号草稿（自动取排版、标题与本机扩展 ID）
+node "$CLI" publish
+
+# 同时存公众号草稿 + 同步其他平台（微信走核验草稿，知乎/小红书/B站走受保护的 Doocs COSE）
+node "$CLI" publish --platforms '微信公众号,知乎,小红书,B站' --confirm-other
+
+# 手里已有渲染好的 HTML 文件或 bundle
+node "$CLI" publish --title '文章标题' --html-file ./renders/wechat.html --platforms '微信公众号'
 ```
 
-用户全局副本路径是 `~/.agents/skills/pagelens-article-publish/scripts/article-publish.mjs`。环境变量 `PAGELENS_HOME`（默认 `~/.pagelens`）决定 Inbox / Outbox 根目录。
+本技能仓库内路径为 `.agents/skills/pagelens-article-publish/scripts/article-publish.mjs`，用户全局路径为 `~/.agents/skills/pagelens-article-publish/scripts/article-publish.mjs`。环境变量 `PAGELENS_HOME`（默认 `~/.pagelens`）决定 Inbox / Outbox 与默认 `config.json`。
 
 ## 护栏（始终遵守）
 
@@ -32,11 +47,15 @@ node "$CLI" status
 node "$CLI" status --probe dev_status
 ```
 
-`status` 解析扩展 id（`--extension-id`、`PAGELENS_EXTENSION_ID`、`extension/local-development.json`、或 `~/.pagelens/agent-inbox/` 下唯一的 32 位目录），并报告该扩展的 Inbox 目录与 Outbox 目录是否存在。`--probe dev_status` 或 `--probe article_status` 才会投递探测任务。
+`status` 解析扩展 id（`--extension-id`、`PAGELENS_EXTENSION_ID`、`extension/local-development.json`、`~/.pagelens/config.json`、或 `~/.pagelens/agent-inbox/` 下唯一的 32 位目录），并报告该扩展的 Inbox 目录与 Outbox 目录是否存在。`--probe dev_status` 或 `--probe article_status` 才会投递探测任务。
 
-## 保存草稿
+## 单独保存微信草稿（`draft`）
 
 ```bash
+# 直接从 localhost:8080 读 #output 存公众号草稿
+node "$CLI" draft --from-doocs
+
+# 或传已渲染 HTML / bundle
 node "$CLI" draft \
   --title '文章标题' \
   --html-file ./renders/wechat.html \

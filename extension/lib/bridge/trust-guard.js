@@ -10,6 +10,7 @@ import { decideToolCall } from "../agent/trust/decide.js";
 import { IRREVERSIBLE_ITEMS, matchIrreversible, normalizeIrreversibleActions } from "../agent/trust/irreversible.js";
 import { READ_ONLY_TOOLS } from "../agent/trust/tool-classes.js";
 import { isSensitiveSetting } from "../agent/settings-tools.js";
+import { splitArticlePlatforms } from "../../flows/article-publish/doocs-source.js";
 import { BridgeError, ERROR_CODES } from "./protocol.js";
 import { isSensitiveUploadPath } from "./tools-browser.js";
 
@@ -66,6 +67,14 @@ export function matchTokenIrreversible(toolName, args = {}, settings = {}, { tar
   if (toolName === "flow_size_chart_action" && args.action === "open") {
     if (!normalizeIrreversibleActions(settings?.irreversibleActions).publish_send) return null;
     return { id: "publish_send", label: "保存 Shopee 店铺尺码表", reason: "新建并保存 Shopee 店铺尺码表" };
+  }
+  if (toolName === "article_publish_draft" && args?.confirmOtherPlatforms === true) {
+    const { otherPlatforms } = splitArticlePlatforms(args?.platforms, { defaultToWechat: true });
+    if (otherPlatforms.length) {
+      if (!normalizeIrreversibleActions(settings?.irreversibleActions).publish_send) return null;
+      const { id, label } = IRREVERSIBLE_ITEMS.find((i) => i.id === "publish_send");
+      return { id, label, reason: `通过 Doocs COSE 同步到外部平台：${otherPlatforms.join("、")}` };
+    }
   }
   const name = IRREVERSIBLE_ALIASES[toolName] || toolName;
   return matchIrreversible(name, args, settings, { targetUrl, elementText });
@@ -146,9 +155,12 @@ const BRIDGE_READ_ONLY_TOOLS = new Set([
   "events_subscribe",
   "events_unsubscribe",
   "events_poll",
+  "article_publish_status",
 ]);
 
 const TASK_TRUST_ALIASES = Object.freeze({
+  article_publish_draft: "article_wechat_draft",
+  article_publish_status: "article_wechat_status",
   set_input_value: "fill",
   paste_rich_trusted: "paste_into_page",
   activate_tab: "switch_tab",

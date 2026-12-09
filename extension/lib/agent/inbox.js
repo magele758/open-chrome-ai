@@ -46,6 +46,11 @@ import {
   WECHAT_ORIGIN,
 } from "../../flows/article-publish/contracts.js";
 import { reconcileWechatDraftStatus, runWechatDraftWorkflow } from "../../flows/article-publish/runtime.js";
+import {
+  DEFAULT_DOOCS_SELECTOR,
+  DEFAULT_DOOCS_URL_INCLUDES,
+  readArticleFromDoocsTab,
+} from "../../flows/article-publish/doocs-source.js";
 
 export const INBOX_ROOT = "~/.pagelens/agent-inbox";
 export const OUTBOX_ROOT = "~/.pagelens/agent-outbox";
@@ -728,7 +733,7 @@ function fillArticleField(input, key, value) {
   if (input[key] == null || input[key] === "") input[key] = value;
 }
 
-async function resolveArticleDraftInput(job, fsApi) {
+async function resolveArticleDraftInput(job, fsApi, readDoocs = null) {
   const input = { ...job };
   delete input.token;
   delete input.authorization;
@@ -780,6 +785,19 @@ async function resolveArticleDraftInput(job, fsApi) {
     fillArticleField(input, "mode", article.mode || article.variants?.wechat?.mode);
     if (html && (input.wechatHtml == null || input.wechatHtml === "")) input.wechatHtml = html;
   }
+  const shouldReadDoocs = job.fromDoocs === true || job.sourceTabId != null;
+  if (shouldReadDoocs && (input.wechatHtml == null || input.wechatHtml === "" || !String(input.title || "").trim())) {
+    const reader = readDoocs || readArticleFromDoocsTab;
+    const source = await reader({
+      sourceTabId: job.sourceTabId,
+      tabUrlIncludes: job.tabUrlIncludes || DEFAULT_DOOCS_URL_INCLUDES,
+      sourceSelector: job.sourceSelector || DEFAULT_DOOCS_SELECTOR,
+    });
+    if (source?.wechatHtml && (input.wechatHtml == null || input.wechatHtml === "")) {
+      input.wechatHtml = source.wechatHtml;
+    }
+    fillArticleField(input, "title", source?.inferredTitle);
+  }
   if (input.mode == null || input.mode === "") input.mode = "draft";
   return input;
 }
@@ -809,6 +827,7 @@ export async function executeJob(
     directed = false,
     runArticleDraft = null,
     reconcileArticleStatus = null,
+    readArticleFromDoocs = null,
     nativeFs: readFs = nativeFs,
     signal = null,
   } = {},
@@ -846,7 +865,7 @@ export async function executeJob(
         const reconcile = reconcileArticleStatus || reconcileWechatDraftStatus;
         return await reconcile(job, { nativeFs: readFs, ...(signal ? { signal } : {}) });
       }
-      const input = await resolveArticleDraftInput(job, readFs);
+      const input = await resolveArticleDraftInput(job, readFs, readArticleFromDoocs);
       const s = settings || (await loadSettings().catch(() => null));
       const run = runArticleDraft || runWechatDraftWorkflow;
       return await run(input, { nativeFs: readFs, cdpEnabled: s?.cdpInput !== false, ...(signal ? { signal } : {}) });
