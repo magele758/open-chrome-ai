@@ -1271,6 +1271,20 @@ describe("built-in multi-platform publisher", { concurrency: 1 }, () => {
       assert.ok(injectedIds.every((id) => id === 10), `must only read bound tab 10, saw ${injectedIds}`);
       assert.equal(seenDeps[0]?.deps?.windowId, 7);
       assert.equal(seenDeps[0]?.deps?.requireWindowId, true);
+
+      // Whitespace wechatHtml + real html must use inline html and NEVER fall back to scraping Doocs tab
+      injectedIds.length = 0;
+      const inlineRes = await b.call(
+        {
+          id: "task-inline-whitespace-wechatHtml",
+          tool: "article_publish_draft",
+          args: { platforms: ["知乎"], title: "T", wechatHtml: "   ", html: "<p>real inline</p>" },
+        },
+        { session: { token: taskTok, sessionId: "s-task-1", agentName: "task-worker" } },
+      );
+      assert.equal(inlineRes.ok, true, JSON.stringify(inlineRes));
+      assert.equal(injectedIds.length, 0, "must not scrape Doocs tab when inline html is present");
+      assert.equal(seenDeps.at(-1)?.input?.wechatHtml, "<p>real inline</p>");
     }
 
     // P1-2: capsule isolation for article_platform_accounts / article_publish_accounts under wildcard delegation & tainted Task Token

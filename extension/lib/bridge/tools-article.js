@@ -10,7 +10,13 @@
  *   - article_publish_status: read-only WeChat draft ledger, plus a multi-platform run when one exists.
  */
 
-import { BUILTIN_MULTI_PLATFORM_IDS, WECHAT_ORIGIN, canonicalPlatformId } from "../../flows/article-publish/contracts.js";
+import {
+  BUILTIN_MULTI_PLATFORM_IDS,
+  WECHAT_ORIGIN,
+  canonicalPlatformId,
+  hasInlineArticleContent,
+  willReadArticleSourceTab,
+} from "../../flows/article-publish/contracts.js";
 import {
   DEFAULT_DOOCS_SELECTOR,
   DEFAULT_DOOCS_URL_INCLUDES,
@@ -215,7 +221,7 @@ export function createArticleBridgeTools(env, { obj, trusted, withBusyRetry, pag
     const boundWindowId = Number.isInteger(taskBind.windowId) ? taskBind.windowId : null;
     const boundTabs = new Set([
       ...(Array.isArray(taskBind.tabIds) ? taskBind.tabIds : []),
-      ...(Array.isArray(taskBind.adoptedTabIds) ? taskBind.adoptedTabIds : []),
+      ...(taskBind.adoptedTabIds ? [...taskBind.adoptedTabIds] : []),
     ]);
     return tabs.filter((t) => {
       if (boundWindowId != null && t?.windowId !== boundWindowId) return false;
@@ -263,9 +269,9 @@ export function createArticleBridgeTools(env, { obj, trusted, withBusyRetry, pag
       throw new BridgeError(ERROR_CODES.BAD_ARGS, "至少需要指定一个目标平台。");
     }
 
-    const directHtml = typeof args.wechatHtml === "string"
-      ? args.wechatHtml.trim()
-      : (typeof args.html === "string" ? args.html.trim() : "");
+    const directHtml = (typeof args.wechatHtml === "string" && args.wechatHtml.trim())
+      || (typeof args.html === "string" && args.html.trim())
+      || "";
     const shouldReadDoocs = hasWechat && (
       args.fromDoocs === true || (!directHtml && args.fromDoocs !== false) || args.sourceTabId != null
     );
@@ -354,13 +360,12 @@ export function createArticleBridgeTools(env, { obj, trusted, withBusyRetry, pag
       throw new BridgeError(ERROR_CODES.BAD_ARGS, "至少需要指定一个目标平台。");
     }
 
-    const directHtml = typeof args.wechatHtml === "string"
-      ? args.wechatHtml.trim()
-      : (typeof args.html === "string" ? args.html.trim() : "");
+    const directHtml = (typeof args.wechatHtml === "string" && args.wechatHtml.trim())
+      || (typeof args.html === "string" && args.html.trim())
+      || "";
     const directMarkdown = typeof args.markdown === "string" ? args.markdown.trim() : "";
-    const shouldReadDoocs = args.fromDoocs === true
-      || args.sourceTabId != null
-      || (!directHtml && !directMarkdown && args.fromDoocs !== false);
+    const shouldReadDoocs = willReadArticleSourceTab("article_publish_draft", args)
+      && (args.fromDoocs === true || args.sourceTabId != null || (!hasInlineArticleContent(args) && args.fromDoocs !== false));
 
     const doocsSource = shouldReadDoocs ? await readDoocsOnce(args, ctx) : null;
     let title = String(args.title || "").trim();

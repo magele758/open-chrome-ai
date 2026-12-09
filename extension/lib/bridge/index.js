@@ -542,7 +542,7 @@ export function createBridge(env = createDefaultEnv()) {
         taskBind: auth?.record?.kind === "task"
           ? {
               ...(auth.record.bind || {}),
-              adoptedTabIds: getAdoptedTabs(auth.record.id) || [],
+              adoptedTabIds: [...(getAdoptedTabs(auth.record.id) || [])],
             }
           : null,
         checkTabLease: (id) => {
