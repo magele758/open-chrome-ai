@@ -48,7 +48,80 @@ export const ARTICLE_ERROR_CODES = Object.freeze({
 export const ARTICLE_INBOX_ACTIONS = Object.freeze({
   FILL_DRAFT: "article_fill_draft",
   STATUS: "article_status",
+  MULTI_PUBLISH: "article_multi_publish",
+  ACCOUNTS: "article_accounts",
 });
+
+/** Built-in non-WeChat platforms supported natively inside PageLens via vendored cose-platforms.mjs. */
+export const BUILTIN_MULTI_PLATFORM_IDS = Object.freeze([
+  "zhihu",
+  "xiaohongshu",
+  "bilibili",
+  "douyin",
+  "juejin",
+  "csdn",
+  "toutiao",
+  "wangyihao",
+]);
+
+/** Non-WeChat platforms where explicit mode="publish" can click submit (WeChat is NEVER here). */
+export const AUTO_PUBLISH_PLATFORM_IDS = Object.freeze([
+  "zhihu",
+  "bilibili",
+  "xiaohongshu",
+  "douyin",
+]);
+
+/** Honest per-platform outcome states for built-in multi-platform runs. */
+export const MULTI_PLATFORM_STATES = Object.freeze({
+  DRAFT_SAVED: "draft_saved",
+  EDITOR_FILLED: "editor_filled",
+  PUBLISHED: "published",
+  LOGIN_REQUIRED: "login_required",
+  UNSUPPORTED: "unsupported",
+  FAILED: "failed",
+});
+
+/** Message types multiplexed onto PageLens's single shared offscreen document (offscreen/audio.html). */
+export const COSE_OFFSCREEN_MESSAGES = Object.freeze({
+  PING: "pl.coseOffscreen.ping",
+  API_FETCH: "pl.coseOffscreen.apiFetch",
+  WARM_FETCH: "pl.coseOffscreen.warmFetch",
+  DETECT_XIAOHONGSHU: "pl.coseOffscreen.detectXiaohongshu",
+  DETECT_CNBLOGS: "pl.coseOffscreen.detectCnblogs",
+  DETECT_CTO51: "pl.coseOffscreen.detectCto51",
+});
+
+const PLATFORM_ALIAS_MATCHERS = Object.freeze([
+  { id: "wechat", re: /^(?:微信|微信公众号|公众号|wechat|weixin|mp)$/i },
+  { id: "zhihu", re: /^(?:知乎|知乎专栏|zhihu)$/i },
+  { id: "xiaohongshu", re: /^(?:小红书|小紅書|xhs|rednote|xiaohongshu)$/i },
+  { id: "bilibili", re: /^(?:b站|b站专栏|哔哩哔哩|bilibili|bili)$/i },
+  { id: "douyin", re: /^(?:抖音|抖音图文|抖音文章|douyin)$/i },
+  { id: "juejin", re: /^(?:掘金|稀土掘金|juejin)$/i },
+  { id: "csdn", re: /^(?:csdn|csdn博客)$/i },
+  { id: "toutiao", re: /^(?:头条|头条号|今日头条|toutiao)$/i },
+  { id: "wangyihao", re: /^(?:网易号|网易|wangyihao|163)$/i },
+]);
+
+/** Map a user-supplied Chinese or English platform label to a canonical platform id, or "" if unknown. */
+export function canonicalPlatformId(label) {
+  const clean = String(label || "").trim();
+  if (!clean) return "";
+  for (const entry of PLATFORM_ALIAS_MATCHERS) {
+    if (entry.re.test(clean)) return entry.id;
+  }
+  if (/微信|公众号|wechat|weixin/i.test(clean)) return "wechat";
+  if (/知乎|zhihu/i.test(clean)) return "zhihu";
+  if (/小红书|小紅書|xiaohongshu|rednote/i.test(clean)) return "xiaohongshu";
+  if (/[bB]站|哔哩|bilibili/i.test(clean)) return "bilibili";
+  if (/抖音|douyin/i.test(clean)) return "douyin";
+  if (/掘金|juejin/i.test(clean)) return "juejin";
+  if (/csdn/i.test(clean)) return "csdn";
+  if (/头条|toutiao/i.test(clean)) return "toutiao";
+  if (/网易|wangyihao/i.test(clean)) return "wangyihao";
+  return "";
+}
 
 /** Standard CLI exit codes (aligned with pagelens-tiktok-mx-listing). */
 export const ARTICLE_CLI_EXIT_CODES = Object.freeze({
