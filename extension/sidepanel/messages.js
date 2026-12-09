@@ -1,19 +1,26 @@
 import { runSkill } from "./agent-loop.js";
 import { openClipModal } from "./clippings-ui.js";
 import { $ } from "./dom.js";
-import { flashStatus, importCurrentToLibrary } from "./history.js";
+import { ensureLibraryForWrite, flashStatus, importCurrentToLibrary } from "./history.js";
 import { createMessageScroll } from "./message-scroll.js";
 import { messageScroll } from "./panel-refs.js";
 import { openShortcutSettings } from "./slash-menu.js";
+import { persistMessageSession } from "./session.js";
 import { state } from "./state.js";
 import { bindToolCardState, toolCardOpen } from "./tool-card-state.js";
+import { hydrateArticleShots } from "./video-article-cards.js";
 import { redactSettingsArgs } from "../lib/agent/settings-tools.js";
 import { injectVideo } from "../lib/chrome.js";
 import { writeClipboardRich } from "../lib/clipboard.js";
 import { highlightQuote } from "../lib/extract.js";
+import { writeVideoArticleToLibrary } from "../lib/library.js";
+import { articleTabMatchesSource } from "../lib/video-article-capture.js";
 import { isLangfuseConfigured, sendTraceToLangfuse } from "../lib/langfuse.js";
 import { bindMarkdownLinks, decorateInlines, enhanceMermaid, formatAnswer, splitThinking } from "../lib/markdown.js";
 import { visibleSkills } from "../lib/prompts.js";
+import { getArticleAsset, parseAssetRefs } from "../lib/video-article-assets.js";
+import { nudgeArticleKeyframe, replaceKeyframeWithCurrentPlayer } from "../lib/video-article-pipeline.js";
+import { exportCleanMarkdown } from "../lib/video-article-planner.js";
 import { isModelReady, resolveModel } from "../lib/storage.js";
 import { applyAnchorsToBody } from "../lib/sidechat-anchor.js";
 import { messageEndedAtMs, replyEndText } from "../lib/reply-end.js";
@@ -230,7 +237,59 @@ function finishReasonLabel(reason) {
   return map[reason] || reason || "结束";
 }
 
+function articleTabId(msg) {
+  return msg?.articleMeta?.tabId ?? state.tab?.id;
+}
+
+function articleSourceError(match) {
+  if (match?.reason === "tab-closed" || match?.reason === "missing-tab") return "原视频页已关闭";
+  return "当前标签已不是这篇文章的视频";
+}
+
+async function guardArticleTab(msg) {
+  const tabId = articleTabId(msg);
+  const url = msg?.articleMeta?.url || "";
+  const videoKey = msg?.articleMeta?.videoKey || "";
+  if (tabId == null) return { ok: false, error: "原视频页已关闭" };
+  const match = await articleTabMatchesSource({ tabId, url, videoKey });
+  if (!match.ok) return { ok: false, error: articleSourceError(match) };
+  return { ok: true, tabId, url, videoKey };
+}
+
+async function articleInterpretRunning(tabId) {
+  if (tabId == null) return false;
+  try {
+    const mod = await import("./compact-player.js");
+    return Boolean(mod.interpretController?.isRunning?.(tabId));
+  } catch {
+    return false;
+  }
+}
+
+async function exportVideoArticle(msg) {
+  const refs = parseAssetRefs(msg.text || "");
+  const ids = [...new Set(refs.map((r) => r.assetId))];
+  const assets = (await Promise.all(ids.map((id) => getArticleAsset(id).catch(() => null)))).filter(Boolean);
+  await ensureLibraryForWrite();
+  const meta = msg.articleMeta || {};
+  const saved = await writeVideoArticleToLibrary(
+    {
+      id: msg.id,
+      title: meta.title || msg.sourceTitle || state.tab?.title || "视频图文",
+      url: meta.url || state.tab?.url || "",
+      videoKey: meta.videoKey || "",
+      style: meta.style || "",
+      createdAt: messageEndedAtMs(msg) || Date.now(),
+      markdown: msg.text,
+      assets,
+    },
+    { request: true },
+  );
+  flashStatus(`已导出图文到 ${saved.folder}（共 ${saved.assetCount} 张图）`, true);
+}
+
 function createMessageFooter(msg, { sessionEnded = false } = {}) {
+  const isArticle = Boolean(msg.articleMeta || parseAssetRefs(msg.text || "").length);
   const footer = document.createElement("div");
   footer.className = "msg-footer";
 
@@ -307,7 +366,8 @@ function createMessageFooter(msg, { sessionEnded = false } = {}) {
     copyBtn.addEventListener("click", async (e) => {
       e.stopPropagation();
       try {
-        await writeClipboardRich({ text: msg.text, html: formatAnswer(msg.text) });
+        const plain = isArticle ? exportCleanMarkdown(msg.text, { mode: "plain" }) : msg.text;
+        await writeClipboardRich({ text: plain, html: isArticle ? formatAnswer(plain) : formatAnswer(msg.text) });
         const label = copyBtn.querySelector("span");
         label.textContent = "已复制";
         copyBtn.classList.add("is-done");
@@ -332,6 +392,28 @@ function createMessageFooter(msg, { sessionEnded = false } = {}) {
       importCurrentToLibrary();
     });
     actions.appendChild(obsidianBtn);
+
+    if (isArticle) {
+      const exportBtn = document.createElement("button");
+      exportBtn.type = "button";
+      exportBtn.className = "btn-export-video-article";
+      exportBtn.title = "把图文（含配图）导出到文稿文件夹";
+      exportBtn.setAttribute("aria-label", exportBtn.title);
+      exportBtn.innerHTML = `<svg class="ico tiny"><use href="#i-book"/></svg><span>导出图文</span>`;
+      exportBtn.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        if (exportBtn.disabled) return;
+        exportBtn.disabled = true;
+        try {
+          await exportVideoArticle(msg);
+        } catch (err) {
+          if (err?.name !== "AbortError") flashStatus(err?.message || String(err), false);
+        } finally {
+          exportBtn.disabled = false;
+        }
+      });
+      actions.appendChild(exportBtn);
+    }
 
     const forkCount = msg.id
       ? (state.sideChats || []).filter((sc) => sc.parentMessageId === msg.id).length
@@ -523,7 +605,7 @@ function renderMessages() {
       if (displayText) {
         const body = document.createElement("div");
         body.className = "body";
-        fillBotBody(body, displayText, { mermaid: !streamingThis && !msg.error });
+        fillBotBody(body, displayText, { mermaid: !streamingThis && !msg.error, msg: streamingThis ? null : msg });
         wrap.appendChild(body);
       }
       if (streamingThis) syncLiveStatus(wrap, msg, { streaming: true });
@@ -808,12 +890,66 @@ function updateThinkingBox(details, thinking, { isStreaming = false } = {}) {
   }
 }
 
-function fillBotBody(body, text, { mermaid = false } = {}) {
+function fillBotBody(body, text, { mermaid = false, msg = null } = {}) {
   body.innerHTML = formatAnswer(text);
   decorateInlines(body, { baseUrl: state.pack?.url || state.tab?.url });
   bindMarkdownLinks(body);
   bindAnswerActions(body);
   if (mermaid) enhanceMermaid(body);
+  if (body.querySelector(".pl-shot")) hydrateShots(body, msg);
+}
+
+function messageOwnsAsset(msg, assetId) {
+  if (!msg || typeof msg.text !== "string") return false;
+  return parseAssetRefs(msg.text).some((ref) => ref.assetId === assetId);
+}
+
+function hydrateShots(body, msg) {
+  const meta = msg?.articleMeta || {};
+  const seek = async (seconds) => {
+    const gate = await guardArticleTab(msg);
+    if (!gate.ok) {
+      pushError(gate.error);
+      return;
+    }
+    try {
+      await injectVideo(gate.tabId, "seek", { seconds });
+    } catch (err) {
+      pushError("无法跳转播放器：" + err.message);
+    }
+  };
+  void hydrateArticleShots(body, {
+    msg,
+    requireConnected: true,
+    onSeekTimestamp: seek,
+    onMutateMessage: () => {
+      void persistMessageSession(msg).catch(() => {});
+    },
+    onNudgeAsset: async (assetId, deltaSec) => {
+      if (!messageOwnsAsset(msg, assetId)) return { ok: false, error: "missing-asset" };
+      const gate = await guardArticleTab(msg);
+      const tabId = gate.ok ? gate.tabId : undefined;
+      return nudgeArticleKeyframe({
+        assetId,
+        deltaSec,
+        url: meta.url || "",
+        videoKey: meta.videoKey || "",
+        tabId,
+        interpretRunning: gate.ok ? await articleInterpretRunning(tabId) : false,
+      });
+    },
+    onCaptureCurrentFrame: async (assetId) => {
+      if (!messageOwnsAsset(msg, assetId)) return { ok: false, error: "missing-asset" };
+      const gate = await guardArticleTab(msg);
+      if (!gate.ok) return { ok: false, error: gate.error };
+      return replaceKeyframeWithCurrentPlayer({
+        assetId,
+        tabId: gate.tabId,
+        url: gate.url,
+        videoKey: gate.videoKey,
+      });
+    },
+  });
 }
 
 function parseTimestamp(raw) {

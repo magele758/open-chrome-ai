@@ -17,25 +17,45 @@ import { INTERPRET_EVENT, INTERPRET_HOST, INTERPRET_NATIVE, INTERPRET_VIDEO, isA
 
 const errorText = err => err?.message || String(err || "未知错误");
 
-async function rpc(runtime, message) {
-  const res = await runtime.sendMessage(message);
-  if (!res?.ok) throw new Error(res?.error || "后台服务未响应");
-  return res.result;
+async function rpc(runtime, message, timeoutMs = 20000) {
+  let timer;
+  try {
+    const res = await Promise.race([
+      runtime.sendMessage(message),
+      new Promise((_, reject) => {
+        const error = message.type === INTERPRET_VIDEO
+          ? "页面响应超时，请刷新视频页后重试"
+          : "后台服务响应超时，请重试";
+        timer = setTimeout(() => reject(new Error(error)), timeoutMs);
+      }),
+    ]);
+    if (!res?.ok) throw new Error(res?.error || "后台服务未响应");
+    return res.result;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
-function installNativeProxy(runtime) {
+function installNativeProxy(runtime, request) {
   if (typeof runtime.sendNativeMessage === "function") return;
   try {
-    runtime.sendNativeMessage = (_host, message) => rpc(runtime, { type: INTERPRET_NATIVE, message });
+    runtime.sendNativeMessage = (_host, message) => request({ type: INTERPRET_NATIVE, message });
   } catch {
     /* frozen runtime object: native helper start stays unavailable */
   }
 }
 
-export function createInterpretHost({ runtime = globalThis.chrome?.runtime, isBusy = () => false, engineOptions, preprocess = preprocessAudio } = {}) {
-  installNativeProxy(runtime);
+export function createInterpretHost({
+  runtime = globalThis.chrome?.runtime,
+  isBusy = () => false,
+  engineOptions,
+  preprocess = preprocessAudio,
+  rpcTimeoutMs,
+} = {}) {
+  const request = message => rpc(runtime, message, rpcTimeoutMs);
+  installNativeProxy(runtime, request);
   const ctrl = new InterpretController({
-    video: (tabId, cmd, arg) => rpc(runtime, { type: INTERPRET_VIDEO, tabId, cmd, arg }),
+    video: (tabId, cmd, arg) => request({ type: INTERPRET_VIDEO, tabId, cmd, arg }),
     engineOptions,
   });
   const broadcast = message => {
@@ -47,7 +67,7 @@ export function createInterpretHost({ runtime = globalThis.chrome?.runtime, isBu
   };
   const snapshot = () => toMessage(ctrl.listStates());
   const queue = new DubQueue({ process: async (row, progress, signal) =>
-    preprocess(row, await rpc(runtime, { type: "pl.queue.settings" }), progress, signal) });
+    preprocess(row, await request({ type: "pl.queue.settings" }), progress, signal) });
 
   const compact = new Map();
   async function stopListeners(id) {
@@ -156,7 +176,16 @@ export function createInterpretHost({ runtime = globalThis.chrome?.runtime, isBu
             event: { type: "captions_ready", captions: toMessage(captions), tabId: tab.id },
             tasks: snapshot(),
           }),
-        }).catch(err => console.error("[interpret-host] start", err)).finally(() => {
+        }).catch(err => {
+          console.error("[interpret-host] start", err);
+          const error = errorText(err);
+          broadcast({
+            type: INTERPRET_EVENT,
+            event: { type: "error", error, tabId: tab.id },
+            state: { tabId: tab.id, status: "error", fsmState: "error", error },
+            tasks: snapshot(),
+          });
+        }).finally(() => {
           if (msg.job) { queue.live.delete(msg.job.id); resumeQueue(); }
         });
         return { ok: true };

@@ -17,6 +17,7 @@
   <link rel="stylesheet" href="sidechat.css" />
   <link rel="stylesheet" href="hub.css" />
   <link rel="stylesheet" href="settings.css" />
+  <link rel="stylesheet" href="video-article.css" />
   <link rel="stylesheet" href="../vendor/katex/katex.min.css" />
 </head>
 <body>
@@ -230,13 +231,62 @@
                   <div id="cp-caption" class="hidden" aria-live="off"><div id="cp-zh"></div><div id="cp-src"></div></div>
                 </div>
 
+                <div class="si-live hidden" id="si-live">
+                  <div class="si-meta">
+                    <span class="media-tiny">当前译文</span>
+                    <button class="secondary hidden" id="btn-si-edit" type="button">修改本句配音</button>
+                  </div>
+                  <div class="si-zh" id="si-zh"></div>
+                  <div class="si-src" id="si-src"></div>
+                </div>
+
+                <div class="media-video-article-slot">
                 <div class="media-video-actions">
                   <button type="button" class="ctx-action primary" id="btn-summarize-video" title="字幕优先快速总结；无字幕时下载音轨并转写，可与同声传译同时进行。">
                     <svg class="ico"><use href="#i-spark"/></svg>一键总结视频
                   </button>
+                  <div class="media-split-btn">
+                    <button type="button" class="ctx-action accent" id="btn-video-article" title="一键将当前视频转为带关键帧截图的图文文章">
+                      <svg class="ico"><use href="#i-file"/></svg>一键转图文
+                    </button>
+                    <button type="button" class="ctx-action accent split-caret" id="btn-video-article-preset" aria-expanded="false" aria-controls="video-article-popover" aria-label="图文风格与配图密度" title="调整文章风格与配图密度">
+                      <svg class="ico tiny"><use href="#i-chevron"/></svg>
+                    </button>
+                  </div>
                   <button type="button" class="ctx-action" id="btn-media-tools" aria-expanded="false" aria-controls="media-tools">
                     文稿与工具 <svg class="ico tiny"><use href="#i-chevron"/></svg>
                   </button>
+                </div>
+                <div id="video-article-popover" class="video-article-popover hidden" hidden role="dialog" aria-label="图文风格与配图密度">
+                  <div class="v2a-pop-group">
+                    <div class="v2a-pop-label">文章风格</div>
+                    <div class="v2a-pop-options" role="radiogroup" aria-label="文章风格">
+                      <button type="button" class="ctx-action is-active" data-v2a-style="deep" aria-pressed="true">深度图文长文</button>
+                      <button type="button" class="ctx-action" data-v2a-style="tutorial" aria-pressed="false">实操步骤教程</button>
+                      <button type="button" class="ctx-action" data-v2a-style="notes" aria-pressed="false">精炼图文笔记</button>
+                    </div>
+                  </div>
+                  <div class="v2a-pop-group">
+                    <div class="v2a-pop-label">配图密度</div>
+                    <div class="v2a-pop-options" role="radiogroup" aria-label="配图密度">
+                      <button type="button" class="ctx-action" data-v2a-density="compact" aria-pressed="false">精简</button>
+                      <button type="button" class="ctx-action is-active" data-v2a-density="balanced" aria-pressed="true">适中</button>
+                      <button type="button" class="ctx-action" data-v2a-density="rich" aria-pressed="false">详尽</button>
+                    </div>
+                  </div>
+                  <div class="v2a-pop-foot">
+                    <span class="v2a-pop-hint">选项自动保存</span>
+                    <button type="button" class="v2a-pop-run" id="btn-video-article-run-preset">按此配置生成</button>
+                  </div>
+                </div>
+                <div id="video-article-progress" class="video-article-progress hidden" hidden>
+                  <span class="stage" data-stage="transcript">字幕</span>
+                  <span class="stage" data-stage="plan">规划</span>
+                  <span class="stage" data-stage="capture">抓帧</span>
+                  <span class="stage" data-stage="write">成文</span>
+                  <span id="video-article-progress-detail"></span>
+                  <button type="button" class="link-btn" id="btn-video-article-cancel">取消</button>
+                </div>
                 </div>
 
                 <div id="video-summary-result" class="video-summary hidden">
@@ -257,14 +307,6 @@
                 </div>
 
                 <div id="media-tools" class="media-tools hidden">
-                  <div class="si-live hidden" id="si-live">
-                    <div class="si-meta">
-                      <span class="media-tiny">当前译文</span>
-                      <button class="secondary hidden" id="btn-si-edit" type="button">修改本句配音</button>
-                    </div>
-                    <div class="si-zh" id="si-zh"></div>
-                    <div class="si-src" id="si-src"></div>
-                  </div>
                   <div class="media-tool-row" id="ctx-actions">
                     <button type="button" class="ctx-action" id="btn-cite-transcript" title="把当前视频文稿作为下一次提问的引用">引用文稿</button>
                     <button type="button" class="ctx-action" id="btn-transcribe" title="只取出带时间戳的台词，不自动总结">只要文稿</button>
@@ -1229,6 +1271,34 @@
                     </div>
                   </div>
                 </div>
+              </div>
+            </details>
+
+            <details class="accordion settings-group" id="settings-group-storage">
+              <summary>
+                <span class="group-icon">
+                  <svg class="ico"><use href="#i-log"/></svg>
+                </span>
+                <span class="group-text">
+                  <strong>存储与缓存</strong>
+                  <small>配音缓存 · 配音归档 · 历史占用</small>
+                </span>
+                <span class="state settings-state" id="settings-state-storage">计算中…</span>
+                <span class="chev">›</span>
+              </summary>
+              <div class="inner">
+                <p class="hint" id="storage-usage-summary">展开后统计本地占用。</p>
+                <p class="hint" id="storage-usage-dub">配音缓存：—</p>
+                <p class="hint" id="storage-usage-archive">配音归档：—</p>
+                <p class="hint" id="storage-usage-sessions">历史会话：—</p>
+                <p class="hint" id="storage-usage-other">其他：—</p>
+                <div class="row" style="margin-top:8px">
+                  <button type="button" class="compact secondary" id="btn-storage-refresh">刷新统计</button>
+                  <button type="button" class="compact secondary" id="btn-storage-clear-dub">清理配音缓存</button>
+                  <button type="button" class="compact secondary" id="btn-storage-clear-archives">清理配音归档</button>
+                  <button type="button" class="compact secondary" id="btn-storage-prune">立即瘦身整理</button>
+                </div>
+                <span class="status" id="storage-cleanup-status" role="status"></span>
               </div>
             </details>
           </div>

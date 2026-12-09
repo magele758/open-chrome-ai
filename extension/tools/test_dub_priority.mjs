@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { DubQueue, unifiedDubList } from "../lib/dub-queue.js";
 import { listDubArchives, saveFullMediaArchive } from "../lib/audio-composer.js";
-import { loadTimelineArchive } from "../lib/timeline-archive.js";
+import { loadTimelineArchive, playTimelineArchive } from "../lib/timeline-archive.js";
 import { encodeMonoWav } from "../lib/tts.js";
 import { installMemoryIndexedDB } from "./idb_mem.mjs";
 import { idbSet, idbGet } from "../lib/idb-kv.js";
@@ -129,4 +129,52 @@ test("automatic video playback accepts legacy timeline WAVs and skips partial, c
   const part = "https://www.bilibili.com/video/BV123456?p=";
   await idbSet("pl.media.archive.bili:BV123456", { ...legacy, url: part + "1" });
   assert.equal(await loadTimelineArchive(part + "2"), null);
+});
+
+test("compact-mapped archives load for automatic playback while a bare compact track stays unplayable", async () => {
+  installMemoryIndexedDB();
+  const wav = encodeMonoWav(new Float32Array(16000 * 3), 16000);
+  const url = "https://youtu.be/mapped";
+  const lines = [{ id: "a", start: 10, end: 12 }, { id: "b", start: 20, end: 22 }];
+  const compactCues = [{ id: "a", compactStart: 0, compactEnd: 1.5 }, { id: "b", compactStart: 1.75, compactEnd: 3 }];
+  await saveFullMediaArchive({ videoId: "yt:mapped", url, complete: true, compactAudioBlob: wav });
+  assert.equal(await loadTimelineArchive(url), null, "compact audio without cue mapping");
+  await saveFullMediaArchive({ videoId: "yt:mapped", url, complete: true, lines, compactCues, compactAudioBlob: wav });
+  const archive = await loadTimelineArchive(url);
+  assert.equal(archive.compactMapped, true);
+  assert.equal(archive.audioBlob, archive.compactAudioBlob);
+  assert.deepEqual(archive.compactCues, compactCues);
+  const key = "pl.media.archive.yt:mapped";
+  const stored = await idbGet(key);
+  for (const changes of [{ compactAudioBuffer: new ArrayBuffer(256) }, { timelineMode: "direct" }, { compactCues: [] }, { lines: [] }]) {
+    await idbSet(key, { ...stored, ...changes });
+    assert.equal(await loadTimelineArchive(url), null);
+  }
+});
+
+test("compact-mapped playback seeks per cue and pauses audio in silent gaps", async () => {
+  const archive = { compactMapped: true, lines: [{ id: "a", start: 10, end: 12 }, { id: "b", start: 20, end: 22 }],
+    compactCues: [{ id: "a", compactStart: 0, compactEnd: 1.5 }, { id: "b", compactStart: 1.75, compactEnd: 3 }],
+    audioBlob: new Blob(["x"]) };
+  const times = [10.5, 10.5, 13, 21]; // first value seeds the clock
+  let index = 0;
+  const audio = { currentTime: 0, paused: true, ended: false, playbackRate: 1,
+    play() { this.paused = false; return Promise.resolve(); }, pause() { this.paused = true; } };
+  const observed = [];
+  const video = async command => {
+    if (command === "state") {
+      if (index > 0) observed.push({ time: audio.currentTime, paused: audio.paused });
+      const ended = index >= times.length;
+      return { ok: true, currentTime: times[index++] ?? 22, seekRevision: 0, paused: false, readyState: 4, ended };
+    }
+    return { ok: true, paused: false };
+  };
+  URL.createObjectURL = () => "blob:x"; URL.revokeObjectURL = () => {};
+  await playTimelineArchive(archive, { video, signal: new AbortController().signal, onEvent() {}, wantOriginalAudio: () => true, createAudio: () => audio });
+  // Each observation shows the audio after the previous loop iteration (active, gap, second cue).
+  assert.deepEqual(observed.slice(1, 4), [
+    { time: 0.5, paused: false },
+    { time: 0.5, paused: true },
+    { time: 2.75, paused: false },
+  ]);
 });

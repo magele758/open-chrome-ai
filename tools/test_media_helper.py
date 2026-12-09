@@ -4,10 +4,14 @@ import http.client
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
+import os
 from pathlib import Path
+import shutil
 import subprocess
+import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 import media_helper as helper
@@ -22,6 +26,98 @@ class QuietHandler(SimpleHTTPRequestHandler):
 
 
 class MediaTest(unittest.TestCase):
+    def test_analysis_polls_partial_while_running_and_result_when_ready(self):
+        with tempfile.TemporaryDirectory() as root, ThreadingHTTPServer(('127.0.0.1', 0), helper.Handler) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            conn = http.client.HTTPConnection('127.0.0.1', server.server_port, timeout=2)
+            job = {'status': 'ready', 'analysisStatus': 'running', 'dir': root}
+            path = Path(root) / 'analysis.json'
+            partial = {'stage': 'partial', 'revision': 1, 'spans': [{'start': 0, 'end': 10}]}
+            running = {'status': 'running', 'error': None, 'result': None}
+
+            def poll():
+                conn.request('GET', '/jobs/progress-test/analysis')
+                response = conn.getresponse()
+                self.assertEqual(response.status, 200)
+                return json.loads(response.read())
+
+            try:
+                with patch.dict(helper.JOBS, {'progress-test': job}):
+                    self.assertEqual(poll(), running)
+                    for invalid in ('{"spans":', '[]', '{}'):
+                        path.write_text(invalid, encoding='utf-8')
+                        self.assertEqual(poll(), running)
+                    path.write_text(json.dumps(partial), encoding='utf-8')
+                    self.assertEqual(poll(), {**running, 'partial': partial})
+
+                    final = {**partial, 'stage': 'complete', 'revision': 3}
+                    job.update(analysisStatus='ready', analysis=final)
+                    self.assertEqual(poll(), {'status': 'ready', 'error': None, 'result': final})
+            finally:
+                conn.close()
+                server.shutdown()
+                thread.join(timeout=2)
+
+    def test_analysis_failure_logs_bounded_redacted_stderr_tail(self):
+        stderr = ('Omit this older line\n'
+                  '  Model load failed: https://signed.example/raw?secret=hidden http://host.example/path\n'
+                  '  RuntimeError: invalid token hf_do_not_log_me\n')
+        job = {'cancel': threading.Event(), 'process': None}
+        with patch.object(helper.subprocess, 'Popen') as popen, patch.object(helper, 'log_event') as log:
+            proc = popen.return_value
+            proc.returncode = 1
+            proc.communicate.return_value = (b'', stderr.encode())
+            with self.assertRaisesRegex(RuntimeError, '说话人分析失败'):
+                helper.run(job, [sys.executable, 'audio_analysis.py'])
+            event = log.call_args.args[0]
+            self.assertEqual(event['event'], 'media.command-error')
+            self.assertEqual(event['exit'], 1)
+            self.assertEqual(event['detail'], 'Model load failed: [redacted] [redacted] RuntimeError: invalid token [redacted]')
+
+            proc.communicate.return_value = (b'', (('x' * 280) + '\nRuntimeError: failed').encode())
+            with self.assertRaises(RuntimeError):
+                helper.run(job, [sys.executable, 'audio_analysis.py'])
+            detail = log.call_args.args[0]['detail']
+            self.assertEqual(len(detail), 240)
+            self.assertTrue(detail.endswith('RuntimeError: failed'))
+
+            with self.assertRaises(RuntimeError):
+                helper.run(job, ['yt-dlp', 'https://example.test/audio_analysis.py'])
+            self.assertNotIn('detail', log.call_args.args[0])
+
+    def test_analyze_job_failure_logs_sanitized_analysis_error(self):
+        job = {
+            'id': 'job-analyze-1',
+            'cancel': threading.Event(),
+            'dir': '/tmp/unused',
+            'analysisStatus': 'running',
+        }
+        raw = (
+            'Model load failed https://signed.example/raw?secret=hidden '
+            'hf_do_not_log_me ' + ('x' * 300)
+        )
+        with patch.object(helper, 'run', side_effect=RuntimeError(raw)), patch.object(helper, 'log_event') as log:
+            helper.analyze_job(job)
+        self.assertEqual(job['analysisStatus'], 'error')
+        self.assertEqual(
+            job['analysisError'],
+            '声音分析未完成。请安装 tools/requirements-audio.txt，并确认 HF_TOKEN 可访问 pyannote/speaker-diarization-community-1。',
+        )
+        self.assertNotIn('signed.example', job['analysisError'])
+        log.assert_called_once_with(
+            'media.analysis-error',
+            jobId='job-analyze-1',
+            error=log.call_args.kwargs['error'],
+        )
+        error = log.call_args.kwargs['error']
+        self.assertNotIn('signed.example', error)
+        self.assertNotIn('hf_do_not_log_me', error)
+        self.assertNotIn('https://', error)
+        self.assertIn('[redacted]', error)
+        self.assertEqual(len(error), 240)
+        self.assertTrue(error.startswith('Model load failed [redacted] [redacted]'))
+
     @needs_media_tools
     def test_full_download_and_segments(self):
         with tempfile.TemporaryDirectory() as source, tempfile.TemporaryDirectory() as output:
@@ -258,6 +354,810 @@ class SubtitleParseTest(unittest.TestCase):
         cues = helper.parse_json3_cues({'events': events})
         self.assertGreaterEqual(len(cues), 5)
         self.assertTrue(all(c['end'] - c['start'] <= 16 for c in cues))
+
+
+class MediaHelperRestartTest(unittest.TestCase):
+    def test_cookies_configured_hides_env_values(self):
+        secret_file = '/tmp/pagelens-secret-cookies.txt'
+        secret_browser = 'chrome-canary-secret'
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop('PAGELENS_COOKIES_FILE', None)
+            os.environ.pop('PAGELENS_COOKIES_FROM_BROWSER', None)
+            payload = helper.health_payload()
+            self.assertIs(payload['cookiesConfigured'], False)
+        with patch.dict(os.environ, {'PAGELENS_COOKIES_FILE': '   ', 'PAGELENS_COOKIES_FROM_BROWSER': '\n'}):
+            self.assertIs(helper.health_payload()['cookiesConfigured'], False)
+        with patch.dict(os.environ, {'PAGELENS_COOKIES_FROM_BROWSER': secret_browser, 'PAGELENS_COOKIES_FILE': ''}):
+            payload = helper.health_payload()
+            encoded = json.dumps(payload)
+            self.assertIs(payload['cookiesConfigured'], True)
+            self.assertNotIn(secret_browser, encoded)
+            self.assertNotIn('canary', encoded)
+        with patch.dict(os.environ, {'PAGELENS_COOKIES_FILE': secret_file, 'PAGELENS_COOKIES_FROM_BROWSER': '   '}):
+            payload = helper.health_payload()
+            encoded = json.dumps(payload)
+            self.assertIs(payload['cookiesConfigured'], True)
+            self.assertNotIn(secret_file, encoded)
+            self.assertNotIn('pagelens-secret', encoded)
+
+    def test_login_error_points_at_restart_without_leaking_url(self):
+        secret = 'https://www.youtube.com/watch?v=LEAKEDID12345'
+        secret_cookie = '/Users/someone/secret-cookies.txt'
+
+        class FakeProc:
+            def __init__(self, stderr):
+                self.returncode = 1
+                self.pid = 4242
+                self._stderr = stderr
+
+            def communicate(self, timeout=None):
+                return b'', self._stderr
+
+        cases = (
+            f'ERROR: Sign in to confirm you are not a bot: {secret} cookies={secret_cookie}'.encode(),
+            f'Please login at {secret} using {secret_cookie}'.encode(),
+        )
+        for stderr in cases:
+            job = {'cancel': threading.Event(), 'process': None}
+            with patch.object(helper.subprocess, 'Popen', return_value=FakeProc(stderr)):
+                with self.assertRaises(RuntimeError) as caught:
+                    helper.run(job, ['yt-dlp', '--', secret])
+            message = str(caught.exception)
+            self.assertIn('--restart', message)
+            self.assertIn('PAGELENS_COOKIES_FROM_BROWSER=chrome', message)
+            self.assertIn('PAGELENS_COOKIES_FILE=cookies.txt', message)
+            self.assertNotIn(secret, message)
+            self.assertNotIn('LEAKEDID12345', message)
+            self.assertNotIn('youtube.com', message)
+            self.assertNotIn(secret_cookie, message)
+            self.assertNotIn('http', message.lower())
+
+    def test_restart_cli_is_advertised(self):
+        proc = subprocess.run(
+            [sys.executable, str(Path(helper.__file__)), '--help'],
+            capture_output=True, text=True, timeout=10, check=False,
+        )
+        self.assertEqual(proc.returncode, 0)
+        self.assertIn('--restart', proc.stdout)
+
+    def test_restart_skips_shutdown_unless_probe_matches_service(self):
+        unused = 54321
+        self.assertNotEqual(unused, 18789)
+        self.assertNotEqual(unused, helper.DEFAULT_PORT)
+        with patch.object(helper, 'probe', return_value=False) as probed, \
+                patch.object(helper.urllib.request, 'urlopen') as urlopen, \
+                patch.object(helper, 'ensure', return_value=0) as ensured:
+            self.assertEqual(helper.restart(unused), 0)
+        probed.assert_called_once_with(unused)
+        urlopen.assert_not_called()
+        ensured.assert_called_once_with(unused)
+
+    def _ephemeral_server(self):
+        server = ThreadingHTTPServer(('127.0.0.1', 0), helper.Handler)
+        port = server.server_port
+        self.assertNotEqual(port, 18789)
+        self.assertNotEqual(port, helper.DEFAULT_PORT)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        return server, thread, port
+
+    def _stop_server(self, server):
+        try:
+            server.shutdown()
+        except Exception:
+            pass
+        try:
+            server.server_close()
+        except Exception:
+            pass
+
+    def test_shutdown_rejects_foreign_origin_and_stops_loopback(self):
+        server, thread, port = self._ephemeral_server()
+        root = tempfile.mkdtemp(prefix='pagelens-media-shutdown-')
+        job = {'id': 'shutdown-test', 'dir': root, 'cancel': threading.Event(), 'process': None}
+        with helper.LOCK:
+            previous = dict(helper.JOBS)
+            helper.JOBS.clear()
+            helper.JOBS[job['id']] = job
+        try:
+            self.assertTrue(helper.probe(port))
+            conn = http.client.HTTPConnection('127.0.0.1', port, timeout=2)
+            conn.request('POST', '/shutdown', headers={'Origin': 'https://evil.example'})
+            denied = conn.getresponse()
+            self.assertEqual(denied.status, 403)
+            denied.read()
+            self.assertTrue(helper.probe(port))
+            self.assertFalse(job['cancel'].is_set())
+            conn.request('POST', '/shutdown', body=b'{}', headers={
+                'Origin': 'null',
+                'Content-Type': 'application/json',
+            })
+            opaque = conn.getresponse()
+            self.assertEqual(opaque.status, 403)
+            opaque.read()
+            self.assertFalse(job['cancel'].is_set())
+            conn.request('POST', '/shutdown', body=b'{}', headers={'Content-Type': 'text/plain'})
+            bare = conn.getresponse()
+            self.assertEqual(bare.status, 403)
+            bare.read()
+            self.assertTrue(helper.probe(port))
+            self.assertFalse(job['cancel'].is_set())
+            conn.request('POST', '/shutdown', body=b'{}', headers={'Content-Type': 'application/json'})
+            stopped = conn.getresponse()
+            self.assertEqual(stopped.status, 200)
+            self.assertEqual(json.loads(stopped.read().decode()), {'ok': True})
+            conn.close()
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline and (thread.is_alive() or helper.probe(port)):
+                time.sleep(0.05)
+            thread.join(timeout=1)
+            self.assertFalse(thread.is_alive())
+            self.assertFalse(helper.probe(port))
+            self.assertNotIn(job['id'], helper.JOBS)
+            self.assertTrue(job['cancel'].is_set())
+        finally:
+            with helper.LOCK:
+                helper.JOBS.clear()
+                helper.JOBS.update(previous)
+            self._stop_server(server)
+
+    def test_restart_stops_old_helper_and_starts_new_one(self):
+        server, thread, port = self._ephemeral_server()
+        restarted = []
+
+        def fake_spawn(spawn_port):
+            spawn_port = int(spawn_port)
+            self.assertEqual(spawn_port, port)
+            self.assertNotEqual(spawn_port, 18789)
+            self.assertFalse(helper.probe(spawn_port))
+            new_server = ThreadingHTTPServer(('127.0.0.1', spawn_port), helper.Handler)
+            threading.Thread(target=new_server.serve_forever, daemon=True).start()
+            restarted.append(new_server)
+
+        try:
+            self.assertTrue(helper.probe(port))
+            with patch.object(helper, 'spawn_detached', side_effect=fake_spawn), patch('sys.stdout', new_callable=io.StringIO):
+                self.assertEqual(helper.restart(port), 0)
+            thread.join(timeout=3)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(len(restarted), 1)
+            self.assertIsNot(restarted[0], server)
+            self.assertTrue(helper.probe(port))
+        finally:
+            for item in restarted:
+                self._stop_server(item)
+            self._stop_server(server)
+
+
+def tiny_jpeg(width, height):
+    # Baseline SOF0 is enough for the pure-Python size parser.
+    segment = bytes([8]) + height.to_bytes(2, 'big') + width.to_bytes(2, 'big') + bytes([1, 1, 0x11, 0])
+    return b'\xff\xd8\xff\xc0' + (len(segment) + 2).to_bytes(2, 'big') + segment + b'\xff\xd9'
+
+
+def tiny_webp(width, height):
+    payload = bytes(4) + (width - 1).to_bytes(3, 'little') + (height - 1).to_bytes(3, 'little')
+    chunk = b'VP8X' + len(payload).to_bytes(4, 'little') + payload
+    body = b'WEBP' + chunk
+    return b'RIFF' + len(body).to_bytes(4, 'little') + body
+
+
+class FrameTest(unittest.TestCase):
+    def http_api(self):
+        server = ThreadingHTTPServer(('127.0.0.1', 0), helper.Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        conn = http.client.HTTPConnection('127.0.0.1', server.server_port, timeout=3)
+        return server, thread, conn
+
+    def stop_http(self, server, thread, conn):
+        try:
+            conn.close()
+        except Exception:
+            pass
+        try:
+            server.shutdown()
+            server.server_close()
+        except Exception:
+            pass
+        thread.join(timeout=2)
+
+    def post_json(self, conn, payload):
+        body = json.dumps(payload).encode()
+        conn.request('POST', '/jobs', body=body, headers={'Content-Type': 'application/json'})
+        response = conn.getresponse()
+        raw = response.read()
+        data = json.loads(raw.decode()) if raw else {}
+        return response.status, data
+
+    def test_health_payload_advertises_frames(self):
+        payload = helper.health_payload()
+        self.assertIs(payload['frames'], True)
+        self.assertEqual(payload['framesVersion'], 1)
+        self.assertEqual(payload['version'], 5)
+        self.assertIs(payload['audioAnalysis'], True)
+        server, thread, conn = self.http_api()
+        try:
+            conn.request('GET', '/health')
+            response = conn.getresponse()
+            body = json.loads(response.read().decode())
+            self.assertEqual(response.status, 200)
+            self.assertIs(body['frames'], True)
+            self.assertEqual(body['framesVersion'], 1)
+        finally:
+            self.stop_http(server, thread, conn)
+
+    def test_frames_post_rejects_bad_timestamps_and_format(self):
+        server, thread, conn = self.http_api()
+        page = 'https://example.test/watch'
+        try:
+            with helper.LOCK:
+                previous = dict(helper.JOBS)
+                helper.JOBS.clear()
+            self.assertEqual(self.post_json(conn, {'url': page, 'purpose': 'nope'})[0], 400)
+            self.assertEqual(self.post_json(conn, {'url': page, 'purpose': 'frames'})[0], 400)
+            for timestamps in ([], [-0.01], ['soon'], [True], [float('nan')], list(range(37))):
+                status, _ = self.post_json(conn, {'url': page, 'purpose': 'frames', 'timestamps': timestamps})
+                self.assertEqual(status, 400, timestamps)
+            self.assertEqual(self.post_json(conn, {'url': page, 'purpose': 'frames', 'timestamps': [0], 'format': 'png'})[0], 400)
+            self.assertEqual(self.post_json(conn, {'url': page, 'purpose': 'frames', 'timestamps': [0], 'format': 'jpg'})[0], 400)
+            self.assertEqual(self.post_json(conn, {'url': page, 'purpose': 'frames', 'timestamps': [0], 'width': 'wide'})[0], 400)
+            self.assertEqual(helper.JOBS, {})
+        finally:
+            with helper.LOCK:
+                helper.JOBS.clear()
+                helper.JOBS.update(previous)
+            self.stop_http(server, thread, conn)
+
+    def test_frames_post_clamps_dedups_and_defaults(self):
+        server, thread, conn = self.http_api()
+        seen = {'calls': []}
+
+        def capture(job, url, media_url, timestamps, width, quality, fmt):
+            seen['calls'].append((url, media_url, list(timestamps), width, quality, fmt))
+            job['status'] = 'ready'
+
+        def wait_calls(count):
+            deadline = time.monotonic() + 2
+            while len(seen['calls']) < count and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertEqual(len(seen['calls']), count)
+
+        try:
+            with helper.LOCK:
+                previous = dict(helper.JOBS)
+                helper.JOBS.clear()
+            with patch.object(helper, 'extract_frames', side_effect=capture):
+                status, created = self.post_json(conn, {
+                    'url': 'https://example.test/watch',
+                    'mediaUrl': 'https://cdn.example/file.mp4',
+                    'purpose': 'frames',
+                    'timestamps': [2, 1, 2, 1.0004],
+                    'width': 10,
+                    'quality': 99,
+                    'format': 'JPEG',
+                })
+                self.assertEqual(status, 202)
+                wait_calls(1)
+                self.assertEqual(seen['calls'][0][0], 'https://example.test/watch')
+                self.assertEqual(seen['calls'][0][1], 'https://cdn.example/file.mp4')
+                self.assertEqual(seen['calls'][0][2], [2.0, 1.0])
+                self.assertEqual(seen['calls'][0][3:], (320, 95, 'jpeg'))
+                conn.request('GET', f"/jobs/{created['id']}")
+                body = json.loads(conn.getresponse().read().decode())
+                self.assertEqual(body['framesProgress'], {'completed': 0, 'total': 2})
+                status, _ = self.post_json(conn, {'url': 'https://example.test/watch', 'purpose': 'frames', 'timestamps': [0]})
+                self.assertEqual(status, 202)
+                wait_calls(2)
+                self.assertEqual(seen['calls'][1][2:], ([0.0], 1280, 82, 'webp'))
+        finally:
+            release_jobs = []
+            with helper.LOCK:
+                release_jobs = list(helper.JOBS.values())
+                helper.JOBS.clear()
+                helper.JOBS.update(previous)
+            for job in release_jobs:
+                helper.cancel(job)
+            self.stop_http(server, thread, conn)
+
+    def test_build_frame_ffmpeg_args_strips_secrets_and_seeks_first(self):
+        webp = helper.build_frame_ffmpeg_args(
+            'https://cdn.example/v.mp4',
+            '/tmp/frame-00000.webp',
+            1.25,
+            1280,
+            82,
+            'webp',
+            headers={
+                'User-Agent': 'PageLens',
+                'Referer': 'https://watch.example/v',
+                'Cookie': 'session=secret',
+                'Set-Cookie': 'a=b',
+                'Authorization': 'Bearer secret',
+                'Accept': 'video/mp4',
+            },
+        )
+        self.assertEqual(Path(webp[0]).name, 'ffmpeg')
+        self.assertLess(webp.index('-ss'), webp.index('-i'))
+        self.assertEqual(webp[webp.index('-ss') + 1], '1.250')
+        self.assertEqual(webp[webp.index('-i') + 1], 'https://cdn.example/v.mp4')
+        self.assertIn('-frames:v', webp)
+        self.assertEqual(webp[webp.index('-vf') + 1], "scale='min(1280,iw)':-2")
+        self.assertEqual(webp[webp.index('-c:v') + 1], 'libwebp')
+        self.assertEqual(webp[webp.index('-quality') + 1], '82')
+        self.assertTrue(webp[-1].endswith('frame-00000.webp'))
+        blob = '\n'.join(str(part) for part in webp)
+        for token in ('Cookie', 'cookie', 'Set-Cookie', 'Authorization', 'Bearer', 'session=secret', 'Accept:'):
+            self.assertNotIn(token, blob)
+        self.assertIn('User-Agent: PageLens', blob)
+        self.assertIn('Referer: https://watch.example/v', blob)
+
+        jpeg = helper.build_frame_ffmpeg_args('/tmp/v.mp4', '/tmp/frame-00000.jpg', 0, 100, 99, 'jpeg', headers={'Cookie': 'nope'})
+        self.assertLess(jpeg.index('-ss'), jpeg.index('-i'))
+        self.assertEqual(jpeg[jpeg.index('-vf') + 1], "scale='min(320,iw)':-2")
+        self.assertEqual(jpeg[jpeg.index('-q:v') + 1], str(helper.jpeg_qscale(95)))
+        self.assertNotIn('-headers', jpeg)
+        self.assertNotIn('libwebp', jpeg)
+
+        sneaky = helper.build_frame_ffmpeg_args('https://cdn.example/v.mp4', 'frame.webp', 0, 1280, 82, 'webp', headers={'User-Agent': 'hi\r\nCookie: secret'})
+        self.assertNotIn('-headers', sneaky)
+        self.assertNotIn('secret', '\n'.join(sneaky))
+
+    def test_select_video_stream_url_prefers_progressive_mp4(self):
+        info = {
+            'formats': [
+                {'url': 'https://cdn.example/master.m3u8', 'ext': 'mp4', 'protocol': 'm3u8_native', 'vcodec': 'avc1', 'height': 1080, 'tbr': 9000},
+                {'url': 'https://cdn.example/1440.mp4', 'ext': 'mp4', 'protocol': 'https', 'vcodec': 'avc1', 'height': 1440, 'tbr': 8000},
+                {'url': 'https://cdn.example/1080.webm', 'ext': 'webm', 'protocol': 'https', 'vcodec': 'vp9', 'height': 1080, 'tbr': 2500},
+                {'url': 'https://cdn.example/1080.mp4', 'ext': 'mp4', 'protocol': 'https', 'vcodec': 'avc1', 'height': 1080, 'tbr': 2500},
+                {'url': 'https://cdn.example/480.mp4', 'ext': 'mp4', 'protocol': 'https', 'vcodec': 'avc1', 'height': 480, 'tbr': 400},
+                {'url': 'https://cdn.example/audio.m4a', 'ext': 'm4a', 'protocol': 'https', 'vcodec': 'none', 'height': 0},
+            ],
+            'url': 'https://cdn.example/fallback.m3u8',
+        }
+        self.assertEqual(helper.select_video_stream_url(info), 'https://cdn.example/1080.mp4')
+        self.assertEqual(helper.select_video_stream_url(info, max_height=720), 'https://cdn.example/480.mp4')
+        manifest_only = {
+            'formats': [{'url': 'https://cdn.example/a.m3u8', 'ext': 'mp4', 'protocol': 'm3u8', 'vcodec': 'avc1', 'height': 720}],
+            'url': 'https://cdn.example/fallback.m3u8',
+        }
+        self.assertEqual(helper.select_video_stream_url(manifest_only), 'https://cdn.example/fallback.m3u8')
+        self.assertFalse(helper.is_direct_http_media(manifest_only['url']))
+        self.assertIsNone(helper.select_video_stream_url({}))
+
+    def test_image_headers_report_size(self):
+        self.assertEqual(helper.parse_image_size(tiny_jpeg(320, 180)), (320, 180))
+        self.assertEqual(helper.parse_image_size(tiny_webp(640, 360)), (640, 360))
+        self.assertIsNone(helper.parse_image_size(b'not an image'))
+
+    def _run_frames(self, info, timestamps, fake_run, fmt='webp'):
+        with tempfile.TemporaryDirectory() as root:
+            job = {
+                'id': 'frames-unit',
+                'purpose': 'frames',
+                'status': 'extracting',
+                'dir': root,
+                'cancel': threading.Event(),
+                'process': None,
+            }
+            with patch.object(helper, 'probe_media', return_value=info), \
+                    patch.object(helper, 'downloader_args', return_value=['yt-dlp']), \
+                    patch.object(helper, 'run', side_effect=fake_run):
+                helper.extract_frames(job, 'https://example.test/watch', 'https://cdn.example/ignored.mp4', timestamps, 1280, 82, fmt)
+            names = sorted(path.name for path in Path(root).iterdir())
+            return job, names
+
+    def test_extract_frames_direct_stream_clamps_and_continues(self):
+        info = {
+            'duration': 10,
+            'formats': [
+                {'url': 'https://cdn.example/master.m3u8', 'ext': 'mp4', 'protocol': 'm3u8_native', 'vcodec': 'avc1', 'height': 1080},
+                {'url': 'https://cdn.example/1080.mp4', 'ext': 'mp4', 'protocol': 'https', 'vcodec': 'avc1', 'height': 1080, 'tbr': 2500,
+                 'http_headers': {'User-Agent': 'PageLensTest', 'Referer': 'https://watch.example/v', 'Accept': '*/*'}},
+                {'url': 'https://cdn.example/720.mp4', 'ext': 'mp4', 'protocol': 'https', 'vcodec': 'avc1', 'height': 720},
+            ],
+            'url': 'https://cdn.example/fallback.m3u8',
+        }
+        calls = []
+
+        def fake_run(job, args):
+            calls.append(list(args))
+            if helper.FRAME_DOWNLOAD_FORMAT in args:
+                raise AssertionError('direct stream should not download')
+            src = args[args.index('-i') + 1]
+            self.assertEqual(src, 'https://cdn.example/1080.mp4')
+            blob = '\n'.join(str(part) for part in args)
+            self.assertLess(args.index('-ss'), args.index('-i'))
+            self.assertIn("scale='min(1280,iw)':-2", args)
+            self.assertNotIn('Cookie', blob)
+            self.assertNotIn('Authorization', blob)
+            self.assertIn('User-Agent: PageLensTest', blob)
+            self.assertIn('Referer: https://watch.example/v', blob)
+            self.assertNotIn('Accept:', blob)
+            if args[args.index('-ss') + 1] == '1.500':
+                raise RuntimeError('first frame failed https://cdn.example/secret-token')
+            Path(args[-1]).write_bytes(tiny_webp(320, 180))
+            return b''
+
+        job, names = self._run_frames(info, [1.5, 50], fake_run)
+        self.assertEqual(job['status'], 'ready', job.get('error'))
+        self.assertEqual(job['duration'], 10)
+        self.assertEqual(len(calls), 2)
+        self.assertFalse(any(name.startswith('frames-source') for name in names))
+        self.assertFalse(job['frames'][0]['ok'])
+        self.assertNotIn('secret-token', job['frames'][0]['error'])
+        self.assertIn('[redacted]', job['frames'][0]['error'])
+        self.assertEqual(job['frames'][0]['requestedSec'], 1.5)
+        frame = job['frames'][1]
+        self.assertTrue(frame['ok'])
+        self.assertEqual(frame['index'], 1)
+        self.assertEqual(frame['requestedSec'], 50)
+        self.assertEqual(frame['actualSec'], 9.9)
+        self.assertEqual(frame['width'], 320)
+        self.assertEqual(frame['height'], 180)
+        self.assertEqual(frame['mime'], 'image/webp')
+        self.assertGreater(frame['bytes'], 0)
+        self.assertEqual(job['framesProgress'], {'completed': 2, 'total': 2})
+        self.assertIn('frame-00001.webp', names)
+        self.assertNotIn('frame-00000.webp', names)
+
+    def test_extract_frames_falls_back_after_direct_failures_and_deletes_source(self):
+        info = {
+            'duration': 30,
+            'formats': [{
+                'url': 'https://cdn.example/720.mp4',
+                'ext': 'mp4',
+                'protocol': 'https',
+                'vcodec': 'avc1',
+                'height': 720,
+                'http_headers': {'User-Agent': 'PageLensTest'},
+            }],
+        }
+        downloads = []
+
+        def fake_run(job, args):
+            if helper.FRAME_DOWNLOAD_FORMAT in args:
+                downloads.append(list(args))
+                self.assertEqual(args[0], 'yt-dlp')
+                self.assertIn('--', args)
+                self.assertTrue(args[-1].startswith('https://'))
+                Path(job['dir'], 'frames-source.mp4').write_bytes(b'video')
+                return b''
+            src = args[args.index('-i') + 1]
+            blob = '\n'.join(str(part) for part in args)
+            self.assertNotIn('Cookie', blob)
+            self.assertNotIn('Authorization', blob)
+            if str(src).startswith('http'):
+                raise RuntimeError('range failed')
+            self.assertTrue(str(src).endswith('frames-source.mp4'))
+            Path(args[-1]).write_bytes(tiny_webp(200, 100))
+            return b''
+
+        job, names = self._run_frames(info, [1, 2, 3, 4], fake_run)
+        self.assertEqual(len(downloads), 1)
+        self.assertEqual([item['ok'] for item in job['frames']], [False, False, True, True])
+        self.assertEqual([item['index'] for item in job['frames']], [0, 1, 2, 3])
+        self.assertEqual(job['status'], 'ready', job.get('error'))
+        self.assertEqual(job['framesProgress'], {'completed': 4, 'total': 4})
+        self.assertFalse(any(name.startswith('frames-source') for name in names))
+        self.assertIn('frame-00002.webp', names)
+        self.assertIn('frame-00003.webp', names)
+        self.assertNotIn('frame-00000.webp', names)
+
+    def test_extract_frames_small_job_falls_back_to_download(self):
+        info = {
+            'duration': 30,
+            'formats': [{
+                'url': 'https://cdn.example/720.mp4',
+                'ext': 'mp4',
+                'protocol': 'https',
+                'vcodec': 'avc1',
+                'height': 720,
+            }],
+        }
+        downloads = []
+
+        def fake_run(job, args):
+            if helper.FRAME_DOWNLOAD_FORMAT in args:
+                downloads.append(list(args))
+                Path(job['dir'], 'frames-source.mp4').write_bytes(b'video')
+                return b''
+            src = args[args.index('-i') + 1]
+            if str(src).startswith('http'):
+                raise RuntimeError('range failed')
+            Path(args[-1]).write_bytes(tiny_webp(80, 40))
+            return b''
+
+        single, _names = self._run_frames(info, [4], fake_run)
+        self.assertEqual(len(downloads), 1)
+        self.assertEqual(single['status'], 'ready', single.get('error'))
+        self.assertEqual([item['ok'] for item in single['frames']], [True])
+        self.assertEqual(single['frames'][0]['requestedSec'], 4)
+
+        downloads.clear()
+        pair, _pair_names = self._run_frames(info, [4, 8], fake_run)
+        self.assertEqual(len(downloads), 1)
+        self.assertEqual([item['ok'] for item in pair['frames']], [False, True])
+        self.assertEqual(pair['status'], 'ready', pair.get('error'))
+
+    def test_extract_frames_downloads_when_stream_needs_cookies_or_is_not_direct(self):
+        info = {
+            'duration': 8,
+            'formats': [{
+                'url': 'https://cdn.example/720.mp4',
+                'ext': 'mp4',
+                'protocol': 'https',
+                'vcodec': 'avc1',
+                'height': 720,
+                'http_headers': {'Cookie': 'session=super-secret', 'Authorization': 'Bearer super-secret', 'User-Agent': 'PageLensTest'},
+            }],
+            'url': 'https://cdn.example/720.mp4',
+        }
+        seen_inputs = []
+
+        def fake_run(job, args):
+            if helper.FRAME_DOWNLOAD_FORMAT in args:
+                Path(job['dir'], 'frames-source.mp4').write_bytes(b'video')
+                return b''
+            src = args[args.index('-i') + 1]
+            seen_inputs.append(src)
+            blob = '\n'.join(str(part) for part in args)
+            self.assertNotIn('Cookie', blob)
+            self.assertNotIn('super-secret', blob)
+            self.assertNotIn('Authorization', blob)
+            self.assertNotIn('Bearer', blob)
+            Path(args[-1]).write_bytes(tiny_webp(16, 16))
+            return b''
+
+        job, names = self._run_frames(info, [0.25, 1], fake_run)
+        self.assertEqual(job['status'], 'ready', job.get('error'))
+        self.assertTrue(all(item['ok'] for item in job['frames']))
+        self.assertTrue(all(not str(src).startswith('http') for src in seen_inputs))
+        self.assertFalse(any(name.startswith('frames-source') for name in names))
+
+        manifest = {'duration': 5, 'formats': [{'url': 'https://cdn.example/a.m3u8', 'ext': 'mp4', 'protocol': 'm3u8', 'vcodec': 'avc1', 'height': 1080}], 'url': 'https://cdn.example/a.m3u8'}
+        seen_inputs.clear()
+        job, _root = self._run_frames(manifest, [0], fake_run)
+        self.assertEqual(job['status'], 'ready', job.get('error'))
+        self.assertEqual(len(seen_inputs), 1)
+        self.assertFalse(str(seen_inputs[0]).startswith('http'))
+
+    def test_get_frame_serves_webp_while_running_and_jpeg_when_ready(self):
+        root = tempfile.mkdtemp(prefix='pagelens-media-frame-')
+        webp = tiny_webp(320, 180)
+        jpeg = tiny_jpeg(160, 90)
+        try:
+            (Path(root) / 'frame-00000.webp').write_bytes(webp)
+            (Path(root) / 'frame-00001.jpg').write_bytes(jpeg)
+            job = {
+                'id': 'frame-job',
+                'status': 'extracting',
+                'dir': root,
+                'frameExt': 'webp',
+                'frames': [{'index': 0, 'ok': True, 'mime': 'image/webp'}],
+                'framesProgress': {'completed': 1, 'total': 2},
+            }
+            audio = {'id': 'audio-job', 'status': 'ready', 'dir': root, 'parts': [], 'duration': 1}
+            server, thread, conn = self.http_api()
+            try:
+                with patch.dict(helper.JOBS, {'frame-job': job, 'audio-job': audio}):
+                    conn.request('GET', '/jobs/frame-job')
+                    described = json.loads(conn.getresponse().read().decode())
+                    self.assertEqual(described['status'], 'extracting')
+                    self.assertEqual(described['framesProgress']['completed'], 1)
+                    self.assertTrue(described['frames'][0]['ok'])
+                    conn.request('GET', '/jobs/audio-job')
+                    audio_body = json.loads(conn.getresponse().read().decode())
+                    self.assertNotIn('frames', audio_body)
+                    self.assertNotIn('framesProgress', audio_body)
+                    conn.request('GET', '/jobs/frame-job/frame/0')
+                    image = conn.getresponse()
+                    self.assertEqual(image.status, 200)
+                    self.assertEqual(image.getheader('Content-Type'), 'image/webp')
+                    self.assertEqual(image.read(), webp)
+                    conn.request('GET', '/jobs/frame-job/frame/1')
+                    missing = conn.getresponse()
+                    self.assertEqual(missing.status, 404)
+                    missing.read()
+                    job['status'] = 'ready'
+                    conn.request('GET', '/jobs/frame-job/frame/0')
+                    ready = conn.getresponse()
+                    self.assertEqual(ready.status, 200)
+                    ready.read()
+                    job['frames'] = [{'index': 0, 'ok': False, 'error': 'failed'}]
+                    conn.request('GET', '/jobs/frame-job/frame/0')
+                    hidden = conn.getresponse()
+                    self.assertEqual(hidden.status, 404)
+                    hidden.read()
+                    job['status'] = 'ready'
+                    job['frameExt'] = 'jpg'
+                    job['frames'] = [{'index': 1, 'ok': True, 'mime': 'image/jpeg'}]
+                    conn.request('GET', '/jobs/frame-job/frame/1')
+                    jpg = conn.getresponse()
+                    self.assertEqual(jpg.status, 200)
+                    self.assertEqual(jpg.getheader('Content-Type'), 'image/jpeg')
+                    self.assertEqual(jpg.read(), jpeg)
+                    job['status'] = 'error'
+                    conn.request('GET', '/jobs/frame-job/frame/1')
+                    errored = conn.getresponse()
+                    self.assertEqual(errored.status, 404)
+                    errored.read()
+            finally:
+                self.stop_http(server, thread, conn)
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+    def test_frames_do_not_consume_audio_slots(self):
+        release = threading.Event()
+        done = []
+
+        def block(job, *args, **kwargs):
+            release.wait(timeout=3)
+            job['status'] = 'ready'
+            done.append(job['id'])
+
+        server, thread, conn = self.http_api()
+        try:
+            with helper.LOCK:
+                previous = dict(helper.JOBS)
+                helper.JOBS.clear()
+            with patch.object(helper, 'extract', side_effect=block), patch.object(helper, 'extract_frames', side_effect=block):
+                audio = {'url': 'https://example.test/audio.mp4'}
+                frames = {'url': 'https://example.test/video.mp4', 'purpose': 'frames', 'timestamps': [0, 1.5]}
+                first_audio, _ = self.post_json(conn, audio)
+                first_frames, created = self.post_json(conn, frames)
+                second_frames, _ = self.post_json(conn, frames)
+                third_frames, _ = self.post_json(conn, frames)
+                second_audio, _ = self.post_json(conn, audio)
+                third_audio, _ = self.post_json(conn, audio)
+                self.assertEqual([first_audio, first_frames, second_frames, third_frames, second_audio, third_audio], [202, 202, 202, 429, 202, 429])
+                conn.request('GET', f"/jobs/{created['id']}/frame/0")
+                early = conn.getresponse()
+                self.assertEqual(early.status, 404)
+                early.read()
+                release.set()
+                deadline = time.monotonic() + 3
+                while len(done) < 4 and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertEqual(len(done), 4)
+        finally:
+            release.set()
+            with helper.LOCK:
+                jobs = list(helper.JOBS.values())
+                helper.JOBS.clear()
+                helper.JOBS.update(previous)
+            for job in jobs:
+                helper.cancel(job)
+            self.stop_http(server, thread, conn)
+
+    def test_cancel_and_delete_remove_frame_files(self):
+        parent = tempfile.mkdtemp(prefix='pagelens-media-cancel-')
+        job_dir = Path(parent) / 'job'
+        job_dir.mkdir()
+        (job_dir / 'frame-00000.webp').write_bytes(tiny_webp(8, 8))
+        job = {'id': 'cancel-frames', 'dir': str(job_dir), 'cancel': threading.Event(), 'process': None, 'status': 'extracting'}
+        job['cancel'].set()
+        helper.extract_frames(job, 'https://example.test/v.mp4', None, [0], 1280, 82, 'webp')
+        self.assertFalse(job_dir.exists())
+
+        root = tempfile.mkdtemp(prefix='pagelens-media-delete-')
+        (Path(root) / 'frame-00000.webp').write_bytes(tiny_webp(8, 8))
+        live = {'id': 'delete-frames', 'dir': root, 'cancel': threading.Event(), 'process': None, 'status': 'ready'}
+        server, thread, conn = self.http_api()
+        try:
+            with patch.dict(helper.JOBS, {'delete-frames': live}):
+                conn.request('DELETE', '/jobs/delete-frames')
+                response = conn.getresponse()
+                self.assertEqual(response.status, 200)
+                self.assertEqual(json.loads(response.read().decode()), {'ok': True})
+            self.assertFalse(Path(root).exists())
+            self.assertNotIn('delete-frames', helper.JOBS)
+        finally:
+            self.stop_http(server, thread, conn)
+            shutil.rmtree(parent, ignore_errors=True)
+            shutil.rmtree(root, ignore_errors=True)
+
+    @needs_media_tools
+    def test_real_jpeg_range_seek_writes_a_frame(self):
+        with tempfile.TemporaryDirectory() as source, tempfile.TemporaryDirectory() as output:
+            video = str(Path(source) / 'clip.mp4')
+            subprocess.run([
+                helper.executable('ffmpeg'), '-v', 'error', '-f', 'lavfi', '-i', 'color=c=blue:s=320x180:r=10',
+                '-t', '2', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', video,
+            ], check=True)
+            server = ThreadingHTTPServer(('127.0.0.1', 0), functools.partial(QuietHandler, directory=source))
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            media = f'http://127.0.0.1:{server.server_port}/clip.mp4'
+            info = {
+                'duration': 2,
+                'formats': [{
+                    'url': media,
+                    'ext': 'mp4',
+                    'protocol': 'http',
+                    'vcodec': 'avc1',
+                    'height': 180,
+                    'http_headers': {'User-Agent': 'pagelens-test', 'Referer': media},
+                }],
+            }
+            job = {'id': 'real-frame', 'purpose': 'frames', 'status': 'extracting', 'dir': output, 'cancel': threading.Event(), 'process': None}
+            try:
+                with patch.object(helper, 'probe_media', return_value=info):
+                    helper.extract_frames(job, media, None, [0.4], 640, 82, 'jpeg')
+                self.assertEqual(job['status'], 'ready', job.get('error'))
+                frame = job['frames'][0]
+                self.assertTrue(frame['ok'])
+                self.assertEqual(frame['mime'], 'image/jpeg')
+                self.assertEqual(frame['requestedSec'], 0.4)
+                self.assertEqual(frame['actualSec'], 0.4)
+                self.assertEqual(frame['width'], 320)
+                self.assertEqual(frame['height'], 180)
+                self.assertTrue((Path(output) / 'frame-00000.jpg').is_file())
+                self.assertEqual(helper.parse_image_size((Path(output) / 'frame-00000.jpg').read_bytes())[0], 320)
+            finally:
+                server.shutdown()
+                server.server_close()
+
+    @needs_media_tools
+    def test_is_blank_image_file_rejects_black_and_keeps_visible(self):
+        with tempfile.TemporaryDirectory() as root:
+            black = Path(root) / 'black.jpg'
+            visible = Path(root) / 'visible.jpg'
+            subprocess.run([
+                helper.executable('ffmpeg'), '-v', 'error', '-f', 'lavfi', '-i', 'color=c=black:s=64x36:d=0.1',
+                '-frames:v', '1', str(black),
+            ], check=True)
+            subprocess.run([
+                helper.executable('ffmpeg'), '-v', 'error', '-f', 'lavfi', '-i', 'testsrc=size=64x36:duration=0.1',
+                '-frames:v', '1', str(visible),
+            ], check=True)
+            self.assertTrue(helper.is_blank_image_file(black))
+            self.assertFalse(helper.is_blank_image_file(visible))
+
+    def test_extract_frames_falls_back_to_jpeg_when_libwebp_missing(self):
+        info = {
+            'duration': 10,
+            'formats': [{
+                'url': 'https://cdn.example/720.mp4',
+                'ext': 'mp4',
+                'protocol': 'https',
+                'vcodec': 'avc1',
+                'height': 720,
+            }],
+        }
+        seen_exts = []
+
+        def fake_run(job, args):
+            out = Path(args[-1])
+            seen_exts.append(out.suffix)
+            if out.suffix == '.webp':
+                raise RuntimeError("Unknown encoder 'libwebp'")
+            out.write_bytes(tiny_jpeg(320, 180))
+            return b''
+
+        with patch.object(helper, 'ffmpeg_has_webp_encoder', return_value=False):
+            job, names = self._run_frames(info, [2.0], fake_run, fmt='webp')
+        self.assertEqual(seen_exts, ['.webp', '.jpg'])
+        self.assertEqual(job['status'], 'ready', job.get('error'))
+        self.assertEqual(job['frameFormat'], 'jpeg')
+        self.assertEqual(job['frameExt'], 'jpg')
+        self.assertEqual(job['frames'][0]['mime'], 'image/jpeg')
+        self.assertIn('frame-00000.jpg', names)
+
+    def test_run_classifies_ssl_certificate_error(self):
+        class FakeProc:
+            returncode = 1
+            pid = 12345
+            def communicate(self, timeout=None):
+                return (
+                    b'',
+                    b'yt_dlp.networking.exceptions.CertificateVerifyError: [SSL: CERTIFICATE_VERIFY_FAILED] unable to get local issuer certificate',
+                )
+
+        job = {'cancel': threading.Event(), 'process': None}
+        with patch.object(helper.subprocess, 'Popen', return_value=FakeProc()):
+            with self.assertRaises(RuntimeError) as ctx:
+                helper.run(job, ['yt-dlp', 'https://example.com/v'])
+        self.assertIn('HTTPS 证书校验失败', str(ctx.exception))
 
 
 if __name__ == '__main__':

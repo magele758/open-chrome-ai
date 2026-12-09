@@ -1,22 +1,32 @@
-import { loadFullMediaArchive } from "./audio-composer.js";
+import { loadFullMediaArchive, mapTimelineToCompact } from "./audio-composer.js";
+import { isPlayableAudioBuffer } from "./audio-codec.js";
 import { linesToCaptions } from "./interpret.js";
 import { withInterpretDeadline } from "./interpret-semantic.js";
 import { videoIdentity } from "./library.js";
 
+const hasValidAudio = async blob => isPlayableAudioBuffer(await blob.arrayBuffer());
+
 export async function loadTimelineArchive(url) {
   const id = videoIdentity(url);
   const archive = await loadFullMediaArchive(id);
-  if (!archive?.audioBlob || archive.complete === false) return null;
+  if (!archive || archive.complete === false) return null;
   // Bilibili parts share a BV number but have independent audio timelines.
   if (id.startsWith("bili:")) {
     const part = value => new URL(value).searchParams.get("p") || "1";
     if ((archive.url ? part(archive.url) : "1") !== part(url)) return null;
   }
-  const header = String.fromCharCode(...new Uint8Array(await archive.audioBlob.slice(0, 12).arrayBuffer()));
-  if (!header.startsWith("RIFF") || header.slice(8) !== "WAVE") return null;
-  // Keep only the timeline track alive during playback, not the compact WAV or its buffers.
-  const { audioBlob, duration, lines, cues } = archive;
-  return { audioBlob, duration, lines, cues };
+  // Keep only the playing track alive, not its sibling buffers.
+  const { duration, lines, cues } = archive;
+  if (archive.audioBlob) {
+    if (!(await hasValidAudio(archive.audioBlob))) return null;
+    return { audioBlob: archive.audioBlob, duration, lines, cues, compactMapped: false };
+  }
+  // Single compressed compact track mapped onto the video timeline. A bare compact blob without
+  // the mapping has no known video alignment and is not playable automatically.
+  const { compactAudioBlob, compactCues } = archive;
+  if (archive.timelineMode !== "compact-mapped" || !compactAudioBlob?.size || !compactCues?.length || !lines?.length) return null;
+  if (!(await hasValidAudio(compactAudioBlob))) return null;
+  return { audioBlob: compactAudioBlob, compactAudioBlob, compactMapped: true, duration, lines, cues, compactCues };
 }
 
 // This runs in the same offscreen task as generated interpretation. The tab's
@@ -24,7 +34,8 @@ export async function loadTimelineArchive(url) {
 export async function playTimelineArchive(archive, { video, signal, onEvent, wantOriginalAudio, createAudio = url => new Audio(url) }) {
   const lines = archive.lines?.length ? archive.lines : (archive.cues || []).map(cue => ({ ...cue, zh: cue.text }));
   const url = URL.createObjectURL(archive.audioBlob);
-  let audio, shown, revision, watching = false;
+  const mappedAt = time => mapTimelineToCompact(lines, archive.compactCues, time);
+  let audio, shown, revision, watching = false, mappedCue;
   try {
     audio = createAudio(url);
     await video("watch", { initiallyPlaying: true });
@@ -32,7 +43,7 @@ export async function playTimelineArchive(archive, { video, signal, onEvent, wan
     const state = await video("state");
     signal.throwIfAborted();
     if (!state?.ok) throw Error("播放器已关闭");
-    audio.currentTime = state.currentTime || 0;
+    audio.currentTime = archive.compactMapped ? (mappedAt(state.currentTime || 0).compactTime ?? 0) : state.currentTime || 0;
     if (!wantOriginalAudio?.() && !(await video("silence"))?.ok) throw Error("无法切换原声");
     signal.throwIfAborted();
     const playing = await video("control", { action: "play", system: true });
@@ -47,10 +58,17 @@ export async function playTimelineArchive(archive, { video, signal, onEvent, wan
       if (live.ended) break;
       if (audio.error) throw Error("缓存配音播放失败");
       const time = live.currentTime || 0;
-      if (revision !== live.seekRevision || Math.abs(audio.currentTime - time) > 0.3) audio.currentTime = time;
+      const mapped = archive.compactMapped ? mappedAt(time) : null;
+      if (mapped) {
+        // The compact track has no audio for silent gaps between lines: seek on cue change or drift.
+        if (mapped.active && (revision !== live.seekRevision || mapped.cue !== mappedCue || Math.abs(audio.currentTime - mapped.compactTime) > 0.35)) {
+          audio.currentTime = mapped.compactTime;
+        }
+        mappedCue = mapped.active ? mapped.cue : undefined;
+      } else if (revision !== live.seekRevision || Math.abs(audio.currentTime - time) > 0.3) audio.currentTime = time;
       revision = live.seekRevision;
-      audio.playbackRate = live.playbackRate || 1;
-      if (live.paused || live.seeking || live.readyState < 3) audio.pause();
+      audio.playbackRate = (live.playbackRate || 1) * (mapped?.speedScale || 1);
+      if (live.paused || live.seeking || live.readyState < 3 || (mapped && !mapped.active)) audio.pause();
       else if (audio.paused && !audio.ended) {
         await withInterpretDeadline(() => audio.play(), signal, 15000, { stage: "缓存配音播放" });
       }

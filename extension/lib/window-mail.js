@@ -1,5 +1,6 @@
 import { DELEGATE_STORAGE_KEY, MAX_CONCURRENT_TASKS } from "./agent/delegate.js";
 import { isExtensionPanelSender, resolvePanelSenderWindowId } from "./panel-sender.js";
+import { debugLog } from "./debug-log.js";
 
 export const mailKey = (id) => `pl.windowMail.${id}`;
 export const WORK_STATUS = { running: "执行中", done: "已完成", failed: "失败", cancelled: "已取消", needs_approval: "待批准" };
@@ -66,8 +67,19 @@ export function waitForWindowResult(from, id, signal) {
   });
 }
 
-function requireSidePanelSender(sender) {
-  if (!isExtensionPanelSender(sender)) throw new Error("仅侧栏或独立标签页可发送窗口消息。");
+function requireSidePanelSender(sender, { from = null, kind = null } = {}) {
+  if (!isExtensionPanelSender(sender)) {
+    debugLog("window_mail.denied", {
+      level: "warn",
+      component: "window-mail",
+      errorCode: "NOT_SIDE_PANEL",
+      boundWindowId: null,
+      fromWindowId: from ?? null,
+      kind: kind || null,
+      hasTab: Boolean(sender?.tab),
+    });
+    throw new Error("仅侧栏或独立标签页可发送窗口消息。");
+  }
 }
 
 function boundWindowId(sender) {
@@ -78,11 +90,34 @@ export function installWindowMail(manager, researchWindows = null, options = {})
   const minGapMs = options.minWindowGapMs ?? 250;
   const maxGapMs = options.maxWindowGapMs ?? 550;
   let lastWindowCreateAt = 0;
+  const docWindowById = new Map();
+  function rememberDocWindow(docId, windowId) {
+    if (!docId || windowId == null) return;
+    if (docWindowById.size >= 200 && !docWindowById.has(docId)) {
+      const oldest = docWindowById.keys().next().value;
+      if (oldest !== undefined) docWindowById.delete(oldest);
+    }
+    docWindowById.set(docId, windowId);
+  }
   async function deliver(msg, sender) {
     const { from, to, kind } = msg;
-    requireSidePanelSender(sender);
+    requireSidePanelSender(sender, { from, kind });
     const bound = await boundWindowId(sender);
-    if (bound == null || bound !== from) throw new Error("发送侧栏与窗口不匹配。");
+    if (bound == null || bound !== from) {
+      const sameDocument = Boolean(sender?.documentId && from != null && docWindowById.get(sender.documentId) === from);
+      debugLog("window_mail.denied", {
+        level: "warn",
+        component: "window-mail",
+        errorCode: "WINDOW_SCOPE",
+        boundWindowId: bound ?? null,
+        fromWindowId: from ?? null,
+        kind: kind || null,
+        sameDocument,
+        hasTab: Boolean(sender?.tab),
+      });
+      throw new Error("发送侧栏与窗口不匹配。");
+    }
+    rememberDocWindow(sender?.documentId, bound);
     const text = String(msg.text ?? "").trim();
     if (!text || text.length > 8000) throw new Error("消息长度须为 1 至 8000 个字符。");
     const requestKey = typeof msg.requestKey === "string" ? msg.requestKey.slice(0, 500) : "";

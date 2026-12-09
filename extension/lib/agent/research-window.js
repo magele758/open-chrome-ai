@@ -16,6 +16,7 @@ function cloneLease(lease) {
   return {
     leaseId: lease.leaseId,
     ownerWindowId: lease.ownerWindowId ?? null,
+    ownerDocumentId: lease.ownerDocumentId ?? null,
     sessionId: lease.sessionId ?? null,
     runId: lease.runId ?? null,
     taskId: lease.taskId || null,
@@ -203,6 +204,7 @@ export function createResearchWindowManager(deps = {}) {
     return {
       leaseId: params.leaseId,
       ownerWindowId: params.ownerWindowId ?? null,
+      ownerDocumentId: params.ownerDocumentId ?? null,
       sessionId: params.sessionId ?? null,
       runId: params.runId ?? null,
       taskId: params.taskId || null,
@@ -283,6 +285,7 @@ export function createResearchWindowManager(deps = {}) {
     const record = {
       leaseId,
       ownerWindowId: params.ownerWindowId ?? prev?.ownerWindowId ?? null,
+      ownerDocumentId: params.ownerDocumentId ?? prev?.ownerDocumentId ?? null,
       sessionId: params.sessionId ?? prev?.sessionId ?? null,
       runId: params.runId ?? prev?.runId ?? null,
       taskId: params.taskId || prev?.taskId || null,
@@ -1036,6 +1039,18 @@ export function createResearchWindowManager(deps = {}) {
     return { scanned: snapshot.length, cleaned, kept, skippedActive };
   }
 
+  async function rebindOwnerWindow(leaseId, ownerWindowId) {
+    await ensureLoaded();
+    const lease = leases.get(leaseId);
+    if (!lease || !Number.isInteger(ownerWindowId) || ownerWindowId < 0) return false;
+    if (lease.ownerWindowId === ownerWindowId) return true;
+    lease.ownerWindowId = ownerWindowId;
+    lease.updatedAt = now();
+    noteMutation();
+    await persist();
+    return true;
+  }
+
   return {
     registerWindow,
     ensureWindow,
@@ -1050,6 +1065,7 @@ export function createResearchWindowManager(deps = {}) {
     getLeaseByTaskId,
     listLeases,
     isDisposingWindow,
+    rebindOwnerWindow,
     cleanupLease,
     handleTabDetached,
     handleTabRemoved,
@@ -1113,11 +1129,21 @@ export function createResearchRunClient(options = {}) {
     return result;
   }
 
-  function envelope(action, payload) {
+  async function currentOwnerWindowId() {
+    if (typeof options.getOwnerWindowId === "function") {
+      try {
+        const live = await options.getOwnerWindowId();
+        if (Number.isInteger(live) && live >= 0) return live;
+      } catch { /* fall back to initial ownerWindowId */ }
+    }
+    return options.ownerWindowId ?? null;
+  }
+
+  function envelope(action, payload, ownerWindowId) {
     return {
       type: `pl.researchWindow.${action}`,
       leaseId,
-      ownerWindowId: options.ownerWindowId ?? null,
+      ownerWindowId,
       sessionId: options.sessionId ?? null,
       runId: options.runId ?? null,
       mode,
@@ -1126,11 +1152,12 @@ export function createResearchRunClient(options = {}) {
   }
 
   async function rpc(action, payload) {
+    const ownerWindowId = await currentOwnerWindowId();
     if (manager) {
       if (action === "openTab") {
         return manager.openTab({
           leaseId,
-          ownerWindowId: options.ownerWindowId,
+          ownerWindowId,
           sessionId: options.sessionId,
           runId: options.runId,
           mode,
@@ -1141,7 +1168,7 @@ export function createResearchRunClient(options = {}) {
       if (action === "searchTab") {
         return manager.searchTab({
           leaseId,
-          ownerWindowId: options.ownerWindowId,
+          ownerWindowId,
           sessionId: options.sessionId,
           runId: options.runId,
           mode,
@@ -1155,7 +1182,7 @@ export function createResearchRunClient(options = {}) {
       if (action === "markKeep") return manager.markKeep(leaseId, payload.tabIds ? { tabIds: payload.tabIds } : {});
       if (action === "dispose") return manager.cleanupLease(leaseId, { reason: payload.reason || "done", force: payload.force });
     }
-    const res = await send(envelope(action, payload));
+    const res = await send(envelope(action, payload, ownerWindowId));
     if (res && typeof res === "object" && res.ok === false && res.error) {
       throw new Error(res.error);
     }

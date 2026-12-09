@@ -1,4 +1,4 @@
-import { DATA_DB, DATA_STORE, DATA_VERSION, idbDel, idbGet, idbListKeys, idbSet, idbSetAll } from "./idb-kv.js";
+import { DATA_DB, DATA_STORE, DATA_VERSION, idbDel, idbGet, idbListKeys, idbSet } from "./idb-kv.js";
 
 export const PAGELENS_EXTENSION_ID = "anpjolmpgjncncpocenkchhpkefopjne";
 export const INTERPRET_EXTENSION_ID = "omofodhapakfeomjlgeebfamkebbdcan";
@@ -25,6 +25,17 @@ export const SHARED_SETTINGS_KEYS = [
 const SYNC_STATE_KEY = "plSyncState";
 const SYNC_PEER_KEY = "plSyncPeerId";
 const SYNC_TOMBSTONES_KEY = "plSyncTombstones";
+let tombstoneQueue = Promise.resolve();
+
+/** Serializes concurrent reads/writes of plSyncTombstones across sync and storage migration. */
+export function withTombstoneLock(action) {
+  if (globalThis.navigator?.locks?.request) {
+    return globalThis.navigator.locks.request(SYNC_TOMBSTONES_KEY, action);
+  }
+  const next = tombstoneQueue.then(action, action);
+  tombstoneQueue = next.catch(() => {});
+  return next;
+}
 const TTS_REF_DB = "pagelens-fs";
 const TTS_REF_STORE = "kv";
 const TTS_REF_KEY = "ttsRefAudio";
@@ -44,14 +55,7 @@ function cloneJson(value) {
 }
 
 export function isSyncableIdbKey(key) {
-  const s = String(key || "");
-  return (
-    s.startsWith(DUB_QUEUE_PREFIX) ||
-    s.startsWith(ARCHIVE_PREFIX) ||
-    s.startsWith(ARCHIVE_INFO_PREFIX) ||
-    s.startsWith(DUB_CACHE_PREFIX) ||
-    s.startsWith(CAPTION_ITEM_PREFIX)
-  );
+  return String(key || "").startsWith(CAPTION_ITEM_PREFIX);
 }
 
 export function pickSharedSettings(settings) {
@@ -242,20 +246,28 @@ export async function saveSyncPeerId(peerId, { chromeApi = globalThis.chrome } =
 
 async function openTtsRefDb() {
   if (typeof indexedDB === "undefined") return null;
-  return new Promise((resolve, reject) => {
-    const req = indexedDB.open(TTS_REF_DB, 1);
-    req.onupgradeneeded = () => {
-      const db = req.result;
-      if (!db.objectStoreNames.contains(TTS_REF_STORE)) db.createObjectStore(TTS_REF_STORE);
-    };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error || new Error("打开参考音色存储失败"));
-  });
+  let db = null;
+  try {
+    db = await new Promise((resolve, reject) => {
+      const req = indexedDB.open(TTS_REF_DB, 1);
+      req.onupgradeneeded = () => {
+        const opened = req.result;
+        if (!opened.objectStoreNames.contains(TTS_REF_STORE)) opened.createObjectStore(TTS_REF_STORE);
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error || new Error("打开参考音色存储失败"));
+    });
+    return db;
+  } catch (err) {
+    try { db?.close(); } catch { /* ignore */ }
+    throw err;
+  }
 }
 
 async function readLocalTtsRef() {
+  let db = null;
   try {
-    const db = await openTtsRefDb();
+    db = await openTtsRefDb();
     if (!db) return null;
     return await new Promise((resolve, reject) => {
       const tx = db.transaction(TTS_REF_STORE, "readonly");
@@ -265,24 +277,32 @@ async function readLocalTtsRef() {
     });
   } catch {
     return null;
+  } finally {
+    try { db?.close(); } catch { /* ignore */ }
   }
 }
 
 async function writeLocalTtsRef(rec) {
-  const db = await openTtsRefDb();
-  if (!db) return false;
-  await new Promise((resolve, reject) => {
-    const tx = db.transaction(TTS_REF_STORE, "readwrite");
-    tx.objectStore(TTS_REF_STORE).put(rec, TTS_REF_KEY);
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
-  });
-  return true;
+  let db = null;
+  try {
+    db = await openTtsRefDb();
+    if (!db) return false;
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction(TTS_REF_STORE, "readwrite");
+      tx.objectStore(TTS_REF_STORE).put(rec, TTS_REF_KEY);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    return true;
+  } finally {
+    try { db?.close(); } catch { /* ignore */ }
+  }
 }
 
 async function deleteLocalTtsRef() {
+  let db = null;
   try {
-    const db = await openTtsRefDb();
+    db = await openTtsRefDb();
     if (!db) return;
     await new Promise((resolve, reject) => {
       const tx = db.transaction(TTS_REF_STORE, "readwrite");
@@ -290,13 +310,16 @@ async function deleteLocalTtsRef() {
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
     });
-  } catch { /* ignore */ }
+  } catch { /* ignore */ } finally {
+    try { db?.close(); } catch { /* ignore */ }
+  }
 }
 
 async function readIdbEntriesWithPrefix(prefix) {
   if (typeof indexedDB === "undefined") return [];
+  let db = null;
   try {
-    const db = await new Promise((resolve, reject) => {
+    db = await new Promise((resolve, reject) => {
       const req = indexedDB.open(DATA_DB, DATA_VERSION);
       req.onupgradeneeded = () => {
         if (!req.result.objectStoreNames.contains(DATA_STORE)) req.result.createObjectStore(DATA_STORE);
@@ -322,6 +345,8 @@ async function readIdbEntriesWithPrefix(prefix) {
     const out = [];
     for (const key of keys) out.push({ key, value: await idbGet(key) });
     return out;
+  } finally {
+    try { db?.close(); } catch { /* ignore */ }
   }
 }
 
@@ -378,25 +403,50 @@ export function installInterpretSync({
   }
 
   async function readSyncState() {
-    const data = await chromeApi.storage.local.get([SYNC_STATE_KEY, SYNC_TOMBSTONES_KEY, SYNC_PEER_KEY, "settings"]);
-    const state = data?.[SYNC_STATE_KEY] && typeof data[SYNC_STATE_KEY] === "object" ? { ...data[SYNC_STATE_KEY] } : {};
-    const tombstones = data?.[SYNC_TOMBSTONES_KEY] && typeof data[SYNC_TOMBSTONES_KEY] === "object"
-      ? { ...data[SYNC_TOMBSTONES_KEY] }
-      : {};
-    const cutoff = Date.now() - TOMBSTONE_TTL_MS;
-    for (const [k, ts] of Object.entries(tombstones)) {
-      if (!(Number(ts) > cutoff)) delete tombstones[k];
-    }
-    const customPeer = String(data?.[SYNC_PEER_KEY] || "").trim();
-    const peerId = /^[a-p]{32}$/.test(customPeer) ? customPeer : defaultPeerIdFor({ selfId, role });
-    return { state, tombstones, peerId, settings: normalizeSettings(data?.settings) };
+    return withTombstoneLock(async () => {
+      const data = await chromeApi.storage.local.get([SYNC_STATE_KEY, SYNC_TOMBSTONES_KEY, SYNC_PEER_KEY, "settings"]);
+      const state = data?.[SYNC_STATE_KEY] && typeof data[SYNC_STATE_KEY] === "object" ? { ...data[SYNC_STATE_KEY] } : {};
+      const rawTombstones = data?.[SYNC_TOMBSTONES_KEY] && typeof data[SYNC_TOMBSTONES_KEY] === "object"
+        ? data[SYNC_TOMBSTONES_KEY]
+        : {};
+      const tombstones = {};
+      const cutoff = Date.now() - TOMBSTONE_TTL_MS;
+      let prunedTombstones = false;
+      for (const [k, ts] of Object.entries(rawTombstones)) {
+        if (k !== "ttsRef" && !isSyncableIdbKey(k)) {
+          prunedTombstones = true;
+          continue;
+        }
+        if (!(Number(ts) > cutoff)) {
+          prunedTombstones = true;
+          continue;
+        }
+        tombstones[k] = ts;
+      }
+      if (prunedTombstones) {
+        await chromeApi.storage.local.set({ [SYNC_TOMBSTONES_KEY]: tombstones });
+      }
+      const customPeer = String(data?.[SYNC_PEER_KEY] || "").trim();
+      const peerId = /^[a-p]{32}$/.test(customPeer) ? customPeer : defaultPeerIdFor({ selfId, role });
+      return { state, tombstones, peerId, settings: normalizeSettings(data?.settings) };
+    });
   }
 
   async function writeTombstones(updates) {
-    const { tombstones } = await readSyncState();
-    Object.assign(tombstones, updates);
-    await chromeApi.storage.local.set({ [SYNC_TOMBSTONES_KEY]: tombstones });
-    return tombstones;
+    return withTombstoneLock(async () => {
+      const data = await chromeApi.storage.local.get(SYNC_TOMBSTONES_KEY);
+      const rawTombstones = data?.[SYNC_TOMBSTONES_KEY] && typeof data[SYNC_TOMBSTONES_KEY] === "object"
+        ? data[SYNC_TOMBSTONES_KEY]
+        : {};
+      const tombstones = {};
+      const cutoff = Date.now() - TOMBSTONE_TTL_MS;
+      for (const [k, ts] of Object.entries(rawTombstones)) {
+        if ((k === "ttsRef" || isSyncableIdbKey(k)) && Number(ts) > cutoff) tombstones[k] = ts;
+      }
+      Object.assign(tombstones, updates);
+      await chromeApi.storage.local.set({ [SYNC_TOMBSTONES_KEY]: tombstones });
+      return tombstones;
+    });
   }
 
   async function isAllowedSender(sender) {
@@ -443,30 +493,8 @@ export function installInterpretSync({
     const { state, tombstones, settings } = await readSyncState();
     const ttsRef = await readLocalTtsRef();
     const records = {};
-
-    for (const { key, value } of await readIdbEntriesWithPrefix(DUB_QUEUE_PREFIX)) {
-      if (value) records[key] = { ts: idbRecordTimestamp(key, value), status: value.status, ownerId: value.ownerId || "" };
-    }
-    const archiveKeysList = (await idbListKeys(ARCHIVE_PREFIX)) || [];
-    const archiveKeySet = new Set(archiveKeysList);
-    for (const { key, value } of await readIdbEntriesWithPrefix(ARCHIVE_INFO_PREFIX)) {
-      if (!value) continue;
-      const archiveKey = ARCHIVE_PREFIX + key.slice(ARCHIVE_INFO_PREFIX.length);
-      if (!archiveKeySet.has(archiveKey)) continue;
-      const complete = typeof value.complete === "boolean" ? value.complete : Boolean(value.playable);
-      records[archiveKey] = { ts: Number(value.createdAt ?? value.added) || 0, complete };
-    }
-    // Fallback for legacy archives that do not yet have a metadata info record.
-    for (const key of archiveKeysList) {
-      if (records[key]) continue;
-      const val = await idbGet(key);
-      if (val) records[key] = { ts: Number(val.createdAt) || 0, complete: val.complete === true };
-    }
-    for (const { key, value } of await readIdbEntriesWithPrefix(DUB_CACHE_PREFIX)) {
-      if (value !== undefined) records[key] = { ts: idbRecordTimestamp(key, value) };
-    }
     for (const { key, value } of await readIdbEntriesWithPrefix(CAPTION_ITEM_PREFIX)) {
-      if (value) records[key] = { ts: Number(value.at) || 0 };
+      if (value && isSyncableIdbKey(key)) records[key] = { ts: Number(value.at) || 0 };
     }
 
     return {
@@ -489,14 +517,9 @@ export function installInterpretSync({
       return rec ? { exists: true, record: rec } : { exists: false };
     }
     if (kind === "idb") {
-      if (!isSyncableIdbKey(key)) throw new Error(`不允许同步的键：${key}`);
+      if (!isSyncableIdbKey(key)) return { exists: false };
       const val = await idbGet(key);
       if (val === undefined) return { exists: false };
-      if (key.startsWith(ARCHIVE_PREFIX)) {
-        const videoId = key.slice(ARCHIVE_PREFIX.length);
-        const info = await idbGet(ARCHIVE_INFO_PREFIX + videoId);
-        return { exists: true, record: { main: val, info } };
-      }
       return { exists: true, record: val };
     }
     throw new Error(`未知同步类型：${kind}`);
@@ -516,26 +539,10 @@ export function installInterpretSync({
     }
     if (kind === "idb") {
       if (!isSyncableIdbKey(key)) return false;
-      if (key.startsWith(ARCHIVE_PREFIX)) {
-        const videoId = key.slice(ARCHIVE_PREFIX.length);
-        const main = decoded?.main || decoded;
-        const info = decoded?.info;
-        const entries = { [key]: main };
-        if (info) entries[ARCHIVE_INFO_PREFIX + videoId] = info;
-        await idbSetAll(entries);
-        await clearTombstones([key, ARCHIVE_INFO_PREFIX + videoId]);
-        broadcastApplied(["archive"]);
-        return true;
-      }
       await idbSet(key, decoded);
       await clearTombstones([key]);
-      if (key.startsWith(CAPTION_ITEM_PREFIX) && decoded?.id && decoded?.at) {
-        await mergeCaptionIndex(decoded.id, decoded.at);
-      }
-      const appliedKind = key.startsWith(DUB_QUEUE_PREFIX) ? "dubQueue"
-        : key.startsWith(DUB_CACHE_PREFIX) ? "dubCache"
-          : key.startsWith(CAPTION_ITEM_PREFIX) ? "captions" : "idb";
-      broadcastApplied([appliedKind]);
+      if (decoded?.id && decoded?.at) await mergeCaptionIndex(decoded.id, decoded.at);
+      broadcastApplied(["captions"]);
       return true;
     }
     return false;
@@ -553,15 +560,26 @@ export function installInterpretSync({
   }
 
   async function clearTombstones(keys) {
-    const { tombstones } = await readSyncState();
-    let changed = false;
-    for (const k of keys) {
-      if (k in tombstones) {
-        delete tombstones[k];
-        changed = true;
+    return withTombstoneLock(async () => {
+      const data = await chromeApi.storage.local.get(SYNC_TOMBSTONES_KEY);
+      const rawTombstones = data?.[SYNC_TOMBSTONES_KEY] && typeof data[SYNC_TOMBSTONES_KEY] === "object"
+        ? data[SYNC_TOMBSTONES_KEY]
+        : {};
+      const tombstones = {};
+      const cutoff = Date.now() - TOMBSTONE_TTL_MS;
+      let changed = false;
+      for (const [k, ts] of Object.entries(rawTombstones)) {
+        if ((k === "ttsRef" || isSyncableIdbKey(k)) && Number(ts) > cutoff) tombstones[k] = ts;
+        else changed = true;
       }
-    }
-    if (changed) await chromeApi.storage.local.set({ [SYNC_TOMBSTONES_KEY]: tombstones });
+      for (const k of keys) {
+        if (k in tombstones) {
+          delete tombstones[k];
+          changed = true;
+        }
+      }
+      if (changed) await chromeApi.storage.local.set({ [SYNC_TOMBSTONES_KEY]: tombstones });
+    });
   }
 
   async function applyLocalDeletions(kind, keys, deletedAt) {
@@ -575,31 +593,15 @@ export function installInterpretSync({
       }
       return;
     }
-    if (kind === "clearVideoDubCache") {
-      const videoId = String(keys?.[0] || "");
-      if (!videoId) return;
-      const prefix = `${DUB_CACHE_PREFIX}video:${encodeURIComponent(videoId)}:`;
-      const existing = (await idbListKeys(prefix)) || [];
-      if (existing.length) await idbDel(existing);
-      await idbSet(prefix + "cleared", true);
-      const updates = { [prefix + "cleared"]: ts };
-      for (const k of existing) updates[k] = ts;
-      await writeTombstones(updates);
-      broadcastApplied(["dubCache"]);
-      return;
-    }
+    if (kind === "clearVideoDubCache") return;
     if (kind === "idbDelete" && Array.isArray(keys) && keys.length) {
       const safe = keys.filter(isSyncableIdbKey);
-      const expanded = new Set(safe);
-      for (const k of safe) {
-        if (k.startsWith(ARCHIVE_PREFIX)) expanded.add(ARCHIVE_INFO_PREFIX + k.slice(ARCHIVE_PREFIX.length));
-      }
-      if (!expanded.size) return;
-      await idbDel([...expanded]);
+      if (!safe.length) return;
+      await idbDel(safe);
       const updates = {};
-      for (const k of expanded) updates[k] = ts;
+      for (const k of safe) updates[k] = ts;
       await writeTombstones(updates);
-      broadcastApplied(["dubQueue", "archive", "dubCache"]);
+      broadcastApplied(["captions"]);
     }
   }
 
@@ -677,9 +679,12 @@ export function installInterpretSync({
         return lastStatus;
       }
       syncInProgress = true;
-      const { peerId, state } = await readSyncState();
-      lastStatus = { ...lastStatus, peerId };
+      let peerId = lastStatus.peerId;
       try {
+        const syncedState = await readSyncState();
+        peerId = syncedState.peerId;
+        const { state } = syncedState;
+        lastStatus = { ...lastStatus, peerId };
         const remote = await sendToPeer(peerId, { type: "pl.sync.getManifest" });
         if (!remote?.ok) throw new Error(remote?.error || "对端未响应");
 
@@ -721,13 +726,15 @@ export function installInterpretSync({
           if (await pushRecordToPeer(peerId, "ttsRef", TTS_REF_KEY)) pushed++;
         }
 
-        // 3. IndexedDB records (archives, queue, dub segment caches, transcripts)
-        const allKeys = new Set([
-          ...Object.keys(local.records),
-          ...Object.keys(remote.records || {}),
-          ...Object.keys(local.tombstones || {}).filter(isSyncableIdbKey),
-          ...Object.keys(remote.tombstones || {}).filter(isSyncableIdbKey),
-        ]);
+        // 3. Caption items only. Audio, archives, and dub queues stay local.
+        const allKeys = new Set(
+          [
+            ...Object.keys(local.records),
+            ...Object.keys(remote.records || {}),
+            ...Object.keys(local.tombstones || {}),
+            ...Object.keys(remote.tombstones || {}),
+          ].filter(isSyncableIdbKey),
+        );
 
         for (const key of allKeys) {
           const lRec = local.records[key];
@@ -785,27 +792,24 @@ export function installInterpretSync({
           await pushRecordToPeer(peerId, "ttsRef", TTS_REF_KEY);
         }
       } else if (msg.kind === "idb" && msg.key) {
-        const toClear = msg.key.startsWith(ARCHIVE_PREFIX)
-          ? [msg.key, ARCHIVE_INFO_PREFIX + msg.key.slice(ARCHIVE_PREFIX.length)]
-          : [msg.key];
-        await clearTombstones(toClear);
+        if (!isSyncableIdbKey(msg.key)) return;
+        await clearTombstones([msg.key]);
         await pushRecordToPeer(peerId, "idb", msg.key);
       } else if (msg.kind === "idbBatch" && Array.isArray(msg.keys)) {
-        await clearTombstones(msg.keys);
-        for (const k of msg.keys) await pushRecordToPeer(peerId, "idb", k);
+        const keys = msg.keys.filter(isSyncableIdbKey);
+        if (!keys.length) return;
+        await clearTombstones(keys);
+        for (const k of keys) await pushRecordToPeer(peerId, "idb", k);
       } else if (msg.kind === "idbDelete" && Array.isArray(msg.keys)) {
+        const keys = msg.keys.filter(isSyncableIdbKey);
+        if (!keys.length) return;
         const ts = Number(msg.deletedAt) || Date.now();
         const updates = {};
-        for (const k of msg.keys) if (isSyncableIdbKey(k)) updates[k] = ts;
+        for (const k of keys) updates[k] = ts;
         await writeTombstones(updates);
-        await sendToPeer(peerId, { type: "pl.sync.deleteRecord", kind: "idbDelete", keys: msg.keys, deletedAt: ts });
-      } else if (msg.kind === "clearVideoDubCache" && msg.videoId) {
-        const ts = Number(msg.deletedAt) || Date.now();
-        const prefix = `${DUB_CACHE_PREFIX}video:${encodeURIComponent(msg.videoId)}:`;
-        const updates = { [prefix + "cleared"]: ts };
-        for (const k of msg.keys || []) updates[k] = ts;
-        await writeTombstones(updates);
-        await sendToPeer(peerId, { type: "pl.sync.deleteRecord", kind: "clearVideoDubCache", keys: [msg.videoId], deletedAt: ts });
+        await sendToPeer(peerId, { type: "pl.sync.deleteRecord", kind: "idbDelete", keys, deletedAt: ts });
+      } else if (msg.kind === "clearVideoDubCache") {
+        return;
       }
       lastStatus = { ...lastStatus, peerId, connected: true, lastError: "", lastSyncAt: Date.now() };
     } catch (err) {
@@ -839,11 +843,18 @@ export function installInterpretSync({
         return { ok: true };
       }
       case "pl.sync.putInline": {
+        if (msg.kind === "idb" && !isSyncableIdbKey(msg.key)) return { ok: true, skipped: true };
         const decoded = decodeRecordFromWire(msg.payload, []);
         await runSerial(() => writeSyncRecord(msg.kind, msg.key, decoded));
         return { ok: true };
       }
       case "pl.sync.beginWrite": {
+        if (msg.kind === "idb" && !isSyncableIdbKey(msg.key)) {
+          if (msg.transferId) {
+            transfers.set(msg.transferId, { at: Date.now(), skipped: true, kind: msg.kind, key: msg.key });
+          }
+          return { ok: true, skipped: true };
+        }
         transfers.set(msg.transferId, {
           at: Date.now(),
           kind: msg.kind,
@@ -857,11 +868,23 @@ export function installInterpretSync({
         const tr = transfers.get(msg.transferId);
         if (!tr) return { ok: false, error: "传输会话已过期" };
         tr.at = Date.now();
+        if (tr.skipped) return { ok: true, skipped: true };
         tr.bins[msg.binIndex][msg.chunkIndex] = msg.data;
         return { ok: true };
       }
       case "pl.sync.commitWrite": {
-        const tr = transfers.get(msg.transferId);
+        const pending = transfers.get(msg.transferId);
+        if (pending?.skipped) {
+          transfers.delete(msg.transferId);
+          return { ok: true, skipped: true };
+        }
+        const writeKind = msg.kind || pending?.kind;
+        const writeKey = msg.key || pending?.key;
+        if (writeKind === "idb" && !isSyncableIdbKey(writeKey)) {
+          if (msg.transferId) transfers.delete(msg.transferId);
+          return { ok: true, skipped: true };
+        }
+        const tr = pending;
         transfers.delete(msg.transferId);
         if (!tr) return { ok: false, error: "传输会话不存在" };
         const binaries = tr.bins.map(joinBase64Chunks);
@@ -870,6 +893,7 @@ export function installInterpretSync({
         return { ok: true };
       }
       case "pl.sync.beginRead": {
+        if (msg.kind === "idb" && !isSyncableIdbKey(msg.key)) return { ok: true, exists: false, skipped: true };
         const res = await readSyncRecord(msg.kind, msg.key);
         if (!res.exists) return { ok: true, exists: false };
         const { payload, binaries } = encodeRecordForWire(res.record);
@@ -891,6 +915,10 @@ export function installInterpretSync({
         return { ok: true };
       }
       case "pl.sync.deleteRecord": {
+        if (msg.kind === "clearVideoDubCache") return { ok: true, skipped: true };
+        if (msg.kind === "idbDelete" && (!Array.isArray(msg.keys) || !msg.keys.some(isSyncableIdbKey))) {
+          return { ok: true, skipped: true };
+        }
         await runSerial(() => applyLocalDeletions(msg.kind, msg.keys, msg.deletedAt));
         return { ok: true };
       }

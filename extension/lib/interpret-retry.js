@@ -5,7 +5,7 @@ export function isTransientInterpretError(error) {
   const message = String(error?.message || '');
   const status = Number(error?.status) || Number(message.match(/\b([45]\d\d)\b/)?.[1]);
   if (status) return [408, 429, 500, 502, 503, 504].includes(status);
-  return error?.name === 'TimeoutError' || /failed to fetch|fetch failed|network|load failed|connection|socket|terminated|超时|连接中断/i.test(message);
+  return error?.name === 'TimeoutError' || /failed to fetch|fetch failed|network|load failed|connection|socket|terminated|无法连接|超时|连接中断/i.test(message);
 }
 
 function waitForRetry(ms, signal) {

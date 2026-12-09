@@ -154,6 +154,9 @@ async function openExternal(href) {
   window.open(href, "_blank", "noopener,noreferrer");
 }
 
+const ASSET_HREF_RE = /^asset:([a-zA-Z0-9_-]{4,80})$/;
+const ASSET_TIME_RE = /^\d{1,3}:[0-5]\d(?::[0-5]\d)?$/;
+
 function makeRenderer() {
   const Renderer = globalThis.marked?.Renderer;
   if (!Renderer) return undefined;
@@ -185,6 +188,27 @@ function makeRenderer() {
     if (!safe) return body || "";
     const titleAttr = cap ? ` title="${escapeHtml(cap)}"` : "";
     return `<a href="${escapeHtml(safe)}" target="_blank" rel="noopener noreferrer"${titleAttr}>${body || safe}</a>`;
+  };
+  renderer.image = function image(token, title, text) {
+    let href = token;
+    let cap = title;
+    let alt = text;
+    if (token && typeof token === "object" && !Array.isArray(token)) {
+      href = token.href;
+      cap = token.title;
+      alt = token.text;
+    }
+    const raw = String(href || "").trim();
+    const asset = ASSET_HREF_RE.exec(raw);
+    if (asset) {
+      const t = ASSET_TIME_RE.test(String(cap || "")) ? String(cap) : "";
+      const caption = String(alt || "");
+      return `<button type="button" class="pl-shot" data-asset="${escapeHtml(asset[1])}"${t ? ` data-t="${escapeHtml(t)}"` : ""} data-caption="${escapeHtml(caption)}">${escapeHtml(caption || "关键帧截图")}${t ? ` (${escapeHtml(t)})` : ""}</button>`;
+    }
+    const safe = resolveLinkHref(raw);
+    if (!safe) return escapeHtml(alt || "");
+    const titleAttr = cap ? ` title="${escapeHtml(cap)}"` : "";
+    return `<img src="${escapeHtml(safe)}" alt="${escapeHtml(alt || "")}"${titleAttr}>`;
   };
   return renderer;
 }
@@ -239,7 +263,7 @@ export function formatAnswer(text) {
     const out = purify.sanitize(html, {
       USE_PROFILES: { html: true },
       ADD_TAGS: ["button", "details", "summary"],
-      ADD_ATTR: ["class", "data-t", "data-q", "type", "target", "rel", "open", "aria-hidden", "aria-label"],
+      ADD_ATTR: ["class", "data-t", "data-q", "type", "target", "rel", "open", "aria-hidden", "aria-label", "data-asset", "data-caption"],
     });
     return nonce ? out.split(` data-plmath="${nonce}"`).join("") : out;
   } finally {

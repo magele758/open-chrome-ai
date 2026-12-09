@@ -4,8 +4,8 @@
  */
 
 import { formatTranscript } from "./asr.js";
-import { fileExt, MAX_FS_TEXT, pathBasename, splitRelParts, TEXT_FILE_EXT } from "./fs-path.js";
-import { nativeFs } from "./native-host.js";
+import { detectImageMagic, fileExt, IMAGE_FILE_EXT, MAX_FS_IMAGE_BYTES, MAX_FS_TEXT, pathBasename, splitRelParts, TEXT_FILE_EXT } from "./fs-path.js";
+import { nativeFs, nativeFsWriteBytes } from "./native-host.js";
 import { formatTime } from "./prompts.js";
 import { sessionNoteRelPath, sessionToObsidianMarkdown } from "./sessions.js";
 
@@ -17,6 +17,14 @@ const TEXT_EXT = TEXT_FILE_EXT;
 const MAX_TEXT = MAX_FS_TEXT;
 export const TRANSCRIPT_CACHE_PATH = "~/.cache/pagelens-docs";
 const VIDEO_DOC_FILES = ["meta.json", "original.vtt", "transcript.md", "zh.vtt"];
+
+function biliPartSuffix(url) {
+  const raw = url.searchParams.get("p");
+  if (raw == null || !/^[1-9]\d*$/.test(raw)) return "";
+  const n = Number(raw);
+  if (!Number.isSafeInteger(n) || n <= 1) return "";
+  return ":p" + n;
+}
 
 export function videoIdentity(url) {
   try {
@@ -33,10 +41,11 @@ export function videoIdentity(url) {
       if (id) return "yt:" + id;
     }
     if (host.endsWith("bilibili.com") || host === "b23.tv") {
+      const part = biliPartSuffix(u);
       const bv = u.pathname.match(/BV[\w]+/);
-      if (bv) return "bili:" + bv[0];
+      if (bv) return "bili:" + bv[0] + part;
       const av = u.pathname.match(/\/av(\d+)/i);
-      if (av) return "bili:av" + av[1];
+      if (av) return "bili:av" + av[1] + part;
     }
     u.hash = "";
     for (const key of ["t", "start", "t_s", "utm_source", "utm_medium", "utm_campaign", "si"]) {
@@ -689,4 +698,239 @@ export async function syncPackToLibrary(pack, { request = false, required = fals
   );
   if (result.ok) lastSync.set(identity, sig);
   return result;
+}
+
+function bytesToBase64(bytes) {
+  const view = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  let binary = "";
+  const chunk = 0x8000;
+  for (let i = 0; i < view.length; i += chunk) {
+    binary += String.fromCharCode(...view.subarray(i, i + chunk));
+  }
+  return btoa(binary);
+}
+
+function base64ToBytes(raw) {
+  if (typeof raw !== "string") throw new Error("base64 必须是字符串。");
+  const s = raw.trim();
+  if (!s) throw new Error("base64 不能为空。");
+  if (s.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(s)) throw new Error("base64 不合法。");
+  let binary = "";
+  try {
+    binary = atob(s);
+  } catch {
+    throw new Error("base64 不合法。");
+  }
+  if (!binary.length) throw new Error("图片为空。");
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) out[i] = binary.charCodeAt(i) & 0xff;
+  return out;
+}
+
+async function imageBytesOf(input) {
+  if (input == null) throw new Error("缺少图片数据。");
+  if (typeof Blob !== "undefined" && input instanceof Blob) {
+    return new Uint8Array(await input.arrayBuffer());
+  }
+  if (input instanceof ArrayBuffer) return new Uint8Array(input);
+  if (ArrayBuffer.isView(input)) return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+  if (typeof input === "object" && typeof input.base64 === "string") return base64ToBytes(input.base64);
+  if (typeof input?.arrayBuffer === "function") return new Uint8Array(await input.arrayBuffer());
+  throw new Error("不支持的图片数据。");
+}
+
+function magicForImageExt(ext) {
+  if (ext === "jpg" || ext === "jpeg") return "jpeg";
+  if (ext === "png" || ext === "webp") return ext;
+  return "";
+}
+
+export async function writeLibraryBytes(rel, blobOrBytes, { request = false } = {}) {
+  const root = requireLibraryRoot(await getLibraryRoot({ request }));
+  const parts = splitRelPath(rel);
+  const name = parts[parts.length - 1];
+  const ext = extOf(name);
+  if (!IMAGE_FILE_EXT.has(ext)) throw new Error(`只能写入 ${[...IMAGE_FILE_EXT].join("、")} 图片。`);
+  const data = await imageBytesOf(blobOrBytes);
+  if (data.length === 0 || data.length > MAX_FS_IMAGE_BYTES) {
+    throw new Error(data.length === 0 ? "图片为空。" : `图片太大（>${MAX_FS_IMAGE_BYTES} 字节）。`);
+  }
+  const magic = detectImageMagic(data);
+  if (!magic || magic !== magicForImageExt(ext)) throw new Error("图片内容与扩展名不符。");
+  const relPath = parts.join("/");
+  if (root.mode === "path") {
+    const res = await nativeFsWriteBytes({ root: root.path, rel: relPath, base64: bytesToBase64(data) });
+    if (!res?.ok) throw new Error(res?.error || "写入失败。");
+    return { ok: true, path: relPath, bytes: data.length };
+  }
+  const dir = await walkDir(root.handle, parts.slice(0, -1), true);
+  const file = await dir.getFileHandle(name, { create: true });
+  const writable = await file.createWritable();
+  await writable.write(data);
+  await writable.close();
+  return { ok: true, path: relPath, bytes: data.length };
+}
+
+function articleSlug(title) {
+  const cleaned = String(title || "")
+    .replace(/https?:\/\//gi, "")
+    .replace(/[<>:"/\\|?*\u0000-\u001f]/g, " ")
+    .replace(/[^\p{L}\p{N}._ -]+/gu, " ")
+    .trim();
+  const slug = Array.from(
+    cleaned
+      .replace(/[.\s_]+/g, "-")
+      .replace(/-+/g, "-")
+      .replace(/^-+|-+$/g, ""),
+  )
+    .slice(0, 56)
+    .join("")
+    .replace(/[.-]+$/g, "");
+  if (!slug || slug === "." || slug === "..") return "article";
+  if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(slug)) return `a-${slug}`;
+  return slug;
+}
+
+export function articleFolderRelPath({ title, createdAt, id } = {}) {
+  const when = new Date(createdAt || Date.now());
+  const day = Number.isNaN(when.getTime()) ? new Date().toISOString().slice(0, 10) : when.toISOString().slice(0, 10);
+  const short = String(id || "").replace(/[^a-zA-Z0-9]/g, "").slice(0, 8) || "article";
+  return `PageLens/articles/${day}-${articleSlug(title)}-${short}`;
+}
+
+function yamlQuoted(value) {
+  return JSON.stringify(String(value ?? "").replace(/\r\n|\r|\n/g, " "));
+}
+
+function articleDocument({ title, url, videoKey, style, createdAt }, body) {
+  const created = new Date(createdAt || Date.now());
+  const createdIso = Number.isNaN(created.getTime()) ? new Date().toISOString() : created.toISOString();
+  return [
+    "---",
+    `title: ${yamlQuoted(title)}`,
+    `source_url: ${yamlQuoted(url)}`,
+    `video_key: ${yamlQuoted(videoKey)}`,
+    `style: ${yamlQuoted(style)}`,
+    `created: ${yamlQuoted(createdIso)}`,
+    "tags: [pagelens, video-article]",
+    "---",
+    "",
+    String(body || "").replace(/^\uFEFF/, ""),
+  ].join("\n");
+}
+
+function indexAssets(assets) {
+  const map = new Map();
+  if (assets instanceof Map) {
+    for (const [key, rec] of assets) {
+      const id = String(key ?? rec?.id ?? "");
+      if (id) map.set(id, rec || {});
+    }
+    return map;
+  }
+  if (Array.isArray(assets)) {
+    for (const rec of assets) {
+      if (rec && rec.id != null && rec.id !== "") map.set(String(rec.id), rec);
+    }
+  }
+  return map;
+}
+
+function extFromMime(mime) {
+  const kind = String(mime || "").toLowerCase().split(";")[0].trim();
+  if (kind === "image/png") return "png";
+  if (kind === "image/jpeg" || kind === "image/jpg") return "jpg";
+  return "webp";
+}
+
+function clockLabel(tSec) {
+  const s = Math.max(0, Math.floor(Number(tSec) || 0));
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+}
+
+function missingImage(caption, timeLabel) {
+  const detail = [String(caption || "").trim(), String(timeLabel || "").trim()].filter(Boolean).join(" · ");
+  return `*（配图缺失：${detail || "未命名"}）*`;
+}
+
+function assetPayload(rec) {
+  if (!rec || typeof rec !== "object") return null;
+  if (rec.blob != null) return rec.blob;
+  if (rec.bytes != null) return rec.bytes;
+  if (typeof rec.base64 === "string") return { base64: rec.base64 };
+  return null;
+}
+
+function safeAssetFile(id, ext) {
+  const name = String(id || "");
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$/.test(name)) return "";
+  return `${name}.${ext}`;
+}
+
+async function rewriteArticleAssets(markdown, folder, assets, request) {
+  const map = indexAssets(assets);
+  const src = String(markdown || "");
+  const re = /!\[([^\]]*)\]\(asset:([^)\s]+)(?:\s+"([^"]*)")?\)/g;
+  let out = "";
+  let last = 0;
+  let assetCount = 0;
+  const writtenAssets = [];
+  const writtenById = new Map();
+  const failed = new Set();
+  for (const match of src.matchAll(re)) {
+    assetCount += 1;
+    const caption = match[1] || "";
+    const id = match[2];
+    const title = match[3] || "";
+    const rec = map.get(id);
+    const timeLabel = title || (rec && Number.isFinite(Number(rec.tSec)) ? clockLabel(rec.tSec) : "");
+    out += src.slice(last, match.index);
+    last = match.index + match[0].length;
+    if (!rec || failed.has(id)) {
+      out += missingImage(caption, timeLabel);
+      continue;
+    }
+    try {
+      let rel = writtenById.get(id);
+      if (!rel) {
+        const fileName = safeAssetFile(id, extFromMime(rec.mime));
+        const payload = assetPayload(rec);
+        if (!fileName || payload == null) throw new Error("无法写入配图。");
+        rel = `${folder}/assets/${fileName}`;
+        await writeLibraryBytes(rel, payload, { request });
+        writtenById.set(id, rel);
+        writtenAssets.push(rel);
+      }
+      const fileName = rel.split("/").pop();
+      out += title
+        ? `![${caption}](./assets/${fileName} "${title}")`
+        : `![${caption}](./assets/${fileName})`;
+    } catch {
+      failed.add(id);
+      out += missingImage(caption, timeLabel);
+    }
+  }
+  out += src.slice(last);
+  return { markdown: out, assetCount, writtenAssets };
+}
+
+export async function writeVideoArticleToLibrary(article, { request = false } = {}) {
+  const spec = article || {};
+  const folder = articleFolderRelPath({ title: spec.title, createdAt: spec.createdAt, id: spec.id });
+  const rewritten = await rewriteArticleAssets(spec.markdown, folder, spec.assets, request);
+  const indexPath = `${folder}/index.md`;
+  await writeLibraryText(indexPath, articleDocument({
+    title: spec.title,
+    url: spec.url,
+    videoKey: spec.videoKey,
+    style: spec.style,
+    createdAt: spec.createdAt,
+  }, rewritten.markdown), { request });
+  return {
+    ok: true,
+    folder,
+    indexPath,
+    assetCount: rewritten.assetCount,
+    writtenAssets: rewritten.writtenAssets,
+  };
 }

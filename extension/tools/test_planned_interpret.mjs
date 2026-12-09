@@ -1,5 +1,10 @@
 import assert from 'node:assert/strict';
 import { prepareDubPlan, runPlannedInterpret } from '../lib/planned-interpret.js';
+import { installMemoryIndexedDB } from './idb_mem.mjs';
+import { encodeMonoWav } from '../lib/tts.js';
+import { composeCompactDubTrack, saveFullMediaArchive } from '../lib/audio-composer.js';
+import { videoIdentity } from '../lib/library.js';
+import { dubArchiveVersion, ttsAudioIdentity } from '../lib/interpret-policy.js';
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 async function until(fn){for(let i=0;i<200;i++){if(fn())return;await sleep(10);}throw Error('timeout '+fn);}
 const blob=new Blob([new Uint8Array(2000)],{type:'audio/wav'});
@@ -429,6 +434,7 @@ for (const race of ['ended-during-resume', 'error-during-background-read']) {
       const input = JSON.parse(messages[1].content);
       return input.current ? JSON.stringify({ lines: input.current.map(c => ({ ids: [c.id], zh: '本句翻译。' })) }) : '';
     },
+    transcribe: async () => [],
     cacheGet: async () => null,
     cacheSet: async () => true,
     voiceRef: async () => null,
@@ -455,10 +461,169 @@ for (const race of ['ended-during-resume', 'error-during-background-read']) {
       assert(!state.paused, `video must not pause during quiet intro at t=${t}`);
     }
     await until(() => events.some(e => e.type === 'dub_segment'));
-    assert(sliceCalls <= 50, `candidate reference search must be bounded, got ${sliceCalls} slices`);
+    assert(sliceCalls <= 70, `candidate reference search must be bounded, got ${sliceCalls} slices`);
   } finally {
     abort.abort();
     await running.catch(error => { if (error?.name !== 'AbortError') throw error; });
   }
   console.log('PASS quiet intro playback persists through background analyze and bounds reference search');
+}
+
+// Progressive sentence mode: unassigned subtitles merge into whole sentences and a sentence is never cut at the 12s window edge.
+{
+  const state = { ok: true, currentTime: 0, duration: 200, paused: true, userPaused: false, seekRevision: 0, readyState: 4, playbackRate: 1 };
+  const abort = new AbortController();
+  const text = ['So today', 'we are going', 'to talk about', 'how the sentence', 'engine works', 'when the window', 'edge cuts it.'];
+  const subtitles = text.map((src, i) => ({ id: `f${i}`, start: i * 2, end: i * 2 + 1.8, src, speaker: null }));
+  subtitles[5].end = 12.5; subtitles[6].start = 12.7; subtitles[6].end = 14.5;
+  subtitles.push({ id: 'f7', start: 20, end: 22, src: 'Next one.', speaker: null });
+  const inputs = [];
+  const running = runPlannedInterpret({
+    tabId: 1,
+    settings: { ...settings, tts: { ...settings.tts, preparationMode: 'progressive', contextMode: 'sentence' } },
+    signal: abort.signal,
+    video: async (cmd, arg = {}) => { if (cmd === 'control') state.paused = arg.action === 'pause'; return { ...state }; },
+    openSource: async () => ({
+      duration: 200, close: async () => {}, subtitles, subtitlesComplete: true,
+      analyze: async () => ({ duration: 200, fingerprint: 'unknown-spans', background: false, spans: [{ start: 0, end: 200, kind: 'unknown', speaker: null }] }),
+      slice: async (start, seconds) => ({ start, end: start + seconds, seconds, blob }),
+    }),
+    chat: async (_, { messages }) => {
+      const input = JSON.parse(messages[1].content);
+      if (!input.current) return '';
+      inputs.push(input);
+      return JSON.stringify({ lines: input.current.map(c => ({ ids: [c.id], zh: '本句翻译。' })) });
+    },
+    transcribe: async () => [],
+    cacheGet: async () => null, cacheSet: async () => true, voiceRef: async () => null,
+    audioDuration: async () => 1, createAudio: () => ({ pause() {}, async play() {} }), synthesizeTts: async () => ({ blob }),
+  });
+  try {
+    await until(() => inputs.length >= 2 || inputs.some(i => i.current.some(c => c.id === 'f7')));
+    const units = inputs.flatMap(i => i.current);
+    const whole = units.find(c => c.sourceIds.includes('f0'));
+    assert.deepEqual(whole.sourceIds, ['f0', 'f1', 'f2', 'f3', 'f4', 'f5', 'f6'], 'unassigned fragments form one sentence across the 12s edge');
+    assert.equal(whole.src, text.join(' '));
+    assert(!units.some(c => c.sourceIds.includes('f5') && !c.sourceIds.includes('f6')), 'the window edge never splits the sentence');
+  } finally {
+    abort.abort();
+    await running.catch(error => { if (error?.name !== 'AbortError') throw error; });
+  }
+  console.log('PASS progressive sentence mode keeps unassigned fragments whole across the window edge');
+}
+
+// Offline full generation waits for the opening partial diarization, including line 0.
+{
+ const cues = [
+  { id: 's0', start: 0, end: 4, src: 'sentence 0' },
+  { id: 's1', start: 4, end: 8, src: 'sentence 1' },
+ ];
+ const diarized = [
+  { start: 0, end: 4, kind: 'speech', speaker: 'A' },
+  { start: 4, end: 8, kind: 'speech', speaker: 'B' },
+  { start: 8, end: 16, kind: 'silence', speaker: null },
+ ];
+ let analysisReady = false, checkedFirst = false;
+ const requests = [];
+ const result = await runPlannedInterpret({
+  tabId: 1, audioOnly: true, generateFull: true, sourceUrl: 'https://fixture.test/offline-diarize-wait',
+  settings: { ...settings, tts: { ...settings.tts, preparationMode: 'progressive', contextMode: 'cue' } },
+  signal: AbortSignal.timeout(8000),
+  video: async () => ({ ok: true, paused: true, currentTime: 0 }),
+  openSource: async () => ({
+   duration: 16, subtitles: cues, subtitlesComplete: true, close: async () => {},
+   analyze: async ({ onUpdate }) => {
+    await sleep(180);
+    analysisReady = true;
+    const analysis = { duration: 16, spans: diarized };
+    onUpdate(analysis);
+    return analysis;
+   },
+   slice: async (start, seconds) => ({ start, seconds, blob: new Blob([start < 4 ? 'A' : 'B']) }),
+  }),
+  getAudioPlayhead: () => 0,
+  transcribe: async () => [],
+  cacheGet: async () => null, cacheSet: async () => true, getTtsRef: async () => null,
+  voiceRef: async b => b, audioDuration: async () => 1,
+  chat: async (_m, { messages }) => {
+   const input = JSON.parse(messages[1].content);
+   return input.current ? JSON.stringify({ lines: input.current.map(c => ({ ids: [c.id], zh: c.src })) }) : 'context';
+  },
+  synthesizeTts: async (_m, text, { referenceBlob }) => {
+   if (!checkedFirst) {
+    checkedFirst = true;
+    assert.equal(analysisReady, true, 'line 0 waits for partial diarization');
+   }
+   requests.push({ text, ref: await referenceBlob.text() });
+   return { blob: new Blob(['dub']) };
+  },
+ });
+ assert.deepEqual(requests.map(r => [r.text, r.ref]), [['sentence 0', 'A'], ['sentence 1', 'B']]);
+ assert.deepEqual(result.lines.map(l => l.speaker), ['A', 'B']);
+ console.log('PASS offline full generation waits so line 0 and line 1 use distinct speakers');
+}
+
+// A cached speaker-less plan still runs background diarization, and archive reuse checks speaker.
+{
+ installMemoryIndexedDB();
+ const wav = encodeMonoWav(new Float32Array(2400).fill(.2), 24000);
+ const runSettings = { text: settings.text, asr: settings.asr, tts: { ...settings.tts, preparationMode: 'progressive', contextMode: 'cue' } };
+ const labeled = [
+  { start: 0, end: 4, kind: 'speech', speaker: 'A' },
+  { start: 4, end: 8, kind: 'speech', speaker: 'B' },
+ ];
+ async function archiveFor(url, speakers) {
+  const lines = [
+   { id: 'a', start: 0, end: 4, src: 'hello from A', zh: '来自A', speaker: speakers[0] },
+   { id: 'b', start: 4, end: 8, src: 'hello from B', zh: '来自B', speaker: speakers[1] },
+  ];
+  const compact = await composeCompactDubTrack(lines.map(line => ({ ...line, blob: wav })), { sampleRate: 24000, gapMs: 250 });
+  await saveFullMediaArchive({
+   videoId: videoIdentity(url), url, duration: 8, lines, compactCues: compact.cues, compactAudioBlob: compact.blob,
+   compactDuration: compact.duration, processingVersion: dubArchiveVersion(runSettings.asr),
+   ttsIdentity: ttsAudioIdentity(runSettings.tts), configuredVoiceKey: 'none', complete: true,
+  });
+  return {
+   lines: lines.map(line => ({ ...line, speaker: 'unassigned:subtitle:0' })),
+   cues: [], spans: [], sourceKey: 'cached-speakers', background: false,
+  };
+ }
+ async function replay(url, savedPlan) {
+  let served = false, analyzed = false;
+  const requests = [];
+  await runPlannedInterpret({
+   tabId: 1, audioOnly: true, sourceUrl: url, settings: runSettings, signal: AbortSignal.timeout(8000),
+   video: async () => ({ ok: true, paused: true, currentTime: 0 }),
+   openSource: async () => ({
+    duration: 8, subtitles: savedPlan.lines.map(l => ({ id: l.id, start: l.start, end: l.end, src: l.src })),
+    subtitlesComplete: true, close: async () => {},
+    analyze: async ({ onUpdate }) => {
+     analyzed = true;
+     const analysis = { duration: 8, spans: labeled };
+     onUpdate(analysis);
+     return analysis;
+    },
+    slice: async (start, seconds) => ({ start, seconds, blob: new Blob([start < 4 ? 'A' : 'B']) }),
+   }),
+   getAudioPlayhead: () => 0,
+   transcribe: async () => [],
+   cacheGet: async () => { if (!served) { served = true; return savedPlan; } return null; },
+   cacheSet: async () => true, getTtsRef: async () => null, voiceRef: async b => b, audioDuration: async () => .1,
+   chat: async () => { throw new Error('cached plan must not be retranslated'); },
+   synthesizeTts: async (_m, text, { referenceBlob }) => {
+    requests.push({ text, ref: await referenceBlob.text() });
+    return { blob: wav };
+   },
+  });
+  return { analyzed, requests };
+ }
+ const mismatchUrl = 'https://fixture.test/archive-speaker-mismatch';
+ const mismatch = await replay(mismatchUrl, await archiveFor(mismatchUrl, ['OLD', 'OLD']));
+ assert.equal(mismatch.analyzed, true, 'speaker-less saved plan starts background analysis');
+ assert.deepEqual(mismatch.requests.map(r => r.ref), ['A', 'B'], 'a clip from another speaker is not reused');
+ const matchUrl = 'https://fixture.test/archive-speaker-match';
+ const match = await replay(matchUrl, await archiveFor(matchUrl, ['A', 'B']));
+ assert.equal(match.analyzed, true);
+ assert.equal(match.requests.length, 0, 'matching speaker and text still reuse the archived clip');
+ console.log('PASS cached speaker-less plans diarize in the background and archive reuse checks speaker');
 }

@@ -376,6 +376,7 @@ async function executeLoop({
         researchClient = createResearchRunClient({
           leaseId: `rw_${session.id}_${runId.slice(0, 8)}`,
           ownerWindowId: windowId,
+          getOwnerWindowId: () => resolveWindowId(),
           sessionId: session.id,
           runId,
           mode: effectiveResearchMode,
@@ -390,14 +391,14 @@ async function executeLoop({
       tools = summaryPage ? [] : createAgentTools({
         taskTabGroups,
         researchWindow: researchClient,
-        windowMailTools: windowMailTools(windowId, () => session.capsule, session.messages.findLast((m) => m.role === "user")?.id, {
+        windowMailTools: windowMailTools(() => resolveWindowId(), () => session.capsule, session.messages.findLast((m) => m.role === "user")?.id, {
           getParallelPolicy: () => ({
             ephemeral: state.settings?.researchWindowEnabled !== false && state.settings?.researchWindowCleanup !== "keep" && !isKeepResearchRequested(userText || ""),
             parentLeaseId: researchClient?.leaseId || null,
           }),
         }),
         getTabId: () => taskTabId,
-        getWindowId: () => windowId,
+        getWindowId: () => (Number.isInteger(state.windowId) && state.windowId >= 0 ? state.windowId : windowId),
         refreshPack: async (tabId) => {
           // Always re-extract the task's page. refreshTab can return a stale
           // pack during transcription, or switch targets when the user browses.
@@ -1089,6 +1090,9 @@ async function sendWindowPrompt(session, text, userText, options, ctx) {
   };
   try {
     options.signal?.throwIfAborted();
+    if (session.busy || session.abort) {
+      throw Object.assign(new Error("当前会话正在执行中，请点击「+」新建并行会话或等待本会话完成。"), { code: "SESSION_BUSY" });
+    }
     if (capturedPageMeta) session.pages = mergePage(session.pages, capturedPageMeta);
     if (isSessionActive(session)) messageScroll?.reset();
     if (text) {

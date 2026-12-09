@@ -1,5 +1,6 @@
 /**
- * Optional Index-TTS (Gradio 5 /gen_single). Unconfigured = no-op for the rest of PageLens.
+ * Optional Index-TTS. Gradio 5 /gen_single, or OpenAI-compatible /v1
+ * (/v1/models, /v1/audio/voices, /v1/audio/speech). Unconfigured = no-op.
  */
 
 import { recordTabAudio } from "./tab-audio.js";
@@ -21,6 +22,11 @@ export const TTS_EMO_WEIGHT = 0.8;
 let promptCache = { origin: "", key: "", file: null };
 // A shared per-speaker voice is reused for every line; upload each blob once.
 const segmentUploads = new WeakMap();
+// OpenAI /v1 caches stay separate so a Gradio upload never satisfies a /v1 voice.
+let v1PromptCache = { baseUrl: "", key: "", voiceName: "" };
+let v1PromptInflight = null;
+let v1SegSeq = 0;
+const v1SegmentUploads = new WeakMap();
 async function uploadSegmentRef(origin, blob, filename, signal, fresh = false) {
   const hit = segmentUploads.get(blob);
   if (!fresh && hit?.origin === origin) return hit.file;
@@ -92,6 +98,114 @@ export function ttsOrigin(baseUrl) {
 
 export function isTtsConfigured(tts) {
   return Boolean(String(tts?.baseUrl || "").trim());
+}
+
+export const DEFAULT_TTS_V1_MODEL = "IndexTTS-2.5";
+export const DEFAULT_TTS_V1_CONSENT = "lei-internal-consent";
+export const DEFAULT_TTS_CONCURRENCY = 1;
+export const DEFAULT_TTS_V1_CONCURRENCY = 2;
+export const MAX_TTS_CONCURRENCY = 4;
+
+export function ttsProtocol(tts) {
+  if (
+    tts?.protocol === "openai-speech"
+    || tts?.protocol === "v1-speech"
+    || tts?.preset === "index-tts-v1"
+    || tts?.preset === "openai-tts"
+    || /\/v1(?:\/audio(?:\/speech|\/voices)?)?\/?$/i.test(String(tts?.baseUrl || "").trim())
+  ) return "openai-speech";
+  return "gradio";
+}
+
+export function resolveTtsConcurrency(tts) {
+  if (
+    tts?.concurrency !== undefined
+    && tts.concurrency !== ""
+    && tts.concurrency !== null
+    && typeof tts.concurrency !== "boolean"
+  ) {
+    const n = Number(tts.concurrency);
+    if (Number.isFinite(n) && n > 0) return Math.min(MAX_TTS_CONCURRENCY, Math.max(1, Math.round(n)));
+  }
+  return ttsProtocol(tts) === "openai-speech" ? DEFAULT_TTS_V1_CONCURRENCY : DEFAULT_TTS_CONCURRENCY;
+}
+
+export function ttsV1BaseUrl(baseUrl) {
+  let raw = String(baseUrl || "").trim().replace(/\/+$/, "");
+  if (!raw) return "";
+  for (let i = 0; i < 4; i += 1) {
+    const next = raw
+      .replace(/\/audio\/(?:speech|voices)$/i, "")
+      .replace(/\/models$/i, "")
+      .replace(/\/audio$/i, "")
+      .replace(/\/+$/, "");
+    if (next === raw) break;
+    raw = next;
+  }
+  if (!/\/v1$/i.test(raw)) raw += "/v1";
+  return raw;
+}
+
+export function ttsModelsUrl(baseUrl) {
+  const base = ttsV1BaseUrl(baseUrl);
+  return base ? `${base}/models` : "";
+}
+
+export function ttsVoicesUrl(baseUrl) {
+  const base = ttsV1BaseUrl(baseUrl);
+  return base ? `${base}/audio/voices` : "";
+}
+
+export function ttsSpeechUrl(baseUrl) {
+  const base = ttsV1BaseUrl(baseUrl);
+  return base ? `${base}/audio/speech` : "";
+}
+
+function clampSpeechSpeed(value) {
+  const rounded = Math.round(Number(value) * 1000) / 1000;
+  return Math.min(4, Math.max(0.25, rounded));
+}
+
+function positiveNumber(value) {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+export function durationFactorToSpeed(durationFactor) {
+  const factor = positiveNumber(durationFactor);
+  if (factor == null) return 1;
+  return clampSpeechSpeed(1 / factor);
+}
+
+export function resolveSpeechSpeed(tts, options = {}) {
+  const opts = options || {};
+  if (positiveNumber(opts.speed) != null) return clampSpeechSpeed(opts.speed);
+  if (positiveNumber(opts.durationFactor) != null) return durationFactorToSpeed(opts.durationFactor);
+  if (positiveNumber(tts?.speed) != null) return clampSpeechSpeed(tts.speed);
+  if (positiveNumber(tts?.durationFactor) != null) return durationFactorToSpeed(tts.durationFactor);
+  return 1;
+}
+
+function ttsAuthHeaders(tts) {
+  const key = String(tts?.apiKey || "").trim();
+  if (!key) return {};
+  return { Authorization: `Bearer ${key}` };
+}
+
+function mapV1Lang(lang) {
+  const raw = String(lang || "").trim().toLowerCase();
+  if (raw === "zh" || raw === "en" || raw === "ja" || raw === "ar" || raw === "es") return raw;
+  return "zh";
+}
+
+function safeVoiceToken(value) {
+  let hash = 2166136261;
+  const text = String(value || "");
+  for (let i = 0; i < text.length; i += 1) {
+    hash ^= text.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return (hash >>> 0).toString(36);
 }
 
 export function buildGenSingleData({ promptFile, text, lang = "ZH", durationFactor = 1, emotionFile = null }) {
@@ -216,7 +330,16 @@ async function readError(response) {
   let detail = raw.slice(0, 400);
   try {
     const json = JSON.parse(raw);
-    detail = json.error || json.message || json.detail || detail;
+    if (json && typeof json === "object") {
+      const err = json.error;
+      if (err && typeof err === "object") {
+        if (typeof err.message === "string" && err.message) detail = err.message;
+        else if (typeof json.message === "string" && json.message) detail = json.message;
+        else if (typeof json.detail === "string" && json.detail) detail = json.detail;
+      } else {
+        detail = json.error || json.message || json.detail || detail;
+      }
+    }
   } catch {
     /* keep */
   }
@@ -241,13 +364,22 @@ function asFileData(uploaded, origName, mime) {
   };
 }
 
+async function ttsFetch(origin, url, options) {
+  try {
+    return await fetch(url, options);
+  } catch (err) {
+    if (err?.name === "AbortError" || options?.signal?.aborted) throw err;
+    throw new Error(`无法连接配音服务（${origin}）：${err?.message || "Failed to fetch"}`, { cause: err });
+  }
+}
+
 async function gradioUpload(origin, blob, filename, signal) {
   const form = new FormData();
   form.append("files", blob, filename);
   const urls = [`${origin}/gradio_api/upload`, `${origin}/upload`];
   let last = "";
   for (const url of urls) {
-    const response = await fetch(url, { method: "POST", body: form, signal });
+    const response = await ttsFetch(origin, url, { method: "POST", body: form, signal });
     if (!response.ok) {
       last = await readError(response);
       continue;
@@ -302,7 +434,7 @@ function unwrapFile(data) {
 }
 
 export async function waitGradioCall(origin, apiName, eventId, signal) {
-  const response = await fetch(`${origin}/gradio_api/call/${apiName.replace(/^\//, "")}/${eventId}`, { signal });
+  const response = await ttsFetch(origin, `${origin}/gradio_api/call/${apiName.replace(/^\//, "")}/${eventId}`, { signal });
   if (!response.ok) throw new Error(`获取配音结果失败：${await readError(response)}`);
   if (!response.body) {
     const json = await response.json();
@@ -340,11 +472,44 @@ export async function waitGradioCall(origin, apiName, eventId, signal) {
   }
 }
 
+function v1ModelIds(data) {
+  return data.map((item) => {
+    if (typeof item === "string") return item.trim();
+    if (item && typeof item === "object") return String(item.id || "").trim();
+    return "";
+  }).filter(Boolean);
+}
+
+async function testTtsV1(tts, signal) {
+  const v1Base = ttsV1BaseUrl(tts?.baseUrl);
+  if (!v1Base) throw new Error("未配置配音 base_url。");
+  const started = Date.now();
+  const response = await ttsFetch(v1Base, ttsModelsUrl(tts.baseUrl), {
+    signal,
+    headers: ttsAuthHeaders(tts),
+  });
+  if (!response.ok) throw new Error(await readError(response));
+  const json = await response.json();
+  if (!Array.isArray(json?.data)) throw new Error("配音服务返回格式无效，未找到 /v1/models 列表。");
+  const models = v1ModelIds(json.data);
+  const model = String(tts?.model || "").trim();
+  if (model && models.length > 0 && !models.includes(model)) {
+    throw new Error(`配音服务在线，但未找到模型「${model}」（可用：${models.join("、")}）。`);
+  }
+  return {
+    ok: true,
+    ms: Date.now() - started,
+    models,
+    note: models.length ? models.slice(0, 3).join(", ") : "",
+  };
+}
+
 export async function testTts(tts, { signal } = {}) {
+  if (ttsProtocol(tts) === "openai-speech") return testTtsV1(tts, signal);
   const origin = ttsOrigin(tts.baseUrl);
   if (!origin) throw new Error("未配置配音 base_url。");
   const started = Date.now();
-  const response = await fetch(`${origin}/gradio_api/info`, { signal });
+  const response = await ttsFetch(origin, `${origin}/gradio_api/info`, { signal });
   if (!response.ok) throw new Error(await readError(response));
   const json = await response.json();
   const has = Boolean(json?.named_endpoints?.["/gen_single"]);
@@ -352,7 +517,195 @@ export async function testTts(tts, { signal } = {}) {
   return { ok: true, ms: Date.now() - started };
 }
 
-export async function synthesizeTts(tts, text, { signal, lang, durationFactor, referenceBlob, emotionBlob } = {}) {
+function v1Consent(tts) {
+  return String(tts?.consent || DEFAULT_TTS_V1_CONSENT).trim() || DEFAULT_TTS_V1_CONSENT;
+}
+
+async function uploadV1Voice(v1Base, tts, blob, { filename, name, description, signal }) {
+  const form = new FormData();
+  form.append("audio_sample", blob, filename || "ref.wav");
+  form.append("consent", v1Consent(tts));
+  form.append("name", name);
+  form.append("speaker_description", description || "");
+  const response = await ttsFetch(v1Base, ttsVoicesUrl(v1Base), {
+    method: "POST",
+    headers: ttsAuthHeaders(tts),
+    body: form,
+    signal,
+  });
+  if (!response.ok) throw new Error(await readError(response));
+  const json = await response.json();
+  return json?.voice?.name || name;
+}
+
+async function ensureSegmentVoice(v1Base, tts, blob, signal, freshName = "") {
+  const hit = v1SegmentUploads.get(blob);
+  if (!freshName && hit?.baseUrl === v1Base) {
+    if (hit.promise) return hit.promise;
+    if (hit.voiceName) return hit.voiceName;
+  }
+  const name = freshName || `pl_seg_${++v1SegSeq}_${Date.now().toString(36)}`;
+  let promise;
+  promise = uploadV1Voice(v1Base, tts, blob, {
+    filename: "segment-ref.wav",
+    name,
+    description: "per-speaker reference",
+    signal,
+  }).then((uploaded) => {
+    const current = v1SegmentUploads.get(blob);
+    if (!current || current.promise === promise) {
+      v1SegmentUploads.set(blob, { baseUrl: v1Base, voiceName: uploaded });
+    }
+    return uploaded;
+  }).catch((err) => {
+    const current = v1SegmentUploads.get(blob);
+    if (current?.promise === promise) v1SegmentUploads.delete(blob);
+    throw err;
+  });
+  v1SegmentUploads.set(blob, { baseUrl: v1Base, promise });
+  return promise;
+}
+
+async function ensureSavedVoice(v1Base, tts, ref, blob, signal) {
+  const cacheKey = promptCacheKey(ref);
+  if (v1PromptCache.baseUrl === v1Base && v1PromptCache.key === cacheKey && v1PromptCache.voiceName) {
+    return v1PromptCache.voiceName;
+  }
+  if (v1PromptInflight?.baseUrl === v1Base && v1PromptInflight.key === cacheKey) {
+    return v1PromptInflight.promise;
+  }
+  const name = `pl_ref_${safeVoiceToken(cacheKey)}`;
+  const promise = uploadV1Voice(v1Base, tts, blob, {
+    filename: ref?.name || "ref.wav",
+    name,
+    description: "saved voice reference",
+    signal,
+  }).then((uploaded) => {
+    v1PromptCache = { baseUrl: v1Base, key: cacheKey, voiceName: uploaded };
+    return uploaded;
+  });
+  v1PromptInflight = { baseUrl: v1Base, key: cacheKey, promise };
+  try {
+    return await promise;
+  } catch (err) {
+    if (v1PromptCache.baseUrl === v1Base && v1PromptCache.key === cacheKey) {
+      v1PromptCache = { baseUrl: "", key: "", voiceName: "" };
+    }
+    throw err;
+  } finally {
+    if (v1PromptInflight?.promise === promise) v1PromptInflight = null;
+  }
+}
+
+const V1_VOICE_MISSING = /requires\s+'ref_audio'|uploaded\s+audio\s+voice|voice.*(?:not\s+found|does\s+not\s+exist|unknown|missing)|参考.*(?:失效|不存在)/i;
+
+// 0x8000 stays under the call-stack limit for String.fromCharCode in extension workers and Node.
+const DATA_URI_CHUNK = 0x8000;
+
+export async function blobToDataUri(blob) {
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += DATA_URI_CHUNK) {
+    binary += String.fromCharCode.apply(null, bytes.subarray(i, i + DATA_URI_CHUNK));
+  }
+  const mime = String(blob?.type || "audio/wav").split(";")[0].trim() || "audio/wav";
+  return `data:${mime};base64,${btoa(binary)}`;
+}
+
+export function resolveEmoAlpha(tts, emoAlpha) {
+  const finiteUnit = (v) => {
+    if (v !== undefined && v !== null && v !== "" && typeof v !== "boolean") {
+      const n = Number(v);
+      if (Number.isFinite(n)) return Math.round(Math.min(1, Math.max(0, n)) * 1000) / 1000;
+    }
+    return undefined;
+  };
+  const explicit = finiteUnit(emoAlpha);
+  if (explicit !== undefined) return explicit;
+  const configured = finiteUnit(tts?.emoAlpha);
+  if (configured !== undefined) return configured;
+  return TTS_EMO_WEIGHT;
+}
+
+async function synthesizeTtsV1(tts, text, { signal, lang, durationFactor, speed, referenceBlob, emotionBlob, emoAlpha } = {}) {
+  const v1Base = ttsV1BaseUrl(tts?.baseUrl);
+  if (!v1Base) throw new Error("未配置配音。到设置填写 Index-TTS 的地址并上传参考音。");
+  const line = String(text || "").trim();
+  if (!line) throw new Error("没有可朗读的文本。");
+  if (line.length > 500) throw new Error("一次最多朗读 500 字，请分段。");
+  const temporary = referenceBlob != null;
+  const hasEmotion = emotionBlob != null && (typeof emotionBlob.size !== "number" || emotionBlob.size > 0);
+  let refRecord = null;
+  let localBlob = null;
+  const voicePromise = (async () => {
+    if (temporary) {
+      localBlob = referenceBlob;
+      return ensureSegmentVoice(v1Base, tts, referenceBlob, signal);
+    }
+    refRecord = await getTtsRef();
+    localBlob = refToBlob(refRecord);
+    if (localBlob) return ensureSavedVoice(v1Base, tts, refRecord, localBlob, signal);
+    const staticName = String(tts?.voice || "").trim();
+    if (!staticName) {
+      throw new Error("还没有参考音色。到设置上传一段 3–10 秒的 wav，或填写服务端已上传的音色名 voice。");
+    }
+    return staticName;
+  })();
+  const emoPromise = hasEmotion ? blobToDataUri(emotionBlob) : Promise.resolve("");
+  const resolved = await Promise.all([voicePromise, emoPromise]);
+  let voiceName = resolved[0];
+  const emoAudioUri = resolved[1];
+  const postSpeech = async (name) => {
+    const extraParams = {
+      lang: mapV1Lang(lang || tts?.lang || "ZH"),
+      text_normalization: tts?.textNormalization !== false,
+    };
+    if (emoAudioUri) {
+      extraParams.emo_audio = emoAudioUri;
+      extraParams.emo_alpha = resolveEmoAlpha(tts, emoAlpha);
+    }
+    const response = await ttsFetch(v1Base, ttsSpeechUrl(v1Base), {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...ttsAuthHeaders(tts) },
+      body: JSON.stringify({
+        model: String(tts?.model || "").trim() || DEFAULT_TTS_V1_MODEL,
+        input: line,
+        voice: name,
+        response_format: "wav",
+        speed: resolveSpeechSpeed(tts, { speed, durationFactor }),
+        extra_params: extraParams,
+      }),
+      signal,
+    });
+    if (!response.ok) {
+      const err = new Error(`配音生成失败：${await readError(response)}`);
+      err.status = response.status;
+      throw err;
+    }
+    const audioBlob = await response.blob();
+    return { blob: audioBlob, mime: audioBlob.type || "audio/wav" };
+  };
+  try {
+    return await postSpeech(voiceName);
+  } catch (err) {
+    if (err?.name === "AbortError") throw err;
+    const missing = (err?.status === 400 || err?.status === 404) && V1_VOICE_MISSING.test(err?.message || "");
+    if (!missing || !localBlob) throw err;
+    if (temporary) {
+      v1SegmentUploads.delete(referenceBlob);
+      voiceName = await ensureSegmentVoice(v1Base, tts, referenceBlob, signal, voiceName);
+    } else {
+      v1PromptCache = { baseUrl: "", key: "", voiceName: "" };
+      voiceName = await ensureSavedVoice(v1Base, tts, refRecord, localBlob, signal);
+    }
+    return postSpeech(voiceName);
+  }
+}
+
+export async function synthesizeTts(tts, text, { signal, lang, durationFactor, speed, referenceBlob, emotionBlob, emoAlpha } = {}) {
+  if (ttsProtocol(tts) === "openai-speech") {
+    return synthesizeTtsV1(tts, text, { signal, lang, durationFactor, speed, referenceBlob, emotionBlob, emoAlpha });
+  }
   const origin = ttsOrigin(tts.baseUrl);
   if (!origin) throw new Error("未配置配音。到设置填写 Index-TTS 的地址并上传参考音。");
   const line = String(text || "").trim();
@@ -385,7 +738,7 @@ export async function synthesizeTts(tts, text, { signal, lang, durationFactor, r
   promptFile = uploaded[0];
   const emotionFile = uploaded[1];
   const callOnce = async (dataFile) => {
-    const call = await fetch(`${origin}/gradio_api/call/gen_single`, {
+    const call = await ttsFetch(origin, `${origin}/gradio_api/call/gen_single`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -416,7 +769,7 @@ export async function synthesizeTts(tts, text, { signal, lang, durationFactor, r
     if (err?.name === "AbortError") throw err;
     // Re-upload only for an expired reference/queue file. Network recovery is
     // bounded by the caller; auth and server errors cannot repair a reference.
-    if (!/\b404\b|file.*(?:not found|does not exist)|参考.*(?:失效|不存在)/i.test(err?.message || '')) throw err;
+    if (!/\b404\b|file.*(?:not found|does not exist)|no such file|not uploaded by a user|invalidpath|参考.*(?:失效|不存在)/i.test(err?.message || '')) throw err;
     if (temporary) promptFile = await uploadSegmentRef(origin, blob, filename, signal, true);
     else {
       promptCache = { origin: "", key: "", file: null };
@@ -428,7 +781,7 @@ export async function synthesizeTts(tts, text, { signal, lang, durationFactor, r
   const file = unwrapFile(result);
   const abs = resolveGradioFileUrl(origin, file);
   if (!abs) throw new Error("配音完成但没有音频地址。");
-  const audioRes = await fetch(abs, { signal });
+  const audioRes = await ttsFetch(origin, abs, { signal });
   if (!audioRes.ok) throw new Error(`下载合成音频失败：${await readError(audioRes)}`);
   const audioBlob = await audioRes.blob();
   return { blob: audioBlob, mime: audioBlob.type || "audio/wav" };

@@ -5,6 +5,12 @@ export const DEBUG_BUILD = "agent-debug-v1";
 export const DEBUG_LIMIT = 1200;
 const STORAGE_KEY = "pl.debug.log";
 const MEDIA_EVENT = /^(translation\.|audio\.|playback\.|tts\.|asr\.|transcript\.|interpret\.|semantic\.)/;
+const CONTEXT_KEYS = ["surfaceMode", "windowId", "release", "source"];
+const SINK_QUEUE_CAP = 200;
+const INLINE_SECRET = /sk-[A-Za-z0-9_-]{12,}|hf_[A-Za-z0-9]{10,}|plk_[A-Za-z0-9_-]{8,}/g;
+const AUTH_SCHEME_SECRET = /(\bauthorization\s*[:=]\s*)(?:basic|bearer|digest|token|apikey)\s+\S+/gi;
+const COOKIE_HEADER_SECRET = /(\b(?:set-)?cookie\s*[:=]\s*)[^\r\n"'{}]+/gi;
+const ASSIGNED_SECRET = /(["']?(?:x-api-key|api[\s._-]?key|authorization|cookie|password|passwd|secret|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|token)["']?\s*[=:]\s*)(?:"[^"]*"|'[^']*'|[^\s"'`,;&]+)/gi;
 
 const entries = [];
 let sequence = 0;
@@ -12,6 +18,13 @@ let persistTimer = 0;
 let hydrated = false;
 let hydratePromise = null;
 const session = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+const defaultContext = {};
+
+let sinkFn = null;
+let sinkOptions = { flushMs: 1500, batchSize: 40, backoffMs: 60000 };
+let sinkQueue = [];
+let sinkTimer = null;
+let backoffUntil = 0;
 
 export function debugId(prefix = "job") {
   return `${session}:${prefix}:${++sequence}`;
@@ -19,12 +32,21 @@ export function debugId(prefix = "job") {
 
 const SECRET_KEY = /api.?key|authorization|cookie|password|secret|token|headers|blob|buffer|base64/i;
 
+function redactInline(text) {
+  return String(text)
+    .replace(AUTH_SCHEME_SECRET, "$1[redacted]")
+    .replace(COOKIE_HEADER_SECRET, "$1[redacted]")
+    .replace(/Bearer\s+\S+/gi, "Bearer [redacted]")
+    .replace(INLINE_SECRET, "[redacted]")
+    .replace(ASSIGNED_SECRET, "$1[redacted]");
+}
+
 function safe(value, key = "", depth = 0) {
   if (SECRET_KEY.test(key)) return "[redacted]";
   if (depth > 5) return "[depth limit]";
   if (typeof value === "string") {
-    const text = value.replace(/Bearer\s+\S+/gi, "Bearer [redacted]");
-    const cleaned = text.replace(/https?:\/\/[^\s"<>]+/gi, (raw) => {
+    const text = redactInline(value);
+    const cleaned = redactInline(text.replace(/(?:https?|wss?):\/\/[^\s"<>]+/gi, (raw) => {
       try {
         const url = new URL(raw);
         const video = /(^|\.)youtube\.com$/.test(url.hostname) ? url.searchParams.get("v") : null;
@@ -32,12 +54,18 @@ function safe(value, key = "", depth = 0) {
       } catch {
         return "[url]";
       }
-    });
+    }));
     return cleaned.length > 4000 ? cleaned.slice(0, 4000) + "…[truncated]" : cleaned;
   }
   if (value == null || typeof value === "number" || typeof value === "boolean") return value;
   if (Array.isArray(value)) return value.slice(0, 30).map((v) => safe(v, "", depth + 1));
-  if (value instanceof Error) return { name: value.name };
+  if (value instanceof Error) {
+    const out = { name: value.name };
+    const code = value.code;
+    if (typeof code === "string" && code) out.code = redactInline(code);
+    else if (typeof code === "number" && Number.isFinite(code)) out.code = String(code);
+    return out;
+  }
   if (typeof value === "object") {
     if (typeof value.key === "string" && "value" in value && SECRET_KEY.test(value.key)) {
       const { value: _secret, ...rest } = value;
@@ -45,7 +73,7 @@ function safe(value, key = "", depth = 0) {
     }
     return Object.fromEntries(Object.entries(value).slice(0, 40).map(([k, v]) => [k, safe(v, k, depth + 1)]));
   }
-  return String(value);
+  return redactInline(String(value));
 }
 
 function category(event) {
@@ -54,11 +82,43 @@ function category(event) {
   return "app";
 }
 
+function isPriorityEvent(e) {
+  return e.level === "error" || e.level === "warn" || Boolean(e.errorCode);
+}
+
 function evict() {
   while (entries.length > DEBUG_LIMIT) {
-    const noisy = entries.findIndex((e) => e.cat === "media" || MEDIA_EVENT.test(e.event));
-    if (noisy >= 0) entries.splice(noisy, 1);
-    else entries.shift();
+    const media = entries.findIndex((e) => !isPriorityEvent(e) && (e.cat === "media" || MEDIA_EVENT.test(e.event)));
+    if (media >= 0) {
+      entries.splice(media, 1);
+      continue;
+    }
+    const plain = entries.findIndex((e) => !isPriorityEvent(e));
+    if (plain >= 0) {
+      entries.splice(plain, 1);
+      continue;
+    }
+    entries.shift();
+  }
+}
+
+function withContext(detail) {
+  if (!detail || typeof detail !== "object" || Array.isArray(detail)) return detail;
+  let next = null;
+  for (const key of CONTEXT_KEYS) {
+    if (Object.prototype.hasOwnProperty.call(detail, key) && detail[key] !== undefined) continue;
+    const value = defaultContext[key];
+    if (value == null) continue;
+    if (!next) next = { ...detail };
+    next[key] = value;
+  }
+  return next || detail;
+}
+
+export function setDebugLogContext(patch) {
+  if (!patch || typeof patch !== "object") return;
+  for (const key of CONTEXT_KEYS) {
+    if (patch[key] !== undefined) defaultContext[key] = patch[key];
   }
 }
 
@@ -134,6 +194,160 @@ function schedulePersist() {
     persistTimer = 0;
     persistNow();
   }, 400);
+  persistTimer.unref?.();
+}
+
+function clearSinkTimer() {
+  if (!sinkTimer) return;
+  clearTimeout(sinkTimer);
+  sinkTimer = null;
+}
+
+function capSinkQueue() {
+  if (sinkQueue.length > SINK_QUEUE_CAP) sinkQueue.splice(0, sinkQueue.length - SINK_QUEUE_CAP);
+}
+
+function armSinkTimer(delayMs) {
+  if (!sinkFn || sinkTimer) return;
+  const timer = setTimeout(() => {
+    if (sinkTimer === timer) sinkTimer = null;
+    flushDebugLog();
+  }, Math.max(0, delayMs));
+  timer.unref?.();
+  sinkTimer = timer;
+}
+
+function scheduleBackoffFlush() {
+  if (!sinkFn || !sinkQueue.length || sinkTimer) return;
+  armSinkTimer(Math.max(0, backoffUntil - Date.now()));
+}
+
+function failSink(batch) {
+  backoffUntil = Date.now() + sinkOptions.backoffMs;
+  if (Array.isArray(batch) && batch.length) sinkQueue = batch.concat(sinkQueue);
+  capSinkQueue();
+  clearSinkTimer();
+  scheduleBackoffFlush();
+}
+
+function settleSink(result, batch) {
+  if (result && typeof result.then === "function") {
+    void (async () => {
+      try {
+        const res = await result;
+        if (res && typeof res === "object" && res.ok === false) failSink(batch);
+      } catch {
+        failSink(batch);
+      }
+    })();
+    return;
+  }
+  if (result && typeof result === "object" && result.ok === false) failSink(batch);
+}
+
+function scheduleSinkFlush() {
+  if (!sinkFn || sinkTimer || Date.now() < backoffUntil) return;
+  armSinkTimer(sinkOptions.flushMs);
+}
+
+export function setDebugLogSink(fn, options = {}) {
+  clearSinkTimer();
+  backoffUntil = 0;
+  sinkQueue = [];
+  if (typeof fn !== "function") {
+    sinkFn = null;
+    return;
+  }
+  const opts = options && typeof options === "object" ? options : {};
+  const flushMs = Number(opts.flushMs);
+  const batchSize = Number(opts.batchSize);
+  const backoffMs = Number(opts.backoffMs);
+  sinkOptions = {
+    flushMs: Number.isFinite(flushMs) && flushMs >= 0 ? flushMs : 1500,
+    batchSize: Number.isFinite(batchSize) && batchSize > 0 ? Math.floor(batchSize) : 40,
+    backoffMs: Number.isFinite(backoffMs) && backoffMs >= 0 ? backoffMs : 60000,
+  };
+  sinkFn = fn;
+}
+
+export function flushDebugLog() {
+  try {
+    if (!sinkFn) return;
+    clearSinkTimer();
+    if (Date.now() < backoffUntil) {
+      capSinkQueue();
+      scheduleBackoffFlush();
+      return;
+    }
+    if (!sinkQueue.length) return;
+    const batch = sinkQueue.splice(0, sinkQueue.length);
+    let result;
+    try {
+      result = sinkFn(batch);
+    } catch {
+      failSink(batch);
+      return;
+    }
+    settleSink(result, batch);
+  } catch {
+    /* diagnostics must never throw */
+  }
+}
+
+function enqueueSink(entry) {
+  if (!sinkFn) return;
+  sinkQueue.push(entry);
+  capSinkQueue();
+  if (Date.now() < backoffUntil) {
+    scheduleBackoffFlush();
+    return;
+  }
+  if (sinkQueue.length >= sinkOptions.batchSize || entry.level === "error") {
+    flushDebugLog();
+    return;
+  }
+  scheduleSinkFlush();
+}
+
+export function installNativeDebugLogSink({
+  source = "pagelens",
+  chromeApi = globalThis.chrome,
+  hostName = "com.pagelens.host",
+} = {}) {
+  if (!chromeApi?.runtime) return () => {};
+  let disposed = false;
+  async function sink(batch) {
+    if (disposed) return { ok: false };
+    const send = chromeApi?.runtime?.sendNativeMessage;
+    if (typeof send !== "function") return { ok: false };
+    const contains = chromeApi?.permissions?.contains;
+    // Already-granted check only. Never call permissions.request (it prompts).
+    if (typeof contains === "function") {
+      let granted = false;
+      try {
+        granted = await contains.call(chromeApi.permissions, { permissions: ["nativeMessaging"] });
+      } catch {
+        return { ok: false };
+      }
+      if (granted !== true) return { ok: false };
+    }
+    try {
+      const res = await send.call(chromeApi.runtime, hostName, {
+        op: "events.append",
+        source,
+        entries: batch,
+      });
+      if (res && typeof res === "object" && res.ok === false) return { ok: false };
+      return res && typeof res === "object" ? res : { ok: true };
+    } catch {
+      return { ok: false };
+    }
+  }
+  setDebugLogSink(sink);
+  return () => {
+    disposed = true;
+    if (sinkFn === sink) setDebugLogSink(null);
+  };
 }
 
 export function debugLog(event, detail = {}) {
@@ -143,11 +357,12 @@ export function debugLog(event, detail = {}) {
       event: String(event || "unknown"),
       cat: category(event),
       seq: ++sequence,
-      ...safe(detail),
+      ...safe(withContext(detail)),
     };
     entries.push(entry);
     evict();
     console.info("[PageLens debug]", JSON.stringify(entry));
+    enqueueSink(entry);
     hydrateDebugLog();
     schedulePersist();
   } catch { /* Diagnostics must never stop the app. */ }

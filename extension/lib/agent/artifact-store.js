@@ -4,7 +4,7 @@
  * Pure JS / RegExp search over stored artifacts (no external embedding needed).
  */
 
-import { idbAvailable, idbDel, idbGet, idbSet } from "../idb-kv.js";
+import { idbAvailable, idbDel, idbGet, idbIterate, idbSet } from "../idb-kv.js";
 
 export const DEFAULT_PAGE_SIZE = 6000;
 export const ARTIFACT_PREFIX = "pl.art.";
@@ -260,15 +260,66 @@ export async function searchArtifacts({
   };
 }
 
+export async function copySessionArtifacts(fromSessionId, toSessionId) {
+  if (!fromSessionId || !toSessionId || fromSessionId === toSessionId) return;
+  const handles = new Set(memorySessionIndex.get(fromSessionId) || []);
+  if (idbAvailable()) {
+    try {
+      const stored = (await idbGet(SESSION_INDEX_PREFIX + fromSessionId)) || [];
+      for (const h of stored) handles.add(h);
+    } catch { /* ignore */ }
+  }
+  if (!handles.size) return;
+  const existing = new Set(memorySessionIndex.get(toSessionId) || []);
+  if (idbAvailable()) {
+    try {
+      const storedDest = (await idbGet(SESSION_INDEX_PREFIX + toSessionId)) || [];
+      for (const h of storedDest) existing.add(h);
+    } catch { /* ignore */ }
+  }
+  for (const h of handles) existing.add(h);
+  const merged = Array.from(existing);
+  memorySessionIndex.set(toSessionId, merged);
+  if (idbAvailable()) {
+    try {
+      await idbSet(SESSION_INDEX_PREFIX + toSessionId, merged);
+    } catch { /* ignore */ }
+  }
+}
+
 export async function deleteSessionArtifacts(sessionId) {
   if (!sessionId) return;
   const handles = new Set(memorySessionIndex.get(sessionId) || []);
+  const stillReferenced = new Set();
+  for (const [sid, list] of memorySessionIndex.entries()) {
+    if (sid === sessionId) continue;
+    for (const h of list || []) stillReferenced.add(h);
+  }
   if (idbAvailable()) {
     try {
       const stored = (await idbGet(SESSION_INDEX_PREFIX + sessionId)) || [];
       for (const h of stored) handles.add(h);
       await idbDel(SESSION_INDEX_PREFIX + sessionId);
-      const keysToDel = Array.from(handles).map((h) => ARTIFACT_PREFIX + h);
+      // Preserve artifacts that are still referenced by a forked/surviving session index.
+      await idbIterate(SESSION_INDEX_PREFIX, ({ key, value }) => {
+        if (key === SESSION_INDEX_PREFIX + sessionId) return;
+        for (const h of Array.isArray(value) ? value : []) stillReferenced.add(h);
+      });
+      // Also preserve artifacts still referenced by legacy forked sessions whose artifact index was never copied.
+      const pendingCandidates = Array.from(handles).filter((h) => !stillReferenced.has(h));
+      if (pendingCandidates.length) {
+        await idbIterate("pl.sessions.item.", ({ key, value }) => {
+          if (key === `pl.sessions.item.${sessionId}` || !value) return;
+          let serialized = "";
+          try { serialized = JSON.stringify(value); } catch { return; }
+          for (const h of pendingCandidates) {
+            if (!stillReferenced.has(h) && serialized.includes(h)) stillReferenced.add(h);
+          }
+          if (pendingCandidates.every((h) => stillReferenced.has(h))) return false;
+        });
+      }
+      const unreferenced = Array.from(handles).filter((h) => !stillReferenced.has(h));
+      const keysToDel = unreferenced.map((h) => ARTIFACT_PREFIX + h);
       if (keysToDel.length) await idbDel(keysToDel);
     } catch (err) {
       console.warn("[artifact-store] error deleting session artifacts:", err?.message || err);
@@ -276,7 +327,7 @@ export async function deleteSessionArtifacts(sessionId) {
   }
 
   for (const h of handles) {
-    memoryArtifacts.delete(h);
+    if (!stillReferenced.has(h)) memoryArtifacts.delete(h);
   }
   memorySessionIndex.delete(sessionId);
 }

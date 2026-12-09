@@ -178,13 +178,14 @@ export function createUtilityDock({
     return dub?.dataset.dubTab === "queue" ? "queue" : "live";
   }
 
-  function updateBadge(id, badgeText, isBusy = false) {
+  function updateBadge(id, badgeText, isBusy = false, hasError = false) {
     const pill = pills.get(id);
     if (!pill) return;
     const badge = pill.querySelector(".dock-badge");
     if (badge && badge.textContent !== badgeText) badge.textContent = badgeText;
     pill.classList.toggle("has-activity", Boolean(badgeText));
     pill.classList.toggle("is-busy", isBusy);
+    pill.classList.toggle("has-error", hasError);
   }
 
   function syncSavedGroups() {
@@ -207,13 +208,16 @@ export function createUtilityDock({
     const isMediaBusy = mediaAvailable && (mediaZone.dataset.mediaActive === "true" || Boolean(busyLabel));
     const mediaPlayback = mediaAvailable && mediaZone.dataset.mediaPlayback === "true";
     const mediaPaused = mediaZone?.dataset.mediaPaused === "true";
-    const badgeText = isMediaBusy ? (busyLabel || "运行中") : (queueActive ? String(queueActive) : queueCountText);
-    updateBadge("dub-queue", badgeText, isMediaBusy || queueActive > 0);
+    const mediaError = mediaAvailable && mediaState === "error" && !isMediaBusy && queueActive === 0;
+    const badgeText = isMediaBusy
+      ? (busyLabel || "运行中")
+      : mediaError ? "失败" : (queueActive ? String(queueActive) : queueCountText);
+    updateBadge("dub-queue", badgeText, isMediaBusy || queueActive > 0, mediaError);
     pills.get("dub-queue")?.classList.toggle("has-media", mediaAvailable && !isMediaBusy);
 
     let metaText = "";
     if (mediaAvailable) {
-      metaText = mediaZone.dataset.mediaStatusText || mediaStatus?.textContent.trim() || "检测到视频";
+      metaText = mediaError ? "同传失败" : (mediaZone.dataset.mediaStatusText || mediaStatus?.textContent.trim() || "检测到视频");
     } else if (queueActive > 0) {
       metaText = `${queueActive} 个处理中`;
     }

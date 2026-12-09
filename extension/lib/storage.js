@@ -30,9 +30,10 @@ export const ASR_PRESETS = [
 
 export const TTS_PRESETS = [
   { id: "off", name: "关闭", baseUrl: "" },
+  { id: "index-tts-v1", name: "Index-TTS 2.5（OpenAI /v1）", baseUrl: "http://127.0.0.1:8022/v1", model: "IndexTTS-2.5" },
   { id: "index-tts", name: "Index-TTS 2.5（Gradio）", baseUrl: "http://127.0.0.1:7860" },
   { id: "cosyvoice", name: "CosyVoice 跨语种音色克隆", baseUrl: "http://127.0.0.1:50000" },
-  { id: "custom", name: "自定义 Gradio", baseUrl: "" },
+  { id: "custom", name: "自定义（Gradio / OpenAI /v1）", baseUrl: "" },
 ];
 
 function emptyModel() {
@@ -59,7 +60,7 @@ function emptyTts() {
     durationFactor: 1,
     bufferSegments: 5,
     preparationMode: "progressive",
-    contextMode: "cue",
+    contextMode: "sentence",
     translateAheadSeconds: 600,
     bufferSeconds: 30,
     playbackMode: "sync",
@@ -142,7 +143,7 @@ export function normalizeSettings(raw) {
   const bufSegs = Number(merged.tts.bufferSegments);
   merged.tts.bufferSegments = Number.isFinite(bufSegs) && bufSegs >= 1 ? Math.min(10, Math.max(1, Math.round(bufSegs))) : 5;
   merged.tts.preparationMode = ['full', 'buffered', 'progressive'].includes(merged.tts.preparationMode) ? merged.tts.preparationMode : 'progressive';
-  merged.tts.contextMode = merged.tts.contextMode === 'sentence' ? 'sentence' : 'cue';
+  merged.tts.contextMode = merged.tts.contextMode === 'cue' ? 'cue' : 'sentence';
   const ahead = Number(merged.tts.translateAheadSeconds);
   merged.tts.translateAheadSeconds = Number.isFinite(ahead) && ahead >= 30 ? Math.min(7200, Math.round(ahead)) : 600;
   // The previous full mode was an implicit default, not a deliberate long-wait preference.
@@ -153,6 +154,31 @@ export function normalizeSettings(raw) {
   const gap = Number(merged.tts.gapMs);
   merged.tts.gapMs = Number.isFinite(gap) && gap >= 0 ? Math.min(2000, gap) : 0;
   if (!["ZH", "EN", "JA", "AR", "ES"].includes(merged.tts.lang)) merged.tts.lang = "ZH";
+  // Optional OpenAI /v1 fields stay absent on legacy Gradio objects unless the raw payload has them.
+  if (raw?.tts?.model !== undefined || merged.tts.preset === "index-tts-v1") {
+    merged.tts.model = String(raw?.tts?.model || (merged.tts.preset === "index-tts-v1" ? "IndexTTS-2.5" : "")).trim();
+  }
+  if (raw?.tts?.voice !== undefined) merged.tts.voice = String(raw.tts.voice || "").trim();
+  if (raw?.tts?.consent !== undefined) merged.tts.consent = String(raw.tts.consent || "").trim();
+  if (raw?.tts?.apiKey !== undefined) merged.tts.apiKey = String(raw.tts.apiKey || "").trim();
+  if (raw?.tts?.speed !== undefined && raw.tts.speed !== "" && raw.tts.speed !== null) {
+    const speed = Number(raw.tts.speed);
+    merged.tts.speed = Number.isFinite(speed) && speed > 0
+      ? Number(Math.min(4, Math.max(0.25, speed)).toFixed(3))
+      : 1;
+  } else if (Object.hasOwn(merged.tts, "speed")) {
+    delete merged.tts.speed;
+  }
+  if (raw?.tts?.concurrency !== undefined && raw.tts.concurrency !== "" && raw.tts.concurrency !== null && typeof raw.tts.concurrency !== "boolean") {
+    const c = Number(raw.tts.concurrency);
+    if (Number.isFinite(c) && c > 0) merged.tts.concurrency = Math.min(4, Math.max(1, Math.round(c)));
+    else if (Object.hasOwn(merged.tts, "concurrency")) delete merged.tts.concurrency;
+  } else if (Object.hasOwn(merged.tts, "concurrency")) {
+    delete merged.tts.concurrency;
+  }
+  if (raw?.tts?.textNormalization !== undefined) {
+    merged.tts.textNormalization = raw.tts.textNormalization !== false;
+  }
   merged.uiFont = ["md", "lg", "xl"].includes(raw?.uiFont) ? raw.uiFont : "md";
   merged.uiTheme = normalizeUiTheme(raw?.uiTheme);
   merged.uiThemeColors = normalizeThemeColors(raw?.uiThemeColors);

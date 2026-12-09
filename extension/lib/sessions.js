@@ -5,7 +5,9 @@
  * (pagelens-data). Legacy pl.sessions.item.* in chrome.storage is migrated on read.
  */
 
+import { copySessionArtifacts, deleteSessionArtifacts } from "./agent/artifact-store.js";
 import { idbDel, idbGet, idbGetAll, idbSet, idbSetAll } from "./idb-kv.js";
+import { claimSessionArticleAssets, deleteSessionArticleAssets, forkSessionArticleAssets, parseAssetRefs } from "./video-article-assets.js";
 
 export const INDEX_KEY = "pl.sessions.index";
 export const ACTIVE_KEY = "pl.sessions.active";
@@ -16,6 +18,13 @@ export const RUN_STALE_MS = 24 * 3600 * 1000;
 const MAX_TEXT = 100000;
 const MAX_RUN_MESSAGES = 80;
 const MAX_TOOL_CONTENT = 12000;
+const ARTICLE_META_TEXT_LIMITS = {
+  videoKey: 512,
+  title: 300,
+  url: 2048,
+  style: 64,
+  density: 32,
+};
 
 export function itemKey(id) {
   return ITEM_PREFIX + id;
@@ -183,6 +192,102 @@ function normalizeTraceItem(raw) {
   return item;
 }
 
+const TRACE_STEP_FIELDS = [
+  "type", "turn", "stage", "name", "ok", "durationMs", "finishReason", "usage", "timestamp",
+  "contentLength", "before", "after", "tabId", "url", "chars", "contextTokens", "inputBudget",
+  "contextSource", "error", "reason",
+];
+
+function capTraceText(value, max) {
+  if (value == null) return undefined;
+  const text = typeof value === "string" ? value : String(value);
+  return text.length > max ? text.slice(0, max) : text;
+}
+
+function compactTraceStep(step) {
+  if (!step || typeof step !== "object" || Array.isArray(step)) return null;
+  const out = {};
+  for (const key of TRACE_STEP_FIELDS) {
+    if (step[key] !== undefined) out[key] = step[key];
+  }
+  const args = compactTraceArgs(step.args);
+  if (args && Object.keys(args).length) out.args = args;
+  if (step.content != null) out.content = capTraceText(step.content, 2000);
+  if (step.reasoning != null) out.reasoning = capTraceText(step.reasoning, 2000);
+  if (step.resultPreview != null) out.resultPreview = capTraceText(step.resultPreview, 2000);
+  else if (step.result != null) out.resultPreview = capTraceText(step.result, 2000);
+  if (Array.isArray(step.toolCalls)) {
+    out.toolCalls = step.toolCalls.map((call) => {
+      const src = call && typeof call === "object" ? call : {};
+      const next = {};
+      if (src.id != null) next.id = src.id;
+      if (src.name != null) next.name = src.name;
+      if (src.arguments != null) {
+        const argsText = typeof src.arguments === "string" ? src.arguments : JSON.stringify(src.arguments);
+        next.arguments = capTraceText(argsText, 1000);
+      }
+      return next;
+    });
+  }
+  return out;
+}
+
+export function compactTraceLog(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const out = {};
+  if (raw.version != null) out.version = raw.version;
+  if (raw.sessionId != null) out.sessionId = raw.sessionId;
+  if (raw.timestamp != null) out.timestamp = raw.timestamp;
+  if (raw.model != null) out.model = raw.model;
+  if (raw.durationMs != null) out.durationMs = raw.durationMs;
+  if (raw.metrics !== undefined) {
+    out.metrics = raw.metrics && typeof raw.metrics === "object" ? { ...raw.metrics } : raw.metrics;
+  }
+  if (raw.error != null && raw.error !== "") out.error = capTraceText(raw.error, 2000);
+  if (raw.page && typeof raw.page === "object") {
+    const page = {};
+    for (const key of ["url", "title", "hostname", "kind"]) {
+      if (raw.page[key] !== undefined) page[key] = raw.page[key];
+    }
+    out.page = page;
+  }
+  if (raw.userPrompt != null) out.userPrompt = capTraceText(raw.userPrompt, 4000);
+  if (raw.thinking != null) out.thinking = capTraceText(raw.thinking, 4000);
+  if (raw.botResponse != null) out.botResponse = capTraceText(raw.botResponse, 8000);
+  if (Array.isArray(raw.trace)) {
+    const trace = raw.trace.map(normalizeTraceItem).filter(Boolean).slice(0, 40);
+    if (trace.length) out.trace = trace;
+  }
+  if (Array.isArray(raw.steps)) {
+    const steps = raw.steps.slice(0, 60).map(compactTraceStep).filter(Boolean);
+    if (steps.length) out.steps = steps;
+  }
+  return out;
+}
+
+function articleMetaText(value, max) {
+  if (typeof value === "number" && Number.isFinite(value)) value = String(value);
+  if (typeof value !== "string") return "";
+  const text = value.trim().slice(0, max);
+  if (!text || text.startsWith("data:") || text.startsWith("blob:")) return "";
+  return text;
+}
+
+function sanitizeArticleMeta(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  if (typeof Blob !== "undefined" && raw instanceof Blob) return undefined;
+  if (raw instanceof ArrayBuffer || ArrayBuffer.isView(raw)) return undefined;
+  const out = {};
+  for (const [key, max] of Object.entries(ARTICLE_META_TEXT_LIMITS)) {
+    const text = articleMetaText(raw[key], max);
+    if (text) out[key] = text;
+  }
+  if (typeof raw.tabId === "number" && Number.isInteger(raw.tabId) && raw.tabId >= 0 && raw.tabId <= 2147483647) {
+    out.tabId = raw.tabId;
+  }
+  return Object.keys(out).length ? out : undefined;
+}
+
 export function normalizeMessage(raw, index) {
   const trace = Array.isArray(raw?.trace)
     ? raw.trace.map(normalizeTraceItem).filter(Boolean).slice(0, 40)
@@ -196,8 +301,9 @@ export function normalizeMessage(raw, index) {
     finishReason: String(raw.metrics.finishReason || ""),
     ...(Number.isFinite(endedAt) && endedAt > 0 ? { endedAt: Math.round(endedAt) } : {}),
   } : undefined;
-  const traceLog = raw?.traceLog && typeof raw.traceLog === "object" ? raw.traceLog : undefined;
+  const traceLog = compactTraceLog(raw?.traceLog);
   const id = raw?.id ? String(raw.id) : (Number.isInteger(index) ? `m-${index}` : undefined);
+  const articleMeta = sanitizeArticleMeta(raw?.articleMeta);
   return {
     ...(id ? { id } : {}),
     role: raw?.role === "user" ? "user" : "bot",
@@ -207,6 +313,7 @@ export function normalizeMessage(raw, index) {
     metrics,
     traceLog,
     hasImage: Boolean(raw?.image || raw?.hasImage) || undefined,
+    ...(articleMeta ? { articleMeta } : {}),
   };
 }
 
@@ -614,7 +721,7 @@ export async function getActiveId(windowId) {
 
 // Web Locks are shared by all extension documents, unlike a per-panel promise chain.
 let pendingIndexWrite = Promise.resolve();
-function withSessionIndexLock(action) {
+export function withSessionIndexLock(action) {
   if (globalThis.navigator?.locks) return navigator.locks.request(INDEX_KEY, action);
   const result = pendingIndexWrite.then(action);
   pendingIndexWrite = result.catch(() => {});
@@ -642,6 +749,8 @@ export function openSessionInWindow(id, windowId) {
       session.createdAt = Date.now();
       delete session.run;
       delete session.taskGroupId;
+      await copySessionArtifacts(id, session.id).catch(() => {});
+      await forkSessionArticleAssets(session, id).catch(() => {});
     }
     return storeSession(session, { windowId, preserveUpdatedAt: !forked });
   });
@@ -686,6 +795,15 @@ export async function loadAllSessions() {
     .map(normalizeSession);
 }
 
+function referencedArticleAssetIds(session) {
+  const ids = [];
+  for (const message of session?.messages || []) {
+    if (typeof message?.text !== "string") continue;
+    for (const ref of parseAssetRefs(message.text)) ids.push(ref.assetId);
+  }
+  return ids;
+}
+
 export function saveSession(raw, options = {}) {
   return withSessionIndexLock(() => storeSession(raw, options));
 }
@@ -701,7 +819,9 @@ async function storeSession(raw, options = {}) {
   const index = await listSessions();
   const next = nextIndex(index, toSummary(session));
   const keep = new Set(next.map((s) => s.id));
-  const drop = index.filter((s) => !keep.has(s.id)).map((s) => itemKey(s.id));
+  const evictedIds = index.filter((s) => !keep.has(s.id)).map((s) => s.id);
+  if (!keep.has(session.id) && !evictedIds.includes(session.id)) evictedIds.push(session.id);
+  const drop = evictedIds.map((id) => itemKey(id));
 
   const patch = {
     [INDEX_KEY]: next,
@@ -713,7 +833,10 @@ async function storeSession(raw, options = {}) {
   }
   await writeSessionItem(session.id, session);
   await localSet(patch);
+  await claimSessionArticleAssets(session.id, referencedArticleAssetIds(session));
   await dropSessionItems(drop);
+  await Promise.all(evictedIds.map((id) => deleteSessionArtifacts(id).catch(() => {})));
+  await Promise.all(evictedIds.map((id) => deleteSessionArticleAssets(id).catch(() => {})));
   return session;
 }
 
@@ -731,6 +854,8 @@ async function removeSession(id) {
   }
   await localSet(patch);
   await dropSessionItems([itemKey(id)]);
+  await deleteSessionArtifacts(id).catch(() => {});
+  await deleteSessionArticleAssets(id).catch(() => {});
   return index;
 }
 

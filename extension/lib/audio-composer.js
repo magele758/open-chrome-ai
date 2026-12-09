@@ -7,20 +7,47 @@
 
 import { encodeMonoWav } from "./tts.js";
 import { idbGet, idbSet, idbSetAll, idbDel, idbListKeys, idbValuesWithPrefix } from "./idb-kv.js";
-import { notifySyncChange } from "./interpret-sync.js";
+import { encodeAudioForStorage, extractPcmSamplesFromWav } from "./audio-codec.js";
+
+export { extractPcmSamplesFromWav };
 
 export const ARCHIVE_TTL_DAYS = 7;
 export const ARCHIVE_TTL_MS = ARCHIVE_TTL_DAYS * 24 * 60 * 60 * 1000;
 export const ARCHIVE_PREFIX = "pl.media.archive.";
+export const DEFAULT_ARCHIVE_MAX_BYTES = 500 * 1024 * 1024;
 
 const infoPrefix = "pl.media.info.";
 const legacyInfo = new Map();
+const archiveLocks = new Map();
 
+/** Serializes concurrent reads/writes to the same videoId archive across SW & sidepanel. */
+export function withArchiveLock(videoId, action) {
+  const lockName = `pl.archive.${String(videoId || "")}`;
+  if (globalThis.navigator?.locks?.request) {
+    return globalThis.navigator.locks.request(lockName, action);
+  }
+  const prev = archiveLocks.get(lockName) || Promise.resolve();
+  const next = prev.then(action, action);
+  const cleanup = next.catch(() => {});
+  archiveLocks.set(lockName, cleanup);
+  cleanup.finally(() => {
+    if (archiveLocks.get(lockName) === cleanup) archiveLocks.delete(lockName);
+  });
+  return next;
+}
+
+const sizeOf = (buffer, blob) => buffer?.byteLength ?? blob?.size ?? 0;
+
+// Archives are local-only; the info record carries everything the list UI and LRU budget need.
 function archiveInfo(record) {
-  const audio = [record.audioBuffer?.byteLength, record.compactAudioBuffer?.byteLength,
-    record.audioBlob?.size, record.compactAudioBlob?.size].some(size => size > 100);
+  const audioSize = sizeOf(record.audioBuffer, record.audioBlob);
+  const compactSize = sizeOf(record.compactAudioBuffer, record.compactAudioBlob);
+  const playable = audioSize > 100 || compactSize > 100;
   return { id: record.videoId, url: record.url, title: record.title, added: record.createdAt || 0,
-    expireAt: record.expireAt, status: "ready", playable: Boolean(audio && record.complete !== false) };
+    expireAt: record.expireAt, status: "ready", playable: Boolean(playable && record.complete !== false),
+    byteLength: audioSize + compactSize, timelineMode: record.timelineMode || "direct",
+    hasAudio: record.hasAudio ?? audioSize > 100, hasCompactAudio: record.hasCompactAudio ?? compactSize > 100,
+    audioMime: record.audioMime || null, compactAudioMime: record.compactAudioMime || null };
 }
 
 export function archiveKeys(id) {
@@ -55,58 +82,6 @@ export function calculateExpireAt(fromTime = Date.now()) {
 export function isArchiveExpired(expireAt) {
   const ts = Number(expireAt);
   return Number.isFinite(ts) && ts > 0 && Date.now() > ts;
-}
-
-/**
- * Extracts 16-bit mono PCM float samples from a WAV ArrayBuffer.
- */
-export function extractPcmSamplesFromWav(arrayBuffer) {
-  if (!arrayBuffer || arrayBuffer.byteLength < 44) return null;
-  const v = new DataView(arrayBuffer);
-  const tag = (i) => String.fromCharCode(...new Uint8Array(arrayBuffer, i, 4));
-  if (tag(0) !== "RIFF" || tag(8) !== "WAVE") return null;
-
-  let sampleRate = 24000;
-  let channels = 1;
-  let bitsPerSample = 16;
-  let pcmOffset = -1;
-  let pcmSize = 0;
-
-  for (let i = 12; i + 8 <= arrayBuffer.byteLength; ) {
-    const chunkTag = tag(i);
-    const chunkSize = v.getUint32(i + 4, true);
-    const chunkEnd = i + 8 + chunkSize;
-    if (chunkEnd > arrayBuffer.byteLength) break;
-
-    if (chunkTag === "fmt ") {
-      channels = v.getUint16(i + 8 + 2, true);
-      sampleRate = v.getUint32(i + 8 + 4, true);
-      bitsPerSample = v.getUint16(i + 8 + 14, true);
-    } else if (chunkTag === "data") {
-      pcmOffset = i + 8;
-      pcmSize = chunkSize;
-      break;
-    }
-    i = chunkEnd + (chunkSize % 2);
-  }
-
-  if (pcmOffset < 0 || pcmSize <= 0) return null;
-
-  if (bitsPerSample === 16) {
-    const totalSamples = Math.floor(pcmSize / 2);
-    const monoCount = Math.floor(totalSamples / channels);
-    const samples = new Float32Array(monoCount);
-    for (let i = 0; i < monoCount; i += 1) {
-      let sum = 0;
-      for (let c = 0; c < channels; c += 1) {
-        const raw = v.getInt16(pcmOffset + (i * channels + c) * 2, true);
-        sum += raw < 0 ? raw / 0x8000 : raw / 0x7fff;
-      }
-      samples[i] = sum / channels;
-    }
-    return { samples, sampleRate };
-  }
-  return null;
 }
 
 /**
@@ -338,7 +313,10 @@ export async function composeCompactDubTrack(segments = [], opts = {}) {
 }
 
 /**
- * Saves a completed interpretation session archive into IndexedDB and Library.
+ * Saves a completed interpretation session archive into IndexedDB (local-only, never synced).
+ *
+ * Preferred layout is a single compressed compact track (`timelineMode: 'compact-mapped'`) that the
+ * player maps onto the video timeline via `compactCues`; the full-length video-synced track is not stored.
  */
 export async function saveFullMediaArchive({
   videoId,
@@ -352,24 +330,42 @@ export async function saveFullMediaArchive({
   compactDuration = 0,
   compactCues = [],
   processingVersion = 'chunk-v0',
+  ttsIdentity = null,
+  configuredVoiceKey = null,
   complete = false,
+  timelineMode,
 } = {}) {
   if (!videoId) return null;
   const now = Date.now();
   const expireAt = calculateExpireAt(now);
 
+  const cueList = Array.isArray(compactCues) ? compactCues : [];
+  const lineList = Array.isArray(lines) ? lines : [];
+  const hasMapping = cueList.length > 0 && lineList.length > 0;
+  const singleTrack = Boolean(compactAudioBlob) && (hasMapping || timelineMode === 'compact-mapped');
+
   let audioBuffer = null;
   let compactAudioBuffer = null;
-  if (audioBlob) {
-    try { audioBuffer = await audioBlob.arrayBuffer(); } catch {}
+  let audioMime = null;
+  let compactAudioMime = null;
+  if (singleTrack) {
+    ({ buffer: compactAudioBuffer, mime: compactAudioMime } = await encodeAudioForStorage(compactAudioBlob));
+  } else {
+    if (audioBlob) ({ buffer: audioBuffer, mime: audioMime } = await encodeAudioForStorage(audioBlob));
+    if (compactAudioBlob) ({ buffer: compactAudioBuffer, mime: compactAudioMime } = await encodeAudioForStorage(compactAudioBlob));
   }
-  if (compactAudioBlob) {
-    try { compactAudioBuffer = await compactAudioBlob.arrayBuffer(); } catch {}
-  }
+
+  const hasCompactAudio = Boolean(compactAudioBuffer && compactAudioBuffer.byteLength > 100);
+  const mode = singleTrack ? 'compact-mapped' : 'direct';
+  const hasAudio = singleTrack
+    ? hasCompactAudio && hasMapping
+    : Boolean(audioBuffer && audioBuffer.byteLength > 100);
 
   const archiveRecord = {
     videoId,
     processingVersion,
+    ...(ttsIdentity != null ? { ttsIdentity } : {}),
+    ...(configuredVoiceKey != null ? { configuredVoiceKey } : {}),
     complete: complete === true,
     title: String(title || "视频同传").trim(),
     url: String(url || ""),
@@ -377,22 +373,29 @@ export async function saveFullMediaArchive({
     compactDuration: Number(compactDuration) || 0,
     createdAt: now,
     expireAt,
-    lines: Array.isArray(lines) ? lines : [],
+    timelineMode: mode,
+    lines: lineList,
     cues: Array.isArray(cues) ? cues : [],
-    compactCues: Array.isArray(compactCues) ? compactCues : [],
+    compactCues: cueList,
     audioBuffer,
     compactAudioBuffer,
-    hasAudio: Boolean(audioBuffer && audioBuffer.byteLength > 100),
-    hasCompactAudio: Boolean(compactAudioBuffer && compactAudioBuffer.byteLength > 100),
+    audioMime,
+    compactAudioMime,
+    hasAudio,
+    hasCompactAudio,
+    byteLength: (audioBuffer?.byteLength || 0) + (compactAudioBuffer?.byteLength || 0),
   };
 
-  const key = ARCHIVE_PREFIX + videoId;
-  if (!await idbSetAll({ [key]: archiveRecord, [infoPrefix + videoId]: archiveInfo(archiveRecord) })) throw new Error("音频保存失败，请检查浏览器存储空间后重试");
-  notifySyncChange({ kind: "idb", key });
+  await withArchiveLock(videoId, async () => {
+    if (!await idbSetAll({ [ARCHIVE_PREFIX + videoId]: archiveRecord, [infoPrefix + videoId]: archiveInfo(archiveRecord) })) {
+      throw new Error("音频保存失败，请检查浏览器存储空间后重试");
+    }
+  });
+  try { await enforceArchiveStorageBudget(DEFAULT_ARCHIVE_MAX_BYTES, { excludeVideoId: videoId }); } catch { /* non-fatal */ }
   return {
     ...archiveRecord,
-    audioBlob: audioBuffer ? new Blob([audioBuffer], { type: 'audio/wav' }) : null,
-    compactAudioBlob: compactAudioBuffer ? new Blob([compactAudioBuffer], { type: 'audio/wav' }) : null,
+    audioBlob: audioBuffer ? new Blob([audioBuffer], { type: audioMime || 'audio/wav' }) : null,
+    compactAudioBlob: compactAudioBuffer ? new Blob([compactAudioBuffer], { type: compactAudioMime || 'audio/wav' }) : null,
   };
 }
 
@@ -439,10 +442,10 @@ export async function loadFullMediaArchive(videoId) {
     }
 
     if (audioBuffer && audioBuffer.byteLength > 100) {
-      audioBlob = new Blob([audioBuffer], { type: 'audio/wav' });
+      audioBlob = new Blob([audioBuffer], { type: item.audioMime || 'audio/wav' });
     }
     if (compactAudioBuffer && compactAudioBuffer.byteLength > 100) {
-      compactAudioBlob = new Blob([compactAudioBuffer], { type: 'audio/wav' });
+      compactAudioBlob = new Blob([compactAudioBuffer], { type: item.compactAudioMime || 'audio/wav' });
     }
 
     // Purge corrupted/empty archive entries
@@ -470,6 +473,8 @@ export async function loadFullMediaArchive(videoId) {
 
   const remainingMs = item.expireAt - Date.now();
   const remainingDays = Math.max(0, Math.ceil(remainingMs / (24 * 3600 * 1000)));
+  const mapped = item.timelineMode === 'compact-mapped' && Boolean(compactAudioBlob?.size > 100) &&
+    item.compactCues?.length > 0 && item.lines?.length > 0;
 
   return {
     ...item,
@@ -477,8 +482,8 @@ export async function loadFullMediaArchive(videoId) {
     compactAudioBuffer,
     audioBlob,
     compactAudioBlob,
-    hasAudio: Boolean(audioBlob && audioBlob.size > 100),
-    hasCompactAudio: Boolean(compactAudioBlob && compactAudioBlob.size > 100),
+    hasAudio: Boolean(audioBlob?.size > 100) || mapped,
+    hasCompactAudio: Boolean(compactAudioBlob?.size > 100),
     remainingDays,
     isValid: true,
   };
@@ -505,11 +510,165 @@ export async function cleanExpiredMediaArchives() {
 }
 
 /**
- * Deletes media archive for a specific video.
+ * Deletes media archive for a specific video (local-only; not synced to peers).
  */
 export async function deleteMediaArchive(videoId) {
   if (!videoId) return;
-  const keys = archiveKeys(videoId);
-  await idbDel(keys);
-  notifySyncChange({ kind: "idbDelete", keys, deletedAt: Date.now() });
+  legacyInfo.delete(videoId);
+  await idbDel(archiveKeys(videoId));
+}
+
+/**
+ * Maps a video-timeline position onto the compact track. `active` is false in silent gaps between lines.
+ */
+export function mapTimelineToCompact(lines, compactCues, videoTime) {
+  if (!Array.isArray(lines) || !Array.isArray(compactCues) || !lines.length || !compactCues.length) {
+    return { active: false };
+  }
+  const t = Number(videoTime);
+  if (!Number.isFinite(t) || t < 0) return { active: false };
+  const cueById = new Map();
+  for (const cue of compactCues) {
+    if (cue?.id != null) cueById.set(String(cue.id), cue);
+  }
+  const entries = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (!line) continue;
+    const cue = (line.id != null ? cueById.get(String(line.id)) : null) || compactCues[i];
+    if (!cue) continue;
+    const cStart = Number(cue.compactStart);
+    const cEnd = Number(cue.compactEnd);
+    const cDur = cEnd - cStart;
+    const start = Number(line.start);
+    if (!Number.isFinite(start) || !Number.isFinite(cStart) || !Number.isFinite(cEnd) || cDur <= 0) continue;
+    entries.push({ line, cue, start, cStart, cEnd, cDur });
+  }
+  entries.sort((a, b) => a.start - b.start);
+  for (let i = 0; i < entries.length; i += 1) {
+    const item = entries[i];
+    const nextStart = i + 1 < entries.length ? entries[i + 1].start : Infinity;
+    const rawEnd = Number.isFinite(Number(item.line.end)) && Number(item.line.end) > item.start
+      ? Math.max(Number(item.line.end), item.start + item.cDur)
+      : item.start + item.cDur;
+    // Never let an overrun clip shadow the start of the following line.
+    // When a clip is longer than its video slot, speedScale compresses it smoothly into the slot.
+    const slotEnd = nextStart > item.start ? Math.min(rawEnd, nextStart) : rawEnd;
+    if (t >= item.start && t < slotEnd) {
+      const slotDur = slotEnd - item.start;
+      const speedScale = item.cDur > slotDur && slotDur > 0.05 ? Math.min(2.0, item.cDur / slotDur) : 1;
+      const offset = (t - item.start) * speedScale;
+      if (offset >= item.cDur) return { active: false, line: item.line, cue: item.cue };
+      return {
+        active: true,
+        line: item.line,
+        cue: item.cue,
+        speedScale,
+        compactTime: Math.min(item.cEnd, item.cStart + offset),
+      };
+    }
+  }
+  return { active: false };
+}
+
+/**
+ * LRU byte budget for local archives: drops expired entries, then evicts the oldest archives
+ * (never `excludeVideoId`) until the total stored audio size fits `maxBytes`.
+ * @returns {Promise<string[]>} deleted video ids
+ */
+export async function enforceArchiveStorageBudget(maxBytes = DEFAULT_ARCHIVE_MAX_BYTES, { excludeVideoId } = {}) {
+  let infoRows = [];
+  try { infoRows = await idbValuesWithPrefix(infoPrefix); } catch { /* treat as no index */ }
+  const info = new Map(infoRows.filter(row => row?.id).map(row => [row.id, row]));
+  const deleted = [];
+  const entries = [];
+  for (const key of await idbListKeys(ARCHIVE_PREFIX)) {
+    if (!String(key).startsWith(ARCHIVE_PREFIX)) continue;
+    const id = key.slice(ARCHIVE_PREFIX.length);
+    let row = info.get(id);
+    if (!row || typeof row.byteLength !== "number") {
+      // Unindexed or pre-budget record: derive and backfill its metadata once.
+      const archive = await idbGet(key);
+      if (!archive) { await idbDel(infoPrefix + id); continue; }
+      row = archiveInfo({ ...archive, videoId: id });
+      if (!isArchiveExpired(row.expireAt)) await idbSet(infoPrefix + id, row);
+    }
+    if (isArchiveExpired(row.expireAt)) {
+      const removed = await withArchiveLock(id, async () => {
+        const latest = await idbGet(ARCHIVE_PREFIX + id);
+        if (!latest || !isArchiveExpired(latest.expireAt)) return false;
+        await idbDel(archiveKeys(id));
+        legacyInfo.delete(id);
+        return true;
+      });
+      if (removed) deleted.push(id);
+      continue;
+    }
+    entries.push({ id, bytes: row.byteLength || 0, added: Number(row.added) || 0, expireAt: Number(row.expireAt) || 0 });
+  }
+  let total = entries.reduce((sum, entry) => sum + entry.bytes, 0);
+  for (const entry of entries.sort((a, b) => a.added - b.added)) {
+    if (total <= maxBytes) break;
+    if (entry.id === excludeVideoId) continue;
+    const removed = await withArchiveLock(entry.id, async () => {
+      const latest = await idbGet(ARCHIVE_PREFIX + entry.id);
+      if (!latest) return false;
+      // Do not evict a newer replacement saved concurrently after our scan.
+      if ((Number(latest.createdAt) || 0) !== entry.added || (Number(latest.expireAt) || 0) !== entry.expireAt) return false;
+      await idbDel(archiveKeys(entry.id));
+      legacyInfo.delete(entry.id);
+      return true;
+    });
+    if (removed) {
+      deleted.push(entry.id);
+      total -= entry.bytes;
+    }
+  }
+  return deleted;
+}
+
+export async function extractArchiveLineBlobs(archive) {
+  const out = new Map();
+  if (!archive?.compactCues?.length) return out;
+  let buf = archive.compactAudioBuffer || null;
+  if (!buf && archive.compactAudioBlob) {
+    try { buf = await archive.compactAudioBlob.arrayBuffer(); } catch { buf = null; }
+  }
+  if (!buf || buf.byteLength < 44) return out;
+  let pcm = extractPcmSamplesFromWav(buf);
+  if (!pcm) {
+    const AC = globalThis.AudioContext || globalThis.webkitAudioContext;
+    if (!AC) return out;
+    const decoder = new AC();
+    try {
+      const decoded = await decoder.decodeAudioData(buf.slice(0));
+      const samples = new Float32Array(decoded.length);
+      for (let c = 0; c < decoded.numberOfChannels; c += 1) {
+        const ch = decoded.getChannelData(c);
+        for (let i = 0; i < samples.length; i += 1) samples[i] += ch[i] / decoded.numberOfChannels;
+      }
+      pcm = { samples, sampleRate: decoded.sampleRate };
+    } catch {
+      return out;
+    } finally {
+      try { await decoder.close(); } catch { /* ignore */ }
+    }
+  }
+  if (!pcm?.samples?.length || !pcm.sampleRate) return out;
+  const { samples, sampleRate } = pcm;
+  for (const cue of archive.compactCues) {
+    if (!cue?.id) continue;
+    const cStart = Number(cue.compactStart);
+    const cEnd = Number(cue.compactEnd);
+    if (!Number.isFinite(cStart) || !Number.isFinite(cEnd) || cEnd <= cStart) continue;
+    const s0 = Math.max(0, Math.min(samples.length, Math.round(cStart * sampleRate)));
+    const s1 = Math.max(s0, Math.min(samples.length, Math.round(cEnd * sampleRate)));
+    if (s1 <= s0) continue;
+    const slice = samples.subarray(s0, s1);
+    out.set(String(cue.id), {
+      blob: encodeMonoWav(slice, sampleRate),
+      audioSeconds: slice.length / sampleRate,
+    });
+  }
+  return out;
 }

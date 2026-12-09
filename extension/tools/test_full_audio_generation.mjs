@@ -6,9 +6,22 @@ import { encodeMonoWav } from '../lib/tts.js';
 import { loadFullMediaArchive, composeCompactDubTrack } from '../lib/audio-composer.js';
 import { videoIdentity } from '../lib/library.js';
 import { createVideoDubCache, clearVideoDubCache, dubKey, writeDubCache, pruneDubCache } from '../lib/dub-cache.js';
-installMemoryIndexedDB();
+const db = installMemoryIndexedDB();
 const url = 'https://www.youtube.com/watch?v=full-audio-test';
 const videoId = videoIdentity(url);
+const cachePrefix = id => `dub-v2:video:${encodeURIComponent(id)}:`;
+function cachedAudio(id) {
+  const prefix = cachePrefix(id);
+  const audio = new Map();
+  for (const key of db.keys(prefix)) {
+    const entry = db.get(key);
+    const value = entry?.value;
+    if (value?.blobBuffer || value?.backgroundBuffer || value?.blob || value?.backgroundBlob || value?.audioRefKey || value?.__dubAudioRef) {
+      audio.set(key.slice(prefix.length), entry);
+    }
+  }
+  return audio;
+}
 const blob = encodeMonoWav(new Float32Array(2400).fill(.1), 24000);
 let chatCalls = 0, ttsCalls = 0;
 const source = {
@@ -32,25 +45,48 @@ async function run(extra = {}) {
       return JSON.stringify({ lines: JSON.parse(messages[1].content).current.map(c => ({ ids: [c.id], zh: `译文 ${c.src}` })) });
     },
     synthesizeTts: async () => { ttsCalls++; return { blob }; }, audioDuration: async () => .1,
-    onEvent: ev => events.push(ev), ...extra,
+    ...extra, onEvent: ev => { events.push(ev); extra.onEvent?.(ev); },
   });
   return { events, result };
 }
-const first = await run();
+let beforeArchive, afterArchive;
+const first = await run({ onEvent: ev => {
+  if (ev.type === 'dub_segment') beforeArchive = cachedAudio(videoId);
+  if (ev.type === 'archive_saved') afterArchive = cachedAudio(videoId);
+} });
 assert.equal(first.result.lines.length, 30);
 assert.equal(ttsCalls, 30);
 const archive = await loadFullMediaArchive(videoId);
 assert.equal(archive.complete, true);
+assert.equal(archive.timelineMode, 'compact-mapped');
+assert.equal(archive.audioBuffer, null);
 assert.equal(archive.compactCues.length, 30);
 assert(archive.compactAudioBlob.size > 100);
 assert(Math.abs(archive.compactDuration - (30 * .1 + 29 * .25)) < .01);
 assert(first.events.some(e => e.type === 'archive_saved'));
+const payloads = [...beforeArchive.values()].filter(entry => entry.value.blobBuffer);
+const aliases = [...beforeArchive.values()].filter(entry => entry.value.audioRefKey);
+assert.equal(payloads.length, 30, 'Each synthesized sentence stores one audio buffer');
+assert.equal(aliases.length, 60, 'Fit and stable keys hold references');
+for (const { value } of aliases) {
+  assert.equal(value.blobBuffer, undefined);
+  assert.equal(value.backgroundBuffer, undefined);
+  assert.equal(beforeArchive.get(value.audioRefKey)?.value.zh, value.zh);
+}
+assert.equal(afterArchive.size, 0, 'Archive event follows removal of payloads and references');
+assert.ok(db.keys(cachePrefix(videoId)).some(key => db.get(key)?.value?.lines?.length === 30));
 console.log('PASS: full generation without playback produces all 30 segments and a downloadable joined WAV');
 chatCalls = ttsCalls = 0;
-const second = await run();
+let secondRunAudioKeys = 0;
+const second = await run({ onEvent: ev => {
+  if (ev.type === 'dub_segment') secondRunAudioKeys = Math.max(secondRunAudioKeys, cachedAudio(videoId).size);
+} });
 assert.equal(chatCalls, 0, 'Complete plan must bypass translation');
 assert.equal(ttsCalls, 0, 'Generated audio must be reused');
 assert.equal(second.events.filter(e => e.type === 'generation_progress').at(-1).reused, 30);
+assert.equal(secondRunAudioKeys, 0, 'Reusing the archive does not restore dub-v2 audio records');
+assert.equal(second.events.find(e => e.type === 'archive_saved').archive.createdAt, archive.createdAt,
+  'Fully reused audio keeps the original archive instead of encoding it again');
 console.log('PASS: second run makes zero translation and zero TTS calls');
 const key = await dubKey({ legacy: 'shared' });
 await writeDubCache(key, ['old']);
@@ -64,6 +100,10 @@ chatCalls = ttsCalls = 0;
 await run();
 assert(chatCalls > 0);
 assert.equal(ttsCalls, 30);
+chatCalls = ttsCalls = 0;
+await run();
+assert.equal(chatCalls, 0);
+assert.equal(ttsCalls, 0, 'New archives can be reused after explicit regeneration');
 console.log('PASS: clearing one video forces regeneration without clearing another video');
 await assert.rejects(composeCompactDubTrack([{ blob: new Blob(['invalid']) }]), /无法解码/);
 console.log('PASS: corrupt segments fail export instead of silently producing an incomplete file');
@@ -91,11 +131,20 @@ const transfer = new AbortController();
 await assert.rejects(run({ ...handoff, signal: transfer.signal, onEvent: e => {
   if (e.type === 'dub_segment') transfer.abort();
 } }), { name: 'AbortError' });
-const finished = await run(handoff);
+const handoffId = videoIdentity(handoffUrl);
+const committed = cachedAudio(handoffId);
+let firstResumedAudio;
+const finished = await run({ ...handoff, onEvent: ev => {
+  if (ev.type === 'dub_segment') firstResumedAudio ??= cachedAudio(handoffId);
+} });
 assert.equal(finished.result.lines.length, 30);
 assert.equal(new Set(synthesized).size, 30);
 assert.equal(synthesized.length, 30, 'completed audio is not synthesized again');
 assert.equal(translated.filter(text => text === 'Sentence 0').length, 1);
+assert.equal(committed.size, 3);
+for (const [key, entry] of committed) {
+  assert.equal(firstResumedAudio.get(key), entry, 'The stable hit must not rewrite its cached entries');
+}
 console.log('PASS partial handoff reuses committed translations and audio before finishing the archive');
 
 // An offline provider must not consume another retry budget for every remaining line.
@@ -132,3 +181,14 @@ try {
   assert.equal(live.events.filter(e => e.type === 'archive_saved').length, 1);
 } finally { await live.stop(); }
 console.log('PASS completed audio saves once while the live player is still open');
+
+// Changing TTS endpoint or durationFactor must bypass archive sentence reuse and synthesize fresh clips.
+ttsCalls = 0;
+await run({
+  settings: {
+    ...settings,
+    tts: { ...settings.tts, baseUrl: 'https://tts-other.test', durationFactor: 1.2 },
+  },
+});
+assert.equal(ttsCalls, 30, 'different TTS identity must bypass archived clips and synthesize all 30 lines');
+console.log('PASS archive sentence reuse respects TTS identity');

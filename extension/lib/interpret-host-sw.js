@@ -81,6 +81,15 @@ export function createInterpretRouter({
   }
 
   async function nativeCall(message) {
+    if (message?.op === "events.append" && typeof chromeApi?.permissions?.contains === "function") {
+      let granted = false;
+      try {
+        granted = await chromeApi.permissions.contains({ permissions: ["nativeMessaging"] });
+      } catch {
+        granted = false;
+      }
+      if (granted !== true) return { ok: true, result: { ok: false, error: "nativeMessaging_not_granted" } };
+    }
     const response = await chromeApi.runtime.sendNativeMessage(NATIVE_HOST_NAME, message);
     return { ok: true, result: response };
   }

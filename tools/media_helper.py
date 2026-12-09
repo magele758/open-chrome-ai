@@ -4,11 +4,13 @@ import argparse
 import errno
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -35,8 +37,36 @@ CACHE_MAX_AGE_SECONDS = 7 * 86400
 CACHE_LABEL_RE = re.compile(r'[^a-zA-Z0-9._-]+')
 
 
-def log_event(data):
+def sanitize_event_error(exc, limit=240):
+    text = re.sub(r'(?:https?|wss?)://\S+|hf_[A-Za-z0-9_-]+|sk-[A-Za-z0-9_-]{4,}|plk_[A-Za-z0-9_-]{4,}', '[redacted]', str(exc), flags=re.IGNORECASE)
+    text = re.sub(
+        r'(\bauthorization\s*[:=]\s*)(?:basic|bearer|digest|token|apikey)\s+\S+',
+        r'\1[redacted]',
+        text,
+        flags=re.IGNORECASE,
+    )
+    text = re.sub(
+        r'(\b(?:set-)?cookie\s*[:=]\s*)[^\r\n"\'{}]+',
+        r'\1[redacted]',
+        text,
+        flags=re.IGNORECASE,
+    )
+    text = re.sub(
+        r'((?:x-api-key|api[\s._-]?key|authorization|cookie|password|passwd|secret|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|token)\s*[=:]\s*)(?:"[^"]*"|\'[^\']*\'|\S+)',
+        r'\1[redacted]',
+        text,
+        flags=re.IGNORECASE,
+    )
+    text = re.sub(r'\s+', ' ', text).strip()
+    return text[:limit]
+
+
+def log_event(data, **fields):
     try:
+        if isinstance(data, str) and fields:
+            data = {'event': data, **fields}
+        if isinstance(data, dict) and 'time' not in data:
+            data = {'time': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), **data}
         msg = data if isinstance(data, str) else json.dumps(data, ensure_ascii=False)
         sys.stdout.write(msg + '\n')
         sys.stdout.flush()
@@ -84,7 +114,15 @@ def conda_prefixes():
     return ordered
 
 
+def sanitize_tls_env():
+    for key in ('REQUESTS_CA_BUNDLE', 'SSL_CERT_FILE', 'CURL_CA_BUNDLE', 'AWS_CA_BUNDLE', 'PIP_CERT'):
+        value = os.environ.get(key)
+        if value and not Path(value).is_file():
+            os.environ.pop(key, None)
+
+
 def enrich_path():
+    sanitize_tls_env()
     extras = [str(Path.home() / '.local/bin'), '/opt/homebrew/bin', '/usr/local/bin']
     extras.extend(str(Path(prefix) / 'bin') for prefix in conda_prefixes())
     existing = os.environ.get('PATH', '')
@@ -131,9 +169,13 @@ def health_payload():
         'transcriptOnly': True,
         'audioAnalysis': True,
         'audioAnalysisVersion': 2,
+        'frames': True,
+        'framesVersion': 1,
         'port': PORT,
         'bins': bins,
         'ready': all(bins.values()),
+        # Boolean only: never echo the cookie path, browser name, or cookie contents.
+        'cookiesConfigured': bool(os.environ.get('PAGELENS_COOKIES_FILE', '').strip() or os.environ.get('PAGELENS_COOKIES_FROM_BROWSER', '').strip()),
     }
 
 
@@ -151,6 +193,7 @@ def probe(port, timeout=1.5):
 
 
 def run(job, args):
+    sanitize_tls_env()
     with LOCK:
         if job['cancel'].is_set():
             raise RuntimeError('已取消')
@@ -169,20 +212,29 @@ def run(job, args):
         raise RuntimeError('已取消')
     if proc.returncode:
         # Classify diagnostics without exposing signed URLs or request headers.
-        detail = err.decode('utf-8', errors='replace').lower()
+        stderr = err.decode('utf-8', errors='replace')
+        detail = stderr.lower()
         if '403' in detail and ('forbidden' in detail or 'http' in detail):
             reason = '下载音轨被站点拒绝（HTTP 403）。请更新 yt-dlp 及 yt-dlp-ejs，并确认 Node.js 或 Deno 可用。'
         elif 'sign in' in detail or 'login' in detail:
             reason = ('站点要求登录或人机验证，当前下载服务无法获取该视频。'
-                      '可用环境变量 PAGELENS_COOKIES_FROM_BROWSER=chrome（或 PAGELENS_COOKIES_FILE=cookies.txt）重启服务以携带登录态。')
+                      '如需携带本机登录态，可用环境变量重启服务：'
+                      'PAGELENS_COOKIES_FROM_BROWSER=chrome conda run -n pagelens-media python tools/media_helper.py --restart'
+                      '（或改用 PAGELENS_COOKIES_FILE=cookies.txt）。')
         elif 'javascript' in detail or 'challenge' in detail or 'ejs' in detail:
             reason = 'YouTube JavaScript 解析失败。请更新 yt-dlp[default]，并安装 Node.js 或 Deno。'
+        elif 'certificate verify failed' in detail or 'sslerror' in detail or 'certificateverifyerror' in detail:
+            reason = '下载服务 HTTPS 证书校验失败（通常是本机代理或环境变量导致）。请重启本机媒体服务后重试。'
+        elif 'unknown encoder' in detail and 'libwebp' in detail:
+            reason = 'ffmpeg 缺少 libwebp 编码器。'
         else:
             reason = '媒体提取失败：链接已失效或格式不受支持。请更新 yt-dlp 后重试。'
-        if any(str(arg).endswith('audio_analysis.py') for arg in args):
+        event = {'event': 'media.command-error', 'tool': Path(args[0]).name, 'exit': proc.returncode}
+        if len(args) > 1 and '://' not in str(args[1]) and Path(args[1]).name == 'audio_analysis.py':
             reason = '说话人分析失败，同传会继续，音色可能不按说话人分开。'
-        log_event({'event': 'media.command-error', 'tool': Path(args[0]).name,
-                   'exit': proc.returncode, 'reason': reason})
+            tail = ' '.join(line.strip() for line in stderr.strip().splitlines()[-2:])
+            event['detail'] = re.sub(r'https?://\S+|hf_[a-z0-9_-]+', '[redacted]', tail, flags=re.IGNORECASE)[-240:]
+        log_event({**event, 'reason': reason})
         raise RuntimeError(reason)
     return out
 
@@ -787,7 +839,568 @@ def extract(job, url, media_url):
         job.update(status='ready', duration=actual, parts=parts, subtitles=subtitles)
     except Exception as exc:
         job.update(status='error', error=str(exc))
+        if not job['cancel'].is_set():
+            log_event('media.job-error', jobId=job.get('id'), error=sanitize_event_error(exc))
     finally:
+        if job['cancel'].is_set():
+            shutil.rmtree(job['dir'], ignore_errors=True)
+
+
+FRAME_PURPOSES = ('frames',)
+AUDIO_PURPOSES = ('audio', 'transcript')
+MAX_ACTIVE_JOBS = 2
+FRAME_MAX_COUNT = 36
+FRAME_DEFAULT_WIDTH = 1280
+FRAME_MIN_WIDTH = 320
+FRAME_MAX_WIDTH = 1920
+FRAME_DEFAULT_QUALITY = 82
+FRAME_MIN_QUALITY = 40
+FRAME_MAX_QUALITY = 95
+FRAME_MAX_HEIGHT = 1080
+FRAME_DIRECT_FAIL_LIMIT = 3
+FRAME_DOWNLOAD_FORMAT = 'bv*[height<=720]/b[height<=720]/best'
+FRAME_MIME = {'webp': 'image/webp', 'jpg': 'image/jpeg'}
+# ffmpeg argv must never carry session material. yt-dlp keeps cookies itself.
+SENSITIVE_HEADER_NAMES = frozenset({'cookie', 'set-cookie', 'authorization'})
+SAFE_FFMPEG_HEADERS = {'user-agent': 'User-Agent', 'referer': 'Referer'}
+
+
+def active_job_count(purposes):
+    wanted = set(purposes)
+    return sum(
+        job.get('status') not in ('ready', 'error') and job.get('purpose', 'audio') in wanted
+        for job in JOBS.values()
+    )
+
+
+def clamp_frame_int(value, default, lo, hi):
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        raise ValueError('invalid number')
+    if isinstance(value, str):
+        text = value.strip()
+        if not re.fullmatch(r'[+-]?\d+', text):
+            raise ValueError('invalid number')
+        value = int(text)
+    elif isinstance(value, float):
+        if not math.isfinite(value) or not value.is_integer():
+            raise ValueError('invalid number')
+        value = int(value)
+    if not isinstance(value, int):
+        raise ValueError('invalid number')
+    return max(lo, min(hi, value))
+
+
+def normalize_frame_format(value):
+    if value is None or value == '':
+        return 'webp'
+    if not isinstance(value, str):
+        raise ValueError('invalid format')
+    fmt = value.strip().lower()
+    if fmt not in ('webp', 'jpeg'):
+        raise ValueError('invalid format')
+    return fmt
+
+
+def frame_extension(fmt):
+    return 'jpg' if fmt == 'jpeg' else 'webp'
+
+
+def normalize_frame_timestamps(value):
+    """Coerce a 1..36 list of finite seconds. Dedup by millisecond, keep first-seen order."""
+    if isinstance(value, (str, bytes)) or not isinstance(value, (list, tuple)):
+        raise ValueError('invalid timestamps')
+    if not 1 <= len(value) <= FRAME_MAX_COUNT:
+        raise ValueError('invalid timestamps')
+    seen = set()
+    ordered = []
+    for item in value:
+        if isinstance(item, bool) or isinstance(item, (bytes, bytearray, list, dict)):
+            raise ValueError('invalid timestamps')
+        if not isinstance(item, (int, float, str)):
+            raise ValueError('invalid timestamps')
+        try:
+            number = float(item)
+        except (TypeError, ValueError):
+            raise ValueError('invalid timestamps')
+        if not math.isfinite(number) or number < 0:
+            raise ValueError('invalid timestamps')
+        key = round(number, 3)
+        if key in seen:
+            continue
+        seen.add(key)
+        ordered.append(float(number))
+    if not ordered:
+        raise ValueError('invalid timestamps')
+    return ordered
+
+
+def parse_frame_request(data):
+    timestamps = normalize_frame_timestamps(data.get('timestamps'))
+    width = clamp_frame_int(data.get('width') if 'width' in data else None, FRAME_DEFAULT_WIDTH, FRAME_MIN_WIDTH, FRAME_MAX_WIDTH)
+    quality = clamp_frame_int(data.get('quality') if 'quality' in data else None, FRAME_DEFAULT_QUALITY, FRAME_MIN_QUALITY, FRAME_MAX_QUALITY)
+    fmt = normalize_frame_format(data.get('format') if 'format' in data else None)
+    return timestamps, width, quality, fmt
+
+
+def clamp_frame_timestamp(timestamp, duration):
+    moment = max(0.0, float(timestamp))
+    if duration and duration > 0:
+        moment = min(moment, max(0.0, float(duration) - 0.1))
+    return moment
+
+
+def jpeg_qscale(quality):
+    """Map quality 40..95 onto ffmpeg mjpeg qscale 31..2 (lower is better)."""
+    quality = max(FRAME_MIN_QUALITY, min(FRAME_MAX_QUALITY, int(quality)))
+    return int(round(31 - (quality - FRAME_MIN_QUALITY) * 29 / (FRAME_MAX_QUALITY - FRAME_MIN_QUALITY)))
+
+
+def safe_ffmpeg_header_blob(headers):
+    """Keep User-Agent and Referer only. Cookie and Authorization never reach argv."""
+    if not isinstance(headers, dict):
+        return None
+    lines = []
+    for key, value in headers.items():
+        canon = SAFE_FFMPEG_HEADERS.get(str(key).strip().lower())
+        if not canon or value is None:
+            continue
+        text = re.sub(r'[\r\n\x00]+', ' ', str(value)).strip()
+        if not text or re.search(r'(?i)\b(?:set-)?cookie\b|\bauthorization\b', text):
+            continue
+        lines.append(f'{canon}: {text}')
+    if not lines:
+        return None
+    return '\r\n'.join(lines) + '\r\n'
+
+
+_WEBP_ENCODER_CACHE = {}
+
+
+def ffmpeg_bin():
+    return find_executable('ffmpeg') or 'ffmpeg'
+
+
+def ffmpeg_has_webp_encoder():
+    binary = ffmpeg_bin()
+    if binary in _WEBP_ENCODER_CACHE:
+        return _WEBP_ENCODER_CACHE[binary]
+    try:
+        proc = subprocess.run([binary, '-hide_banner', '-encoders'], check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5)
+        supported = proc.returncode == 0 and b'libwebp' in (proc.stdout or b'')
+    except Exception:
+        supported = False
+    _WEBP_ENCODER_CACHE[binary] = supported
+    return supported
+
+
+def is_blank_image_file(path):
+    """Return True when a real decoded image is effectively solid black or solid white."""
+    binary = find_executable('ffmpeg')
+    if not binary:
+        return False
+    try:
+        proc = subprocess.run(
+            [binary, '-nostdin', '-v', 'error', '-i', str(path), '-vf', 'scale=32:18,format=gray', '-f', 'rawvideo', 'pipe:1'],
+            check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=5,
+        )
+        raw = proc.stdout or b''
+        if proc.returncode != 0 or len(raw) < 16:
+            return False
+        total = len(raw)
+        mean = sum(raw) / total
+        variance = sum((px - mean) ** 2 for px in raw) / total
+        std = math.sqrt(variance)
+        dark_ratio = sum(1 for px in raw if px <= 16) / total
+        bright_ratio = sum(1 for px in raw if px >= 240) / total
+        return std < 8.0 and (dark_ratio > 0.88 or bright_ratio > 0.88)
+    except Exception:
+        return False
+
+
+def build_frame_ffmpeg_args(src, out_path, timestamp, width, quality, fmt, headers=None):
+    """Input-side seek. -ss is always before -i. No Cookie / Authorization header is emitted."""
+    fmt = normalize_frame_format(fmt)
+    width = clamp_frame_int(width, FRAME_DEFAULT_WIDTH, FRAME_MIN_WIDTH, FRAME_MAX_WIDTH)
+    quality = clamp_frame_int(quality, FRAME_DEFAULT_QUALITY, FRAME_MIN_QUALITY, FRAME_MAX_QUALITY)
+    args = [ffmpeg_bin(), '-nostdin', '-y', '-v', 'error']
+    blob = safe_ffmpeg_header_blob(headers)
+    if blob:
+        args.extend(['-headers', blob])
+    args.extend([
+        '-ss', f'{float(timestamp):.3f}',
+        '-i', str(src),
+        '-frames:v', '1',
+        '-vf', f"scale='min({width},iw)':-2",
+    ])
+    if fmt == 'jpeg':
+        args.extend(['-q:v', str(jpeg_qscale(quality))])
+    else:
+        args.extend(['-c:v', 'libwebp', '-quality', str(quality)])
+    args.append(str(out_path))
+    return args
+
+
+def _is_manifest_format(fmt, url):
+    protocol = str(fmt.get('protocol') or '').lower()
+    ext = str(fmt.get('ext') or '').lower()
+    if ext in ('m3u8', 'mpd') or 'm3u8' in protocol or 'dash' in protocol:
+        return True
+    path = urlparse(url).path.lower()
+    return path.endswith('.m3u8') or path.endswith('.mpd')
+
+
+def is_direct_http_media(url):
+    if not isinstance(url, str) or not url:
+        return False
+    parsed = urlparse(url)
+    if parsed.scheme not in ('http', 'https'):
+        return False
+    path = parsed.path.lower()
+    return not path.endswith('.m3u8') and not path.endswith('.mpd')
+
+
+def select_video_stream_url(info, max_height=FRAME_MAX_HEIGHT):
+    """Best progressive http(s) mp4/webm <= max_height. Manifests lose. Else info['url']."""
+    if not isinstance(info, dict):
+        return None
+    best_url = None
+    best_key = None
+    for fmt in info.get('formats') or []:
+        if not isinstance(fmt, dict):
+            continue
+        url = fmt.get('url') or ''
+        if not is_direct_http_media(url) or _is_manifest_format(fmt, url):
+            continue
+        ext = str(fmt.get('ext') or '').lower()
+        if ext not in ('mp4', 'webm'):
+            continue
+        vcodec = fmt.get('vcodec')
+        if vcodec in (None, '', 'none'):
+            continue
+        try:
+            height = int(fmt.get('height') or 0)
+        except (TypeError, ValueError):
+            height = 0
+        if height > max_height:
+            continue
+        try:
+            tbr = float(fmt.get('tbr') or fmt.get('vbr') or 0)
+        except (TypeError, ValueError):
+            tbr = 0.0
+        if not math.isfinite(tbr) or tbr < 0:
+            tbr = 0.0
+        key = (height, tbr, 1 if ext == 'mp4' else 0)
+        if best_key is None or key > best_key:
+            best_key = key
+            best_url = url
+    if best_url:
+        return best_url
+    fallback = info.get('url')
+    return fallback if isinstance(fallback, str) and fallback else None
+
+
+def headers_for_stream(info, stream_url):
+    chosen = None
+    if isinstance(info, dict):
+        for fmt in info.get('formats') or []:
+            if isinstance(fmt, dict) and fmt.get('url') == stream_url and isinstance(fmt.get('http_headers'), dict):
+                chosen = fmt.get('http_headers')
+                break
+        if chosen is None and isinstance(info.get('http_headers'), dict):
+            chosen = info.get('http_headers')
+    return dict(chosen or {})
+
+
+def headers_need_secrets(headers):
+    if not isinstance(headers, dict):
+        return False
+    return any(str(key).strip().lower() in SENSITIVE_HEADER_NAMES for key in headers)
+
+
+def parse_jpeg_size(data):
+    if len(data) < 4 or data[:2] != b'\xff\xd8':
+        return None
+    standalone = {0x01, 0xD0, 0xD1, 0xD2, 0xD3, 0xD4, 0xD5, 0xD6, 0xD7, 0xD8, 0xD9}
+    sof = {0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF}
+    index = 2
+    while index + 1 < len(data):
+        if data[index] != 0xFF:
+            return None
+        while index < len(data) and data[index] == 0xFF:
+            index += 1
+        if index >= len(data):
+            return None
+        marker = data[index]
+        index += 1
+        if marker in standalone:
+            continue
+        if marker == 0xDA or index + 2 > len(data):
+            return None
+        seglen = int.from_bytes(data[index:index + 2], 'big')
+        if seglen < 2 or index + seglen > len(data):
+            return None
+        if marker in sof and seglen >= 7:
+            height = int.from_bytes(data[index + 3:index + 5], 'big')
+            width = int.from_bytes(data[index + 5:index + 7], 'big')
+            if width > 0 and height > 0:
+                return width, height
+            return None
+        index += seglen
+    return None
+
+
+def parse_webp_size(data):
+    if len(data) < 16 or data[:4] != b'RIFF' or data[8:12] != b'WEBP':
+        return None
+    index = 12
+    while index + 8 <= len(data):
+        tag = data[index:index + 4]
+        size = int.from_bytes(data[index + 4:index + 8], 'little')
+        payload = index + 8
+        if size < 0 or payload + size > len(data):
+            return None
+        if tag == b'VP8X' and size >= 10:
+            width = 1 + int.from_bytes(data[payload + 4:payload + 7], 'little')
+            height = 1 + int.from_bytes(data[payload + 7:payload + 10], 'little')
+            if width > 0 and height > 0:
+                return width, height
+        elif tag == b'VP8 ':
+            sync = data[payload:payload + size].find(b'\x9d\x01\x2a')
+            if sync >= 0 and payload + sync + 7 <= len(data):
+                width = int.from_bytes(data[payload + sync + 3:payload + sync + 5], 'little') & 0x3FFF
+                height = int.from_bytes(data[payload + sync + 5:payload + sync + 7], 'little') & 0x3FFF
+                if width > 0 and height > 0:
+                    return width, height
+        elif tag == b'VP8L' and size >= 5 and data[payload] == 0x2F:
+            bits = int.from_bytes(data[payload + 1:payload + 5], 'little')
+            width = 1 + (bits & 0x3FFF)
+            height = 1 + ((bits >> 14) & 0x3FFF)
+            if width > 0 and height > 0:
+                return width, height
+        step = payload + size + (size & 1)
+        if step <= index:
+            return None
+        index = step
+    return None
+
+
+def parse_image_size(data):
+    if not isinstance(data, (bytes, bytearray)):
+        return None
+    if data[:2] == b'\xff\xd8':
+        return parse_jpeg_size(data)
+    if data[:4] == b'RIFF':
+        return parse_webp_size(data)
+    return None
+
+
+def read_image_size(path, job=None):
+    dims = parse_image_size(Path(path).read_bytes())
+    if dims:
+        return dims
+    probe = find_executable('ffprobe') or 'ffprobe'
+    args = [probe, '-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=width,height', '-of', 'json', str(path)]
+    if job is not None:
+        payload = json.loads(run(job, args))
+    else:
+        proc = subprocess.run(args, check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if proc.returncode != 0:
+            raise RuntimeError('无法读取关键帧尺寸')
+        payload = json.loads(proc.stdout.decode('utf-8', errors='replace'))
+    stream = (payload.get('streams') or [{}])[0]
+    width = int(stream.get('width') or 0)
+    height = int(stream.get('height') or 0)
+    if width <= 0 or height <= 0:
+        raise RuntimeError('无法读取关键帧尺寸')
+    return width, height
+
+
+def download_frame_source(job, target, root):
+    for leftover in root.glob('frames-source.*'):
+        leftover.unlink(missing_ok=True)
+    run(job, downloader_args() + [
+        '-f', FRAME_DOWNLOAD_FORMAT,
+        '--no-part',
+        '-o', str(root / 'frames-source.%(ext)s'),
+        '--', target,
+    ])
+    files = [path for path in root.glob('frames-source.*') if path.is_file() and not path.name.endswith('.part')]
+    if len(files) != 1:
+        raise RuntimeError('未找到可截取的视频。')
+    return files[0]
+
+
+def _append_frame(job, entry, total):
+    with LOCK:
+        frames = job.setdefault('frames', [])
+        frames.append(entry)
+        job['framesProgress'] = {'completed': len(frames), 'total': total}
+
+
+def extract_frames(job, url, media_url, timestamps, width, quality, fmt):
+    source_path = None
+    try:
+        timestamps = normalize_frame_timestamps(timestamps)
+        width = clamp_frame_int(width, FRAME_DEFAULT_WIDTH, FRAME_MIN_WIDTH, FRAME_MAX_WIDTH)
+        quality = clamp_frame_int(quality, FRAME_DEFAULT_QUALITY, FRAME_MIN_QUALITY, FRAME_MAX_QUALITY)
+        fmt = normalize_frame_format(fmt)
+        ext = frame_extension(fmt)
+        mime = FRAME_MIME[ext]
+        total = len(timestamps)
+        job['frameFormat'] = fmt
+        job['frameExt'] = ext
+        job['frames'] = []
+        job['framesProgress'] = {'completed': 0, 'total': total}
+        candidates = download_targets(url, media_url)
+        if not candidates:
+            raise RuntimeError('未找到可下载的媒体地址。')
+        root = Path(job['dir'])
+        info = None
+        target = None
+        last_error = None
+        for candidate in candidates:
+            if job['cancel'].is_set():
+                return
+            try:
+                info = probe_media(job, candidate)
+                target = candidate
+                break
+            except Exception as exc:
+                last_error = exc
+                if '直播' in str(exc) or '单个视频' in str(exc):
+                    raise
+                log_event({'event': 'media.target-fallback', 'stage': 'probe', 'reason': str(exc)})
+        if not target:
+            raise last_error or RuntimeError('媒体提取失败：链接已失效或格式不受支持。请更新 yt-dlp 后重试。')
+        duration_s = float(info.get('duration') or 0)
+        if duration_s > 0:
+            job['duration'] = duration_s
+        stream_url = select_video_stream_url(info, FRAME_MAX_HEIGHT)
+        header_map = headers_for_stream(info, stream_url)
+        direct_url = stream_url if is_direct_http_media(stream_url) and not headers_need_secrets(header_map) else None
+        safe_headers = header_map if direct_url else None
+        mode = 'direct' if direct_url else 'download'
+        consecutive_failures = 0
+        download_error = None
+        success = 0
+        cursor = 0
+        plan = list(enumerate(timestamps))
+        while cursor < total:
+            if job['cancel'].is_set():
+                return
+            index, requested = plan[cursor]
+            actual = clamp_frame_timestamp(requested, duration_s)
+            out_path = root / f'frame-{index:05d}.{ext}'
+            try:
+                if mode == 'download' and source_path is None:
+                    if download_error is not None:
+                        raise download_error
+                    try:
+                        source_path = download_frame_source(job, target, root)
+                    except Exception as exc:
+                        if job['cancel'].is_set():
+                            raise
+                        download_error = exc
+                        raise
+                    if job['cancel'].is_set():
+                        return
+                src = direct_url if mode == 'direct' else str(source_path)
+                header_arg = safe_headers if mode == 'direct' else None
+                out_path.unlink(missing_ok=True)
+                try:
+                    run(job, build_frame_ffmpeg_args(src, out_path, actual, width, quality, fmt, headers=header_arg))
+                except Exception as exc:
+                    msg = str(exc).lower()
+                    if fmt == 'webp' and not job['cancel'].is_set() and ('libwebp' in msg or 'encoder' in msg) and not ffmpeg_has_webp_encoder():
+                        fmt = 'jpeg'
+                        ext = frame_extension(fmt)
+                        mime = FRAME_MIME[ext]
+                        job['frameFormat'] = fmt
+                        job['frameExt'] = ext
+                        out_path = root / f'frame-{index:05d}.{ext}'
+                        out_path.unlink(missing_ok=True)
+                        run(job, build_frame_ffmpeg_args(src, out_path, actual, width, quality, fmt, headers=header_arg))
+                    else:
+                        raise
+                if not out_path.is_file() or out_path.stat().st_size <= 0:
+                    raise RuntimeError('关键帧为空')
+                pixel_w, pixel_h = read_image_size(out_path, job)
+                if is_blank_image_file(out_path):
+                    out_path.unlink(missing_ok=True)
+                    entry = {
+                        'index': index,
+                        'requestedSec': round(float(requested), 3),
+                        'actualSec': round(float(actual), 3),
+                        'width': pixel_w,
+                        'height': pixel_h,
+                        'ok': False,
+                        'blank': True,
+                        'error': 'blank-frame',
+                    }
+                    consecutive_failures = 0
+                else:
+                    entry = {
+                        'index': index,
+                        'requestedSec': round(float(requested), 3),
+                        'actualSec': round(float(actual), 3),
+                        'width': pixel_w,
+                        'height': pixel_h,
+                        'bytes': out_path.stat().st_size,
+                        'mime': mime,
+                        'ok': True,
+                    }
+                    success += 1
+                    consecutive_failures = 0
+            except Exception as exc:
+                if job['cancel'].is_set():
+                    raise
+                try:
+                    out_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                if mode == 'direct':
+                    consecutive_failures += 1
+                    # A one- or two-frame job can never reach the three-strike
+                    # limit, so the last direct failure has to try download.
+                    small_job_exhausted = total < FRAME_DIRECT_FAIL_LIMIT and cursor + 1 >= total
+                    if consecutive_failures >= FRAME_DIRECT_FAIL_LIMIT or small_job_exhausted:
+                        mode = 'download'
+                        consecutive_failures = 0
+                        continue
+                entry = {
+                    'index': index,
+                    'requestedSec': round(float(requested), 3),
+                    'actualSec': round(float(actual), 3),
+                    'ok': False,
+                    'error': sanitize_event_error(exc),
+                }
+            _append_frame(job, entry, total)
+            cursor += 1
+        if job['cancel'].is_set():
+            return
+        if success <= 0:
+            job.update(status='error', error='关键帧提取失败。')
+            log_event('media.job-error', jobId=job.get('id'), error='关键帧提取失败。')
+        else:
+            job['status'] = 'ready'
+    except Exception as exc:
+        if not job['cancel'].is_set():
+            if any(item.get('ok') for item in job.get('frames') or []):
+                job['status'] = 'ready'
+            else:
+                job.update(status='error', error=str(exc))
+            log_event('media.job-error', jobId=job.get('id'), error=sanitize_event_error(exc))
+    finally:
+        if source_path is not None:
+            try:
+                Path(source_path).unlink(missing_ok=True)
+            except OSError:
+                pass
         if job['cancel'].is_set():
             shutil.rmtree(job['dir'], ignore_errors=True)
 
@@ -803,9 +1416,10 @@ def analyze_job(job):
             run(job, [sys.executable, str(Path(__file__).with_name('audio_analysis.py')), job['dir'], str(output)])
             job['analysis'] = json.loads(output.read_text(encoding='utf-8'))
             job['analysisStatus'] = 'ready'
-    except Exception:
+    except Exception as exc:
         job['analysisStatus'] = 'error'
         job['analysisError'] = '声音分析未完成。请安装 tools/requirements-audio.txt，并确认 HF_TOKEN 可访问 pyannote/speaker-diarization-community-1。'
+        log_event('media.analysis-error', jobId=job.get('id'), error=sanitize_event_error(exc))
 
 
 def cancel(job):
@@ -859,8 +1473,29 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('Access-Control-Max-Age', '600')
         self.end_headers()
 
+    def json_content_type(self):
+        return self.headers.get('Content-Type', '').split(';')[0].strip().lower() == 'application/json'
+
+    def shutdown_allowed(self):
+        """Loopback clients omit Origin. Opaque Origin: null must not cancel jobs."""
+        origin = self.headers.get('Origin')
+        if origin is None:
+            origin = ''
+        if origin == 'null':
+            return False
+        if origin and not origin.startswith('chrome-extension://'):
+            return False
+        return self.json_content_type()
+
     def do_POST(self):
-        if not self.allowed() or self.headers.get('Content-Type', '').split(';')[0] != 'application/json':
+        if urlparse(self.path).path == '/shutdown':
+            if not self.shutdown_allowed():
+                return self.reply(403, {'error': 'Origin or content type denied'})
+            self.reply(200, {'ok': True})
+            # Reply first. server.shutdown() waits for serve_forever and must not run on this thread.
+            threading.Thread(target=shutdown_service, args=(self.server,), daemon=True).start()
+            return
+        if not self.allowed() or not self.json_content_type():
             return self.reply(403, {'error': 'Origin or content type denied'})
         pieces = self.path.strip('/').split('/')
         if len(pieces) == 3 and pieces[0] == 'jobs' and pieces[2] == 'analysis':
@@ -883,15 +1518,26 @@ class Handler(BaseHTTPRequestHandler):
                 if urlparse(value).scheme not in ('http', 'https'):
                     raise ValueError('Only HTTP media URLs are accepted')
             purpose = data.get('purpose', 'audio')
-            if purpose not in ('audio', 'transcript'):
+            if purpose not in ('audio', 'transcript', 'frames'):
                 raise ValueError('Invalid purpose')
+            frame_request = parse_frame_request(data) if purpose == 'frames' else None
             with LOCK:
-                if sum(j['status'] not in ('ready', 'error') for j in JOBS.values()) >= 2:
+                purposes = FRAME_PURPOSES if purpose == 'frames' else AUDIO_PURPOSES
+                if active_job_count(purposes) >= MAX_ACTIVE_JOBS:
                     return self.reply(429, {'error': '已有提取任务，请稍后重试。'})
                 key = uuid.uuid4().hex
                 job = {'id': key, 'purpose': purpose, 'status': 'extracting', 'dir': tempfile.mkdtemp(prefix='pagelens-media-'), 'created': time.time(), 'cancel': threading.Event(), 'process': None}
+                if frame_request:
+                    timestamps, width, quality, fmt = frame_request
+                    job['frameFormat'] = fmt
+                    job['frameExt'] = frame_extension(fmt)
+                    job['frames'] = []
+                    job['framesProgress'] = {'completed': 0, 'total': len(timestamps)}
                 JOBS[key] = job
-            threading.Thread(target=extract, args=(job, data['url'], data.get('mediaUrl')), daemon=True).start()
+            if frame_request:
+                threading.Thread(target=extract_frames, args=(job, data['url'], data.get('mediaUrl'), *frame_request), daemon=True).start()
+            else:
+                threading.Thread(target=extract, args=(job, data['url'], data.get('mediaUrl')), daemon=True).start()
             self.reply(202, {'id': key})
         except (ValueError, KeyError):
             self.reply(400, {'error': 'Invalid request'})
@@ -907,11 +1553,22 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(404, {})
         job['created'] = time.time()
         if len(pieces) == 3 and pieces[2] == 'analysis':
-            return self.reply(200, {'status': job.get('analysisStatus', 'missing'), 'error': job.get('analysisError'), 'result': job.get('analysis')})
+            payload = {'status': job.get('analysisStatus', 'missing'), 'error': job.get('analysisError'), 'result': job.get('analysis')}
+            if payload['status'] == 'running':
+                try:
+                    partial = json.loads((Path(job['dir']) / 'analysis.json').read_text(encoding='utf-8'))
+                except (OSError, ValueError):
+                    pass
+                else:
+                    if isinstance(partial, dict) and 'spans' in partial:
+                        payload['partial'] = partial
+            return self.reply(200, payload)
         if len(pieces) == 3 and pieces[2] == 'subtitles':
             return self.reply(200, {'subtitles': job.get('subtitles') or []})
         if len(pieces) == 2:
-            return self.reply(200, {k: job[k] for k in ('id', 'status', 'error', 'duration', 'parts', 'subtitles', 'subtitlesComplete') if k in job})
+            return self.reply(200, {k: job[k] for k in ('id', 'status', 'error', 'duration', 'parts', 'subtitles', 'subtitlesComplete', 'frames', 'framesProgress') if k in job})
+        if len(pieces) == 4 and pieces[2] == 'frame' and pieces[3].isdigit():
+            return self.reply_frame(job, int(pieces[3]))
         if len(pieces) == 4 and pieces[2] in ('audio', 'background') and pieces[3].isdigit() and job['status'] == 'ready':
             index = int(pieces[3])
             if index < len(job.get('parts', [])):
@@ -922,6 +1579,27 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200, path.read_bytes(), 'audio/wav')
         self.reply(404, {})
 
+    def reply_frame(self, job, index):
+        """Serve one finished frame while the job is running or ready."""
+        if job.get('status') not in ('extracting', 'ready') or not 0 <= index <= FRAME_MAX_COUNT - 1:
+            return self.reply(404, {})
+        entry = next((item for item in job.get('frames') or [] if item.get('index') == index), None)
+        if not entry or not entry.get('ok'):
+            return self.reply(404, {})
+        ext = job.get('frameExt') or 'webp'
+        if ext not in FRAME_MIME:
+            return self.reply(404, {})
+        root = Path(job['dir'])
+        path = root / f'frame-{index:05d}.{ext}'
+        try:
+            path.resolve().relative_to(root.resolve())
+            body = path.read_bytes()
+        except (OSError, ValueError):
+            return self.reply(404, {})
+        if not body:
+            return self.reply(404, {})
+        return self.reply(200, body, FRAME_MIME[ext])
+
     def do_DELETE(self):
         if not self.allowed():
             return self.reply(403, {})
@@ -930,6 +1608,56 @@ class Handler(BaseHTTPRequestHandler):
         if job:
             cancel(job)
         self.reply(200, {'ok': True})
+
+
+def shutdown_service(server):
+    """Cancel active jobs and stop a loopback server. Runs off the request thread."""
+    time.sleep(0.05)
+    with LOCK:
+        jobs = list(JOBS.values())
+        JOBS.clear()
+    for job in jobs:
+        try:
+            cancel(job)
+        except Exception:
+            pass
+    server.shutdown()
+    try:
+        server.server_close()
+    except Exception:
+        pass
+
+
+def _port_open(port):
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.settimeout(0.2)
+        return sock.connect_ex(('127.0.0.1', int(port))) == 0
+    except OSError:
+        return False
+    finally:
+        sock.close()
+
+
+def restart(port):
+    """Stop a confirmed pagelens-media listener, then ensure() with the current environment."""
+    port = int(port)
+    if probe(port):
+        request = urllib.request.Request(
+            f'http://127.0.0.1:{port}/shutdown',
+            data=b'{}',
+            method='POST',
+            headers={'Accept': 'application/json', 'Content-Type': 'application/json'},
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=2) as response:
+                response.read()
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+            pass
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and _port_open(port):
+            time.sleep(0.05)
+    return ensure(port)
 
 
 def reap():
@@ -1012,7 +1740,10 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--port', type=int, default=DEFAULT_PORT)
     parser.add_argument('--ensure', action='store_true', help='若未就绪则在后台拉起后退出')
+    parser.add_argument('--restart', action='store_true', help='确认是本服务后关闭，并按当前环境变量重新拉起')
     args = parser.parse_args()
+    if args.restart:
+        raise SystemExit(restart(args.port))
     if args.ensure:
         raise SystemExit(ensure(args.port))
     serve(args.port)

@@ -22,7 +22,12 @@ import { installAgentGateway } from "./lib/bridge/gateway.js";
 import { installHubService } from "./lib/hub/client.js";
 import { createTemporaryMarkerWindow, focusOpenSavedGroup } from "./lib/agent/saved-group-focus.js";
 import { chooseNativeProductDirectory, nativeSend } from "./lib/native-host.js";
-import { OPEN_FULL_TAB_MENU_ID, OPEN_FULL_TAB_MSG, isExtensionPanelSender, openOrFocusFullTab } from "./lib/panel-sender.js";
+import { OPEN_FULL_TAB_MENU_ID, OPEN_FULL_TAB_MSG, WHOAMI_WINDOW_MSG, isExtensionPanelSender, openOrFocusFullTab, resolvePanelSenderWindowId } from "./lib/panel-sender.js";
+import { installStorageMaintenanceAlarm, runStorageMigrationOnce } from "./lib/storage-maintenance.js";
+import { installNativeDebugLogSink, setDebugLogContext } from "./lib/debug-log.js";
+
+setDebugLogContext({ surfaceMode: "sw", source: "pagelens" });
+installNativeDebugLogSink({ source: "pagelens" });
 
 applyOptionalLocalSettings().catch(() => {});
 const delegateManager = installDelegate();
@@ -54,6 +59,7 @@ syncAgentInboxAlarm().catch(() => {});
 setTimeout(() => {
   pollAgentInboxOnce().catch(() => {});
 }, 1500);
+installStorageMaintenanceAlarm();
 
 chrome.runtime.onInstalled.addListener((details) => {
   confirmDevelopmentUpdate(details).catch(() => {});
@@ -62,6 +68,7 @@ chrome.runtime.onInstalled.addListener((details) => {
   hubService.ensureAlarm().catch(() => {});
   hubService.kick();
   interpretSync.syncWithPeer({ reason: "installed" }).catch(() => {});
+  runStorageMigrationOnce().catch(() => {});
   chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => {});
   chrome.contextMenus.removeAll(() => {
     chrome.contextMenus.create({
@@ -88,10 +95,18 @@ chrome.runtime.onStartup.addListener(() => {
   hubService.ensureAlarm().catch(() => {});
   hubService.kick();
   interpretSync.syncWithPeer({ reason: "startup" }).catch(() => {});
+  runStorageMigrationOnce().catch(() => {});
   chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => {});
 });
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  if (msg?.type === WHOAMI_WINDOW_MSG) {
+    if (!isExtensionPanelSender(_sender)) return false;
+    resolvePanelSenderWindowId(_sender)
+      .then((windowId) => sendResponse(windowId != null ? { ok: true, windowId } : { ok: false }))
+      .catch(() => sendResponse({ ok: false }));
+    return true;
+  }
   if (msg?.type === OPEN_FULL_TAB_MSG) {
     if (!isExtensionPanelSender(_sender)) return false;
     openOrFocusFullTab({

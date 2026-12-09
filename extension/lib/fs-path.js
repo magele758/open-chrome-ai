@@ -4,6 +4,47 @@ export const MAX_SKILL_COUNT = 300;
 export const MAX_SKILL_BODY = 120000;
 export const SKILL_META_HEAD = 4096;
 export const TEXT_FILE_EXT = new Set(["md", "txt", "vtt", "json", "srt", "csv"]);
+export const IMAGE_FILE_EXT = new Set(["webp", "png", "jpg", "jpeg"]);
+export const MAX_FS_IMAGE_BYTES = 512 * 1024;
+
+export function detectImageMagic(bytes) {
+  const view = imageByteView(bytes);
+  if (!view) return "";
+  if (
+    view.length >= 8 &&
+    view[0] === 0x89 &&
+    view[1] === 0x50 &&
+    view[2] === 0x4e &&
+    view[3] === 0x47 &&
+    view[4] === 0x0d &&
+    view[5] === 0x0a &&
+    view[6] === 0x1a &&
+    view[7] === 0x0a
+  ) {
+    return "png";
+  }
+  if (
+    view.length >= 12 &&
+    view[0] === 0x52 &&
+    view[1] === 0x49 &&
+    view[2] === 0x46 &&
+    view[3] === 0x46 &&
+    view[8] === 0x57 &&
+    view[9] === 0x45 &&
+    view[10] === 0x42 &&
+    view[11] === 0x50
+  ) {
+    return "webp";
+  }
+  if (view.length >= 3 && view[0] === 0xff && view[1] === 0xd8 && view[2] === 0xff) return "jpeg";
+  return "";
+}
+
+function imageByteView(bytes) {
+  if (bytes instanceof Uint8Array) return bytes;
+  if (bytes instanceof ArrayBuffer) return new Uint8Array(bytes);
+  return null;
+}
 
 const SKIP_DIRS = new Set([
   "node_modules",

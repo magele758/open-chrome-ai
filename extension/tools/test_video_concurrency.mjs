@@ -45,13 +45,13 @@ function harness() {
   };
   const compactController = { stop: async () => {}, isRunning: () => false };
   const context = vm.createContext({
-    state, AbortController, usableTranscript, interpretController, compactController, estimateTokens,
+    state, AbortController, setTimeout, clearTimeout, usableTranscript, interpretController, compactController, estimateTokens,
     compactPlaying: false, compactSegments: [], compactStreamPlayer: null, compactPlayerAudio: null,
     compactPendingAutoplay: false, compactFullGenerating: false,
     stopCompactPlayback() {}, clearCompactSegments() {}, getSharedAudioContext() {}, needAsrSettings() {}, toggleOriginalAudio() {},
     document: { createElement: () => ({ classList: { toggle() {}, add() {}, remove() {}, contains() { return false; } }, append() {}, appendChild() {}, setAttribute() {} }) },
     $: id => { if (!elements.has(id)) elements.set(id, { classList: { toggle() {}, add() {}, remove() {}, contains() { return false; } }, appendChild() {}, append() {} }); return elements.get(id); },
-    renderContext() {}, syncPackToLibrary: async () => ({}), abortRecording() {}, discardCapture: async () => {},
+    renderContext() {}, renderVideoArticleChrome() {}, syncPackToLibrary: async () => ({}), abortRecording() {}, discardCapture: async () => {},
     renderSettingsForm() {}, setView() {}, needModelMessage: () => '', requireModel: () => ({}), isAsrReady: () => true, isModelReady: () => true,
     injectVideo: async () => ({ ok: true, paused: true, currentTime: 3 }),
     beginCapture: async () => { captured += 1; return { stream: {} }; },

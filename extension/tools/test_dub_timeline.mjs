@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { stripSubtitleDirections } from '../lib/subtitle-text.js';
-import { validateAnalysis, recognitionWindows, validateDubTranslation, fitDub, continuousReadySeconds, voiceCandidates, parseTolerantJson, subtitleLeadGap, knownQuietUntil } from '../lib/dub-timeline.js';
+import { validateAnalysis, recognitionWindows, validateDubTranslation, fitDub, continuousReadySeconds, voiceCandidates, parseTolerantJson, subtitleLeadGap, knownQuietUntil, subtitleSpeaker, reconcileAnalysisDuration, subtitleSentenceWindowEnd } from '../lib/dub-timeline.js';
 const spans = [
   {start:0,end:3,kind:'music',speaker:null},
   {start:3,end:8,kind:'speech',speaker:'A'},
@@ -104,3 +104,74 @@ assert.equal(knownQuietUntil(3, { lines: [], subtitles: null, spans: null }), nu
   const known = frag.map((c, i) => ({ ...c, speaker: i ? 'B' : 'A' }));
   assert.throws(() => validateDubTranslation({ lines: [{ ids: ['sub:36'], zh: '一句' }, { ids: ['sub:37'], zh: '' }] }, known), /不同说话人/);
 }
+
+// subtitleSpeaker tolerates breaths, backchannels and turn-boundary bleed.
+{
+  const sp = (start, end, speaker, extra = {}) => ({ start, end, kind: speaker || extra.overlap ? 'speech' : 'unknown', speaker: speaker || null, ...extra });
+  const cue = { start: 10, end: 14 };
+  const breath = subtitleSpeaker(cue, [sp(9, 11.5, 'A'), sp(11.5, 11.9, null), sp(11.9, 15, 'A')], 3);
+  assert.deepEqual(breath, { speaker: 'A', dominantSpeaker: 'A', overlap: false, crossSpeaker: false });
+  const backchannel = subtitleSpeaker(cue, [sp(9, 12, 'A'), sp(12, 12.1, null, { kind: 'speech', overlap: true }), sp(12.1, 15, 'A')], 3);
+  assert.equal(backchannel.speaker, 'A'); assert.equal(backchannel.overlap, false);
+  for (const bleed of [.07, .3]) {
+    const r = subtitleSpeaker(cue, [sp(9, 14 - bleed, 'A'), sp(14 - bleed, 16, 'B')], 3);
+    assert.equal(r.speaker, 'A'); assert.equal(r.crossSpeaker, false); assert.equal(r.dominantSpeaker, 'A');
+  }
+  const split = subtitleSpeaker(cue, [sp(8, 12, 'A'), sp(12, 16, 'B')], 7);
+  assert.equal(split.speaker, 'unassigned:subtitle:7'); assert.equal(split.crossSpeaker, true); assert(split.dominantSpeaker);
+  const unknown = subtitleSpeaker(cue, [sp(8, 16, null)], 5);
+  assert.deepEqual(unknown, { speaker: 'unassigned:subtitle:5', dominantSpeaker: null, overlap: false, crossSpeaker: false });
+  assert.equal(subtitleSpeaker(cue, [sp(13.95, 20, 'A')], 2).speaker, 'unassigned:subtitle:2', 'edge sliver at partial boundary');
+  assert.equal(subtitleSpeaker({ start: 0, end: .5 }, [sp(0, 1, 'A')], 0).speaker, 'A', 'short cue still attributed');
+}
+
+// reconcileAnalysisDuration: container vs decoded PCM drift.
+{
+  const mk = duration => ({ duration, spans: [{ start: 0, end: 10, kind: 'speech', speaker: 'A' }, { start: 10, end: duration, kind: 'speech', speaker: 'B' }] });
+  const longer = reconcileAnalysisDuration(mk(2016.51), 2017);
+  assert.deepEqual([longer.at(-1).start, longer.at(-1).end, longer.at(-1).kind], [2016.51, 2017, 'unknown']);
+  assert.equal(validateAnalysis({ duration: 2017, spans: longer }, 2017), longer);
+  const tail = { duration: 100, spans: [{ start: 0, end: 90, kind: 'speech', speaker: 'A' }, { start: 90, end: 100, kind: 'silence', speaker: null }] };
+  assert.equal(reconcileAnalysisDuration(tail, 100.4).at(-1).end, 100.4);
+  const appended = reconcileAnalysisDuration({ duration: 100, spans: [{ start: 0, end: 100, kind: 'speech', speaker: 'A' }] }, 100.4);
+  assert.deepEqual(appended.at(-1), { start: 100, end: 100.4, kind: 'unknown', speaker: null, speakers: [], overlap: false });
+  const shorter = reconcileAnalysisDuration(mk(2017.4), 2016.5);
+  assert.equal(shorter.at(-1).end, 2016.5);
+  assert.equal(validateAnalysis({ duration: 2016.5, spans: shorter }, 2016.5), shorter);
+  const trimmed = reconcileAnalysisDuration({ duration: 12, spans: [{ start: 0, end: 10, kind: 'speech', speaker: 'A' }, { start: 10, end: 11, kind: 'speech', speaker: 'B' }, { start: 11, end: 12, kind: 'speech', speaker: 'A' }] }, 10.5);
+  assert.deepEqual(trimmed.map(x => [x.start, x.end]), [[0, 10], [10, 10.5]]);
+  assert.throws(() => reconcileAnalysisDuration(mk(2016.51), 2020), /不一致/);
+  assert.throws(() => validateAnalysis(mk(2016.51), 2017), /不一致/, 'validateAnalysis stays strict');
+}
+console.log('PASS subtitleSpeaker tolerance and reconcileAnalysisDuration');
+
+{
+  // fitDub gentle pacing floor: ease down against the line's own span, never against borrowed silence.
+  const own = { start: 0, end: 4 };
+  assert.equal(fitDub(own, 3.6, 4).rate, 0.9);
+  assert.equal(fitDub(own, 2, 4).rate, 0.9, 'clamped at the 0.90 floor');
+  assert.equal(fitDub(own, 4, 5.5).rate, 1, 'borrowed silence does not slow the voice');
+  assert.equal(fitDub(own, 4, 5.5).slotEnd, 5.5);
+  const mid = fitDub(own, 3.8, 4).rate;
+  assert.ok(mid > 0.9 && mid < 1, `eases proportionally, got ${mid}`);
+  assert.equal(fitDub(own, 6, 4).rate, 1.12, 'speed-up ceiling preserved');
+  assert.equal(fitDub(own, 4.4, 4).rate, 1.1);
+  assert.equal(fitDub(own, 6, 4).holdSeconds, Math.max(0, 6 / 1.12 - 4));
+}
+{
+  const c = (id, start, end, src, extra = {}) => ({ id, start, end, src, ...extra });
+  const cueSet = [c('1', 8, 11.8, 'So the thing is'), c('2', 12.2, 13.4, 'that we need'), c('3', 13.6, 14.5, 'more time.'), c('4', 14.6, 16, 'Next one.')];
+  assert.equal(subtitleSentenceWindowEnd(cueSet, 8, 12, 60), 14.5, 'extends past the window edge to finish the sentence');
+  assert.equal(subtitleSentenceWindowEnd(cueSet, 8, 12, 60, { maxEnd: 14 }), 13.4, 'maxEnd stops before a cue that would exceed it');
+  assert.equal(subtitleSentenceWindowEnd(cueSet, 8, 12, 60, { maxExtra: 2 }), 13.4, 'maxExtra caps the extension');
+  assert.equal(subtitleSentenceWindowEnd(cueSet, 8, 12, 60, { maxSentenceSeconds: 5 }), 12, 'maxSentenceSeconds caps the run');
+  assert.equal(subtitleSentenceWindowEnd([c('1', 0, 5, 'Done.'), c('2', 5.1, 9, 'Next')], 0, 5, 60), 5, 'stops at a finished sentence');
+  const paused = [c('1', 8, 11.5, 'So the thing is'), c('2', 12.5, 14, 'later.')];
+  assert.equal(subtitleSentenceWindowEnd(paused, 8, 12, 60), 12, 'does not cross a >0.6s pause');
+  const speakers = [c('1', 8, 11.8, 'So the thing is', { speaker: 'A' }), c('2', 12.2, 14, 'later.', { speaker: 'B' })];
+  assert.equal(subtitleSentenceWindowEnd(speakers, 8, 12, 60), 12, 'does not cross known speakers');
+  const unknown = [c('1', 8, 11.8, 'So the thing is', { speaker: 'unassigned:subtitle:0' }), c('2', 12.2, 14, 'later.', { speaker: 'unassigned:subtitle:1' })];
+  assert.equal(subtitleSentenceWindowEnd(unknown, 8, 12, 60), 14);
+  assert.equal(subtitleSentenceWindowEnd(cueSet, 8, 12, 14), 13.4, 'clamped to duration');
+}
+console.log('PASS fitDub pacing floor and subtitleSentenceWindowEnd');

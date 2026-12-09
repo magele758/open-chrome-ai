@@ -51,6 +51,7 @@ import {
   onComposerChipAction,
   renderComposerChip,
   renderMediaChrome,
+  renderContext,
   toggleMiniPlayback,
   toggleVideoPicker,
 } from "./media-chrome.js";
@@ -70,6 +71,7 @@ import { copyText, nativeInstallCommand, paintNativeHostStatus, refreshNativeHos
 import { bindMessageScroll, bindSettingsPage, messageScroll, settingsPage } from "./panel-refs.js";
 import { initReviewView } from "./review-view.js";
 import { bindSavedGroupsPanel } from "./saved-groups-ui.js";
+import { bindStorageSettingsUi } from "./storage-settings-ui.js";
 import {
   abortAllSessionsSideChats,
   applySession,
@@ -115,18 +117,24 @@ import { bindPtcFlow } from "../flows/shopee/product-listing/sidepanel/flow-ui.j
 import { skillCommandText } from "../lib/slash.js";
 import {
   captureTab,
+  readVideoArticlePreset,
   startInterpret,
   startSummarizeVideo,
   startTranscribe,
+  startVideoToArticle,
+  stopVideoToArticle,
   toggleOriginalAudio,
+  writeVideoArticlePreset,
 } from "./video-actions.js";
+import { revokeAllArticleObjectUrls } from "./video-article-cards.js";
 import { ACTIVITY_KEY, clearActivity, readActivity } from "../lib/agent/inbox-activity.js";
 import { isResumableRun } from "../lib/agent/context.js";
 import { DELEGATE_STORAGE_KEY } from "../lib/agent/delegate.js";
 import { APPROVAL_STORAGE_KEY } from "../lib/agent/trust/approval-queue.js";
 import { cleanExpiredMediaArchives } from "../lib/audio-composer.js";
+import { runStorageMigrationOnce } from "../lib/storage-maintenance.js";
 import { injectVideo } from "../lib/chrome.js";
-import { debugLog, exportDebugLogFresh } from "../lib/debug-log.js";
+import { debugLog, exportDebugLogFresh, flushDebugLog, setDebugLogContext } from "../lib/debug-log.js";
 import { SYNC_APPLIED_MSG, SYNC_NOW_MSG, SYNC_STATUS_MSG } from "../lib/interpret-sync.js";
 import { testLangfuseConnection } from "../lib/langfuse.js";
 import { clearSavedHandle, pickLibraryFolder, setLibraryPath, syncPackToLibrary } from "../lib/library.js";
@@ -164,6 +172,7 @@ import { abortRecording } from "../lib/tab-audio.js";
 
 let focusSidebar = null;
 let pagePicker = null;
+let windowMailUi = null;
 let focusHandoffChain = Promise.resolve();
 
 function handoffTargetId(handoff) {
@@ -590,6 +599,8 @@ function wire() {
   on("btn-media-empty-queue", "click", () => utilityDock?.setDubTab?.("queue"));
   on("btn-media-empty-pick", "click", () => {
     utilityDock?.close?.("dub-queue");
+    // The picker lives under the chat composer; it is invisible from other views.
+    if (state.view !== "chat") setView("chat");
     document.dispatchEvent(new CustomEvent("pagelens:open-page-picker"));
   });
   on("btn-back-video", "click", () => backToVideoTab());
@@ -678,8 +689,72 @@ function wire() {
     startTranscribe({ force: capsReady });
   });
   $("btn-summarize-video")?.addEventListener("click", () => startSummarizeVideo());
+  const closeVideoArticlePopover = () => {
+    const pop = $("video-article-popover");
+    const caret = $("btn-video-article-preset");
+    if (pop) {
+      pop.hidden = true;
+      pop.classList.add("hidden");
+    }
+    caret?.setAttribute("aria-expanded", "false");
+  };
+  const runVideoArticleAction = () => {
+    closeVideoArticlePopover();
+    startVideoToArticle().catch((err) => {
+      console.error("[pagelens] video-article", err);
+      pushError("视频转图文失败：" + (err?.message || err));
+    });
+  };
+  $("btn-video-article")?.addEventListener("click", runVideoArticleAction);
+  $("btn-video-article-run-preset")?.addEventListener("click", (event) => {
+    event.stopPropagation();
+    runVideoArticleAction();
+  });
+  $("btn-video-article-preset")?.addEventListener("click", (event) => {
+    event.stopPropagation();
+    const pop = $("video-article-popover");
+    const caret = $("btn-video-article-preset");
+    if (!pop || !caret) return;
+    const willOpen = pop.hidden || pop.classList.contains("hidden");
+    pop.hidden = !willOpen;
+    pop.classList.toggle("hidden", !willOpen);
+    caret.setAttribute("aria-expanded", willOpen ? "true" : "false");
+    if (willOpen) pop.scrollIntoView?.({ block: "nearest" });
+  });
+  document.querySelectorAll("[data-v2a-style]").forEach((btn) => {
+    btn.addEventListener("click", (event) => {
+      event.stopPropagation();
+      writeVideoArticlePreset({ style: btn.getAttribute("data-v2a-style") });
+      renderContext();
+    });
+  });
+  document.querySelectorAll("[data-v2a-density]").forEach((btn) => {
+    btn.addEventListener("click", (event) => {
+      event.stopPropagation();
+      writeVideoArticlePreset({ density: btn.getAttribute("data-v2a-density") });
+      renderContext();
+    });
+  });
+  document.addEventListener("click", (event) => {
+    const pop = $("video-article-popover");
+    const caret = $("btn-video-article-preset");
+    if (!pop || pop.hidden) return;
+    if (pop.contains(event.target) || caret?.contains(event.target)) return;
+    closeVideoArticlePopover();
+  });
+  document.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape") return;
+    const pop = $("video-article-popover");
+    if (!pop || pop.hidden) return;
+    closeVideoArticlePopover();
+  });
+  $("btn-video-article-cancel")?.addEventListener("click", () => stopVideoToArticle());
+  window.addEventListener("pagelens:persist-session", () => {
+    persistSession();
+  });
   bindDubQueue(toggleDubPlayback);
   bindSavedGroupsPanel();
+  bindStorageSettingsUi();
   utilityDock?.sync?.();
   $("btn-interpret")?.addEventListener("click", () => {
     getSharedAudioContext();
@@ -1195,7 +1270,22 @@ function wire() {
   chrome.tabs?.onRemoved?.addListener((tabId) => {
     if (tabId === state.pinnedTabId) clearPinnedTab().catch(() => {});
   });
+  chrome.tabs?.onAttached?.addListener((tabId, attachInfo) => {
+    if (state.surfaceMode !== "tab" || tabId !== state.surfaceTabId) return;
+    const nextWindowId = attachInfo?.newWindowId;
+    if (!Number.isInteger(nextWindowId) || nextWindowId < 0 || nextWindowId === state.windowId) return;
+    state.windowId = nextWindowId;
+    setDebugLogContext({ windowId: nextWindowId });
+    initMarkdown(nextWindowId);
+    windowMailUi?.setWindowId?.(nextWindowId);
+    Promise.resolve(state.surfaceCoordinator?.updateWindowId?.(nextWindowId))
+      .then(() => refreshPeerCache())
+      .catch(() => {});
+    refreshTab().catch(() => {});
+  });
   window.addEventListener("pagehide", () => {
+    revokeAllArticleObjectUrls();
+    flushDebugLog();
     focusSidebar?.dispose?.();
     pagePicker?.dispose?.();
     state.surfaceCoordinator?.dispose?.();
@@ -1232,11 +1322,12 @@ async function boot() {
     try {
       const windowId = await resolveWindowId();
       initMarkdown(windowId);
-      bindWindowMail(windowId);
+      windowMailUi = bindWindowMail(windowId);
     } catch (err) {
       console.warn("[pagelens] initMarkdown", err);
     }
     await initSurfaceMode();
+    setDebugLogContext({ surfaceMode: state.surfaceMode, windowId: state.windowId, source: "pagelens-panel" });
     try {
       state.settings = (await applyOptionalLocalSettings()) || (await loadSettings());
       applyUiFont(state.settings.uiFont);
@@ -1249,6 +1340,7 @@ async function boot() {
     state.toolsExpanded = readUiPref("toolsExpanded", false);
     state.tasksExpanded = readUiPref("tasksExpanded", true);
     state.histSort = readHistorySortMode();
+    state.videoArticlePreset = readVideoArticlePreset();
     wire();
     syncHistSortControls(state.histSort);
     markWired();
@@ -1303,6 +1395,7 @@ async function boot() {
   }
   refreshTab().catch((err) => console.warn("[pagelens] tab", err));
   cleanExpiredMediaArchives().catch(() => {});
+  runStorageMigrationOnce().catch(() => {});
   chrome.runtime?.sendMessage?.({ type: SYNC_STATUS_MSG })?.then((res) => {
     if (!res?.status?.connected || !res?.status?.lastSyncAt) {
       chrome.runtime?.sendMessage?.({ type: SYNC_NOW_MSG, reason: "panel-boot" })?.catch?.(() => {});

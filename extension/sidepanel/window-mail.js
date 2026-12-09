@@ -13,15 +13,21 @@ export function extractTaskOrigin(text) {
 }
 
 export function windowMailTools(from, getCapsule, userMessageId, options = {}) {
+  const resolveFrom = async () => {
+    const value = typeof from === "function" ? await from() : from;
+    return value;
+  };
   const requestKey = callId => userMessageId && callId ? `${userMessageId}/${callId}` : undefined;
-  async function cancelDispatched(taskId) {
-    await chrome.runtime.sendMessage({ type: "pl.windowMail.cancel", from, id: taskId });
+  async function cancelDispatched(taskId, fromWindowId) {
+    const senderWindowId = fromWindowId ?? await resolveFrom();
+    await chrome.runtime.sendMessage({ type: "pl.windowMail.cancel", from: senderWindowId, id: taskId });
   }
   // 停止只取消这一条，任务已不是 running 时不再发送。
-  async function cancelIfStillRunning(taskId) {
-    const row = (await readWindowMail(from)).find(item => item.id === taskId && item.kind === "task");
+  async function cancelIfStillRunning(taskId, fromWindowId) {
+    const senderWindowId = fromWindowId ?? await resolveFrom();
+    const row = (await readWindowMail(senderWindowId)).find(item => item.id === taskId && item.kind === "task");
     if (row && row.status !== "running") return;
-    await cancelDispatched(taskId);
+    await cancelDispatched(taskId, senderWindowId);
   }
   const empty = { type: "object", properties: {}, additionalProperties: false };
   const target = { type: "object", properties: {
@@ -101,9 +107,10 @@ export function windowMailTools(from, getCapsule, userMessageId, options = {}) {
             await acquireOrigin(origin);
             held = true;
             signal?.throwIfAborted();
-            const entry = await sendWindowMail(from, null, "auto_task", text, capsule, `auto/${batch}/${index}`,
+            const currentFrom = await resolveFrom();
+            const entry = await sendWindowMail(currentFrom, null, "auto_task", text, capsule, `auto/${batch}/${index}`,
               policy.ephemeral === true ? { ephemeral: true, parentLeaseId: policy.parentLeaseId || null } : undefined);
-            return await waitForWindowResult(from, entry.id, signal);
+            return await waitForWindowResult(currentFrom, entry.id, signal);
           } catch (err) {
             signal?.throwIfAborted();
             return { text, status: "failed", result: err.message };
@@ -116,18 +123,26 @@ export function windowMailTools(from, getCapsule, userMessageId, options = {}) {
     },
     {
       name: "list_task_windows", description: "获取本窗口和可通信的普通窗口 ID。", parameters: empty,
-      execute: async () => JSON.stringify({ current: from, peers: await listPeerWindows(from) }),
+      execute: async () => {
+        const currentFrom = await resolveFrom();
+        return JSON.stringify({ current: currentFrom, peers: await listPeerWindows(currentFrom) });
+      },
     },
     {
       name: "read_window_inbox", description: "读取近期来往消息和回执。传入本窗口派发的 taskId 时会等待该任务的结果。",
       parameters: { ...empty, properties: { taskId: { type: "string" } } },
-      execute: async ({ taskId } = {}, { signal } = {}) => JSON.stringify(taskId
-        ? await waitForWindowResult(from, taskId, signal) : (await readWindowMail(from)).slice(0, 20)),
+      execute: async ({ taskId } = {}, { signal } = {}) => {
+        const currentFrom = await resolveFrom();
+        return JSON.stringify(taskId
+          ? await waitForWindowResult(currentFrom, taskId, signal) : (await readWindowMail(currentFrom)).slice(0, 20));
+      },
     },
     {
       name: "send_window_message", description: "把一条文本直接送到目标窗口的收件箱。", parameters: target,
-      execute: async ({ windowId, text }, { callId } = {}) =>
-        JSON.stringify(await sendWindowMail(from, windowId, "message", text, undefined, requestKey(callId))),
+      execute: async ({ windowId, text }, { callId } = {}) => {
+        const currentFrom = await resolveFrom();
+        return JSON.stringify(await sendWindowMail(currentFrom, windowId, "message", text, undefined, requestKey(callId)));
+      },
     },
     {
       name: "delegate_window_task", description: "请目标窗口用自己的标签完成任务，等待并返回结果。发起窗口可直接据此回答用户。",
@@ -136,18 +151,19 @@ export function windowMailTools(from, getCapsule, userMessageId, options = {}) {
       } },
       async execute({ windowId, text, background }, { signal, callId } = {}) {
         signal?.throwIfAborted();
-        const entry = await sendWindowMail(from, windowId, "task", text, getCapsule() || {}, requestKey(callId));
+        const currentFrom = await resolveFrom();
+        const entry = await sendWindowMail(currentFrom, windowId, "task", text, getCapsule() || {}, requestKey(callId));
         if (signal?.aborted) {
-          try { await cancelDispatched(entry.id); } catch { /* 中止优先于取消失败 */ }
+          try { await cancelDispatched(entry.id, currentFrom); } catch { /* 中止优先于取消失败 */ }
           signal.throwIfAborted();
         }
-        if (!background) return JSON.stringify(await waitForWindowResult(from, entry.id, signal));
+        if (!background) return JSON.stringify(await waitForWindowResult(currentFrom, entry.id, signal));
         const taskId = entry.id;
-        const onAbort = () => { cancelIfStillRunning(taskId).catch(() => {}); };
+        const onAbort = () => { cancelIfStillRunning(taskId, currentFrom).catch(() => {}); };
         signal?.addEventListener("abort", onAbort, { once: true });
         if (signal?.aborted) {
           signal.removeEventListener("abort", onAbort);
-          try { await cancelDispatched(taskId); } catch { /* 中止优先于取消失败 */ }
+          try { await cancelDispatched(taskId, currentFrom); } catch { /* 中止优先于取消失败 */ }
           signal.throwIfAborted();
         }
         return JSON.stringify({ taskId, status: entry.status });
@@ -163,17 +179,21 @@ export function bindWindowMail(windowId) {
   const log = document.getElementById("window-mail-log");
   const status = document.getElementById("window-mail-status");
   const summary = box.querySelector("summary");
-  box.dataset.windowId = String(windowId);
   const dockMeta = document.getElementById("dock-window-mail-meta");
-  if (dockMeta) dockMeta.textContent = `本窗口 #${windowId}`;
-  const title = `窗口协作 · 本窗口 ${windowId}`;
-  summary.textContent = title;
+  let currentWindowId = windowId;
   let revision = 0;
   let peerRevision = 0;
   let previous = "";
+  const titleText = () => `窗口协作 · 本窗口 ${currentWindowId}`;
+  function paintWindowLabels() {
+    box.dataset.windowId = String(currentWindowId);
+    if (dockMeta) dockMeta.textContent = `本窗口 #${currentWindowId}`;
+    summary.textContent = titleText();
+  }
+  paintWindowLabels();
   async function refreshPeers() {
     const current = ++peerRevision;
-    const peers = await listPeerWindows(windowId);
+    const peers = await listPeerWindows(currentWindowId);
     if (current !== peerRevision) return;
     const selected = select.value;
     select.replaceChildren(new Option(peers.length ? "选择接收窗口" : "暂无其他窗口", ""));
@@ -182,18 +202,20 @@ export function bindWindowMail(windowId) {
   }
   async function render() {
     const current = ++revision;
-    const entries = await readWindowMail(windowId);
+    const activeWindowId = currentWindowId;
+    const entries = await readWindowMail(activeWindowId);
     if (current !== revision) return;
-    const signature = JSON.stringify(entries.map(e => [e.id, e.status]));
+    const signature = JSON.stringify([activeWindowId, entries.map(e => [e.id, e.status])]);
     if (signature === previous) return;
     previous = signature;
     const latest = entries[0];
+    const title = titleText();
     if (latest) {
       const returned = latest.kind === "task" && latest.status !== "running";
       const source = returned ? latest.to : latest.from;
-      const peer = latest.from === windowId ? latest.to : latest.from;
+      const peer = latest.from === activeWindowId ? latest.to : latest.from;
       const label = latest.kind === "task" ? WORK_STATUS[latest.status] : "消息";
-      summary.textContent = `${title} · ${label} · ${source === windowId ? "发往" : "来自"}窗口 ${peer}`;
+      summary.textContent = `${title} · ${label} · ${source === activeWindowId ? "发往" : "来自"}窗口 ${peer}`;
     } else summary.textContent = title;
     const rows = entries.map(e => {
       const row = document.createElement("li");
@@ -213,7 +235,7 @@ export function bindWindowMail(windowId) {
   }
   const report = err => { status.textContent = err.message; };
   chrome.storage.onChanged.addListener((changes, area) => {
-    if (area === "session" && (changes[mailKey(windowId)] || changes[DELEGATE_STORAGE_KEY])) render().catch(report);
+    if (area === "session" && (changes[mailKey(currentWindowId)] || changes[DELEGATE_STORAGE_KEY])) render().catch(report);
   });
   box.addEventListener("toggle", () => { if (box.open) refreshPeers().catch(report); });
   chrome.windows.onCreated.addListener(() => refreshPeers().catch(report));
@@ -229,7 +251,7 @@ export function bindWindowMail(windowId) {
       const text = draft.value;
       sending = true;
       try {
-        await sendWindowMail(windowId, Number(select.value), button.dataset.kind, text);
+        await sendWindowMail(currentWindowId, Number(select.value), button.dataset.kind, text);
         if (draft.value === text) draft.value = "";
         status.textContent = button.dataset.kind === "task" ? "任务已派发，结果将在此显示。" : "消息已送达。";
       } catch (err) { report(err); }
@@ -238,4 +260,14 @@ export function bindWindowMail(windowId) {
   }
   render().catch(report);
   refreshPeers().catch(report);
+  return {
+    setWindowId(nextWindowId) {
+      if (!Number.isInteger(nextWindowId) || nextWindowId < 0 || nextWindowId === currentWindowId) return;
+      currentWindowId = nextWindowId;
+      previous = "";
+      paintWindowLabels();
+      render().catch(report);
+      refreshPeers().catch(report);
+    },
+  };
 }

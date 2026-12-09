@@ -210,4 +210,28 @@ assert.equal(endsSentence('Dr. Smith'), false);
 assert.equal(endsSentence('Done.'), true);
 assert.equal(hanCount('汉字abc'), 2);
 
+// Unassigned subtitle speakers are unknown, so they merge; known speakers never do.
+const unassigned = groupSentences([
+  cue('1', 0, 1, 'Hello', 'unassigned:subtitle:0'),
+  cue('2', 1.1, 2, 'there', 'unassigned:subtitle:1'),
+]);
+assert.equal(unassigned.length, 1);
+assert.equal(unassigned[0].id, '1+2');
+assert.equal(groupSentences([cue('1', 0, 1, 'Hello', 'A'), cue('2', 1.1, 2, 'there', 'unassigned:subtitle:1')]).length, 2);
+assert.equal(groupSentences([cue('1', 0, 1, 'Hello', 'A'), cue('2', 1.1, 2, 'there', 'B')]).length, 2);
+const unassignedCues = [cue('1', 0, 1, 'aaaa bbbb', 'unassigned:subtitle:0'), cue('2', 1.1, 2, 'cccc dddd', 'unassigned:subtitle:1')];
+const unassignedRestored = sentenceUnitsFromRestore(unassignedCues, { breaks: [], parts: ['aaaa bbbb cccc dddd'] });
+assert.equal(unassignedRestored.length, 1);
+assert.deepEqual(unassignedRestored[0].sourceIds, ['1', '2']);
+assert.equal(sentenceUnitsFromRestore([cue('1', 0, 1, 'aaaa', 'A'), cue('2', 1.1, 2, 'bbbb', 'unassigned:subtitle:1')], { breaks: [], parts: ['aaaa bbbb'] }).length, 2);
+
+// maxGap option bridges a mid-sentence breath, never a finished sentence; restore forwards it.
+const breath = [cue('1', 0, 1, 'Hello', 'A'), cue('2', 1.5, 2.5, 'there', 'A')];
+assert.equal(groupSentences(breath).length, 2);
+assert.equal(groupSentences(breath, { maxGap: 0.6 }).length, 1);
+assert.equal(groupSentences([cue('1', 0, 1, 'Hello.', 'A'), cue('2', 1.5, 2.5, 'World.', 'A')], { maxGap: 0.6 }).length, 2);
+assert.equal(groupSentences([cue('1', 0, 1, 'Hello', 'A'), cue('2', 1.7, 2.5, 'there', 'A')], { maxGap: 0.6 }).length, 2);
+assert.equal(sentenceUnitsFromRestore(breath, { breaks: [], parts: ['Hello there'] }).length, 2);
+assert.equal(sentenceUnitsFromRestore(breath, { breaks: [], parts: ['Hello there'] }, { maxGap: 0.6 }).length, 1);
+
 console.log('PASS sentences: speaker, overlap, gap, duration, punctuation, breaks');
