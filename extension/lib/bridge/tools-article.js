@@ -263,7 +263,9 @@ export function createArticleBridgeTools(env, { obj, trusted, withBusyRetry, pag
       throw new BridgeError(ERROR_CODES.BAD_ARGS, "至少需要指定一个目标平台。");
     }
 
-    const directHtml = String(args.wechatHtml ?? args.html ?? "").trim();
+    const directHtml = typeof args.wechatHtml === "string"
+      ? args.wechatHtml.trim()
+      : (typeof args.html === "string" ? args.html.trim() : "");
     const shouldReadDoocs = hasWechat && (
       args.fromDoocs === true || (!directHtml && args.fromDoocs !== false) || args.sourceTabId != null
     );
@@ -352,8 +354,10 @@ export function createArticleBridgeTools(env, { obj, trusted, withBusyRetry, pag
       throw new BridgeError(ERROR_CODES.BAD_ARGS, "至少需要指定一个目标平台。");
     }
 
-    const directHtml = String(args.wechatHtml ?? args.html ?? "").trim();
-    const directMarkdown = String(args.markdown ?? "").trim();
+    const directHtml = typeof args.wechatHtml === "string"
+      ? args.wechatHtml.trim()
+      : (typeof args.html === "string" ? args.html.trim() : "");
+    const directMarkdown = typeof args.markdown === "string" ? args.markdown.trim() : "";
     const shouldReadDoocs = args.fromDoocs === true
       || args.sourceTabId != null
       || (!directHtml && !directMarkdown && args.fromDoocs !== false);
@@ -531,7 +535,11 @@ export function createArticleBridgeTools(env, { obj, trusted, withBusyRetry, pag
       async execute(args, ctx) {
         ctx.authorizeUrl(`${WECHAT_ORIGIN}/`);
         const reconcile = env.reconcileArticleStatus || reconcileWechatDraftStatus;
-        const result = await reconcile(args || {}, { signal: ctx.signal });
+        const boundWindowId = Number.isInteger(ctx.taskBind?.windowId) ? ctx.taskBind.windowId : undefined;
+        const result = await reconcile(args || {}, {
+          signal: ctx.signal,
+          ...(boundWindowId != null ? { windowId: boundWindowId, requireWindowId: true } : {}),
+        });
         const payload = {
           ...result,
           summary: summarizeArticlePublishResult({ wechat: result }),

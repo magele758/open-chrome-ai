@@ -438,8 +438,17 @@ export function enforceTaskTokenGuards(record, request, ctx = {}) {
   const boundWindowId = Number.isInteger(bind.windowId) ? bind.windowId : null;
   const allowNewTabs = bind.allowNewTabs === true;
 
-  if (toolName === "open_tab" || toolName === "create_window" || toolName === "article_publish_draft") {
+  if (
+    toolName === "open_tab"
+    || toolName === "create_window"
+    || toolName === "article_publish_draft"
+    || (toolName === "article_publish_status" && args?.reverify === true)
+  ) {
+    const { hasWechat } = toolName === "article_publish_draft"
+      ? splitArticlePlatforms(args?.platforms, { defaultToWechat: true })
+      : { hasWechat: false };
     const createsTabs = toolName !== "article_publish_draft"
+      || hasWechat
       || !(args?.legacyDoocsCose === true && args?.confirmOtherPlatforms === false);
     if (createsTabs && !allowNewTabs) {
       throw new BridgeError(ERROR_CODES.TASK_SCOPE_VIOLATION, `任务 token 未允许新建标签或窗口（allowNewTabs=false）：${toolName}`, {

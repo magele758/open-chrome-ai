@@ -993,16 +993,63 @@ describe("built-in multi-platform publisher", { concurrency: 1 }, () => {
     assert.ok(flatDoocsUrls.includes("http://localhost:8080/"));
 
     // P1-1 & P1-5: cross-origin / cross-port / arbitrary source tab scraping must NEVER auto-allow
-    const { tabMatchesSourcePattern, willReadArticleSourceTab } = await import("../contracts.js");
+    const { tabMatchesSourcePattern, willReadArticleSourceTab, parseExplicitSourceUrl } = await import("../contracts.js");
     assert.equal(tabMatchesSourcePattern("http://localhost:8080/md", "localhost:8080"), true);
+    assert.equal(tabMatchesSourcePattern("https://localhost:8080/md", "localhost:8080"), false);
     assert.equal(tabMatchesSourcePattern("http://localhost:80/", "http://localhost"), true);
+    assert.equal(tabMatchesSourcePattern("http://localhost/", "localhost:80"), true);
+    assert.equal(tabMatchesSourcePattern("https://localhost/", "localhost:80"), false);
+    assert.equal(tabMatchesSourcePattern("https://localhost/", "localhost:443"), true);
+    assert.equal(tabMatchesSourcePattern("http://localhost/", "localhost:443"), false);
     assert.equal(tabMatchesSourcePattern("http://localhost:9999/", "http://localhost"), false);
     assert.equal(tabMatchesSourcePattern("http://localhost:9999/", "localhost"), false);
     assert.equal(tabMatchesSourcePattern("https://doocs.example:8443/md", "doocs.example"), false);
+    assert.equal(tabMatchesSourcePattern("http://doocs.example/md", "doocs.example"), false);
     assert.equal(tabMatchesSourcePattern("https://doocs.example/md", "doocs.example"), true);
+    assert.equal(parseExplicitSourceUrl("doocs.example"), "https://doocs.example/");
     assert.equal(tabMatchesSourcePattern("https://evil.com/?localhost:8080", "localhost:8080"), false);
     assert.equal(tabMatchesSourcePattern("https://mail.google.com/", "/"), false);
     assert.equal(tabMatchesSourcePattern("https://mail.google.com/", "https://"), false);
+
+    // Non-string falsy inline fields (wechatHtml: false / 0) must still trigger source-tab guards
+    assert.equal(willReadArticleSourceTab("article_multi_draft", { wechatHtml: false, tabUrlIncludes: "mail.google.com" }), true);
+    assert.equal(willReadArticleSourceTab("article_multi_draft", { wechatHtml: 0, tabUrlIncludes: "mail.google.com" }), true);
+
+    // Task Token allowNewTabs=false also blocks legacyDoocsCose+WeChat and article_publish_status(reverify=true)
+    assert.throws(
+      () => enforceTaskTokenGuards(
+        {
+          id: "tok-no-new-tabs-legacy-wechat",
+          kind: "task",
+          origins: ["https://mp.weixin.qq.com", "http://localhost:8080"],
+          egress: [],
+          bind: { allowNewTabs: false },
+          capsule: wechatOnlyCapsule,
+          taint: "clean",
+          delegationDepth: 1,
+        },
+        { tool: "article_publish_draft", args: { legacyDoocsCose: true, confirmOtherPlatforms: false } },
+        {},
+      ),
+      (err) => err?.code === ERROR_CODES.TASK_SCOPE_VIOLATION,
+    );
+    assert.throws(
+      () => enforceTaskTokenGuards(
+        {
+          id: "tok-no-new-tabs-reverify",
+          kind: "task",
+          origins: ["https://mp.weixin.qq.com"],
+          egress: [],
+          bind: { allowNewTabs: false },
+          capsule: wechatOnlyCapsule,
+          taint: "clean",
+          delegationDepth: 1,
+        },
+        { tool: "article_publish_status", args: { reverify: true } },
+        {},
+      ),
+      (err) => err?.code === ERROR_CODES.TASK_SCOPE_VIOLATION,
+    );
 
     // P1-4: legacyDoocsCose with inline content still marks source-tab access
     assert.equal(

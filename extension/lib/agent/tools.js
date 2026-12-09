@@ -1582,12 +1582,8 @@ export function createAgentTools(ctx) {
       async execute(args) {
         try {
           const input = { ...(args || {}), mode: "draft" };
-          const hasHtml = Boolean(String(input.wechatHtml ?? input.html ?? "").trim());
-          const shouldReadDoocs =
-            input.fromDoocs === true ||
-            input.sourceTabId != null ||
-            Boolean(input.tabUrlIncludes) ||
-            Boolean(input.sourceSelector);
+          const hasHtml = [input.wechatHtml, input.html].some((v) => typeof v === "string" && v.trim().length > 0);
+          const shouldReadDoocs = willReadArticleSourceTab("article_wechat_draft", input);
           let source = null;
           if (shouldReadDoocs) {
             const boundWindowId = ctx.getWindowId?.();
@@ -1716,11 +1712,7 @@ export function createAgentTools(ctx) {
           const input = { ...(args || {}) };
           if (!Array.isArray(input.platforms) || !input.platforms.length) input.platforms = ["微信公众号"];
           input.mode = input.mode === "publish" ? "publish" : "draft";
-          const hasContent = Boolean(String(input.wechatHtml || input.html || input.markdown || "").trim());
-          const shouldReadDoocs =
-            input.fromDoocs === true ||
-            input.sourceTabId != null ||
-            (!hasContent && input.fromDoocs !== false);
+          const shouldReadDoocs = willReadArticleSourceTab("article_multi_draft", input);
           let source = null;
           if (shouldReadDoocs) {
             const boundWindowId = ctx.getWindowId?.();

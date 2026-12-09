@@ -141,14 +141,33 @@ export const ARTICLE_INBOX_MAX_UTF8_BYTES = 900_000;
 export const WECHAT_DEFAULT_MIN_BODY_RATIO = 0.8;
 export const DEFAULT_ARTICLE_SOURCE_HOST = "localhost:8080";
 
+function effectivePort(u) {
+  return u.port || (u.protocol === "https:" ? "443" : "80");
+}
+
+function defaultSchemeForSchemeless(raw) {
+  const m = /^(\[[^\]]+\]|[^/:?#]+)(?::(\d+))?(?:[/?#]|$)/.exec(raw);
+  const host = (m?.[1] || "").toLowerCase();
+  const port = m?.[2] || "";
+  if (port === "443") return "https://";
+  if (port === "80") return "http://";
+  if (host === "localhost" || host === "127.0.0.1" || host === "[::1]" || /^\d+\.\d+\.\d+\.\d+$/.test(host)) {
+    return "http://";
+  }
+  return "https://";
+}
+
 /**
  * Parse an explicit http(s) source tab pattern (e.g. "localhost:8080" or "https://doocs.example/md").
  * Rejects wildcard/bare substrings like "/", "http", "https://", "com" that would match arbitrary tabs.
+ * Uses the exact same scheme/port normalization as tabMatchesSourcePattern so egress, capsule,
+ * and tab matching always agree on the exact origin.
  */
 export function parseExplicitSourceUrl(raw) {
   const s = String(raw || "").trim();
   if (!s || /^https?:?\/{0,2}$/i.test(s) || /^\/+$/.test(s)) return "";
-  const candidate = /^[a-z][a-z0-9+.-]*:\/\//i.test(s) ? s : `http://${s}`;
+  const hasScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(s);
+  const candidate = hasScheme ? s : `${defaultSchemeForSchemeless(s)}${s}`;
   try {
     const u = new URL(candidate);
     if (!/^https?:$/.test(u.protocol)) return "";
@@ -164,38 +183,32 @@ export function parseExplicitSourceUrl(raw) {
   }
 }
 
-function effectivePort(u) {
-  return u.port || (u.protocol === "https:" ? "443" : "80");
-}
-
 /**
- * Strictly match a browser tab URL against a source tab pattern by host/port/path prefix,
- * preventing query-string spoofing (e.g. https://evil.com/?localhost:8080), wildcard matches,
- * or cross-port matches when a pattern uses a default port.
+ * Strictly match a browser tab URL against a source tab pattern by exact origin (scheme + host +
+ * effective port) and optional path prefix. Guarantees 1:1 equivalence with parseExplicitSourceUrl.
  */
 export function tabMatchesSourcePattern(tabUrl, rawPattern) {
   const explicit = parseExplicitSourceUrl(rawPattern);
   if (!explicit) return false;
   try {
-    const trimmed = String(rawPattern || "").trim();
-    const hasScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed);
     const target = new URL(String(tabUrl || ""));
     const pattern = new URL(explicit);
     if (!/^https?:$/.test(target.protocol) || !/^https?:$/.test(pattern.protocol)) return false;
-    if (hasScheme) {
-      if (target.protocol !== pattern.protocol) return false;
-      if (effectivePort(target) !== effectivePort(pattern)) return false;
-    } else if (pattern.port) {
-      if (target.port !== pattern.port) return false;
-    } else if (target.port !== "") {
-      return false;
-    }
+    if (target.protocol !== pattern.protocol) return false;
+    if (effectivePort(target) !== effectivePort(pattern)) return false;
     if (target.hostname.toLowerCase() !== pattern.hostname.toLowerCase()) return false;
     if (pattern.pathname && pattern.pathname !== "/" && !target.pathname.startsWith(pattern.pathname)) return false;
     return true;
   } catch {
     return false;
   }
+}
+
+/** Whether args contain non-empty string inline body content (immune to non-string falsy values like false/0). */
+export function hasInlineArticleContent(args = {}) {
+  return [args?.wechatHtml, args?.html, args?.markdown].some(
+    (v) => typeof v === "string" && v.trim().length > 0,
+  );
 }
 
 /** Whether an article draft tool invocation will read or drive DOM content on an open source tab. */
@@ -210,6 +223,5 @@ export function willReadArticleSourceTab(toolName, args = {}) {
   if (toolName === "article_wechat_draft") {
     return Boolean(args?.tabUrlIncludes) || Boolean(args?.sourceSelector);
   }
-  const hasContent = Boolean(String(args?.wechatHtml ?? args?.html ?? args?.markdown ?? "").trim());
-  return !hasContent && args?.fromDoocs !== false;
+  return !hasInlineArticleContent(args) && args?.fromDoocs !== false;
 }
