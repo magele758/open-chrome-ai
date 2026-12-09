@@ -84,6 +84,7 @@ import {
   cosePublish,
   probeCompanions,
 } from "./companions.js";
+import { reconcileWechatDraftStatus, runWechatDraftWorkflow } from "../../flows/article-publish/runtime.js";
 import { searchArtifacts, readArtifactPage } from "./artifact-store.js";
 
 const NOTES_KEY = "pagelensNotes";
@@ -1495,7 +1496,7 @@ export function createAgentTools(ctx) {
     {
       name: "cose_publish",
       description:
-        "用 COSE 把一篇 Markdown 同步到指定平台草稿。只在用户明确要求「发到掘金/知乎/公众号」等时调用。platforms 用平台 id，如 zhihu、juejin、wechat、csdn。",
+        "用旧 COSE 桥把一篇 Markdown 同步到非微信平台草稿（如 zhihu、juejin、csdn）。微信公众号草稿必须使用 article_wechat_draft，禁止经旧 cose_publish 写入微信。",
       parameters: obj(
         {
           tabId: tabIdProp(),
@@ -1504,13 +1505,25 @@ export function createAgentTools(ctx) {
           platforms: {
             type: "array",
             items: { type: "string" },
-            description: "平台 id 列表",
+            description: "平台 id 列表（非微信平台，如 zhihu、juejin、csdn）",
           },
           desc: { type: "string", description: "摘要，可选" },
         },
         ["title", "markdown", "platforms"],
       ),
       async execute(args) {
+        const platforms = Array.isArray(args?.platforms) ? args.platforms : [];
+        const hasWechat = platforms.some((p) => /微信|公众号|wechat|weixin/i.test(String(p || "").trim()));
+        if (hasWechat) {
+          return toToolText({
+            ok: false,
+            code: "LEGACY_AUTO_WRITE_DISABLED",
+            state: "needs_review",
+            verified: false,
+            published: false,
+            error: "微信公众号草稿请改用 article_wechat_draft 工作流，禁止经旧 cose_publish 自动写入微信。",
+          });
+        }
         const tabId = await resolveTabId(ctx, args);
         return toToolText(
           await injectMain(tabId, cosePublish, [
@@ -1519,9 +1532,84 @@ export function createAgentTools(ctx) {
               markdown: args.markdown,
               platforms: args.platforms,
               desc: args.desc,
+              blockWechatAccounts: true,
             },
           ]),
         );
+      },
+    },
+    {
+      name: "article_wechat_draft",
+      description: "仅保存微信公众号草稿并独立回读核验 appmsgid，永久不点击发表。",
+      parameters: obj(
+        {
+          title: { type: "string", description: "文章标题" },
+          wechatHtml: { type: "string", description: "已渲染的微信 HTML。不要传 Markdown，也不要带 style 或 script" },
+          html: { type: "string", description: "wechatHtml 缺省时的 HTML" },
+          digest: { type: "string", description: "摘要，可选" },
+          author: { type: "string", description: "作者，可选" },
+          articleId: { type: "string", description: "稳定文章 id，可选" },
+          expectedAccountId: { type: "string", description: "期望公众号账号 id，可选" },
+          expectedAccountName: { type: "string", description: "期望公众号名称，可选" },
+          expectedImages: { type: "integer", minimum: 0, description: "期望图片数，可选" },
+          coverPolicy: { type: "string", enum: ["optional", "required"], description: "封面策略，默认 optional" },
+          id: { type: "string", description: "可选任务 id" },
+        },
+        ["title"],
+      ),
+      async execute(args) {
+        try {
+          return toToolText(
+            await runWechatDraftWorkflow(
+              { ...(args || {}), mode: "draft" },
+              {
+                cdp: cdpEnabled ? cdp : undefined,
+                cdpEnabled,
+                tabGate,
+                originPacer,
+                windowId: ctx.getWindowId?.(),
+                requireWindowId: ctx.requireWindowId === true,
+                signal: ctx.getAbortSignal?.(),
+              },
+            ),
+          );
+        } catch (err) {
+          return toToolText({
+            ok: false,
+            published: false,
+            code: err?.code || "INVALID_INPUT",
+            error: err?.message || String(err),
+          });
+        }
+      },
+    },
+    {
+      name: "article_wechat_status",
+      description: "只读查询并核对最近的微信公众号草稿任务状态。不改编辑器，不点击发表。",
+      parameters: obj({
+        runId: { type: "string", description: "草稿运行 id" },
+        articleId: { type: "string", description: "稳定文章 id" },
+        appmsgid: { type: "string", description: "已回读到的草稿 appmsgid" },
+        reverify: { type: "boolean", description: "为 true 时再做一次独立回读对账" },
+      }),
+      async execute(args) {
+        try {
+          return toToolText(
+            await reconcileWechatDraftStatus(args || {}, {
+              originPacer,
+              windowId: ctx.getWindowId?.(),
+              requireWindowId: ctx.requireWindowId === true,
+              signal: ctx.getAbortSignal?.(),
+            }),
+          );
+        } catch (err) {
+          return toToolText({
+            ok: false,
+            published: false,
+            code: err?.code || "INVALID_INPUT",
+            error: err?.message || String(err),
+          });
+        }
       },
     },
     {
@@ -2100,6 +2188,8 @@ export const TOOL_DOMAINS = {
     "automa_execute",
     "cose_accounts",
     "cose_publish",
+    "article_wechat_draft",
+    "article_wechat_status",
     "remember",
     "recall",
     "notify",
@@ -2164,6 +2254,7 @@ export async function resolveHitlTargetUrl(toolName, args = {}, { getTabId, getT
   }
   if (ORIGIN_SCOPED_NAV_TOOLS.has(toolName)) return String(args?.url || "").trim();
   if (toolName === "download_file") return String(args?.url || "").trim();
+  if (toolName === "article_wechat_draft" || toolName === "article_wechat_status") return "https://mp.weixin.qq.com/";
   if (!TAB_TARGET_TOOLS.has(toolName)) return "";
   const raw = args?.tabId;
   const tabId = raw != null && raw !== "" ? Number(raw) : getTabId?.();

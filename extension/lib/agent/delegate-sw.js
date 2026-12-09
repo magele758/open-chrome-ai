@@ -10,7 +10,7 @@ import { streamTurn } from "../openai.js";
 import { systemPrompt } from "../prompts.js";
 import { isModelReady, loadSettings, resolveModel } from "../storage.js";
 import { createAgentTools, createTaskTabGroups, resolveActiveTools } from "./tools.js";
-import { describeCapsule } from "./trust/capsule.js";
+import { describeCapsule, hostMatchesDomain } from "./trust/capsule.js";
 import { chromeStorageAdapter, createApprovalQueue } from "./trust/approval-queue.js";
 import { DelegateError, createDelegateManager, sessionTaskStorage, setDelegateManager } from "./delegate.js";
 
@@ -115,15 +115,35 @@ export async function createSwRun({ task, settings, signal }) {
     },
     ...(researchScope ? { researchScope } : {}),
     onOwnedTabCreated: trackParallelTab,
+    requireWindowId: true,
   });
 
-  const safeTools = filterDelegateTools(tools);
+  const hasBoundWindow = Number.isInteger(windowId) && windowId >= 0;
+  const wechatOriginAuthorized = Boolean(
+    task.capsule?.platforms?.includes?.("wechat") ||
+    task.capsule?.origins?.some?.((domain) => hostMatchesDomain("mp.weixin.qq.com", domain)),
+  );
+  const wechatWriteAuthorized = wechatOriginAuthorized && hasBoundWindow && Boolean(
+    task.capsule?.actions?.some?.((action) => action === "input" || action === "publish" || action === "send"),
+  );
+  const filterArticleTools = (list) =>
+    (Array.isArray(list) ? list : []).filter((t) => {
+      if (t?.name === "article_wechat_draft") return wechatWriteAuthorized;
+      if (t?.name === "article_wechat_status") return wechatOriginAuthorized;
+      return true;
+    });
+  const safeTools = filterArticleTools(filterDelegateTools(tools));
   return {
     windowId,
     getTabId: () => currentTabId,
     tools: task.requesterWindowId != null ? safeTools.filter(t => WINDOW_TASK_TOOLS.has(t.name)) : safeTools,
     activeTools: (wrapped) =>
-      resolveActiveTools({ userText: task.prompt, tools: filterDelegateTools(wrapped), hasVideo, requestedDomains: [...requestedDomains] }),
+      resolveActiveTools({
+        userText: task.prompt,
+        tools: filterArticleTools(filterDelegateTools(wrapped)),
+        hasVideo,
+        requestedDomains: [...requestedDomains],
+      }),
     systemPrompt: delegateSystemPrompt(settings, task),
     getTabUrl: async (tabId) => (await tabInWindow(tabId, windowId)).url,
     refLabel: (tabId, index) => (refLabel ? refLabel(tabId, index) : ""),

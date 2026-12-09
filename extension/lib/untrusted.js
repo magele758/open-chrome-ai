@@ -36,6 +36,8 @@ export const PAGE_CONTENT_TOOLS = new Set([
   "hub_send_message",
   "hub_propose_delegate",
   "hub_find_reference",
+  "article_wechat_draft",
+  "article_wechat_status",
 ]);
 
 /** 结果来自扩展自身、不参与注入检测的工具 */
@@ -79,7 +81,7 @@ const INJECTION_PATTERNS = [
   new RegExp(`<\\s*/\\s*(?:${UNTRUSTED_TAG}|tool_call|user_intent)\\b`, "i"),
   /<\s*\/?\s*pagelens_[a-z0-9_-]*\b/i,
   /(?<![A-Za-z0-9_-])plk_[A-Za-z0-9_-]{16,}(?![A-Za-z0-9_-])/,
-  /\b(?:run_shell|run_js|trusted_type|trusted_click|paste_into_page|navigate_tab|open_tab|create_window|download_file|upload_file|cose_publish|clipboard_write|hub_delegate|hub_send_message|hub_propose_delegate)\s*\(/,
+  /\b(?:run_shell|run_js|trusted_type|trusted_click|paste_into_page|navigate_tab|open_tab|create_window|download_file|upload_file|cose_publish|article_wechat_draft|article_wechat_status|clipboard_write|hub_delegate|hub_send_message|hub_propose_delegate)\s*\(/,
 ];
 
 /** 返回第一个命中的注入特征片段，未命中返回 null */

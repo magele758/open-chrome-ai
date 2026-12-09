@@ -165,6 +165,14 @@ export function checkEgress(toolName, args = {}, { targetUrl = "", policy } = {}
       });
       return bad ? hit("publish", "", `发布平台 ${bad} 不在声明的目的地里`) : { ok: true };
     }
+    case "article_wechat_draft": {
+      const url = targetUrl || "https://mp.weixin.qq.com/";
+      return allowed(url) ? { ok: true } : hit("input", url, "微信公众号草稿写入不在声明的目的地里");
+    }
+    case "article_wechat_status": {
+      const url = targetUrl || "https://mp.weixin.qq.com/";
+      return allowed(url) ? { ok: true } : hit("article_status", url, "微信公众号草稿状态查询/回读不在声明的目的地里");
+    }
     default:
       if (INPUT_DATA_TOOLS.has(toolName)) {
         if (targetUrl && allowed(targetUrl)) return { ok: true };
