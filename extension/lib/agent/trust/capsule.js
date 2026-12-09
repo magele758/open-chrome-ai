@@ -2,6 +2,7 @@
  * 意图胶囊：在任何页面内容进入上下文之前，从委托人（用户 prompt / 持 token 的外部 Agent）的指令里
  * 确定性地抽出授权范围。页面、PDF、字幕、工具结果永远不进入这里。
  */
+import { canonicalPlatformId } from "../../../flows/article-publish/contracts.js";
 import { ACTION_CATEGORIES, toolCategory, urlHost, urlOrigin } from "./tool-classes.js";
 
 export const CAPSULE_VERSION = 1;
@@ -315,12 +316,17 @@ function pathUnder(path, roots) {
   });
 }
 
-/** 对平台 id 或域名判断胶囊是否声明了该发布目标 */
+/** 对平台 id、中文别名或域名判断胶囊是否声明了该发布目标 */
 export function platformInCapsule(capsule, platform) {
-  const id = String(platform || "").toLowerCase();
+  const raw = String(platform || "").trim();
+  const id = canonicalPlatformId(raw) || raw.toLowerCase();
+  if (!id) return false;
   if (capsule.platforms.includes(id)) return true;
   const known = PLATFORM_BY_ID.get(id);
-  return Boolean(known && known.domains.some((d) => capsule.origins.some((o) => hostMatchesDomain(d, o))));
+  if (!known) return false;
+  return known.domains.some((d) =>
+    capsule.origins.some((o) => hostMatchesDomain(d, o) || hostMatchesDomain(o, d)),
+  );
 }
 
 export function platformDomains(platform) {
@@ -336,6 +342,18 @@ export function capsuleCovers(capsule, { toolName, args = {}, targetUrl = "", so
   const category = toolCategory(toolName, args);
   const has = (a) => capsule.actions.includes(a);
   const target = targetUrl || String(args?.url || "");
+  if (toolName === "article_multi_draft" || toolName === "article_publish_draft") {
+    const requested = Array.isArray(args?.platforms) && args.platforms.length ? args.platforms : ["微信公众号"];
+    const needsPublish = category === "publish";
+    if (needsPublish ? !has("publish") : (!has("input") && !has("publish") && !has("send"))) {
+      return { covered: false, why: needsPublish ? "未授权发布" : "未授权文章草稿写入" };
+    }
+    const missing = requested.filter((p) => !platformInCapsule(capsule, p));
+    if (missing.length) {
+      return { covered: false, why: `平台 ${missing.join("、")} 未授权` };
+    }
+    return { covered: true, why: needsPublish ? "发布到授权平台" : "写入授权平台草稿" };
+  }
   switch (category) {
     case "read":
       return { covered: true, why: "只读" };

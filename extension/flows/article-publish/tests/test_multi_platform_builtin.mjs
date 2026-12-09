@@ -831,4 +831,144 @@ describe("built-in multi-platform publisher", { concurrency: 1 }, () => {
       await rm(home, { recursive: true, force: true });
     }
   });
+
+  test("security boundaries: omitted accounts, task-token article_publish_draft, and multi-platform capsule/delegate checks", async () => {
+    const { decideToolCall } = await import("../../../lib/agent/trust/decide.js");
+    const { normalizeCapsule, capsuleCovers } = await import("../../../lib/agent/trust/capsule.js");
+    const { READ_ONLY_TOOLS, toolCategory } = await import("../../../lib/agent/trust/tool-classes.js");
+    const { enforceTaskTokenGuards } = await import("../../../lib/bridge/trust-guard.js");
+    const { resolveHitlTargetUrls } = await import("../../../lib/agent/tools.js");
+
+    assert.equal(READ_ONLY_TOOLS.has("article_platform_accounts"), false);
+    assert.equal(toolCategory("article_platform_accounts"), "read");
+
+    const wechatOnlyCapsule = normalizeCapsule({
+      principal: "agent",
+      origins: ["mp.weixin.qq.com"],
+      platforms: ["wechat"],
+      actions: ["input"],
+    });
+    const zhihuOnlyCapsule = normalizeCapsule({
+      principal: "agent",
+      origins: ["zhihu.com"],
+      platforms: ["zhihu"],
+      actions: ["input"],
+    });
+
+    // P1-01: article_platform_accounts with omitted platforms MUST NOT bypass egress when tainted/unattended
+    const explicitDenied = decideToolCall({
+      toolName: "article_platform_accounts",
+      args: { platforms: ["知乎"] },
+      capsule: wechatOnlyCapsule,
+      taint: "high",
+      attended: false,
+      userUrl: "https://mp.weixin.qq.com/",
+    });
+    assert.equal(explicitDenied.decision, "deny");
+    assert.equal(explicitDenied.code, ERROR_CODES.EGRESS_NOT_ALLOWED);
+
+    const omittedDenied = decideToolCall({
+      toolName: "article_platform_accounts",
+      args: {},
+      capsule: wechatOnlyCapsule,
+      taint: "high",
+      attended: false,
+      userUrl: "https://mp.weixin.qq.com/",
+    });
+    assert.equal(omittedDenied.decision, "deny");
+    assert.equal(omittedDenied.code, ERROR_CODES.EGRESS_NOT_ALLOWED);
+
+    const accountUrls = await resolveHitlTargetUrls("article_platform_accounts", {});
+    assert.equal(accountUrls.length, 9);
+
+    // P1-02: Task Token guards on article_publish_draft honor requested platforms without aliasing to WeChat
+    assert.throws(
+      () => enforceTaskTokenGuards(
+        {
+          id: "tok-wechat-only",
+          kind: "task",
+          origins: ["https://mp.weixin.qq.com", "https://zhuanlan.zhihu.com"],
+          egress: [],
+          capsule: wechatOnlyCapsule,
+          taint: "data",
+          delegationDepth: 1,
+        },
+        { tool: "article_publish_draft", args: { platforms: ["知乎"], title: "T", markdown: "# hi" } },
+        {},
+      ),
+      (err) => err?.code === ERROR_CODES.TASK_SCOPE_VIOLATION,
+    );
+
+    const zhihuAllowed = enforceTaskTokenGuards(
+      {
+        id: "tok-zhihu-only",
+        kind: "task",
+        origins: ["https://www.zhihu.com", "https://zhuanlan.zhihu.com"],
+        egress: [],
+        capsule: zhihuOnlyCapsule,
+        taint: "data",
+        delegationDepth: 1,
+      },
+      { tool: "article_publish_draft", args: { platforms: ["知乎"], title: "T", markdown: "# hi" } },
+      {},
+    );
+    assert.equal(zhihuAllowed.ok, true);
+    assert.equal(zhihuAllowed.decision?.decision, "allow");
+
+    // Task Token article_publish_draft with mode="publish" on Zhihu requires confirmation
+    assert.throws(
+      () => enforceTaskTokenGuards(
+        {
+          id: "tok-zhihu-pub",
+          kind: "task",
+          origins: ["https://www.zhihu.com", "https://zhuanlan.zhihu.com"],
+          egress: [],
+          capsule: normalizeCapsule({ principal: "agent", origins: ["zhihu.com"], platforms: ["zhihu"], actions: ["input", "publish"] }),
+          taint: "data",
+          delegationDepth: 1,
+        },
+        { tool: "article_publish_draft", args: { platforms: ["知乎"], mode: "publish", title: "T", markdown: "# hi" } },
+        {},
+      ),
+      (err) => err?.code === ERROR_CODES.CONFIRMATION_REQUIRED,
+    );
+
+    // P1-03: article_multi_draft with mixed platforms MUST check all platforms in capsuleCovers, decideToolCall, and resolveHitlTargetUrls
+    const mixedCover = capsuleCovers(wechatOnlyCapsule, {
+      toolName: "article_multi_draft",
+      args: { platforms: ["微信公众号", "知乎"], title: "T", wechatHtml: "<p>hi</p>" },
+      targetUrl: "https://mp.weixin.qq.com/",
+    });
+    assert.equal(mixedCover.covered, false);
+
+    const mixedDecide = decideToolCall({
+      toolName: "article_multi_draft",
+      args: { platforms: ["微信公众号", "知乎"], title: "T", wechatHtml: "<p>hi</p>" },
+      targetUrl: "https://mp.weixin.qq.com/",
+      userUrl: "https://mp.weixin.qq.com/",
+      tokenEgress: ["https://zhihu.com", "https://zhuanlan.zhihu.com"],
+      capsule: wechatOnlyCapsule,
+      taint: "data",
+      attended: false,
+    });
+    assert.equal(mixedDecide.inCapsule, false);
+    assert.equal(mixedDecide.decision, "deny");
+
+    const draftTargetChecks = await resolveHitlTargetUrls("article_multi_draft", {
+      platforms: ["微信公众号", "知乎"],
+      title: "T",
+      wechatHtml: "<p>hi</p>",
+    });
+    const flatDraftUrls = draftTargetChecks.flatMap((c) => c.urls);
+    assert.ok(flatDraftUrls.includes("https://mp.weixin.qq.com/"));
+    assert.ok(flatDraftUrls.includes("https://zhuanlan.zhihu.com/write"));
+
+    const doocsTargetChecks = await resolveHitlTargetUrls("article_multi_draft", {
+      platforms: ["微信公众号"],
+      fromDoocs: true,
+    });
+    const flatDoocsUrls = doocsTargetChecks.flatMap((c) => c.urls);
+    assert.ok(flatDoocsUrls.includes("https://mp.weixin.qq.com/"));
+    assert.ok(flatDoocsUrls.includes("http://localhost:8080/"));
+  });
 });

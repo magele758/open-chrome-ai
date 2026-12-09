@@ -96,7 +96,7 @@ import {
   listBuiltinPlatforms,
   runMultiPlatformPublish,
 } from "../../flows/article-publish/multi-platform-runtime.js";
-import { canonicalPlatformId } from "../../flows/article-publish/contracts.js";
+import { BUILTIN_MULTI_PLATFORM_IDS, canonicalPlatformId } from "../../flows/article-publish/contracts.js";
 import { searchArtifacts, readArtifactPage } from "./artifact-store.js";
 
 const NOTES_KEY = "pagelensNotes";
@@ -2423,7 +2423,7 @@ export async function resolveHitlTargetUrl(toolName, args = {}, { getTabId, getT
     const ids = wanted.map((p) => canonicalPlatformId(p)).filter(Boolean);
     if (ids.includes("wechat")) return "https://mp.weixin.qq.com/";
     const first = listBuiltinPlatforms().find((p) => p.id === ids[0]);
-    return String(first?.url || first?.publishUrl || "");
+    return String(first?.publishUrl || first?.url || "");
   }
   if (!TAB_TARGET_TOOLS.has(toolName)) return "";
   const raw = args?.tabId;
@@ -2434,6 +2434,64 @@ export async function resolveHitlTargetUrl(toolName, args = {}, { getTabId, getT
   } catch {
     return "";
   }
+}
+
+/**
+ * 解析工具调用涉及的全部目标 URL 校验项（多平台工具会返回全部目标平台及 Doocs 源页）。
+ * 每项为 `{ label, urls }`；调用方需确保每一项至少有一个 http(s) URL 落入授权范围。
+ */
+export async function resolveHitlTargetUrls(toolName, args = {}, opts = {}) {
+  if (toolName === "article_multi_draft") {
+    const catalog = new Map(listBuiltinPlatforms().map((p) => [p.id, p]));
+    const wanted = Array.isArray(args?.platforms) && args.platforms.length ? args.platforms : ["微信公众号"];
+    const checks = [];
+    for (const rawLabel of wanted) {
+      const id = canonicalPlatformId(rawLabel);
+      if (id === "wechat") {
+        checks.push({ label: String(rawLabel), urls: ["https://mp.weixin.qq.com/"] });
+        continue;
+      }
+      const desc = id ? catalog.get(id) : null;
+      const urls = desc?.publishUrl ? [desc.publishUrl] : [];
+      checks.push({ label: String(rawLabel), urls });
+    }
+    const hasContent = Boolean(String(args?.wechatHtml || args?.html || args?.markdown || "").trim());
+    const shouldReadDoocs =
+      args?.fromDoocs === true ||
+      args?.sourceTabId != null ||
+      (!hasContent && args?.fromDoocs !== false);
+    if (shouldReadDoocs) {
+      let doocsUrl = "";
+      if (args?.sourceTabId != null && typeof opts.getTabUrl === "function") {
+        try {
+          doocsUrl = String((await opts.getTabUrl(Number(args.sourceTabId))) || "").trim();
+        } catch {
+          doocsUrl = "";
+        }
+      } else {
+        const rawHost = String(args?.tabUrlIncludes || DEFAULT_DOOCS_URL_INCLUDES).trim() || DEFAULT_DOOCS_URL_INCLUDES;
+        doocsUrl = /^[a-z][a-z0-9+.-]*:\/\//i.test(rawHost) ? rawHost : `http://${rawHost}/`;
+      }
+      checks.push({ label: "Doocs", urls: doocsUrl ? [doocsUrl] : [] });
+    }
+    return checks;
+  }
+  if (toolName === "article_platform_accounts") {
+    const catalog = new Map(listBuiltinPlatforms().map((p) => [p.id, p]));
+    const wanted = Array.isArray(args?.platforms) && args.platforms.length
+      ? args.platforms
+      : ["wechat", ...BUILTIN_MULTI_PLATFORM_IDS];
+    return wanted.map((rawLabel) => {
+      const id = canonicalPlatformId(rawLabel);
+      const desc = id ? catalog.get(id) : null;
+      const urls = desc ? [...new Set([desc.url, desc.publishUrl].filter(Boolean))] : [];
+      return { label: String(rawLabel), urls };
+    });
+  }
+  const single = typeof opts.fallbackTargetUrl === "string"
+    ? opts.fallbackTargetUrl
+    : await resolveHitlTargetUrl(toolName, args, opts);
+  return /^https?:/i.test(single) ? [{ label: toolName, urls: [single] }] : [];
 }
 
 /** HITL 判定：按来源授权（胶囊 / 污点 / 出站 / 不可逆清单），见 trust/decide.js */

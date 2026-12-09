@@ -13,7 +13,7 @@
 
 import { withWindowTask } from "../window-scope.js";
 import { createKernelAgentLoop } from "./loop-kernel.js";
-import { resolveHitlTargetUrl } from "./tools.js";
+import { resolveHitlTargetUrl, resolveHitlTargetUrls } from "./tools.js";
 import { describeCapsule, extractCapsule, normalizeCapsule } from "./trust/capsule.js";
 import { CONFIRMATION_REQUIRED, NEEDS_WIDER_AUTHORIZATION, decideToolCall, formatTrustDenial } from "./trust/decide.js";
 import { createTaintState, ingestData, markHighTaint, taintLevel } from "./trust/taint.js";
@@ -339,12 +339,24 @@ export function createDelegateManager({
         getTabId: run.getTabId || (() => task.tabId),
         getTabUrl: run.getTabUrl,
       });
-      if (/^https?:/i.test(targetUrl) && typeof session?.allowUrl === "function" && !session.allowUrl(targetUrl)) {
-        const denial = { code: "ORIGIN_NOT_ALLOWED", reason: `${targetUrl} 不在委托方可访问的 origin 范围内。[${toolName}]` };
-        task.denied.push({ toolName, code: denial.code, reason: clip(denial.reason) });
-        if (task.denied.length > 20) task.denied.shift();
-        addStep(task, { kind: "blocked", name: toolName, code: denial.code, summary: clip(denial.reason) });
-        return { allow: false, reason: formatTrustDenial(denial) };
+      if (typeof session?.allowUrl === "function") {
+        const targetChecks = await resolveHitlTargetUrls(toolName, args, {
+          getTabId: run.getTabId || (() => task.tabId),
+          getTabUrl: run.getTabUrl,
+          fallbackTargetUrl: targetUrl,
+        });
+        for (const check of targetChecks) {
+          const urls = (check.urls || []).filter((u) => /^https?:/i.test(u));
+          const allowed = urls.length > 0 && urls.some((u) => session.allowUrl(u));
+          if (!allowed) {
+            const deniedTarget = urls[0] || check.label || targetUrl || "(未知目标)";
+            const denial = { code: "ORIGIN_NOT_ALLOWED", reason: `${deniedTarget} 不在委托方可访问的 origin 范围内。[${toolName}]` };
+            task.denied.push({ toolName, code: denial.code, reason: clip(denial.reason) });
+            if (task.denied.length > 20) task.denied.shift();
+            addStep(task, { kind: "blocked", name: toolName, code: denial.code, summary: clip(denial.reason) });
+            return { allow: false, reason: formatTrustDenial(denial) };
+          }
+        }
       }
       const refTab = args?.tabId != null && args?.tabId !== "" ? Number(args.tabId) : (run.getTabId?.() ?? task.tabId);
       if (typeof session?.tabLease === "function" && !READ_ONLY_TOOLS.has(toolName)) {

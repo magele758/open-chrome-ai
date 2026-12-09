@@ -161,24 +161,14 @@ function checkArticlePublishEgress(args, allowed, where, { doocsFallback }) {
   const publishMode = args?.mode === "publish";
   const doocsUrl = doocsPageUrl(args);
   const doocsAllowed = allowed(doocsUrl);
+  const explicitLegacyDoocs = args?.legacyDoocsCose === true || typeof args?.confirmOtherPlatforms === "boolean";
 
-  if (doocsFallback && args?.legacyDoocsCose === true) {
-    if (args?.confirmOtherPlatforms === true && !doocsAllowed) {
+  if (doocsFallback && explicitLegacyDoocs && !publishMode) {
+    if (!doocsAllowed) {
       return hit("publish", doocsUrl, `Doocs 多平台发布页 ${where(doocsUrl)} 不在声明的目的地里`);
     }
     return { ok: true };
   }
-
-  if (publishMode) {
-    for (const item of builtin) {
-      if (!platformDestinationAllowed(item.id, allowed)) {
-        const domains = platformDomains(item.id);
-        return hit("publish", domains[0] ? `https://${domains[0]}/` : "", `发布平台 ${item.label} 不在声明的目的地里`);
-      }
-    }
-  }
-
-  if (doocsFallback && doocsAllowed && !publishMode) return { ok: true };
 
   for (const item of builtin) {
     if (!platformDestinationAllowed(item.id, allowed)) {
@@ -271,9 +261,17 @@ export function checkEgress(toolName, args = {}, { targetUrl = "", policy } = {}
       return checkArticlePublishEgress(args, allowed, where, { doocsFallback: true });
     case "article_multi_draft":
       return checkArticlePublishEgress(args, allowed, where, { doocsFallback: false });
-    case "article_publish_accounts":
-    case "article_platform_accounts": {
+    case "article_publish_accounts": {
       const requested = Array.isArray(args?.platforms) ? args.platforms : [];
+      if (!requested.length) {
+        const all = ["wechat", ...BUILTIN_MULTI_PLATFORM_IDS];
+        const anyAllowed = all.some((id) =>
+          id === "wechat" ? allowed("https://mp.weixin.qq.com/") : platformDestinationAllowed(id, allowed),
+        );
+        return anyAllowed
+          ? { ok: true }
+          : hit("article_status", "https://mp.weixin.qq.com/", "当前授权来源不包含任何内置文章平台，无法检查账号状态");
+      }
       for (const rawLabel of requested) {
         const id = canonicalPlatformId(rawLabel);
         if (id === "wechat") {
@@ -282,8 +280,41 @@ export function checkEgress(toolName, args = {}, { targetUrl = "", policy } = {}
           }
           continue;
         }
-        if (id && !platformDestinationAllowed(id, allowed)) {
-          const domains = platformDomains(id);
+        if (id) {
+          if (!platformDestinationAllowed(id, allowed)) {
+            const domains = platformDomains(id);
+            return hit("article_status", domains[0] ? `https://${domains[0]}/` : "", `平台 ${rawLabel} 账号状态检查不在声明的目的地里`);
+          }
+          continue;
+        }
+        const domains = platformDomains(String(rawLabel || "").toLowerCase());
+        if (!domains.length || !domains.some((d) => allowed(`https://${d}`))) {
+          return hit("article_status", domains[0] ? `https://${domains[0]}/` : "", `平台 ${rawLabel} 账号状态检查不在声明的目的地里`);
+        }
+      }
+      return { ok: true };
+    }
+    case "article_platform_accounts": {
+      const requested = Array.isArray(args?.platforms) && args.platforms.length
+        ? args.platforms
+        : ["wechat", ...BUILTIN_MULTI_PLATFORM_IDS];
+      for (const rawLabel of requested) {
+        const id = canonicalPlatformId(rawLabel);
+        if (id === "wechat") {
+          if (!allowed("https://mp.weixin.qq.com/")) {
+            return hit("article_status", "https://mp.weixin.qq.com/", "微信公众号账号状态检查不在声明的目的地里");
+          }
+          continue;
+        }
+        if (id) {
+          if (!platformDestinationAllowed(id, allowed)) {
+            const domains = platformDomains(id);
+            return hit("article_status", domains[0] ? `https://${domains[0]}/` : "", `平台 ${rawLabel} 账号状态检查不在声明的目的地里`);
+          }
+          continue;
+        }
+        const domains = platformDomains(String(rawLabel || "").toLowerCase());
+        if (!domains.length || !domains.some((d) => allowed(`https://${d}`))) {
           return hit("article_status", domains[0] ? `https://${domains[0]}/` : "", `平台 ${rawLabel} 账号状态检查不在声明的目的地里`);
         }
       }

@@ -164,7 +164,6 @@ const BRIDGE_READ_ONLY_TOOLS = new Set([
 ]);
 
 const TASK_TRUST_ALIASES = Object.freeze({
-  article_publish_draft: "article_wechat_draft",
   article_publish_status: "article_wechat_status",
   article_publish_accounts: "article_platform_accounts",
   set_input_value: "fill",
