@@ -1,0 +1,617 @@
+/* Suno 音乐创作面板。只使用侧栏暖色编辑令牌，色值仅作回退。 */
+
+.suno-music-dialog {
+  box-sizing: border-box;
+  width: min(480px, calc(100% - 24px));
+  max-height: calc(100% - 24px);
+  margin: auto;
+  padding: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--line, #e6e1d8);
+  border-radius: 12px;
+  color: var(--ink, #1c1917);
+  background: var(--surface, #ffffff);
+  font: var(--ui-font, 13px)/1.5 "PingFang SC", "Hiragino Sans GB", "Noto Sans SC", ui-sans-serif, system-ui, sans-serif;
+}
+
+.suno-music-dialog::backdrop { background: #1c191766; }
+
+.suno-music-heading,
+.suno-music-statusbar,
+.suno-music-alert,
+.suno-music-steps,
+.suno-music-footer { flex-shrink: 0; }
+
+.suno-music-heading {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--line, #e6e1d8);
+}
+
+.suno-music-heading h2 {
+  margin: 0;
+  min-width: 0;
+  overflow: hidden;
+  font-size: 16px;
+  font-weight: 600;
+  line-height: 1.35;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.suno-music-heading svg {
+  display: block;
+  inline-size: 16px;
+  block-size: 16px;
+}
+
+.suno-music-body {
+  flex: 1;
+  overflow: auto;
+  padding: 12px 14px;
+  display: grid;
+  gap: 10px;
+  align-content: start;
+  overscroll-behavior: contain;
+}
+
+.suno-music-dialog [hidden] { display: none; }
+
+[hidden] { display: none; }
+
+.suno-music-dialog :focus-visible {
+  outline: 2px solid var(--accent, #c45c26);
+  outline-offset: 2px;
+}
+
+/* 状态栏 */
+
+.suno-music-statusbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 14px;
+  background: var(--bg, #f7f6f2);
+  border-bottom: 1px solid var(--line, #e6e1d8);
+  font-size: 12px;
+  color: var(--muted, #78716c);
+}
+
+.suno-music-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  padding: 2px 8px;
+  border: 1px solid var(--line, #e6e1d8);
+  border-radius: 999px;
+  background: var(--surface, #ffffff);
+  overflow-wrap: anywhere;
+}
+
+.suno-music-pill::before {
+  content: "";
+  flex: none;
+  inline-size: 7px;
+  block-size: 7px;
+  border-radius: 50%;
+  background: var(--muted, #78716c);
+}
+
+.suno-music-pill.is-ok::before { background: var(--ok, #3f7d4e); }
+
+.suno-music-pill.is-warn::before { background: var(--accent, #c45c26); }
+
+.suno-music-pill.is-bad {
+  color: var(--danger, #b42318);
+  border-color: var(--danger-line, #e4b4b0);
+}
+
+.suno-music-pill.is-bad::before { background: var(--danger, #b42318); }
+
+.suno-music-alert {
+  margin: 0;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--danger-line, #e4b4b0);
+  background: var(--danger-bg, #fff7f6);
+  color: var(--danger, #b42318);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.suno-music-alert[role="alert"] { font-weight: 600; }
+
+/* 步骤指示 */
+
+.suno-music-steps {
+  display: flex;
+  gap: 6px;
+  padding: 8px 14px 0;
+  font-size: 12px;
+}
+
+.suno-music-step {
+  flex: 1;
+  min-width: 0;
+  min-height: 30px;
+  padding: 6px 8px;
+  border: 0;
+  border-bottom: 2px solid var(--line, #e6e1d8);
+  border-radius: 0;
+  background: none;
+  color: var(--muted, #78716c);
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.suno-music-step[aria-current="step"] {
+  color: var(--ink, #1c1917);
+  border-bottom-color: var(--accent, #c45c26);
+  font-weight: 600;
+}
+
+/* 字段 */
+
+.suno-music-field {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 3px 8px;
+  align-items: baseline;
+  font-size: 12px;
+  color: var(--muted, #78716c);
+}
+
+.suno-music-field > .suno-music-count {
+  justify-self: end;
+  font-variant-numeric: tabular-nums;
+}
+
+.suno-music-field > .suno-music-count[data-over] {
+  color: var(--danger, #b42318);
+  font-weight: 600;
+}
+
+.suno-music-field :is(input, textarea, select) {
+  grid-column: 1 / -1;
+  width: 100%;
+  box-sizing: border-box;
+  min-height: 32px;
+  padding: 5px 7px;
+  border: 1px solid var(--line, #e6e1d8);
+  border-radius: 7px;
+  background: var(--surface, #ffffff);
+  color: var(--ink, #1c1917);
+  font: inherit;
+}
+
+.suno-music-field textarea {
+  resize: vertical;
+  line-height: 1.55;
+}
+
+.suno-music-lyrics,
+.suno-music-field textarea.suno-music-lyrics {
+  font-family: var(--reading-font, "LXGW WenKai", "Songti SC", "PingFang SC", serif);
+  font-size: calc(var(--ui-font, 13px) + 1px);
+  min-height: 180px;
+}
+
+.suno-music-field :is(input, textarea, select):focus-visible {
+  outline: 2px solid var(--accent, #c45c26);
+  outline-offset: 2px;
+}
+
+.suno-music-field :is(input[type="checkbox"], input[type="radio"]) {
+  grid-column: auto;
+  width: 14px;
+  min-height: 0;
+  margin: 2px 0 0;
+  padding: 0;
+  accent-color: var(--accent, #c45c26);
+}
+
+.suno-music-field input[type="range"] {
+  padding: 0;
+  accent-color: var(--accent, #c45c26);
+}
+
+/* chips（预设 / 标签插入） */
+
+.suno-music-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.suno-music-chip {
+  padding: 4px 10px;
+  min-height: 28px;
+  border: 1px solid var(--line, #e6e1d8);
+  border-radius: 999px;
+  background: var(--surface, #ffffff);
+  color: var(--ink, #1c1917);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.suno-music-chip:hover:not(:disabled) {
+  background: var(--surface-hover, var(--bg, #f7f6f2));
+}
+
+.suno-music-chip[aria-pressed="true"] {
+  border-color: var(--accent, #c45c26);
+  background: var(--accent-soft, #f4e4d7);
+}
+
+.suno-music-chip:disabled {
+  opacity: .55;
+  cursor: default;
+}
+
+.suno-music-chip.is-tag {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+/* 模式分段：自定义 / 简单 */
+
+.suno-music-mode-seg {
+  display: flex;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--line, #e6e1d8);
+  border-radius: 8px;
+  background: var(--bg, #f7f6f2);
+}
+
+.suno-music-mode-seg > button {
+  flex: 1 1 0;
+  min-height: 30px;
+  padding: 4px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted, #78716c);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.suno-music-mode-seg > button:hover:not(:disabled, [aria-pressed="true"]) {
+  background: var(--surface-hover, var(--surface, #ffffff));
+}
+
+.suno-music-mode-seg > button[aria-pressed="true"] {
+  background: var(--surface, #ffffff);
+  color: var(--ink, #1c1917);
+  font-weight: 600;
+  box-shadow: inset 0 0 0 1px var(--strong-line, var(--line, #e6e1d8));
+}
+
+.suno-music-mode-seg > button:disabled {
+  opacity: .55;
+  cursor: default;
+}
+
+/* 高级折叠 */
+
+.suno-music-advanced {
+  border: 1px solid var(--line, #e6e1d8);
+  border-radius: 8px;
+  background: var(--bg, #f7f6f2);
+}
+
+.suno-music-advanced > summary {
+  padding: 8px 10px;
+  color: var(--ink, #1c1917);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.suno-music-advanced > :not(summary) {
+  padding: 0 10px 10px;
+}
+
+.suno-music-advanced .suno-music-field :is(input, textarea, select) {
+  background: var(--surface, #ffffff);
+}
+
+/* 方案卡 */
+
+.suno-music-card {
+  padding: 10px;
+  border: 1px solid var(--line, #e6e1d8);
+  border-radius: 8px;
+  background: var(--bg, #f7f6f2);
+  color: var(--ink, #1c1917);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.suno-music-card[data-source="llm"] {
+  border-color: var(--teal, #0f766e);
+  background: var(--teal-soft, #d1f4ef);
+}
+
+.suno-music-card p { margin: 0; }
+
+.suno-music-card p + p { margin-top: 6px; }
+
+/* 试填回读 */
+
+.suno-music-readback {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.suno-music-diff-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 4px 8px;
+  align-items: start;
+  margin: 0;
+  padding: 6px 8px;
+  border: 1px solid var(--line, #e6e1d8);
+  border-radius: 7px;
+  background: var(--surface, #ffffff);
+  color: var(--ink, #1c1917);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.suno-music-diff-row.is-ok {
+  border-color: var(--teal, #0f766e);
+  background: var(--teal-soft, #d1f4ef);
+}
+
+.suno-music-diff-row.is-mismatch {
+  border-color: var(--danger-line, #e4b4b0);
+  background: var(--danger-bg, #fff7f6);
+  color: var(--danger, #b42318);
+}
+
+/* 作品列表 */
+
+.suno-music-tracks {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.suno-music-track {
+  display: grid;
+  grid-template-columns: 56px minmax(0, 1fr);
+  gap: 8px;
+  align-items: start;
+  padding: 8px;
+  border: 1px solid var(--line, #e6e1d8);
+  border-radius: 8px;
+  background: var(--surface, #ffffff);
+  color: var(--ink, #1c1917);
+  font-size: 12px;
+}
+
+.suno-music-track[data-new] { border-color: var(--accent, #c45c26); }
+
+.suno-music-track h3 {
+  margin: 0;
+  overflow: hidden;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.35;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.suno-music-cover {
+  inline-size: 56px;
+  block-size: 56px;
+  border-radius: 8px;
+  background: var(--accent-soft, #f4e4d7) center / cover no-repeat;
+  object-fit: cover;
+}
+
+.suno-music-track-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 6px;
+}
+
+.suno-music-track audio {
+  display: block;
+  width: 100%;
+  height: 32px;
+  margin-top: 6px;
+}
+
+.suno-music-state {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--accent-soft, #f4e4d7);
+  color: var(--accent, #c45c26);
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: nowrap;
+}
+
+.suno-music-state.is-ok {
+  background: var(--teal-soft, #d1f4ef);
+  color: var(--teal, #0f766e);
+}
+
+.suno-music-state.is-pending {
+  background: var(--accent-soft, #f4e4d7);
+  color: var(--accent, #c45c26);
+}
+
+.suno-music-state.is-failed {
+  background: var(--danger-bg, #fff7f6);
+  color: var(--danger, #b42318);
+}
+
+/* 按钮，对齐 .temu-operations-button */
+
+.suno-music-button {
+  padding: 5px 9px;
+  min-height: 30px;
+  border: 1px solid var(--line, #e6e1d8);
+  border-radius: 7px;
+  background: var(--surface, #ffffff);
+  color: var(--ink, #1c1917);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.suno-music-button:hover:not(:disabled) {
+  background: var(--surface-hover, var(--bg, #f7f6f2));
+}
+
+.suno-music-button:focus-visible {
+  outline: 2px solid var(--accent, #c45c26);
+  outline-offset: 2px;
+}
+
+.suno-music-button.is-primary,
+.suno-music-footer .is-primary {
+  border-color: var(--ink, #1c1917);
+  background: var(--ink, #1c1917);
+  color: var(--on-solid, var(--surface, #ffffff));
+  font-weight: 600;
+}
+
+.suno-music-button.is-primary:hover:not(:disabled),
+.suno-music-footer .is-primary:hover:not(:disabled) {
+  background: var(--ink, #1c1917);
+  opacity: .88;
+}
+
+.suno-music-button.is-accent {
+  border-color: var(--accent, #c45c26);
+  background: var(--accent-soft, #f4e4d7);
+  color: var(--ink, #1c1917);
+  font-weight: 600;
+}
+
+.suno-music-button.is-accent:hover:not(:disabled) {
+  border-color: var(--accent, #c45c26);
+  background: var(--accent-soft, #f4e4d7);
+  opacity: .88;
+}
+
+.suno-music-button:disabled,
+.suno-music-footer button:disabled {
+  opacity: .65;
+  cursor: default;
+}
+
+/* 底部操作栏 */
+
+.suno-music-footer {
+  position: sticky;
+  bottom: 0;
+  display: grid;
+  gap: 5px;
+  padding: 8px 12px;
+  border-top: 1px solid var(--line, #e6e1d8);
+  background: var(--surface, #ffffff);
+}
+
+.suno-music-footer-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+
+.suno-music-footer-row > .suno-music-button {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 28px;
+  padding: 4px 8px;
+  white-space: nowrap;
+}
+
+.suno-music-footer .is-primary { flex: 1 1 100%; }
+
+.suno-music-status {
+  margin: 0;
+  color: var(--muted, #78716c);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.suno-music-status:empty { display: none; }
+
+.suno-music-status[data-error] { color: var(--danger, #b42318); }
+
+/* 消耗积分前的显式确认 */
+
+.suno-music-confirm-box {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--strong-line, var(--accent, #c45c26));
+  border-radius: 8px;
+  background: var(--accent-soft, #f4e4d7);
+  color: var(--ink, #1c1917);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.suno-music-confirm-box p { margin: 0; }
+
+.suno-music-confirm-box strong { font-variant-numeric: tabular-nums; }
+
+@media (max-width: 400px) {
+  .suno-music-dialog {
+    width: calc(100% - 16px);
+    max-height: calc(100% - 16px);
+  }
+
+  .suno-music-heading { padding: 8px 10px; }
+
+  .suno-music-statusbar,
+  .suno-music-alert { padding-inline: 10px; }
+
+  .suno-music-steps { padding: 8px 10px 0; }
+
+  .suno-music-step { padding-inline: 4px; }
+
+  .suno-music-body { padding: 10px 12px; }
+
+  .suno-music-lyrics,
+  .suno-music-field textarea.suno-music-lyrics { min-height: 140px; }
+
+  .suno-music-footer { padding: 8px 10px; }
+}
+
+@media (min-width: 840px) {
+  html[data-surface="tab"] .suno-music-dialog {
+    width: min(680px, calc(100% - 64px));
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .suno-music-state.is-pending { animation: suno-music-pulse 1.4s ease-in-out infinite; }
+}
+
+@keyframes suno-music-pulse { 50% { opacity: .55; } }

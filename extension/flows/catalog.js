@@ -30,4 +30,7 @@ export const workflowPlatforms = [
       description: "打开草稿技能，在对话中补充商品链接后发送。" },
   ] },
   { id: "zhfulfill", name: "智猴云仓", icon: "zhfulfill.png", features: [productCapture] },
+  { id: "suno", name: "Suno", icon: "suno.png", features: [
+    { id: "suno-music-create", name: "音乐创作", description: "AI 生成词曲与风格方案，试填并回读 Suno 创作页，确认后再生成。" },
+  ] },
 ];

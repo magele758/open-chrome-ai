@@ -21,6 +21,7 @@ import {
   downloadCompactAudio,
   generateFullCompactAudio,
   getCompactDuration,
+  interpretController,
   regenerateCurrentDubbing,
   seekCompactPlayback,
   toggleCompactPlayback,
@@ -107,6 +108,7 @@ import { bindTemuListingPanel } from "./temu-listing-panel.js";
 import { bindTemuSellerOperationsPanel } from "../flows/temu/seller-operations/panel.js";
 import { bindProductCapturePanel } from "./product-capture-panel.js";
 import { bindSheinListingPanel } from "../flows/shein/product-listing/sidepanel/listing-panel.js";
+import { bindSunoMusicPanel } from "../flows/suno/music-creation/panel.js";
 import { replaySheinListing } from "../flows/shein/product-listing/runtime.js";
 import { bindShopeeMarketingPanel } from "../flows/shopee/marketing-panel.js";
 import { bindPtcFlow } from "../flows/shopee/product-listing/sidepanel/flow-ui.js";
@@ -547,7 +549,15 @@ function wire() {
     onBack,
     replay: request => replaySheinListing({ ...request, settings: state.settings }),
   });
-  const workflowHandlers = { openProductListing, openSheinListing, openMarketing, openTiktokDraft, openTemuListing, openTemuOperations, ...captureActions };
+  const openSunoMusic = bindSunoMusicPanel({
+    getTargetTab: pickTargetTab,
+    getSettings: () => state.settings,
+    isAgentBusy: () => hasAnyBusySession(),
+    isMediaLive: tabId => Boolean(tabId && interpretController.isRunning(tabId)),
+    downloadText,
+    onBack,
+  });
+  const workflowHandlers = { openProductListing, openSheinListing, openMarketing, openTiktokDraft, openTemuListing, openTemuOperations, openSunoMusic, ...captureActions };
   openCatalog = bindWorkflowCatalog(workflowHandlers);
   bindWorkflowShortcuts({ getTargetTab: pickTargetTab, handlers: workflowHandlers, onTabAccess: refreshTab });
   try {
