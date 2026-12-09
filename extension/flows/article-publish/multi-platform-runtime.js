@@ -11,6 +11,16 @@
  * - Pure Node 22 import works cleanly with zero chrome globals at import time.
  */
 
+import {
+  AUTO_PUBLISH_PLATFORM_IDS as BUNDLE_AUTO_PUBLISH_PLATFORM_IDS,
+  COSE_PLATFORMS_LIB_API_VERSION,
+  MULTI_PLATFORMS,
+  MULTI_PLATFORM_IDS,
+  MULTI_SYNC_HANDLERS,
+  WECHAT_HTML_PLATFORM_IDS,
+  detectUser,
+} from "../../vendor/cose-platforms/cose-platforms.mjs";
+import { detectWechatAccount } from "../../vendor/cose-wechat/cose-wechat.mjs";
 import { getCdp } from "../../lib/cdp.js";
 import { offscreenDoc } from "../../lib/offscreen-doc.js";
 import {
@@ -26,131 +36,6 @@ import {
 import { normalizePlatformList, summarizeArticlePublishResult } from "./doocs-source.js";
 import { runWechatDraftWorkflow } from "./runtime.js";
 import { stripHtmlToText } from "./schema.js";
-
-const COSE_PLATFORMS_LIB_API_VERSION = 1;
-const MULTI_PLATFORM_IDS = BUILTIN_MULTI_PLATFORM_IDS;
-const WECHAT_HTML_PLATFORM_IDS = Object.freeze([
-  "xiaohongshu",
-  "bilibili",
-  "douyin",
-  "toutiao",
-  "wangyihao",
-]);
-
-const MULTI_PLATFORMS = Object.freeze([
-  Object.freeze({
-    id: "zhihu",
-    name: "Zhihu",
-    title: "知乎",
-    url: "https://www.zhihu.com",
-    publishUrl: "https://zhuanlan.zhihu.com/write",
-    type: "zhihu",
-    autoPublish: true,
-    draftOnly: false,
-    usesWechatHtml: false,
-  }),
-  Object.freeze({
-    id: "xiaohongshu",
-    name: "Xiaohongshu",
-    title: "小红书",
-    url: "https://creator.xiaohongshu.com",
-    publishUrl: "https://creator.xiaohongshu.com/publish/publish?from=menu&target=article",
-    type: "xiaohongshu",
-    autoPublish: true,
-    draftOnly: false,
-    usesWechatHtml: true,
-  }),
-  Object.freeze({
-    id: "bilibili",
-    name: "Bilibili",
-    title: "B站专栏",
-    url: "https://member.bilibili.com",
-    publishUrl: "https://member.bilibili.com/york/read-editor",
-    type: "bilibili",
-    autoPublish: true,
-    draftOnly: false,
-    usesWechatHtml: true,
-  }),
-  Object.freeze({
-    id: "douyin",
-    name: "Douyin",
-    title: "抖音",
-    url: "https://creator.douyin.com/",
-    publishUrl: "https://creator.douyin.com/creator-micro/content/post/article?default-tab=5&enter_from=publish_page&media_type=article&type=new",
-    type: "douyin",
-    autoPublish: true,
-    draftOnly: false,
-    usesWechatHtml: true,
-  }),
-  Object.freeze({
-    id: "juejin",
-    name: "Juejin",
-    title: "掘金",
-    url: "https://juejin.cn",
-    publishUrl: "https://juejin.cn/editor/drafts/new",
-    type: "juejin",
-    autoPublish: false,
-    draftOnly: true,
-    usesWechatHtml: false,
-  }),
-  Object.freeze({
-    id: "csdn",
-    name: "CSDN",
-    title: "CSDN",
-    url: "https://blog.csdn.net",
-    publishUrl: "https://editor.csdn.net/md/",
-    type: "csdn",
-    autoPublish: false,
-    draftOnly: true,
-    usesWechatHtml: false,
-  }),
-  Object.freeze({
-    id: "toutiao",
-    name: "Toutiao",
-    title: "今日头条",
-    url: "https://mp.toutiao.com",
-    publishUrl: "https://mp.toutiao.com/profile_v4/graphic/publish",
-    type: "toutiao",
-    autoPublish: false,
-    draftOnly: true,
-    usesWechatHtml: true,
-  }),
-  Object.freeze({
-    id: "wangyihao",
-    name: "Wangyihao",
-    title: "网易号",
-    url: "https://mp.163.com",
-    publishUrl: "https://mp.163.com/#/article-publish",
-    type: "wangyihao",
-    autoPublish: false,
-    draftOnly: true,
-    usesWechatHtml: true,
-  }),
-]);
-
-let cosePlatformsLibPromise = null;
-function loadCosePlatformsLib() {
-  if (!cosePlatformsLibPromise) {
-    const bundleUrl = new URL("../../vendor/cose-platforms/cose-platforms.mjs", import.meta.url).href;
-    cosePlatformsLibPromise = import(bundleUrl).catch((err) => {
-      cosePlatformsLibPromise = null;
-      throw err;
-    });
-  }
-  return cosePlatformsLibPromise;
-}
-
-let coseWechatLibPromise = null;
-function loadCoseWechatLib() {
-  if (!coseWechatLibPromise) {
-    const bundleUrl = new URL("../../vendor/cose-wechat/cose-wechat.mjs", import.meta.url).href;
-    coseWechatLibPromise = import(bundleUrl).catch((err) => {
-      coseWechatLibPromise = null;
-      throw err;
-    });
-  }
-  return coseWechatLibPromise;
-}
 
 export const MULTI_RUNS_STORAGE_KEY = "pagelens.articlePublish.multiRuns.v1";
 export const ARTICLE_TAB_GROUP_TITLE = "PageLens 文章";
@@ -173,8 +58,12 @@ const WECHAT_PLATFORM_DESCRIPTOR = Object.freeze({
   verifiedReadback: true,
 });
 
-const BUILTIN_NON_WECHAT_SET = new Set(MULTI_PLATFORM_IDS);
-const AUTO_PUBLISH_SET = new Set(AUTO_PUBLISH_PLATFORM_IDS);
+const BUILTIN_NON_WECHAT_SET = new Set(
+  MULTI_PLATFORM_IDS.length ? MULTI_PLATFORM_IDS : BUILTIN_MULTI_PLATFORM_IDS,
+);
+const AUTO_PUBLISH_SET = new Set(
+  AUTO_PUBLISH_PLATFORM_IDS.length ? AUTO_PUBLISH_PLATFORM_IDS : BUNDLE_AUTO_PUBLISH_PLATFORM_IDS,
+);
 const WECHAT_HTML_SET = new Set(WECHAT_HTML_PLATFORM_IDS);
 const PLATFORM_BY_ID = new Map(MULTI_PLATFORMS.map((p) => [p.id, p]));
 
@@ -994,8 +883,8 @@ export async function runMultiPlatformPublish(input = {}, deps = {}) {
           ? createDisabledWithDebugger()
           : createSerializedDebuggerHelper({ cdp: resolvedCdp, chromeApi });
     const handlerOverrides = deps.handlers || deps.syncHandlers || {};
-    const needsBundleHandlers = builtinPlatformIds.some((id) => typeof handlerOverrides[id] !== "function");
-    const bundledSyncHandlers = needsBundleHandlers ? (await loadCosePlatformsLib()).MULTI_SYNC_HANDLERS || {} : {};
+    const nonWechatTitle = String(safeInput.title || "").trim();
+    const nonWechatBody = String(safeInput.wechatHtml || safeInput.html || safeInput.markdown || safeInput.body || "").trim();
 
     for (const id of builtinPlatformIds) {
       const platform = PLATFORM_BY_ID.get(id);
@@ -1025,7 +914,7 @@ export async function runMultiPlatformPublish(input = {}, deps = {}) {
         continue;
       }
 
-      const handler = handlerOverrides[id] || bundledSyncHandlers[id];
+      const handler = handlerOverrides[id] || MULTI_SYNC_HANDLERS[id];
       if (!platform || typeof handler !== "function") {
         results.push({
           ...baseMeta,
@@ -1036,6 +925,22 @@ export async function runMultiPlatformPublish(input = {}, deps = {}) {
           tabId: null,
           url: platform?.publishUrl || "",
           message: `未找到内置平台驱动：${id}`,
+          elapsedMs: Date.now() - startedAt,
+        });
+        continue;
+      }
+
+      if (!nonWechatTitle || !nonWechatBody) {
+        results.push({
+          ...baseMeta,
+          ok: false,
+          status: MULTI_PLATFORM_STATES.FAILED,
+          published: false,
+          loginRequired: false,
+          code: ARTICLE_ERROR_CODES.INVALID_INPUT,
+          tabId: null,
+          url: platform.publishUrl,
+          message: !nonWechatTitle ? "缺少文章标题，未打开平台编辑页。" : "缺少文章正文内容，未打开平台编辑页。",
           elapsedMs: Date.now() - startedAt,
         });
         continue;
@@ -1309,14 +1214,8 @@ export async function checkMultiPlatformAccounts(platforms = null, deps = {}) {
   }
 
   const { targetIds, unsupportedPlatforms } = resolveAccountCheckTargets(platforms);
-  const needsWechatDetect = targetIds.includes("wechat") && typeof deps.detectWechatAccount !== "function";
-  const needsOtherDetect = targetIds.some((id) => id !== "wechat") && typeof deps.detectUser !== "function";
-  const detectWechat = needsWechatDetect
-    ? (await loadCoseWechatLib()).detectWechatAccount
-    : deps.detectWechatAccount;
-  const detectOther = needsOtherDetect
-    ? (await loadCosePlatformsLib()).detectUser
-    : deps.detectUser;
+  const detectWechat = deps.detectWechatAccount || detectWechatAccount;
+  const detectOther = deps.detectUser || detectUser;
   const descriptors = new Map(listBuiltinPlatforms().map((p) => [p.id, p]));
 
   const settled = await Promise.allSettled(

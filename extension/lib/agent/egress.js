@@ -124,7 +124,21 @@ function classifyNonWechatPlatforms(otherPlatforms) {
   return { builtin, unknown };
 }
 
+const PLATFORM_ORIGIN_PROBES = Object.freeze({
+  wechat: ["https://mp.weixin.qq.com/"],
+  zhihu: ["https://zhihu.com/", "https://www.zhihu.com/", "https://zhuanlan.zhihu.com/"],
+  xiaohongshu: ["https://xiaohongshu.com/", "https://creator.xiaohongshu.com/"],
+  bilibili: ["https://bilibili.com/", "https://member.bilibili.com/"],
+  douyin: ["https://douyin.com/", "https://creator.douyin.com/"],
+  juejin: ["https://juejin.cn/"],
+  csdn: ["https://csdn.net/", "https://blog.csdn.net/", "https://editor.csdn.net/"],
+  toutiao: ["https://toutiao.com/", "https://mp.toutiao.com/"],
+  wangyihao: ["https://mp.163.com/", "https://163.com/"],
+});
+
 function platformDestinationAllowed(id, allowed) {
+  const probes = PLATFORM_ORIGIN_PROBES[id];
+  if (probes && probes.some((url) => allowed(url))) return true;
   const domains = platformDomains(id);
   return domains.length > 0 && domains.some((d) => allowed(`https://${d}`));
 }
@@ -258,8 +272,23 @@ export function checkEgress(toolName, args = {}, { targetUrl = "", policy } = {}
     case "article_multi_draft":
       return checkArticlePublishEgress(args, allowed, where, { doocsFallback: false });
     case "article_publish_accounts":
-    case "article_platform_accounts":
+    case "article_platform_accounts": {
+      const requested = Array.isArray(args?.platforms) ? args.platforms : [];
+      for (const rawLabel of requested) {
+        const id = canonicalPlatformId(rawLabel);
+        if (id === "wechat") {
+          if (!allowed("https://mp.weixin.qq.com/")) {
+            return hit("article_status", "https://mp.weixin.qq.com/", "微信公众号账号状态检查不在声明的目的地里");
+          }
+          continue;
+        }
+        if (id && !platformDestinationAllowed(id, allowed)) {
+          const domains = platformDomains(id);
+          return hit("article_status", domains[0] ? `https://${domains[0]}/` : "", `平台 ${rawLabel} 账号状态检查不在声明的目的地里`);
+        }
+      }
       return { ok: true };
+    }
     default:
       if (INPUT_DATA_TOOLS.has(toolName)) {
         if (targetUrl && allowed(targetUrl)) return { ok: true };

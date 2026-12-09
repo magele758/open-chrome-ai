@@ -24,6 +24,7 @@ function withTimeout(promise, timeoutMs, label) {
 export function createOffscreenDoc({ chromeApi, sleep = wait } = {}) {
   const api = () => chromeApi || globalThis.chrome;
   let lifecycle = Promise.resolve();
+  let coseInFlight = 0;
   /** Serializes create/close so a start cannot be forwarded into a closing document. */
   const exclusive = fn => {
     const run = lifecycle.then(fn, fn);
@@ -86,11 +87,11 @@ export function createOffscreenDoc({ chromeApi, sleep = wait } = {}) {
     return res?.ok ? Boolean(res.busy) : true;
   }
 
-  /** Closes the audio document only when neither recording nor interpretation is using it. */
+  /** Closes the audio document only when neither recording, interpretation, nor COSE fetch is using it. */
   function release({ force = false } = {}) {
     return exclusive(async () => {
       if ((await state()) !== "audio") return false;
-      if (!force && await busy()) return false;
+      if (!force && (coseInFlight > 0 || await busy())) return false;
       await api().offscreen.closeDocument().catch(() => {});
       return true;
     });
@@ -98,16 +99,22 @@ export function createOffscreenDoc({ chromeApi, sleep = wait } = {}) {
 
   /**
    * Credentialed fetch bridge for the shared document.
-   * ensure + send stay on the lifecycle queue so a close cannot land mid-flight.
-   * This path never closes the document; release() still refuses while audio or
-   * interpretation is busy.
+   * Acquires the lifecycle lock only to ensure the document exists (never holding it
+   * across a slow network fetch), and releases the document once idle so clipboard
+   * fallback is not left blocked.
    */
-  function coseFetch(type, payload, timeoutMs = 15000) {
-    if (!type) return Promise.reject(new Error("缺少 offscreen 消息 type"));
-    return exclusive(async () => {
-      await ensure();
-      return withTimeout(send({ type, payload: payload ?? null }), timeoutMs, type);
-    });
+  async function coseFetch(type, payload, timeoutMs = 15000) {
+    if (!type) throw new Error("缺少 offscreen 消息 type");
+    coseInFlight += 1;
+    try {
+      await exclusive(ensure);
+      return await withTimeout(send({ type, payload: payload ?? null }), timeoutMs, type);
+    } finally {
+      coseInFlight = Math.max(0, coseInFlight - 1);
+      if (coseInFlight === 0) {
+        await release().catch(() => {});
+      }
+    }
   }
 
   return {

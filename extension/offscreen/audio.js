@@ -36,10 +36,30 @@ function cosePayload(msg) {
   return msg?.payload && typeof msg.payload === "object" ? msg.payload : {};
 }
 
+const COSE_ALLOWED_FETCH_HOST_RE =
+  /(?:^|\.)(?:zhihu\.com|xiaohongshu\.com|bilibili\.com|douyin\.com|juejin\.cn|csdn\.net|toutiao\.com|163\.com|weixin\.qq\.com|cnblogs\.com|51cto\.com)$/i;
+
+function assertAllowedCoseFetchUrl(raw) {
+  let parsed;
+  try {
+    parsed = new URL(String(raw || ""));
+  } catch {
+    throw new Error("无效的检测 URL");
+  }
+  if (parsed.protocol !== "https:" || !COSE_ALLOWED_FETCH_HOST_RE.test(parsed.hostname)) {
+    throw new Error(`拒绝访问非白名单平台地址：${parsed.hostname || raw}`);
+  }
+  return parsed.href;
+}
+
 /** API fetch with cookies. Mirrors COSE offscreen handleApiFetch; does not touch recording. */
 async function handleCoseApiFetch(payload) {
-  const url = payload?.url;
-  if (!url) return { error: "missing url" };
+  let url;
+  try {
+    url = assertAllowedCoseFetchUrl(payload?.url);
+  } catch (err) {
+    return { error: err?.message || String(err) };
+  }
   try {
     const resp = await fetch(url, {
       method: payload.method || "GET",
@@ -67,8 +87,12 @@ async function handleCoseApiFetch(payload) {
 
 /** Warm-up GET so the document context restores session cookies. */
 async function handleCoseWarmFetch(payload) {
-  const url = payload?.url;
-  if (!url) return { error: "missing url" };
+  let url;
+  try {
+    url = assertAllowedCoseFetchUrl(payload?.url);
+  } catch (err) {
+    return { error: err?.message || String(err) };
+  }
   try {
     const resp = await fetch(url, {
       method: "GET",
@@ -183,6 +207,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     return true;
   }
   if (COSE_OFFSCREEN_TYPES.has(msg?.type)) {
+    if (_sender?.id && chrome.runtime?.id && _sender.id !== chrome.runtime.id) return false;
     handleCoseOffscreenMessage(msg)
       .then(sendResponse)
       .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));

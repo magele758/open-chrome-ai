@@ -113,28 +113,46 @@ describe("built-in multi-platform publisher", { concurrency: 1 }, () => {
     const mod = await import(`file://${BUNDLE}`);
     assert.equal(typeof mod.detectUser, "function");
     for (const id of ALL_EIGHT) assert.equal(typeof mod.MULTI_SYNC_HANDLERS[id], "function", id);
+
+    // MV3 ServiceWorkerGlobalScope forbids dynamic import(): runtime must use static top-level imports only.
+    const runtimeSrc = readFileSync(path.join(REPO, "extension/flows/article-publish/multi-platform-runtime.js"), "utf8");
+    assert.equal(/\bimport\s*\(/.test(runtimeSrc), false, "multi-platform-runtime.js must not use dynamic import()");
   });
 
-  test("shared offscreen document requests DOM_SCRAPING", async () => {
+  test("shared offscreen document requests DOM_SCRAPING and releases when idle", async () => {
     const source = readFileSync(path.join(REPO, "extension/lib/offscreen-doc.js"), "utf8");
     assert.match(source, /reasons:\s*\[[^\]]*DOM_SCRAPING/);
     const created = [];
+    let closed = 0;
+    let open = false;
     const doc = createOffscreenDoc({
       chromeApi: {
         runtime: {
-          async getContexts() { return []; },
+          async getContexts() {
+            return open ? [{ documentUrl: "chrome-extension://id/offscreen/audio.html" }] : [];
+          },
           getURL: (url) => `chrome-extension://id/${url}`,
-          async sendMessage() { return { ok: true }; },
+          async sendMessage(msg) {
+            if (msg?.op === "busy") return { ok: true, busy: false };
+            return { ok: true, data: { status: 200 } };
+          },
         },
         offscreen: {
-          async createDocument(opts) { created.push(opts); },
-          async closeDocument() {},
+          async createDocument(opts) {
+            open = true;
+            created.push(opts);
+          },
+          async closeDocument() {
+            open = false;
+            closed += 1;
+          },
         },
       },
       sleep: async () => {},
     });
-    await doc.ensure();
+    await doc.coseFetch("pl.coseOffscreen.ping", {});
     assert.ok(created[0].reasons.includes("DOM_SCRAPING"));
+    assert.equal(closed, 1, "coseFetch releases idle offscreen document so clipboard fallback is never blocked");
   });
 
   test("Doocs source returns markdown, rendered HTML, and an inferred title", async () => {
@@ -414,7 +432,7 @@ describe("built-in multi-platform publisher", { concurrency: 1 }, () => {
 
     const accounts = await harness({
       async checkMultiPlatformAccounts(platforms) {
-        assert.deepEqual(platforms, ["知乎"]);
+        assert.deepEqual(platforms, ["zhihu"]);
         return {
           ok: true,
           accounts: [{ id: "zhihu", title: "知乎", loggedIn: true, username: "甲" }],
@@ -432,6 +450,46 @@ describe("built-in multi-platform publisher", { concurrency: 1 }, () => {
     assert.equal(accountRes.ok, true);
     assert.deepEqual(accountRes.result.loggedInPlatforms, ["zhihu"]);
     assert.match(accountRes.result.summary, /知乎/);
+
+    // Restricted token cannot probe unauthorized platform accounts explicitly, and default check filters to authorized origins only.
+    const seenDefaultPlatforms = [];
+    const restrictedAccounts = await harness({
+      origins: ["https://www.zhihu.com", "https://mp.163.com"],
+      async checkMultiPlatformAccounts(platforms) {
+        seenDefaultPlatforms.push(platforms);
+        return {
+          ok: true,
+          accounts: platforms.map((id) => ({ id, title: id, loggedIn: true })),
+          loggedInPlatforms: platforms,
+          notLoggedInPlatforms: [],
+          summary: `已登录：${platforms.join("、")}`,
+        };
+      },
+    });
+    const blockedAccount = await restrictedAccounts.bridge.call({
+      id: "builtin-6",
+      tool: "article_publish_accounts",
+      args: { platforms: ["微信公众号"] },
+    }, { session: restrictedAccounts.session });
+    assert.equal(blockedAccount.ok, false);
+    assert.equal(blockedAccount.error.code, ERROR_CODES.EGRESS_NOT_ALLOWED);
+
+    const filteredDefault = await restrictedAccounts.bridge.call({
+      id: "builtin-7",
+      tool: "article_publish_accounts",
+      args: {},
+    }, { session: restrictedAccounts.session });
+    assert.equal(filteredDefault.ok, true);
+    assert.deepEqual(seenDefaultPlatforms[0], ["zhihu", "wangyihao"]);
+
+    // Wangyihao (网易号) passes egress when mp.163.com is authorized.
+    const wangyihaoDraft = await restrictedAccounts.bridge.call({
+      id: "builtin-8",
+      tool: "article_publish_accounts",
+      args: { platforms: ["网易号"] },
+    }, { session: restrictedAccounts.session });
+    assert.equal(wangyihaoDraft.ok, true);
+    assert.deepEqual(wangyihaoDraft.result.loggedInPlatforms, ["wangyihao"]);
   });
 
   test("directed inbox accepts article_multi_publish and article_accounts only", async () => {

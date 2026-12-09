@@ -17,6 +17,7 @@ export const KNOWN_PLATFORMS = Object.freeze([
   { id: "bilibili", re: /[bB]站|哔哩|bilibili/i, domains: ["bilibili.com"] },
   { id: "douyin", re: /抖音|douyin/i, domains: ["douyin.com"] },
   { id: "toutiao", re: /头条号|今日头条|toutiao/i, domains: ["toutiao.com"] },
+  { id: "wangyihao", re: /网易号|网易|wangyihao/i, domains: ["mp.163.com", "163.com"] },
   { id: "x", re: /推特|twitter|\bx\.com\b|\btweet/i, domains: ["x.com", "twitter.com"] },
   { id: "github", re: /github/i, domains: ["github.com"] },
   { id: "gmail", re: /gmail|谷歌邮箱/i, domains: ["mail.google.com"] },

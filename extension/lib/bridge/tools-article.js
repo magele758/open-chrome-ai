@@ -541,8 +541,54 @@ export function createArticleBridgeTools(env, { obj, trusted, withBusyRetry, pag
           description: "要检查登录状态的平台列表，省略则检查微信公众号 + 全部 8 个内置平台",
         },
       }),
-      async execute(args) {
-        const raw = await (env.checkMultiPlatformAccounts || checkMultiPlatformAccounts)(args?.platforms);
+      async execute(args, ctx) {
+        const catalog = listBuiltinPlatforms();
+        const byId = new Map(catalog.map((item) => [item.id, item]));
+        const authorizePlatform = (desc) => {
+          const urls = [...new Set([desc?.url, desc?.publishUrl].filter(Boolean))];
+          let lastErr = null;
+          for (const url of urls) {
+            try {
+              ctx.authorizeUrl(url);
+              return true;
+            } catch (err) {
+              lastErr = err;
+            }
+          }
+          if (lastErr) throw lastErr;
+          return true;
+        };
+        const hasExplicit = Array.isArray(args?.platforms) && args.platforms.length > 0;
+        let authorizedPlatforms;
+        if (hasExplicit) {
+          authorizedPlatforms = [];
+          for (const rawLabel of args.platforms) {
+            const id = canonicalPlatformId(rawLabel);
+            const desc = id ? byId.get(id) : null;
+            if (!desc) {
+              throw new BridgeError(ERROR_CODES.BAD_ARGS, `不支持检查该平台账号：${rawLabel}`);
+            }
+            authorizePlatform(desc);
+            if (!authorizedPlatforms.includes(id)) authorizedPlatforms.push(id);
+          }
+        } else {
+          authorizedPlatforms = [];
+          for (const desc of catalog) {
+            try {
+              authorizePlatform(desc);
+              authorizedPlatforms.push(desc.id);
+            } catch {
+              // Omit platforms outside caller's origin allowlist when checking default set.
+            }
+          }
+          if (!authorizedPlatforms.length) {
+            throw new BridgeError(
+              ERROR_CODES.ORIGIN_NOT_ALLOWED,
+              "当前授权来源不包含任何内置文章平台，无法检查账号登录状态。",
+            );
+          }
+        }
+        const raw = await (env.checkMultiPlatformAccounts || checkMultiPlatformAccounts)(authorizedPlatforms);
         return normalizeAccountCheck(raw);
       },
     },
