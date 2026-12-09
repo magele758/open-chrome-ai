@@ -434,6 +434,7 @@ for (const race of ['ended-during-resume', 'error-during-background-read']) {
       const input = JSON.parse(messages[1].content);
       return input.current ? JSON.stringify({ lines: input.current.map(c => ({ ids: [c.id], zh: '本句翻译。' })) }) : '';
     },
+    transcribe: async () => [],
     cacheGet: async () => null,
     cacheSet: async () => true,
     voiceRef: async () => null,
@@ -493,6 +494,7 @@ for (const race of ['ended-during-resume', 'error-during-background-read']) {
       inputs.push(input);
       return JSON.stringify({ lines: input.current.map(c => ({ ids: [c.id], zh: '本句翻译。' })) });
     },
+    transcribe: async () => [],
     cacheGet: async () => null, cacheSet: async () => true, voiceRef: async () => null,
     audioDuration: async () => 1, createAudio: () => ({ pause() {}, async play() {} }), synthesizeTts: async () => ({ blob }),
   });
@@ -540,6 +542,7 @@ for (const race of ['ended-during-resume', 'error-during-background-read']) {
    slice: async (start, seconds) => ({ start, seconds, blob: new Blob([start < 4 ? 'A' : 'B']) }),
   }),
   getAudioPlayhead: () => 0,
+  transcribe: async () => [],
   cacheGet: async () => null, cacheSet: async () => true, getTtsRef: async () => null,
   voiceRef: async b => b, audioDuration: async () => 1,
   chat: async (_m, { messages }) => {
@@ -603,6 +606,7 @@ for (const race of ['ended-during-resume', 'error-during-background-read']) {
     slice: async (start, seconds) => ({ start, seconds, blob: new Blob([start < 4 ? 'A' : 'B']) }),
    }),
    getAudioPlayhead: () => 0,
+   transcribe: async () => [],
    cacheGet: async () => { if (!served) { served = true; return savedPlan; } return null; },
    cacheSet: async () => true, getTtsRef: async () => null, voiceRef: async b => b, audioDuration: async () => .1,
    chat: async () => { throw new Error('cached plan must not be retranslated'); },
