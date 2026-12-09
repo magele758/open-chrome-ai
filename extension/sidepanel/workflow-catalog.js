@@ -10,6 +10,7 @@ export async function launchWorkflowFeature(feature, platform, handlers) {
     "temu-product-listing": handlers.openTemuListing,
     "product-capture": handlers.openProductCapture,
     "tiktok-mx-draft": handlers.openTiktokDraft,
+    "suno-music-create": handlers.openSunoMusic,
   };
   const opened = Object.hasOwn(launch, feature.id)
     ? await launch[feature.id]?.(feature, platform)

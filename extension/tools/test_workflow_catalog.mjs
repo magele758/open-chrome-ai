@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import { access, readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { test } from "node:test";
 import { bindShopeeMarketingPanel } from "../flows/shopee/marketing-panel.js";
@@ -82,7 +82,7 @@ test("selects a platform and opens the requested workflow without running it", a
   byId("btn-ptc-flow").click();
   assert.equal(byId("workflow-catalog-dialog").open, true);
   assert.deepEqual([...picker.querySelectorAll("button")].map(button => button.dataset.platform), [
-    "shopee", "temu", "shein", "amazon", "tiktok-shop", "zhfulfill",
+    "shopee", "temu", "shein", "amazon", "tiktok-shop", "zhfulfill", "suno",
   ]);
   assert.deepEqual(selected(document), ["shopee"]);
   choosePlatform("temu");
@@ -175,4 +175,31 @@ test("defaults to the first platform when the saved platform was removed", t => 
   byId("btn-ptc-flow").click();
   assert.deepEqual(selected(document), ["shopee"]);
   assert.ok(document.querySelector('[data-workflow="product-listing"]'));
+});
+
+test("opens Suno music creation from the catalog chip and only shortcuts the create page", async t => {
+  const { document, byId } = mountCatalog(t);
+  let opened = null;
+  const openSunoMusic = (feature, platform) => {
+    opened = { feature, platform };
+    return true;
+  };
+  bindWorkflowCatalog({ openSunoMusic });
+  byId("btn-ptc-flow").click();
+  const chip = document.querySelector('#workflow-platform button[data-platform="suno"]');
+  assert.equal(chip.querySelector("img").getAttribute("src"), "../flows/icons/suno.png");
+  await access(new URL("../flows/icons/suno.png", import.meta.url));
+  chip.click();
+  document.querySelector('#workflow-feature-list button[data-workflow="suno-music-create"]').click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(opened.feature.id, "suno-music-create");
+  assert.equal(opened.platform, "suno");
+  assert.equal(byId("workflow-catalog-dialog").open, false);
+
+  const create = shortcutsForPage("https://suno.com/create");
+  assert.equal(create.page?.platform, "suno");
+  assert.deepEqual(create.features.map(feature => feature.id), ["suno-music-create"]);
+  for (const url of ["http://suno.com/create", "https://suno.com.example.invalid/create", "https://suno.com/me"]) {
+    assert.equal(shortcutsForPage(url).features.length, 0, url);
+  }
 });

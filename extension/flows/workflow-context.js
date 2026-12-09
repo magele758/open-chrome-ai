@@ -1,4 +1,5 @@
 import { workflowPlatforms } from "./catalog.js";
+import { isSunoCreatePage } from "./suno/music-creation/routes.js";
 import { isTemuEnrollmentPage, temuSellerDataPage, TEMU_SELLER_OPERATIONS } from "./temu/seller-operations/routes.js";
 
 const AMAZON_STOREFRONTS = new Set([
@@ -39,6 +40,7 @@ export function identifyWorkflowPage(raw) {
       id && `${origin}/#/catalog/detail/?id=${id}`);
   }
   if (/^seller(?:-[a-z0-9]+)?\.tiktok\.com$/u.test(hostname)) return context("tiktok-shop", "seller");
+  if (isSunoCreatePage(url.href)) return context("suno", "seller");
   return null;
 }
 
