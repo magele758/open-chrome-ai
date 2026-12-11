@@ -7,13 +7,14 @@
  */
 
 import { createResearchWindowManager } from "./research-window.js";
-import { isExtensionPanelSender, resolvePanelSenderWindowId } from "../panel-sender.js";
+import { inspectPanelSenderWindow, isExtensionPanelSender, resolvePanelSenderWindowId } from "../panel-sender.js";
 import { debugLog } from "../debug-log.js";
 
 export const RESEARCH_WINDOW_MSG_PREFIX = "pl.researchWindow.";
 
 const SIDE_PANEL_ERROR = "仅侧栏或独立标签页可操作研究窗口。";
 const CROSS_WINDOW_ERROR = "无权访问其他窗口的研究会话。";
+const UNBOUND_ERROR = "侧栏窗口绑定不可用，无法确认研究会话所属窗口。";
 
 let singletonService = null;
 
@@ -44,6 +45,7 @@ function envelope(result) {
  * @param {object} [options.locks]
  * @param {object} [options.cdp]
  * @param {boolean} [options.singleton]
+ * @param {{ registerHandler?: Function }} [options.panelBridge]
  */
 export function installResearchWindowService(options = {}) {
   if (options.singleton === true && singletonService) return singletonService;
@@ -135,20 +137,35 @@ export function installResearchWindowService(options = {}) {
 
   chromeApi.runtime?.onMessage?.addListener((msg, sender, sendResponse) => {
     if (typeof msg?.type !== "string" || !msg.type.startsWith(RESEARCH_WINDOW_MSG_PREFIX)) return;
+    // Single-shot messages stay on strict getContexts binding. Port proof is a separate channel.
     handleMessage(msg, sender).then(sendResponse, (err) => {
       sendResponse({ ok: false, error: err?.message || String(err) });
     });
     return true;
   });
 
+  if (typeof options.panelBridge?.registerHandler === "function") {
+    options.panelBridge.registerHandler(RESEARCH_WINDOW_MSG_PREFIX, (payload, ctx) => handleMessage(payload, ctx?.sender, {
+      viaPort: ctx?.isPortBound === true,
+      boundWindowId: ctx?.boundWindowId,
+    }));
+  }
+
   if (options.singleton === true) singletonService = service;
   return service;
 
-  async function handleMessage(msg, sender) {
+  async function handleMessage(msg, sender, auth = null) {
     const action = typeof msg?.type === "string" && msg.type.startsWith(RESEARCH_WINDOW_MSG_PREFIX)
       ? msg.type.slice(RESEARCH_WINDOW_MSG_PREFIX.length)
       : null;
-    const deny = (errorCode, error, bound, lease) => {
+    const viaPort = auth?.viaPort === true;
+    const deny = async (errorCode, error, bound, lease) => {
+      let inspection = null;
+      try {
+        inspection = await inspectPanelSenderWindow(sender, chromeApi);
+      } catch {
+        inspection = null;
+      }
       debugLog("research_window.denied", {
         level: "warn",
         component: "research-window",
@@ -159,23 +176,32 @@ export function installResearchWindowService(options = {}) {
         leaseOwnerWindowId: lease?.ownerWindowId ?? null,
         sameDocument: Boolean(lease?.ownerDocumentId && sender?.documentId && lease.ownerDocumentId === sender.documentId),
         hasTab: Boolean(sender?.tab),
+        reason: inspection?.reason ?? null,
+        hasDocumentId: inspection?.hasDocumentId ?? (typeof sender?.documentId === "string" && sender.documentId.length > 0),
+        contextWindowId: inspection?.contextWindowId ?? null,
+        rowCount: inspection?.rowCount ?? 0,
+        viaPort,
       });
-      return { ok: false, error };
+      return { ok: false, error, errorCode };
     };
     if (!isSidePanelSender(sender)) return deny("NOT_SIDE_PANEL", SIDE_PANEL_ERROR, null, null);
-    const bound = await boundWindowId(sender);
-    if (bound == null || msg.ownerWindowId !== bound) {
+    const portBound = Number.isInteger(auth?.boundWindowId) && auth.boundWindowId >= 0 ? auth.boundWindowId : null;
+    const bound = viaPort ? portBound : await boundWindowId(sender);
+    if (bound == null) {
+      const lease = msg.leaseId != null ? await manager.getLease(msg.leaseId).catch(() => null) : null;
+      return deny("PANEL_WINDOW_UNBOUND", UNBOUND_ERROR, null, lease);
+    }
+    if (msg.ownerWindowId !== bound) {
       const lease = msg.leaseId != null ? await manager.getLease(msg.leaseId).catch(() => null) : null;
       return deny("WINDOW_SCOPE", CROSS_WINDOW_ERROR, bound, lease);
     }
     if (msg.leaseId != null) {
       const lease = await manager.getLease(msg.leaseId);
       if (lease && lease.ownerWindowId !== bound) {
-        if (lease.ownerDocumentId && sender.documentId && lease.ownerDocumentId === sender.documentId) {
-          await manager.rebindOwnerWindow?.(msg.leaseId, bound);
-        } else {
-          return deny("WINDOW_SCOPE", CROSS_WINDOW_ERROR, bound, lease);
-        }
+        const sameDocument = Boolean(lease.ownerDocumentId && sender?.documentId && lease.ownerDocumentId === sender.documentId);
+        if (!sameDocument) return deny("WINDOW_SCOPE", CROSS_WINDOW_ERROR, bound, lease);
+        const rebound = await manager.rebindOwnerWindow?.(msg.leaseId, bound);
+        if (rebound === false) return deny("WINDOW_SCOPE", CROSS_WINDOW_ERROR, bound, lease);
       }
     }
     switch (action) {

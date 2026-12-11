@@ -476,3 +476,52 @@ test("createResearchRunClient tracks stats, skips RPC on lazy dispose, releases 
   assert.equal(DEFAULT_MAX_LIVE_TABS, 8);
   assert.equal(RESEARCH_WINDOWS_KEY, "pl.researchWindows");
 });
+
+test("leader openTab honors active false and rpc preserves errorCode", async () => {
+  const env = createMockEnv();
+  const manager = createResearchWindowManager({ chromeApi: env.chromeApi, storage: env.storage, cdp: env.cdp });
+  const quiet = await manager.openTab({ leaseId: "rw-quiet", ownerWindowId: 1, url: "https://quiet.example/", active: false });
+  assert.equal(env.tabs.get(quiet.tab.id).active, false);
+  assert.ok(env.log.tabsUpdate.some((u) => u.id === quiet.tab.id && u.patch.active === false));
+
+  const shown = await manager.openTab({ leaseId: "rw-shown", ownerWindowId: 1, url: "https://shown.example/", active: true });
+  assert.equal(env.tabs.get(shown.tab.id).active, true);
+  assert.equal(env.log.tabsUpdate.some((u) => u.id === shown.tab.id && u.patch.active === false), false);
+
+  const previous = globalThis.chrome;
+  const sent = [];
+  globalThis.chrome = {
+    runtime: {
+      async sendMessage(message) {
+        sent.push(message);
+        return { ok: true, windowId: 40, tab: { id: 8, windowId: 40 }, tabId: 8 };
+      },
+    },
+    tabs: { async getCurrent() { return { id: 3, windowId: 2 }; } },
+  };
+  try {
+    const fullTab = createResearchRunClient({ leaseId: "rw-full", ownerWindowId: 2, locks: null });
+    const opened = await fullTab.openTab({ url: "https://full.example/", active: false });
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].type, "pl.researchWindow.openTab");
+    assert.equal(sent[0].active, false);
+    assert.equal(opened.windowId, 40);
+  } finally {
+    globalThis.chrome = previous;
+  }
+
+  const coded = createResearchRunClient({
+    leaseId: "rw-code",
+    ownerWindowId: 1,
+    locks: null,
+    sendMessage: async () => ({ ok: false, error: "侧栏窗口绑定不可用", errorCode: "PANEL_WINDOW_UNBOUND" }),
+  });
+  let thrown = null;
+  try {
+    await coded.openTab({ url: "https://x.example/" });
+  } catch (err) {
+    thrown = err;
+  }
+  assert.equal(thrown?.code, "PANEL_WINDOW_UNBOUND");
+  assert.match(thrown?.message || "", /绑定不可用/);
+});

@@ -11,6 +11,9 @@ import {
   setCapsuleActions,
   widenCapsule,
 } from "../lib/agent/trust/capsule.js";
+import { buildEgressPolicy, checkEgress } from "../lib/agent/egress.js";
+import { mergeAutoTaskCapsule } from "../lib/agent/delegate.js";
+import { decideToolCall } from "../lib/agent/trust/decide.js";
 import {
   TAINT_CLEAN,
   TAINT_DATA,
@@ -181,6 +184,45 @@ assert.deepEqual(normalizeCapsule(null).actions, []);
     { tool: "extract_page", source: "page" },
     { tool: "click", source: "tool_result" },
   ]);
+}
+
+// 子任务网址只放开导航，不能把父胶囊的 input 扩到新站点。
+{
+  const parent = { actions: ["read", "navigate", "input"], origins: ["site-a.com"], urls: ["https://site-a.com/home"] };
+  const child = mergeAutoTaskCapsule(parent, "请看 https://site-b.com/docs");
+  assert.deepEqual(child.origins, ["site-a.com"]);
+  assert.deepEqual(child.urls, ["https://site-a.com/home"]);
+  assert.ok(child.navigateOrigins.includes("site-b.com"));
+  assert.ok(child.navigateUrls.includes("https://site-b.com/docs"));
+  assert.equal(child.actions.includes("input"), true);
+  assert.equal(child.actions.includes("shell"), false);
+  assert.equal(child.actions.includes("publish"), false);
+  assert.equal(child.actions.includes("write"), false);
+  const target = "https://site-b.com/docs";
+  assert.equal(capsuleCovers(child, { toolName: "open_tab", args: { url: target } }).covered, true);
+  assert.equal(capsuleCovers(child, { toolName: "navigate_tab", args: { url: target } }).covered, true);
+  assert.equal(capsuleCovers(child, { toolName: "fill", args: { value: "x" }, targetUrl: target }).covered, false);
+  assert.equal(capsuleCovers(child, { toolName: "act_element", args: { action: "fill", value: "x" }, targetUrl: target }).covered, false);
+  assert.equal(capsuleCovers(child, { toolName: "download_file", args: { url: `${target}?file=1` } }).covered, false);
+  const policy = buildEgressPolicy({ capsule: child });
+  assert.equal(policy.isAllowed(target), false);
+  assert.equal(policy.isNavigateAllowed(`${target}?q=1`), true);
+  assert.equal(checkEgress("open_tab", { url: `${target}?q=1` }, { policy }).ok, true);
+  assert.equal(checkEgress("navigate_tab", { url: `${target}?q=1` }, { policy }).ok, true);
+  assert.equal(checkEgress("download_file", { url: `${target}?file=1` }, { policy }).ok, false);
+  assert.equal(checkEgress("act_element", { action: "fill", value: "x" }, { targetUrl: target, policy }).ok, false);
+  const open = decideToolCall({ toolName: "open_tab", args: { url: target }, capsule: child, attended: false });
+  const hop = decideToolCall({ toolName: "navigate_tab", args: { url: target }, capsule: child, attended: false });
+  const typed = decideToolCall({
+    toolName: "act_element",
+    args: { action: "fill", value: "x", index: 1 },
+    targetUrl: target,
+    capsule: child,
+    attended: false,
+  });
+  assert.equal(open.decision, "allow");
+  assert.equal(hop.decision, "allow");
+  assert.equal(typed.decision, "deny");
 }
 
 console.log("PASS test_trust_capsule.mjs");

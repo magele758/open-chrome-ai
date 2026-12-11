@@ -4,6 +4,10 @@
  * and SW-restart orphan reconciliation without ever closing user tabs/windows.
  */
 
+import { sendPanelBridgeRpc } from "../panel-port.js";
+
+const CLIENT_MSG_PREFIX = "pl.researchWindow.";
+
 export const RESEARCH_WINDOWS_KEY = "pl.researchWindows";
 export const RESEARCH_RUN_LOCK_PREFIX = "pl.researchRun.";
 export const DEFAULT_MAX_LIVE_TABS = 8;
@@ -457,12 +461,23 @@ export function createResearchWindowManager(deps = {}) {
   async function finishLeaderOpen(params, created) {
     assertNotDisposing(params.leaseId);
     const lease = leases.get(params.leaseId);
-    const evictedTabIds = await evictOverflow(lease, created.tab?.id ?? created.tabId);
+    let tab = created?.tab || null;
+    const tabId = tab?.id ?? created?.tabId ?? null;
+    // windows.create always activates the first tab. Honor an explicit background open.
+    if (params?.active === false && tabId != null && chromeApi?.tabs?.update) {
+      try {
+        const updated = await chromeApi.tabs.update(tabId, { active: false });
+        if (updated) tab = updated;
+      } catch {
+        // A new window's only tab can stay active if Chrome rejects the update.
+      }
+    }
+    const evictedTabIds = await evictOverflow(lease, tab?.id ?? tabId);
     if (evictedTabIds.length) {
       noteMutation();
       await persist();
     }
-    return packageOpen(lease, created.tab, evictedTabIds);
+    return packageOpen(lease, tab, evictedTabIds);
   }
 
   async function searchInTab(params, tabId) {
@@ -1085,7 +1100,13 @@ export function createResearchRunClient(options = {}) {
   let mode = options.mode || "ephemeral";
   const manager = options.manager || null;
   const locks = options.locks === undefined ? globalThis.navigator?.locks : options.locks;
-  const send = options.sendMessage || ((message) => globalThis.chrome?.runtime?.sendMessage(message));
+  const send = options.sendMessage || ((message) => {
+    const action = typeof message?.type === "string" && message.type.startsWith(CLIENT_MSG_PREFIX)
+      ? message.type.slice(CLIENT_MSG_PREFIX.length)
+      : "";
+    // Reconnect only read-only status. Replaying openTab/dispose can double-apply.
+    return sendPanelBridgeRpc(message, { retryOnDisconnect: action === "status" });
+  });
   const onStateChange = options.onStateChange;
 
   let windowId = null;
@@ -1141,7 +1162,7 @@ export function createResearchRunClient(options = {}) {
 
   function envelope(action, payload, ownerWindowId) {
     return {
-      type: `pl.researchWindow.${action}`,
+      type: `${CLIENT_MSG_PREFIX}${action}`,
       leaseId,
       ownerWindowId,
       sessionId: options.sessionId ?? null,
@@ -1184,7 +1205,9 @@ export function createResearchRunClient(options = {}) {
     }
     const res = await send(envelope(action, payload, ownerWindowId));
     if (res && typeof res === "object" && res.ok === false && res.error) {
-      throw new Error(res.error);
+      const err = new Error(res.error);
+      if (res.errorCode) err.code = res.errorCode;
+      throw err;
     }
     return res;
   }

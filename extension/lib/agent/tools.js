@@ -426,6 +426,15 @@ export function createAgentTools(ctx) {
       throw err;
     }
   }
+  async function listOwnedScopeTabs(currentWindow) {
+    const ownerTabs = await chrome.tabs.query(tabQuery(ctx.getWindowId?.(), currentWindow));
+    const researchWindow = ctx.researchWindow;
+    const researchWindowId = researchWindow?.getWindowId?.();
+    if (researchWindowId == null) return ownerTabs;
+    const researchTabs = (await chrome.tabs.query({ windowId: researchWindowId }))
+      .filter((tab) => tab.windowId === researchWindowId && researchWindow.isOwnedTab(tab.id));
+    return [...ownerTabs.filter((tab) => tab.windowId !== researchWindowId), ...researchTabs];
+  }
   const snapshots = new Map();
   // HITL 需要按编号操作的控件文字来匹配不可逆清单（「发布」「删除」类按钮）
   ctx.exposeRefLabel?.((tabId, index) => {
@@ -501,10 +510,13 @@ export function createAgentTools(ctx) {
         let tabIds = rawIds;
         if (!tabIds.length) {
           const currentWindow = args?.currentWindow !== false;
-          const tabs = await chrome.tabs.query(tabQuery(ctx.getWindowId?.(), currentWindow));
+          const tabs = await listOwnedScopeTabs(currentWindow);
           const needle = String(args?.query || "").trim().toLowerCase();
           tabIds = [];
+          const seen = new Set();
           for (const tab of tabs) {
+            if (seen.has(tab.id)) continue;
+            seen.add(tab.id);
             if (restrictedUrl(tab.url)) continue;
             if (needle && !`${tab.title || ""} ${tab.url || ""}`.toLowerCase().includes(needle)) continue;
             tabIds.push(tab.id);
@@ -993,17 +1005,26 @@ export function createAgentTools(ctx) {
         if (!isHttpUrl(url)) return `只能打开 http(s) URL，收到：${url}`;
         const hostDenied = await requireHostUrl(url);
         if (hostDenied) return hostDenied;
+        let ownerCreateAlreadyPaced = false;
         if (ctx.researchWindow) {
-          const res = await runPacedNav(url, () => ctx.researchWindow.openTab({ url, active: Boolean(args.active) }));
-          if (res?.pacedError) return res.pacedError;
-          return toToolText({
-            opened: compactTab(res.tab),
-            groupId: null,
-            researchWindowId: res.windowId,
-            autoCleanup: ctx.researchWindow.mode === "ephemeral",
-          });
+          try {
+            const res = await runPacedNav(url, () => ctx.researchWindow.openTab({ url, active: Boolean(args.active) }));
+            if (res?.pacedError) return res.pacedError;
+            return toToolText({
+              opened: compactTab(res.tab),
+              groupId: null,
+              researchWindowId: res.windowId,
+              autoCleanup: ctx.researchWindow.mode === "ephemeral",
+            });
+          } catch (err) {
+            // Unbound side panel only. A real cross-window denial must not open in the owner window.
+            if (err?.code !== "PANEL_WINDOW_UNBOUND") throw err;
+            // The failed attempt already reserved this origin's gap.
+            ownerCreateAlreadyPaced = true;
+          }
         }
-        const created = await runPacedNav(url, () => chrome.tabs.create({ ...tabQuery(ctx.getWindowId?.(), false), url, active: Boolean(args.active) }));
+        const createOwnerTab = () => chrome.tabs.create({ ...tabQuery(ctx.getWindowId?.(), false), url, active: Boolean(args.active) });
+        const created = ownerCreateAlreadyPaced ? await createOwnerTab() : await runPacedNav(url, createOwnerTab);
         if (created?.pacedError) return created.pacedError;
         const tab = created;
         if (tab?.id != null) {
@@ -1123,7 +1144,11 @@ export function createAgentTools(ctx) {
         const tabId = await resolveTabId(ctx, args);
         const updated = await runPacedNav(url, () => chrome.tabs.update(tabId, { url }));
         if (updated?.pacedError) return updated.pacedError;
-        const tab = updated;
+        let tab = updated;
+        if (tab?.id != null && !Number.isInteger(tab.windowId) && typeof chrome.tabs?.get === "function") {
+          const live = await chrome.tabs.get(tab.id).catch(() => null);
+          if (live) tab = live;
+        }
         await ctx.onTabsMutated?.();
         return toToolText({ navigated: compactTab(tab), groupId: tab.groupId >= 0 ? tab.groupId : null });
       },

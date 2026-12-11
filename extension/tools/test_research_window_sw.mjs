@@ -4,6 +4,7 @@ import "./fixtures/web-locks.mjs";
 
 import { RESEARCH_WINDOW_MSG_PREFIX, installResearchWindowService } from "../lib/agent/research-window-sw.js";
 import { RESEARCH_RUN_LOCK_PREFIX, RESEARCH_WINDOWS_KEY, createResearchRunClient } from "../lib/agent/research-window.js";
+import { installPanelBridgeServer, resetPanelBridgeClient, sendPanelBridgeRpc } from "../lib/panel-port.js";
 
 function createSwMock() {
   const EXT_ID = "ext-pagelens-test";
@@ -418,4 +419,228 @@ test("tabs.onDetached revokes ownership and parallel helper API tracks tabs and 
   assert.equal(sawDisposingDuringRemove, true, "isDisposingWindow must be true while closing parallel window");
   assert.equal(svc.isDisposingWindow(pwin.id), false, "isDisposingWindow resets after cleanup");
   assert.deepEqual((await env.storage.get(RESEARCH_WINDOWS_KEY))[RESEARCH_WINDOWS_KEY], []);
+});
+
+function bridgeEvent() {
+  const listeners = new Set();
+  return {
+    addListener(listener) { listeners.add(listener); },
+    removeListener(listener) { listeners.delete(listener); },
+    emit(...args) { for (const listener of [...listeners]) listener(...args); },
+  };
+}
+
+function connectPanel(serverApi, sender) {
+  return function connect(name) {
+    let disconnected = false;
+    const messages = [bridgeEvent(), bridgeEvent()];
+    const disconnects = [bridgeEvent(), bridgeEvent()];
+    const ports = messages.map((onMessage, index) => ({
+      name,
+      onMessage,
+      onDisconnect: disconnects[index],
+      postMessage(message) {
+        if (disconnected) throw new Error("Attempting to use a disconnected port object");
+        const delivered = structuredClone(message);
+        queueMicrotask(() => {
+          if (!disconnected) messages[1 - index].emit(delivered);
+        });
+      },
+      disconnect() {
+        if (disconnected) return;
+        disconnected = true;
+        queueMicrotask(() => disconnects[1 - index].emit());
+      },
+    }));
+    ports[1].sender = sender;
+    queueMicrotask(() => {
+      if (!disconnected) serverApi.runtime.onConnect.emit(ports[1]);
+    });
+    return ports[0];
+  };
+}
+
+test("Chrome 158 side panel port proof authorizes research RPCs while unbound and cross-window stays denied", async () => {
+  const env = createSwMock();
+  const chromeApi = env.makeChromeApi();
+  const origin = `chrome-extension://${env.EXT_ID}`;
+  const contexts = [
+    { documentId: "doc-unbound", windowId: -1, contextType: "SIDE_PANEL", documentUrl: env.PANEL_URL, documentOrigin: origin, frameId: 0, incognito: false, documentLifecycle: "active" },
+    { documentId: "doc-win-1", windowId: 1, contextType: "SIDE_PANEL", documentUrl: env.PANEL_URL, documentOrigin: origin, frameId: 0, incognito: false, documentLifecycle: "active" },
+    { documentId: "doc-win-2", windowId: 2, contextType: "SIDE_PANEL", documentUrl: env.PANEL_URL, documentOrigin: origin, frameId: 0, incognito: false, documentLifecycle: "active" },
+  ];
+  chromeApi.runtime.getContexts = async ({ documentIds, contextTypes } = {}) => contexts.filter((row) => (
+    (!contextTypes || contextTypes.includes(row.contextType))
+    && (!documentIds || documentIds.includes(row.documentId))
+  ));
+  chromeApi.runtime.onConnect = bridgeEvent();
+  const unboundSender = {
+    id: env.EXT_ID,
+    url: env.PANEL_URL,
+    documentId: "doc-unbound",
+    frameId: 0,
+    origin,
+  };
+  const server = installPanelBridgeServer({ chromeApi });
+  const svc = installResearchWindowService({
+    chromeApi,
+    storage: env.storage,
+    locks: navigator.locks,
+    cdp: env.cdp,
+    panelBridge: server,
+  });
+  await svc.reconciled;
+  const previousChrome = globalThis.chrome;
+  const connect = connectPanel(chromeApi, unboundSender);
+  const clientApi = {
+    runtime: {
+      connect: ({ name }) => connect(name),
+      sendMessage() { throw new Error("side panel must use the bridge"); },
+    },
+    tabs: { async getCurrent() { return undefined; } },
+    windows: { async getCurrent() { return { id: 1, incognito: false }; } },
+  };
+  globalThis.chrome = clientApi;
+  try {
+    const unbound = await env.dispatch({
+      type: `${RESEARCH_WINDOW_MSG_PREFIX}openTab`,
+      leaseId: "rw-unbound",
+      ownerWindowId: 1,
+      url: "https://unbound.example/",
+    }, unboundSender);
+    assert.equal(unbound.ok, false);
+    assert.equal(unbound.errorCode, "PANEL_WINDOW_UNBOUND");
+    assert.match(unbound.error, /绑定不可用/);
+    assert.doesNotMatch(unbound.error, /无权访问/);
+
+    const spoof = await env.dispatch({
+      type: `${RESEARCH_WINDOW_MSG_PREFIX}openTab`,
+      leaseId: "rw-spoof",
+      ownerWindowId: 1,
+      url: "https://spoof.example/",
+    }, env.panelSender(2));
+    assert.equal(spoof.ok, false);
+    assert.equal(spoof.errorCode, "WINDOW_SCOPE");
+    assert.match(spoof.error, /无权访问/);
+    assert.equal(env.windows.size, 2);
+
+    const portSpoof = await sendPanelBridgeRpc({
+      type: `${RESEARCH_WINDOW_MSG_PREFIX}openTab`,
+      leaseId: "rw-port-spoof",
+      ownerWindowId: 2,
+      url: "https://port-spoof.example/",
+    }, { chromeApi: clientApi });
+    assert.equal(portSpoof.ok, false);
+    assert.equal(portSpoof.errorCode, "WINDOW_SCOPE");
+    assert.match(portSpoof.error, /无权访问/);
+    assert.equal(env.windows.size, 2);
+
+    const client = createResearchRunClient({
+      leaseId: "rw-port",
+      ownerWindowId: 1,
+      sessionId: "s-port",
+      runId: "r-port",
+      mode: "ephemeral",
+      locks: navigator.locks,
+    });
+    const opened = await client.openTab({ url: "https://port.example/a" });
+    assert.ok(opened.windowId >= 200);
+    assert.equal(env.tabs.get(opened.tab.id).active, false);
+    const status = await sendPanelBridgeRpc({
+      type: `${RESEARCH_WINDOW_MSG_PREFIX}status`,
+      leaseId: "rw-port",
+      ownerWindowId: 1,
+    }, { chromeApi: clientApi });
+    assert.equal(status.ok, true);
+    assert.equal(status.lease.ownerWindowId, 1);
+    assert.equal(status.lease.windowId, opened.windowId);
+    const disposed = await client.dispose({ reason: "done" });
+    assert.equal(disposed.ok, true);
+    assert.equal(disposed.cleaned, true);
+    assert.ok(!env.windows.has(opened.windowId));
+    assert.ok(env.windows.has(1));
+  } finally {
+    globalThis.chrome = previousChrome;
+    resetPanelBridgeClient();
+    server.dispose();
+  }
+});
+
+test("rebindOwnerWindow false denies the RPC and true still opens", async () => {
+  const env = createSwMock();
+  const chromeApi = env.makeChromeApi();
+  const lease = { leaseId: "rw-rebind", ownerWindowId: 2, ownerDocumentId: "doc-win-1" };
+  let opens = 0;
+  let allowRebind = false;
+  const manager = {
+    async reconcile() {},
+    async getLease(id) { return id === lease.leaseId ? lease : null; },
+    async rebindOwnerWindow(_id, winId) {
+      if (!allowRebind) return false;
+      lease.ownerWindowId = winId;
+      return true;
+    },
+    async openTab() {
+      opens += 1;
+      return { windowId: 9, tabId: 90 };
+    },
+  };
+  const svc = installResearchWindowService({ chromeApi, manager, storage: env.storage, locks: navigator.locks, cdp: env.cdp });
+  await svc.reconciled;
+  const denied = await env.dispatch({
+    type: `${RESEARCH_WINDOW_MSG_PREFIX}openTab`,
+    leaseId: lease.leaseId,
+    ownerWindowId: 1,
+    url: "https://rebind.example/",
+  }, env.panelSender(1));
+  assert.equal(denied.ok, false);
+  assert.equal(denied.errorCode, "WINDOW_SCOPE");
+  assert.match(denied.error, /无权访问/);
+  assert.equal(opens, 0);
+  assert.equal(lease.ownerWindowId, 2);
+
+  allowRebind = true;
+  const allowed = await env.dispatch({
+    type: `${RESEARCH_WINDOW_MSG_PREFIX}openTab`,
+    leaseId: lease.leaseId,
+    ownerWindowId: 1,
+    url: "https://rebind.example/ok",
+  }, env.panelSender(1));
+  assert.equal(allowed.ok, true);
+  assert.equal(opens, 1);
+  assert.equal(lease.ownerWindowId, 1);
+});
+
+test("research sw openTab defaults active to false", async () => {
+  const env = createSwMock();
+  const chromeApi = env.makeChromeApi();
+  let seen = null;
+  const manager = {
+    async reconcile() {},
+    async getLease() { return null; },
+    async openTab(params) {
+      seen = params;
+      return { windowId: 8, tab: { id: 3 }, tabId: 3 };
+    },
+  };
+  const svc = installResearchWindowService({ chromeApi, manager, locks: navigator.locks, cdp: env.cdp });
+  await svc.reconciled;
+  const omitted = await env.dispatch({
+    type: `${RESEARCH_WINDOW_MSG_PREFIX}openTab`,
+    ownerWindowId: 1,
+    leaseId: "rw-active-omit",
+    url: "https://a.example/",
+  }, env.panelSender(1));
+  assert.equal(omitted.ok, true);
+  assert.equal(seen.active, false);
+
+  const explicit = await env.dispatch({
+    type: `${RESEARCH_WINDOW_MSG_PREFIX}openTab`,
+    ownerWindowId: 1,
+    leaseId: "rw-active-on",
+    url: "https://b.example/",
+    active: true,
+  }, env.panelSender(1));
+  assert.equal(explicit.ok, true);
+  assert.equal(seen.active, true);
 });

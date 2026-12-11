@@ -126,11 +126,17 @@ function maskPageLocal(text) {
   return out;
 }
 
+/** Closing pages the user already searched open is tab cleanup, not a new search. */
+function stripSearchedPageCleanup(text) {
+  return text.replace(/关闭(?:你|我)?搜索(?:打开|开启)的(?:网页|页面|标签页|标签)/g, " ");
+}
+
 function outwardResearchKind(text) {
-  const bare = withoutUrls(text);
+  const cleaned = stripSearchedPageCleanup(text);
+  const bare = withoutUrls(cleaned);
   if (urlsIn(text).length >= 2 && MULTI_COMPARE.test(bare)) return "multi_url_compare";
   if (ZH_HARD.test(bare)) return "zh_research";
-  const masked = withoutUrls(maskPageLocal(text));
+  const masked = withoutUrls(maskPageLocal(cleaned));
   if (ZH_SOFT.test(masked)) return "zh_research";
   if (EN_RESEARCH.test(masked)) return "en_research";
   return null;

@@ -45,6 +45,14 @@ export function buildEgressPolicy({ capsule = null, tokenEgress = [], sourceUrl 
       if (includeApproved && approved.has(origin)) return true;
       return false;
     },
+    isNavigateAllowed(url) {
+      if (this.isAllowed(url)) return true;
+      const raw = String(url || "");
+      const target = /^[a-z][a-z0-9+.-]*:/i.test(raw) ? raw : `https://${raw}`;
+      const host = urlHost(target);
+      if (!host) return false;
+      return (capsule?.navigateOrigins || []).some((d) => hostMatchesDomain(host, d));
+    },
   };
 }
 
@@ -239,9 +247,14 @@ export function checkEgress(toolName, args = {}, { targetUrl = "", sourceTabUrl 
       const verb = toolName === "get_cookies" ? "读取" : toolName === "remove_cookie" ? "删除" : "写入";
       return hit("cookie", url, `${verb} cookie 的站点不在声明的目的地内：${where(url)}`);
     }
-    case "create_window":
     case "open_tab":
-    case "navigate_tab":
+    case "navigate_tab": {
+      const url = String(args?.url || targetUrl || "").trim();
+      const navigateAllowed = (candidate) => Boolean(policy?.isNavigateAllowed?.(candidate));
+      if (!url || navigateAllowed(url) || !urlCarriesPayload(url)) return { ok: true };
+      return hit("navigation", url, `带参数的地址指向未声明的目的地 ${where(url)}`);
+    }
+    case "create_window":
     case "restore_closed_tab":
     case "download_file": {
       const url = String(args?.url || targetUrl || "").trim();

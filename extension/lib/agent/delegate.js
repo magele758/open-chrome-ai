@@ -14,7 +14,7 @@
 import { withWindowTask } from "../window-scope.js";
 import { createKernelAgentLoop } from "./loop-kernel.js";
 import { resolveHitlTargetUrl, resolveHitlTargetUrls } from "./tools.js";
-import { describeCapsule, extractCapsule, normalizeCapsule } from "./trust/capsule.js";
+import { describeCapsule, extractCapsule, normalizeCapsule, normalizeDomain } from "./trust/capsule.js";
 import { CONFIRMATION_REQUIRED, NEEDS_WIDER_AUTHORIZATION, decideToolCall, formatTrustDenial } from "./trust/decide.js";
 import { createTaintState, ingestData, markHighTaint, taintLevel } from "./trust/taint.js";
 import { READ_ONLY_TOOLS } from "./trust/tool-classes.js";
@@ -135,6 +135,34 @@ export function resolveDelegateCapsule({ prompt, capsule } = {}) {
     return { capsule: normalizeCapsule(capsule, { principal: "agent" }), source: "explicit" };
   }
   return { capsule: extractCapsule(prompt, { principal: "agent" }), source: "prompt" };
+}
+
+/**
+ * 自动分工只把子任务里写明的 http(s) 网址并进父胶囊。
+ * 不从子任务文字升级 shell / publish / input / write 等不可逆动作。
+ */
+export function mergeAutoTaskCapsule(parentCapsule, prompt) {
+  const parent = normalizeCapsule(
+    parentCapsule && typeof parentCapsule === "object" && !Array.isArray(parentCapsule) ? parentCapsule : {},
+    { principal: "agent" },
+  );
+  const extracted = extractCapsule(String(prompt || ""), { principal: "agent" });
+  const urls = (extracted.urls || []).filter((url) => /^https?:\/\//i.test(url));
+  if (!urls.length) return parent;
+  const navigateOrigins = [];
+  for (const url of urls) {
+    const domain = normalizeDomain(url);
+    if (domain) navigateOrigins.push(domain);
+  }
+  const actions = parent.actions.includes("navigate") ? [...parent.actions] : [...parent.actions, "navigate"];
+  return normalizeCapsule({
+    ...parent,
+    actions,
+    urls: parent.urls,
+    origins: parent.origins,
+    navigateUrls: [...(parent.navigateUrls || []), ...urls],
+    navigateOrigins: [...(parent.navigateOrigins || []), ...navigateOrigins],
+  }, { principal: parent.principal || "agent" });
 }
 
 export function clampMaxSteps(raw) {
@@ -513,7 +541,7 @@ export function createDelegateManager({
      * @param {{ agentName?: string, sessionId?: string, tokenId?: string, egress?: string[], skipIrreversible?: boolean }} [p.session]
      * @param {(capsule: object) => object} [p.restrictCapsule] 按调用方 origin 范围收窄胶囊
      */
-    async start({ prompt, capsule, tabId = null, windowId = null, requesterWindowId = null, peerRequestKey = "", sourceUrl = "", maxSteps, model = "", session = null, restrictCapsule, ephemeral = false, blankTabId = null } = {}) {
+    async start({ prompt, capsule, tabId = null, windowId = null, requesterWindowId = null, peerRequestKey = "", sourceUrl = "", maxSteps, model = "", session = null, restrictCapsule, ephemeral = false, blankTabId = null, autoTask = false, mergePromptNavigate = false } = {}) {
       await ensureLoaded();
       const text = String(prompt || "").trim();
       if (!text) throw new DelegateError("BAD_ARGS", "prompt 不能为空。");
@@ -540,8 +568,11 @@ export function createDelegateManager({
       if (lockWindow != null && windowHeld.has(lockWindow)) {
         throw new DelegateError("BUSY", WINDOW_BUSY_MESSAGE, { retryable: true });
       }
-      const resolved = resolveDelegateCapsule({ prompt: text, capsule });
-      const restricted = typeof restrictCapsule === "function" ? restrictCapsule(resolved.capsule) : { capsule: resolved.capsule, dropped: [] };
+      const resolved = mergePromptNavigate && capsule == null
+        ? { capsule: normalizeCapsule({}, { principal: "agent" }), source: "prompt" }
+        : resolveDelegateCapsule({ prompt: text, capsule });
+      const mergedCapsule = mergePromptNavigate ? mergeAutoTaskCapsule(resolved.capsule, text) : resolved.capsule;
+      const restricted = typeof restrictCapsule === "function" ? restrictCapsule(mergedCapsule) : { capsule: mergedCapsule, dropped: [] };
       const owner = session?.tokenId || session?.agentName || null;
       const task = {
         id: newId(),
@@ -559,6 +590,7 @@ export function createDelegateManager({
         sourceUrl: String(sourceUrl || ""),
         ephemeral: Boolean(ephemeral),
         blankTabId: blankTabId ?? null,
+        ...(autoTask || mergePromptNavigate ? { autoTask: true } : {}),
         maxSteps: clampMaxSteps(maxSteps),
         model: String(model || "").slice(0, 120),
         taint: "clean",

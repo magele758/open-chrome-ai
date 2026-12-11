@@ -1,6 +1,6 @@
 import { DELEGATE_STORAGE_KEY, MAX_CONCURRENT_TASKS } from "../lib/agent/delegate.js";
 import { originGroupOf } from "../lib/agent/origin-pacer.js";
-import { listPeerWindows, mailKey, readWindowMail, sendWindowMail, waitForWindowResult, WORK_STATUS } from "../lib/window-mail.js";
+import { cancelWindowMail, listPeerWindows, mailKey, readWindowMail, sendWindowMail, waitForWindowResult, WORK_STATUS } from "../lib/window-mail.js";
 
 export const MAX_SAME_ORIGIN_PARALLEL = 2;
 
@@ -20,7 +20,7 @@ export function windowMailTools(from, getCapsule, userMessageId, options = {}) {
   const requestKey = callId => userMessageId && callId ? `${userMessageId}/${callId}` : undefined;
   async function cancelDispatched(taskId, fromWindowId) {
     const senderWindowId = fromWindowId ?? await resolveFrom();
-    await chrome.runtime.sendMessage({ type: "pl.windowMail.cancel", from: senderWindowId, id: taskId });
+    await cancelWindowMail(senderWindowId, taskId);
   }
   // 停止只取消这一条，任务已不是 running 时不再发送。
   async function cancelIfStillRunning(taskId, fromWindowId) {
@@ -103,21 +103,31 @@ export function windowMailTools(from, getCapsule, userMessageId, options = {}) {
         const results = await Promise.all(tasks.map(async (text, index) => {
           const origin = extractTaskOrigin(text);
           let held = false;
+          let dispatchedId = null;
+          let currentFrom = null;
           try {
             await acquireOrigin(origin);
             held = true;
             signal?.throwIfAborted();
-            const currentFrom = await resolveFrom();
+            currentFrom = await resolveFrom();
             const entry = await sendWindowMail(currentFrom, null, "auto_task", text, capsule, `auto/${batch}/${index}`,
               policy.ephemeral === true ? { ephemeral: true, parentLeaseId: policy.parentLeaseId || null } : undefined);
+            dispatchedId = entry?.id || null;
             return await waitForWindowResult(currentFrom, entry.id, signal);
           } catch (err) {
-            signal?.throwIfAborted();
-            return { text, status: "failed", result: err.message };
+            if (signal?.aborted) signal.throwIfAborted();
+            if (dispatchedId && currentFrom != null) {
+              try { await cancelWindowMail(currentFrom, dispatchedId); } catch { /* 先汇报等待失败 */ }
+            }
+            return { text, status: "failed", result: err?.message || String(err) };
           } finally {
             if (held) releaseOrigin(origin);
           }
         }));
+        if (results.length > 0 && results.every((item) => item?.status === "failed")) {
+          const summary = results.map((item) => `${item.text}: ${item.result || ""}`).join("；");
+          throw new Error(`并行任务全部失败：${summary}`);
+        }
         return JSON.stringify(results);
       },
     },

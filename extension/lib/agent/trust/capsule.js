@@ -140,6 +140,8 @@ export function emptyCapsule(principal = "user") {
     commands: [],
     hubs: [],
     delegations: [],
+    navigateOrigins: [],
+    navigateUrls: [],
     widened: false,
   };
 }
@@ -221,6 +223,11 @@ export function normalizeCapsule(raw, { principal } = {}) {
   c.actions = stringList(raw.actions).filter((a) => ACTION_CATEGORIES.includes(a));
   c.urls = stringList(raw.urls).filter((u) => urlOrigin(u));
   c.origins = uniq([...stringList(raw.origins, normalizeDomain), ...c.urls.map(normalizeDomain)]);
+  c.navigateUrls = stringList(raw.navigateUrls).filter((u) => urlOrigin(u));
+  c.navigateOrigins = uniq([
+    ...stringList(raw.navigateOrigins, normalizeDomain),
+    ...c.navigateUrls.map(normalizeDomain),
+  ]);
   c.platforms = stringList(raw.platforms).filter((p) => PLATFORM_BY_ID.has(p));
   for (const id of c.platforms) c.origins = uniq([...c.origins, ...PLATFORM_BY_ID.get(id).domains]);
   c.recipients = stringList(raw.recipients).slice(0, 50);
@@ -248,6 +255,8 @@ export function mergeCapsules(a, b) {
     commands: uniq([...a.commands, ...b.commands]),
     hubs: uniq([...(a.hubs || []), ...(b.hubs || [])]),
     delegations: uniq([...(a.delegations || []), ...(b.delegations || [])]),
+    navigateOrigins: uniq([...(a.navigateOrigins || []), ...(b.navigateOrigins || [])]),
+    navigateUrls: uniq([...(a.navigateUrls || []), ...(b.navigateUrls || [])]),
     widened: Boolean(a.widened || b.widened),
   };
 }
@@ -391,11 +400,17 @@ export function capsuleCovers(capsule, { toolName, args = {}, targetUrl = "", so
       if (toolName === "web_search") return { covered: has("navigate"), why: "搜索" };
       if (toolName === "open_saved_tab_group") return { covered: has("navigate") || has("write"), why: "打开已保存标签组" };
       if (!target) return { covered: false, why: "目标未知" };
-      if (capsule.urls.includes(target) || originInCapsule(capsule, target)) return { covered: true, why: `打开 ${urlHost(target)}` };
+      const navigateHost = (capsule.navigateOrigins || []).some((d) => hostMatchesDomain(urlHost(target), d));
+      if (capsule.urls.includes(target) || originInCapsule(capsule, target)
+        || (capsule.navigateUrls || []).includes(target) || navigateHost) {
+        return { covered: true, why: `打开 ${urlHost(target)}` };
+      }
       if ((toolName === "switch_tab" || toolName === "reload_tab") && sameOrigin(target, sourceUrl)) return { covered: true, why: "当前任务页" };
       return { covered: false, why: `${urlHost(target) || "目标"} 不在授权站点里` };
     }
     case "input": {
+      // input / download / upload / publish / write stay on capsule.origins only.
+      // navigateOrigins is navigation, never a grant to type, fetch, or publish.
       if (!has("input") && !has("publish") && !has("send")) return { covered: false, why: "未授权页面输入" };
       if (!target) return { covered: false, why: "目标页未知" };
       if (originInCapsule(capsule, target) || sameOrigin(target, sourceUrl)) return { covered: true, why: `在 ${urlHost(target)} 操作` };

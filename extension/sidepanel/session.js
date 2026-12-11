@@ -25,6 +25,7 @@ import { state } from "./state.js";
 import { trustPanel } from "./trust-runtime.js";
 import { createTaintState } from "../lib/agent/trust/taint.js";
 import { restrictedUrl } from "../lib/chrome.js";
+import { sendPanelBridgeRpc } from "../lib/panel-port.js";
 import { WHOAMI_WINDOW_MSG } from "../lib/panel-sender.js";
 import { clearActiveId, mergePage, saveSession, setActiveId } from "../lib/sessions.js";
 
@@ -100,9 +101,10 @@ async function resolveWindowId({ fresh = false } = {}) {
     } catch { /* fall through to sidepanel resolution */ }
   }
   if (!fresh && Number.isInteger(state.windowId) && state.windowId >= 0) return state.windowId;
-  if (typeof chrome !== "undefined" && typeof chrome.runtime?.sendMessage === "function") {
+  const runtime = globalThis.chrome?.runtime;
+  if (typeof runtime?.connect === "function" || typeof runtime?.sendMessage === "function") {
     try {
-      const res = await chrome.runtime.sendMessage({ type: WHOAMI_WINDOW_MSG });
+      const res = await sendPanelBridgeRpc({ type: WHOAMI_WINDOW_MSG }, { retryOnDisconnect: true });
       if (res?.ok && Number.isInteger(res.windowId) && res.windowId >= 0) {
         state.windowId = res.windowId;
         return state.windowId;

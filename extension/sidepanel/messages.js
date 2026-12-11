@@ -9,6 +9,7 @@ import { persistMessageSession } from "./session.js";
 import { state } from "./state.js";
 import { bindToolCardState, toolCardOpen } from "./tool-card-state.js";
 import { hydrateArticleShots } from "./video-article-cards.js";
+import { toolResultOk } from "../lib/agent/chrome-loop-codec.js";
 import { redactSettingsArgs } from "../lib/agent/settings-tools.js";
 import { injectVideo } from "../lib/chrome.js";
 import { writeClipboardRich } from "../lib/clipboard.js";
@@ -148,6 +149,7 @@ function pushTraceItem(botMsg, item) {
 
 function finishTraceTool(botMsg, ev) {
   const running = [...(botMsg.trace || [])].reverse().find((t) => t.name === ev.name && t.status === "running");
+  const ok = ev.name === "run_parallel_tasks" && ev.ok !== false ? toolResultOk(ev.content || "") : ev.ok;
   const next = {
     kind: "tool",
     name: ev.name,

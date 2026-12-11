@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
 import "./fixtures/web-locks.mjs";
 import { DELEGATE_STORAGE_KEY } from "../lib/agent/delegate.js";
+import { chromeMessageToParts, toolResultOk } from "../lib/agent/chrome-loop-codec.js";
 import { windowMailTools } from "../sidepanel/window-mail.js";
 import { resolveActiveTools } from "../lib/agent/tools.js";
 import { extractCapsule, capsuleCovers } from "../lib/agent/trust/capsule.js";
+import { installPanelBridgeServer, resetPanelBridgeClient, sendPanelBridgeRpc } from "../lib/panel-port.js";
+import { getExtensionPanelOrigin } from "../lib/panel-sender.js";
 import { installWindowMail, listPeerWindows, readWindowMail, sendWindowMail, waitForWindowResult } from "../lib/window-mail.js";
 
 function event() {
@@ -152,8 +155,7 @@ assert.equal(opened.length, 2);
 assert.ok(opened.every(w => w.incognito && !w.focused && w.url === "about:blank"));
 assert.ok(jobs.every(j => j.capsule.urls.length === 2 && j.session.modelPlanned));
 capacityUsed = 7;
-const busy = await batch.execute({ tasks: ["三", "四"] }, { callId: "call-2" }).then(JSON.parse);
-assert.ok(busy.every(t => t.status === "failed"));
+await assert.rejects(batch.execute({ tasks: ["三", "四"] }, { callId: "call-2" }), /并行任务全部失败/);
 assert.equal(opened.length, 2);
 capacityUsed = 0;
 rejectStart = true;
@@ -257,3 +259,276 @@ await assert.rejects(waiting, /已停止等待，该委派已取消，不会再�
 assert.equal(bgCancelled.includes(bgTasks.find(item => item.prompt === "前台等待").id), true);
 chrome.runtime.sendMessage = deliverMessage;
 console.log("PASS background delegation follows stop without cancelling finished tasks");
+
+chrome.runtime.onMessage.listeners.clear();
+const regCalls = [];
+const tabRegs = [];
+const regCancelled = [];
+let failRegister = false;
+installWindowMail({
+  list: async () => regJobs,
+  runningCount: () => 0,
+  async start(args) {
+    if (args.prompt === "回滚") throw new Error("start failed");
+    const job = { ...args, id: `reg-${regJobs.length + 1}`, createdAt: Date.now(), status: "running", answer: "" };
+    regJobs.push(job);
+    await chrome.storage.session.set({ [DELEGATE_STORAGE_KEY]: regJobs });
+    return job;
+  },
+  async cancel(id) {
+    regCancelled.push(id);
+  },
+}, {
+  async registerParallelWindow(params) {
+    if (failRegister) throw new Error("register failed");
+    regCalls.push(params);
+  },
+  async registerParallelTab(taskId, tabId) {
+    tabRegs.push([taskId, tabId]);
+    return true;
+  },
+}, { minWindowGapMs: 0 });
+const regJobs = [];
+sender = senderFor(4);
+const owned = await sendWindowMail(4, null, "auto_task", "打开 https://github.com/coollabsio/coolify", capsule, "own-seed", { ephemeral: true });
+assert.equal(regCalls.length, 1);
+assert.equal(regCalls[0].anchorTabId, regJobs[0].blankTabId);
+assert.ok(Number.isInteger(regCalls[0].anchorTabId));
+assert.deepEqual(tabRegs, [[owned.id, regCalls[0].anchorTabId]]);
+const removedBeforeNewtab = removed.length;
+chrome.windows.create = async () => ({ id: 80, tabs: [] });
+chrome.tabs.query = async () => [{ id: 801, url: "chrome://newtab/" }];
+await assert.rejects(sendWindowMail(4, null, "auto_task", "回滚", capsule, "newtab-rollback"), /start failed/);
+assert.ok(removed.includes(80), `removed ${removed.slice(removedBeforeNewtab)}`);
+failRegister = true;
+chrome.windows.create = async () => ({ id: 81, tabs: [{ id: 810 }] });
+chrome.tabs.query = async () => [{ id: 810, url: "about:blank" }];
+await assert.rejects(sendWindowMail(4, null, "auto_task", "登记失败", capsule, "reg-fail", { ephemeral: true }), /register failed/);
+assert.ok(removed.includes(81));
+assert.ok(regCancelled.includes(regJobs.at(-1).id));
+console.log("PASS ephemeral seed tab is owned and blank rollback covers chrome://newtab plus register failure");
+
+chrome.runtime.onMessage.listeners.clear();
+const orphanCancelled = [];
+const orphanJobs = [];
+installWindowMail({
+  list: async () => orphanJobs,
+  runningCount: () => orphanJobs.filter((job) => job.status === "running").length,
+  async start(args) {
+    const id = args.prompt === "成功项" ? "mix-ok" : `orphan-${args.prompt}`;
+    const job = {
+      ...args, id, createdAt: Date.now(),
+      status: id === "mix-ok" ? "done" : "running",
+      answer: id === "mix-ok" ? "ok" : "",
+    };
+    orphanJobs.push(job);
+    if (id === "mix-ok") await chrome.storage.session.set({ [DELEGATE_STORAGE_KEY]: [job] });
+    return job;
+  },
+  async cancel(id) {
+    orphanCancelled.push(id);
+    const job = orphanJobs.find((item) => item.id === id);
+    if (job) job.status = "cancelled";
+  },
+}, null, { minWindowGapMs: 0 });
+chrome.windows.create = async () => ({ id: 90 + orphanCancelled.length, tabs: [{ id: 900 }] });
+chrome.tabs.query = async () => [{ id: 900, url: "about:blank" }];
+sender = senderFor(4);
+const parallel = windowMailTools(4, () => ({ actions: ["parallel"] }), "turn-orphan").find((tool) => tool.name === "run_parallel_tasks");
+async function runTool(args, ctx) {
+  try {
+    return { ok: true, content: await parallel.execute(args, ctx) };
+  } catch (err) {
+    return { ok: false, content: err.message };
+  }
+}
+const allFailed = await runTool({ tasks: ["任务甲", "任务乙"] }, { callId: "all-fail" });
+assert.equal(allFailed.ok, false);
+assert.match(allFailed.content, /并行任务全部失败/);
+assert.match(allFailed.content, /委派记录已过期/);
+assert.ok(orphanCancelled.includes("orphan-任务甲"));
+assert.ok(orphanCancelled.includes("orphan-任务乙"));
+orphanCancelled.length = 0;
+const mixed = await runTool({ tasks: ["成功项", "过期项"] }, { callId: "mixed" });
+assert.equal(mixed.ok, true);
+const mixedRows = JSON.parse(mixed.content);
+assert.equal(mixedRows.find((row) => row.text === "成功项").status, "done");
+assert.equal(mixedRows.find((row) => row.text === "过期项").status, "failed");
+assert.deepEqual(orphanCancelled, ["orphan-过期项"]);
+const quoted = chromeMessageToParts({
+  role: "tool",
+  name: "run_parallel_tasks",
+  content: JSON.stringify([
+    { text: "甲", status: "done", result: "上次失败已修复" },
+    { text: "乙", status: "done", result: "ok" },
+  ]),
+});
+assert.equal(quoted[0].ok, true);
+const replayFailed = chromeMessageToParts({
+  role: "tool",
+  name: "run_parallel_tasks",
+  content: allFailed.content,
+});
+assert.equal(replayFailed[0].ok, false);
+const silentFailed = chromeMessageToParts({
+  role: "tool",
+  content: JSON.stringify([
+    { text: "甲", status: "failed", result: "发送侧栏与窗口不匹配。" },
+    { text: "乙", status: "failed", result: "发送侧栏与窗口不匹配。" },
+  ]),
+});
+assert.equal(silentFailed[0].ok, false);
+const quotedAllFailed = JSON.stringify([
+  { status: "done", text: "子任务原文引用了并行任务全部失败，但这一行本身成功" },
+]);
+assert.equal(toolResultOk(quotedAllFailed), true);
+assert.equal(toolResultOk("并行任务全部失败：委派记录已过期"), false);
+assert.equal(toolResultOk(JSON.stringify([
+  { status: "failed", text: "甲" },
+  { status: "failed", text: "乙" },
+])), false);
+console.log("PASS all-failed parallel tasks fail the runner and orphan waits are cancelled");
+
+const FROM = 591205027;
+const previousChrome = globalThis.chrome;
+const portDb = {};
+function portEvent() {
+  const listeners = new Set();
+  return {
+    listeners,
+    addListener(fn) { listeners.add(fn); },
+    removeListener(fn) { listeners.delete(fn); },
+    emit(...args) { for (const fn of [...listeners]) fn(...args); },
+  };
+}
+const portChrome = {
+  runtime: {
+    id: "fixture",
+    onMessage: portEvent(),
+    onConnect: portEvent(),
+    getURL: () => panelUrl,
+    getContexts: async () => [portContext],
+    sendMessage: (msg) => new Promise((resolve) => {
+      for (const receive of portChrome.runtime.onMessage.listeners) receive(msg, panelSender, resolve);
+    }),
+    connect({ name }) {
+      let disconnected = false;
+      const messages = [portEvent(), portEvent()];
+      const disconnects = [portEvent(), portEvent()];
+      const ports = messages.map((onMessage, index) => ({
+        name,
+        onMessage,
+        onDisconnect: disconnects[index],
+        postMessage(message) {
+          if (disconnected) throw new Error("Attempting to use a disconnected port object");
+          const delivered = structuredClone(message);
+          queueMicrotask(() => {
+            if (!disconnected) messages[1 - index].emit(delivered);
+          });
+        },
+        disconnect() {
+          if (disconnected) return;
+          disconnected = true;
+          queueMicrotask(() => disconnects[1 - index].emit(ports[1 - index]));
+        },
+      }));
+      const [clientPort, serverPort] = ports;
+      serverPort.sender = structuredClone(panelSender);
+      queueMicrotask(() => {
+        if (!disconnected) portChrome.runtime.onConnect.emit(serverPort);
+      });
+      return clientPort;
+    },
+  },
+  windows: {
+    onRemoved: portEvent(),
+    getAll: async () => [{ id: FROM, incognito: false, type: "normal" }, { id: 2, incognito: false, type: "normal" }],
+    get: async (id) => ({ id, type: "normal", incognito: false }),
+    getCurrent: async () => ({ id: FROM, incognito: false }),
+    create: async () => {
+      portCreated += 1;
+      return { id: 70 + portCreated, tabs: [{ id: 700 + portCreated }] };
+    },
+    remove: async () => {},
+  },
+  tabs: {
+    query: async () => [{ id: 701, url: "about:blank" }],
+  },
+  storage: {
+    onChanged: portEvent(),
+    session: {
+      get: async (keys) => Object.fromEntries([].concat(keys).map((key) => [key, structuredClone(portDb[key])])),
+      set: async (data) => { Object.assign(portDb, structuredClone(data)); },
+      remove: async (key) => { delete portDb[key]; },
+    },
+  },
+};
+const panelSender = { id: "fixture", url: panelUrl, origin: getExtensionPanelOrigin(portChrome) };
+const portContext = {
+  contextId: "side-158",
+  documentId: "doc-side",
+  contextType: "SIDE_PANEL",
+  documentUrl: panelUrl,
+  documentOrigin: panelSender.origin,
+  frameId: 0,
+  tabId: -1,
+  windowId: -1,
+  incognito: false,
+  documentLifecycle: "active",
+};
+let portCreated = 0;
+const portStarted = [];
+globalThis.chrome = portChrome;
+const bridge = installPanelBridgeServer({ chromeApi: portChrome });
+try {
+  installWindowMail({
+    list: async () => portStarted,
+    runningCount: () => portStarted.length,
+    async start(args) {
+      const job = { ...args, id: `port-${portStarted.length + 1}`, createdAt: Date.now(), status: "done", answer: "ok" };
+      portStarted.push(job);
+      await portChrome.storage.session.set({ [DELEGATE_STORAGE_KEY]: portStarted });
+      return job;
+    },
+    async cancel() {},
+  }, null, { minWindowGapMs: 0, panelBridge: bridge });
+  const direct = await portChrome.runtime.sendMessage({
+    type: "pl.windowMail.send", from: FROM, to: null, kind: "auto_task", text: "direct", requestKey: "direct", capsule: {},
+  });
+  assert.equal(direct.ok, false);
+  assert.equal(direct.errorCode, "PANEL_WINDOW_UNBOUND");
+  assert.match(direct.error, /不匹配/);
+  assert.equal(portCreated, 0);
+  assert.equal(portStarted.length, 0);
+  const cancelDirect = await portChrome.runtime.sendMessage({ type: "pl.windowMail.cancel", from: FROM, id: "missing" });
+  assert.equal(cancelDirect.ok, false);
+  assert.equal(cancelDirect.errorCode, "PANEL_WINDOW_UNBOUND");
+  const entry = await sendWindowMail(FROM, null, "auto_task", "port ok", { actions: ["parallel"] }, "port-1");
+  assert.equal(entry.from, FROM);
+  assert.equal(portCreated, 1);
+  assert.equal(portStarted[0].requesterWindowId, FROM);
+  await assert.rejects(sendWindowMail(7, null, "auto_task", "spoof", { actions: ["parallel"] }, "spoof"), (err) => {
+    assert.equal(err.errorCode, "WINDOW_SCOPE");
+    assert.match(err.message, /不匹配/);
+    return true;
+  });
+  const alias = await sendPanelBridgeRpc({
+    type: "pl.windowMail.send",
+    from: FROM,
+    fromWindowId: 7,
+    to: null,
+    kind: "auto_task",
+    text: "alias",
+    capsule: {},
+    requestKey: "alias",
+  }, { retryOnDisconnect: false, chromeApi: portChrome });
+  assert.equal(alias.ok, false);
+  assert.equal(alias.errorCode, "WINDOW_SCOPE");
+  assert.equal(portCreated, 1);
+  assert.equal(portStarted.length, 1);
+} finally {
+  resetPanelBridgeClient();
+  bridge.dispose();
+  globalThis.chrome = previousChrome;
+}
+console.log("PASS Chrome 158 side panel uses the Port binding and still rejects single-shot spoof");
