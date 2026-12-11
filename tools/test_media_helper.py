@@ -573,7 +573,7 @@ class FrameTest(unittest.TestCase):
     def test_health_payload_advertises_frames(self):
         payload = helper.health_payload()
         self.assertIs(payload['frames'], True)
-        self.assertEqual(payload['framesVersion'], 1)
+        self.assertEqual(payload['framesVersion'], 2)
         self.assertEqual(payload['version'], 5)
         self.assertIs(payload['audioAnalysis'], True)
         server, thread, conn = self.http_api()
@@ -583,7 +583,7 @@ class FrameTest(unittest.TestCase):
             body = json.loads(response.read().decode())
             self.assertEqual(response.status, 200)
             self.assertIs(body['frames'], True)
-            self.assertEqual(body['framesVersion'], 1)
+            self.assertEqual(body['framesVersion'], 2)
         finally:
             self.stop_http(server, thread, conn)
 
@@ -1158,6 +1158,392 @@ class FrameTest(unittest.TestCase):
             with self.assertRaises(RuntimeError) as ctx:
                 helper.run(job, ['yt-dlp', 'https://example.com/v'])
         self.assertIn('HTTPS 证书校验失败', str(ctx.exception))
+
+    def test_score_gray_frame_blank_blur_and_bars(self):
+        white = helper.score_gray_frame(bytes([255]) * (64 * 48), 64, 48)
+        self.assertTrue(white['isBlackOrBlank'])
+        self.assertFalse(white['isBlurry'])
+        self.assertEqual(len(white['dHash64']), 16)
+        self.assertEqual(len(white['blockGrid']), 9)
+        self.assertTrue(all(value == 255 or value == 240 for value in white['blockGrid']))
+        gray = helper.score_gray_frame(bytes([128]) * (64 * 48), 64, 48)
+        self.assertFalse(gray['isBlackOrBlank'])
+        self.assertTrue(gray['isBlurry'])
+        self.assertLess(gray['sharpness'], 12)
+        bars = bytearray()
+        for _y in range(48):
+            for x in range(64):
+                bars.append(20 if (x // 4) % 2 == 0 else 220)
+        sharp = helper.score_gray_frame(bytes(bars), 64, 48)
+        self.assertFalse(sharp['isBlackOrBlank'])
+        self.assertFalse(sharp['isBlurry'], sharp['sharpness'])
+        self.assertGreaterEqual(sharp['sharpness'], 12)
+        self.assertGreater(sharp['sharpness'], gray['sharpness'])
+        self.assertGreater(sharp['structureRatio'], gray['structureRatio'])
+        self.assertGreater(sharp['edgeDensity'], 0)
+
+    def test_settle_sample_times_and_pick_settled(self):
+        times = helper.settle_sample_times(40, 38, 46, 'diagram', 120)
+        self.assertLessEqual(len(times), 4)
+        self.assertGreaterEqual(min(times), 40.4)
+        self.assertLessEqual(max(times), 46)
+        self.assertTrue(all(38 <= item <= 46 for item in times))
+        face = helper.settle_sample_times(10, 8, 20, 'face', 100)
+        self.assertTrue(all(10.4 <= item <= 13.001 for item in face))
+        clamped = helper.settle_sample_times(9.8, 0, 30, 'slide', 10)
+        self.assertTrue(all(0 <= item <= 9.9 for item in clamped))
+        blank = {'timestampSec': 40.4, 'isBlackOrBlank': True, 'sharpness': 9, 'structureRatio': 0, 'blockGrid': [0] * 9}
+        blur = {'timestampSec': 40.4, 'isBlackOrBlank': False, 'isBlurry': True, 'sharpness': 2, 'structureRatio': 0.01, 'blockGrid': [8] * 9}
+        slide = {
+            'timestampSec': 44.6,
+            'isBlackOrBlank': False,
+            'isBlurry': False,
+            'sharpness': 40,
+            'structureRatio': 0.4,
+            'blockGrid': [16, 200, 16, 200, 16, 200, 16, 200, 16],
+        }
+        self.assertEqual(helper.pick_settled([blank, blur, slide])['timestampSec'], 44.6)
+        early = {'timestampSec': 41, 'isBlackOrBlank': False, 'isBlurry': False, 'sharpness': 20, 'structureRatio': 0.2, 'blockGrid': [200] * 9}
+        fade = {'timestampSec': 42, 'isBlackOrBlank': False, 'isBlurry': False, 'sharpness': 90, 'structureRatio': 0.7, 'blockGrid': [0, 255, 0, 255, 0, 255, 0, 255, 0]}
+        later_a = {'timestampSec': 45, 'isBlackOrBlank': False, 'isBlurry': False, 'sharpness': 30, 'structureRatio': 0.35, 'blockGrid': [32] * 9}
+        later_b = {'timestampSec': 46, 'isBlackOrBlank': False, 'isBlurry': False, 'sharpness': 30, 'structureRatio': 0.35, 'blockGrid': [32] * 9}
+        winner = helper.pick_settled([early, fade, later_a, later_b])
+        self.assertEqual(winner['timestampSec'], 46)
+
+    def test_settle_sample_times_exact_keeps_target(self):
+        self.assertEqual(helper.settle_sample_times(9, 0, 30, 'demo', 100, exact=True), [9.0])
+        shifted = helper.settle_sample_times(9, 0, 30, 'demo', 100)
+        self.assertGreaterEqual(min(shifted), 9.4)
+
+    def test_frames_post_rejects_bad_windows_and_keeps_v1(self):
+        server, thread, conn = self.http_api()
+        page = 'https://example.test/watch'
+        seen = {}
+
+        def capture(job, url, media_url, timestamps, width, quality, fmt):
+            seen['windows'] = job.get('frameWindows')
+            seen['discover'] = job.get('frameDiscover')
+            job['status'] = 'ready'
+
+        try:
+            with helper.LOCK:
+                previous = dict(helper.JOBS)
+                helper.JOBS.clear()
+            self.assertEqual(self.post_json(conn, {
+                'url': page, 'purpose': 'frames', 'timestamps': [1, 2],
+                'windows': [{'windowStartSec': 0, 'windowEndSec': 3}],
+            })[0], 400)
+            self.assertEqual(self.post_json(conn, {
+                'url': page, 'purpose': 'frames', 'timestamps': [4],
+                'windows': [{'windowStartSec': 8, 'windowEndSec': 2, 'visualNeed': 'slide'}],
+            })[0], 400)
+            self.assertEqual(helper.JOBS, {})
+            with patch.object(helper, 'extract_frames', side_effect=capture):
+                status, _created = self.post_json(conn, {
+                    'url': page,
+                    'purpose': 'frames',
+                    'timestamps': [40],
+                    'windows': [{
+                        'targetSec': 40,
+                        'windowStartSec': 38,
+                        'windowEndSec': 46,
+                        'visualNeed': 'diagram',
+                        'label': 'arch',
+                    }],
+                    'discover': {'enabled': False, 'maxPeaks': 4},
+                })
+                self.assertEqual(status, 202)
+                deadline = time.monotonic() + 2
+                while 'windows' not in seen and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertEqual(seen['windows'][0]['windowStartSec'], 38)
+                self.assertEqual(seen['windows'][0]['windowEndSec'], 46)
+                self.assertEqual(seen['windows'][0]['visualNeed'], 'diagram')
+                self.assertEqual(seen['discover']['enabled'], False)
+                self.assertNotIn('discovered', helper.JOBS[next(iter(helper.JOBS))])
+        finally:
+            release_jobs = []
+            with helper.LOCK:
+                release_jobs = list(helper.JOBS.values())
+                helper.JOBS.clear()
+                helper.JOBS.update(previous)
+            for job in release_jobs:
+                helper.cancel(job)
+            self.stop_http(server, thread, conn)
+
+    def test_frames_post_keeps_duplicate_timestamps_with_distinct_windows(self):
+        server, thread, conn = self.http_api()
+        page = 'https://example.test/watch'
+        seen = {}
+        frames = [
+            {'index': 0, 'requestedSec': 10.0, 'actualSec': 10.0, 'ok': True, 'mime': 'image/webp'},
+            {'index': 1, 'requestedSec': 10.0, 'actualSec': 10.0, 'ok': True, 'mime': 'image/webp'},
+        ]
+
+        def capture(job, url, media_url, timestamps, width, quality, fmt):
+            seen['timestamps'] = list(timestamps)
+            seen['windows'] = list(job.get('frameWindows') or [])
+            job['frames'] = list(frames)
+            job['framesProgress'] = {'completed': len(frames), 'total': len(timestamps)}
+            job['status'] = 'ready'
+
+        try:
+            with helper.LOCK:
+                previous = dict(helper.JOBS)
+                helper.JOBS.clear()
+            with patch.object(helper, 'extract_frames', side_effect=capture):
+                status, created = self.post_json(conn, {
+                    'url': page,
+                    'purpose': 'frames',
+                    'timestamps': [10, 10],
+                    'windows': [
+                        {
+                            'targetSec': 10,
+                            'windowStartSec': 8,
+                            'windowEndSec': 14,
+                            'visualNeed': 'slide',
+                        },
+                        {
+                            'targetSec': 10,
+                            'windowStartSec': 8,
+                            'windowEndSec': 20,
+                            'visualNeed': 'diagram',
+                            'exact': True,
+                        },
+                    ],
+                })
+                self.assertEqual(status, 202, created)
+                deadline = time.monotonic() + 2
+                while 'timestamps' not in seen and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertEqual(len(seen['timestamps']), 2)
+                self.assertEqual(len(seen['windows']), 2)
+                self.assertEqual(seen['timestamps'], [10.0, 10.0])
+                self.assertNotEqual(seen['windows'][0].get('windowEndSec'), seen['windows'][1].get('windowEndSec'))
+                self.assertIs(seen['windows'][1].get('exact'), True)
+                self.assertNotIn('exact', seen['windows'][0])
+                conn.request('GET', f"/jobs/{created['id']}")
+                response = conn.getresponse()
+                body = json.loads(response.read().decode())
+                self.assertEqual(response.status, 200)
+                self.assertEqual(body.get('frames'), frames)
+                self.assertEqual(len(body['frames']), 2)
+                self.assertTrue(all(isinstance(frame, dict) and frame.get('ok') is True and 'index' in frame for frame in body['frames']))
+        finally:
+            release_jobs = []
+            with helper.LOCK:
+                release_jobs = list(helper.JOBS.values())
+                helper.JOBS.clear()
+                helper.JOBS.update(previous)
+            for job in release_jobs:
+                helper.cancel(job)
+            self.stop_http(server, thread, conn)
+
+    def test_extract_settled_windows_download_once_and_pick_late(self):
+        info = {
+            'duration': 120,
+            'formats': [{
+                'url': 'https://cdn.example/1080.mp4',
+                'ext': 'mp4',
+                'protocol': 'https',
+                'vcodec': 'avc1',
+                'height': 1080,
+                'tbr': 2500,
+            }],
+        }
+        calls = []
+
+        def fake_run(job, args):
+            calls.append(list(args))
+            if helper.FRAME_DOWNLOAD_FORMAT in args:
+                Path(job['dir'], 'frames-source.mp4').write_bytes(b'video')
+                return b''
+            src = args[args.index('-i') + 1]
+            self.assertFalse(str(src).startswith('http'))
+            self.assertTrue(str(src).endswith('frames-source.mp4'))
+            ss = [args[i + 1] for i, token in enumerate(args) if token == '-ss']
+            self.assertGreaterEqual(len(ss), 2)
+            self.assertLess(args.index('-ss'), args.index('-i'))
+            Path(args[-1]).write_bytes(tiny_webp(32, 18))
+            return b''
+
+        with tempfile.TemporaryDirectory() as root:
+            job = {
+                'id': 'settled',
+                'purpose': 'frames',
+                'status': 'extracting',
+                'dir': root,
+                'cancel': threading.Event(),
+                'process': None,
+                'frameWindows': [{
+                    'targetSec': 40,
+                    'windowStartSec': 38,
+                    'windowEndSec': 46,
+                    'visualNeed': 'diagram',
+                }],
+            }
+            with patch.object(helper, 'probe_media', return_value=info), \
+                    patch.object(helper, 'downloader_args', return_value=['yt-dlp']), \
+                    patch.object(helper, 'run', side_effect=fake_run), \
+                    patch.object(helper, 'score_image_file', return_value=None), \
+                    patch.object(helper, 'is_blank_image_file', return_value=False):
+                helper.extract_frames(job, 'https://example.test/watch', 'https://cdn.example/ignored.mp4', [40], 1280, 82, 'webp')
+            names = sorted(path.name for path in Path(root).iterdir())
+        downloads = [args for args in calls if helper.FRAME_DOWNLOAD_FORMAT in args]
+        seeks = [args for args in calls if helper.FRAME_DOWNLOAD_FORMAT not in args]
+        self.assertEqual(len(downloads), 1)
+        self.assertEqual(len(seeks), 4)
+        self.assertEqual(job['status'], 'ready', job.get('error'))
+        frame = job['frames'][0]
+        self.assertTrue(frame['ok'])
+        self.assertEqual(frame['requestedSec'], 40)
+        self.assertGreaterEqual(frame['actualSec'], 40.4)
+        self.assertNotEqual(frame['actualSec'], 40)
+        self.assertIn('frame-00000.webp', names)
+        self.assertFalse(any(name.startswith('cand-') or name.startswith('frames-source') for name in names))
+        self.assertNotIn('discovered', job)
+
+    def test_discover_enabled_does_not_fail_frames_when_empty(self):
+        info = {
+            'duration': 30,
+            'formats': [{
+                'url': 'https://cdn.example/720.mp4',
+                'ext': 'mp4',
+                'protocol': 'https',
+                'vcodec': 'avc1',
+                'height': 720,
+            }],
+        }
+
+        def fake_run(job, args):
+            if helper.FRAME_DOWNLOAD_FORMAT in args:
+                Path(job['dir'], 'frames-source.mp4').write_bytes(b'not-a-video')
+                return b''
+            Path(args[-1]).write_bytes(tiny_webp(16, 16))
+            return b''
+
+        with tempfile.TemporaryDirectory() as root:
+            job = {
+                'id': 'discover',
+                'purpose': 'frames',
+                'status': 'extracting',
+                'dir': root,
+                'cancel': threading.Event(),
+                'process': None,
+                'frameWindows': [{
+                    'targetSec': 4,
+                    'windowStartSec': 2,
+                    'windowEndSec': 8,
+                    'visualNeed': 'slide',
+                }],
+                'frameDiscover': {'enabled': True, 'maxPeaks': 4, 'durationSec': 30},
+            }
+            with patch.object(helper, 'probe_media', return_value=info), \
+                    patch.object(helper, 'downloader_args', return_value=['yt-dlp']), \
+                    patch.object(helper, 'run', side_effect=fake_run), \
+                    patch.object(helper, 'score_image_file', return_value=None), \
+                    patch.object(helper, 'is_blank_image_file', return_value=False), \
+                    patch.object(helper, 'discover_visual_peaks', return_value=[]):
+                helper.extract_frames(job, 'https://example.test/watch', None, [4], 1280, 82, 'webp')
+        self.assertEqual(job['status'], 'ready', job.get('error'))
+        self.assertEqual(job['discovered'], [])
+        self.assertTrue(job['frames'][0]['ok'])
+
+    def test_v2_same_timestamp_windows_preserve_1_to_1_identity_and_exact_flag(self):
+        self.assertEqual(
+            len(helper.dedupe_aligned_frame_slots(
+                [10.0, 10.0],
+                [
+                    {'targetSec': 10.0, 'windowStartSec': 8.0, 'windowEndSec': 14.0, 'visualNeed': 'slide'},
+                    {'targetSec': 10.0, 'windowStartSec': 8.0, 'windowEndSec': 14.0, 'visualNeed': 'slide', 'exact': True},
+                ],
+            )[0]),
+            2,
+        )
+        info = {
+            'duration': 60,
+            'formats': [{
+                'url': 'https://cdn.example/720.mp4',
+                'ext': 'mp4',
+                'protocol': 'https',
+                'vcodec': 'avc1',
+                'height': 720,
+            }],
+        }
+        seek_calls = []
+
+        def fake_run(job, args):
+            if helper.FRAME_DOWNLOAD_FORMAT in args:
+                Path(job['dir'], 'frames-source.mp4').write_bytes(b'video')
+                return b''
+            seek_calls.append(list(args))
+            Path(args[-1]).write_bytes(tiny_webp(24, 16))
+            return b''
+
+        with tempfile.TemporaryDirectory() as root:
+            job = {
+                'id': 'aba',
+                'purpose': 'frames',
+                'status': 'extracting',
+                'dir': root,
+                'cancel': threading.Event(),
+                'process': None,
+                'frameWindows': [
+                    {'targetSec': 10, 'windowStartSec': 8, 'windowEndSec': 14, 'visualNeed': 'slide'},
+                    {'targetSec': 10, 'windowStartSec': 8, 'windowEndSec': 14, 'visualNeed': 'slide', 'exact': True},
+                    {'targetSec': 10, 'windowStartSec': 8, 'windowEndSec': 14, 'visualNeed': 'slide'},
+                ],
+            }
+            with patch.object(helper, 'probe_media', return_value=info), \
+                    patch.object(helper, 'downloader_args', return_value=['yt-dlp']), \
+                    patch.object(helper, 'run', side_effect=fake_run), \
+                    patch.object(helper, 'score_image_file', return_value=None), \
+                    patch.object(helper, 'is_blank_image_file', return_value=False):
+                helper.extract_frames(job, 'https://example.test/watch', None, [10, 10, 10], 1280, 82, 'webp')
+            self.assertEqual(job['status'], 'ready', job.get('error'))
+            self.assertEqual([f['index'] for f in job['frames']], [0, 1, 2])
+            self.assertGreaterEqual(job['frames'][0]['actualSec'], 10.4)
+            self.assertEqual(job['frames'][1]['actualSec'], 10.0)
+            self.assertEqual(job['frames'][2]['actualSec'], job['frames'][0]['actualSec'])
+            self.assertTrue((Path(root) / 'frame-00000.webp').is_file())
+            self.assertTrue((Path(root) / 'frame-00001.webp').is_file())
+            self.assertTrue((Path(root) / 'frame-00002.webp').is_file())
+            # Slot 0 (<=4 seeks) + Slot 1 (exact=1 seek); Slot 2 memoized from Slot 0 (0 extra seeks).
+            self.assertEqual(len(seek_calls), 5)
+
+        # Distinct window targetSec overrides with identical outer timestamps must not collide in slot_cache.
+        override_seeks = []
+
+        def fake_override_run(job, args):
+            if helper.FRAME_DOWNLOAD_FORMAT in args:
+                Path(job['dir'], 'frames-source.mp4').write_bytes(b'video')
+                return b''
+            override_seeks.append(list(args))
+            Path(args[-1]).write_bytes(tiny_webp(24, 16))
+            return b''
+
+        with tempfile.TemporaryDirectory() as root:
+            job2 = {
+                'id': 'override',
+                'purpose': 'frames',
+                'status': 'extracting',
+                'dir': root,
+                'cancel': threading.Event(),
+                'process': None,
+                'frameWindows': [
+                    {'targetSec': 10, 'windowStartSec': 8, 'windowEndSec': 16, 'visualNeed': 'slide', 'exact': True},
+                    {'targetSec': 12, 'windowStartSec': 8, 'windowEndSec': 16, 'visualNeed': 'slide', 'exact': True},
+                    {'targetSec': 10, 'windowStartSec': 8, 'windowEndSec': 16, 'visualNeed': 'slide', 'exact': True},
+                ],
+            }
+            with patch.object(helper, 'probe_media', return_value=info), \
+                    patch.object(helper, 'downloader_args', return_value=['yt-dlp']), \
+                    patch.object(helper, 'run', side_effect=fake_override_run), \
+                    patch.object(helper, 'score_image_file', return_value=None), \
+                    patch.object(helper, 'is_blank_image_file', return_value=False):
+                helper.extract_frames(job2, 'https://example.test/watch', None, [10, 10, 10], 1280, 82, 'webp')
+            self.assertEqual([f['actualSec'] for f in job2['frames']], [10.0, 12.0, 10.0])
+            self.assertEqual(len(override_seeks), 2)
 
 
 if __name__ == '__main__':

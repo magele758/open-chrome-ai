@@ -80,6 +80,27 @@ const msg = normalizeMessage({
 });
 assert(msg.hasImage === true && msg.image === undefined, "strip image bytes");
 
+const titled = normalizeMessage({
+  role: "bot",
+  text: "正文",
+  sourceTitle: "  视频标题  ",
+  articleMeta: {
+    title: "图文标题",
+    url: "https://example.com/v",
+    warnings: [{ stage: "capture", code: "DRM", message: "受版权保护", blob: new Uint8Array(4) }],
+    captureSummary: { channel: "helper", planned: 4, captured: 2, rejected: { blank: 1 }, blob: new Uint8Array(2) },
+  },
+});
+assert(titled.sourceTitle === "视频标题", "keeps sourceTitle");
+assert(titled.articleMeta.title === "图文标题", "keeps article title");
+assert(titled.articleMeta.warnings[0].code === "DRM" && titled.articleMeta.warnings[0].message === "受版权保护", "keeps warnings");
+assert(titled.articleMeta.warnings[0].blob === undefined, "strips warning blobs");
+assert(titled.articleMeta.captureSummary.channel === "helper", "keeps capture channel");
+assert(titled.articleMeta.captureSummary.planned === 4 && titled.articleMeta.captureSummary.captured === 2, "keeps capture counts");
+assert(titled.articleMeta.captureSummary.rejected.blank === 1, "keeps rejection counts");
+assert(titled.articleMeta.captureSummary.blob === undefined, "strips summary blobs");
+assert(normalizeMessage({ role: "bot", text: "x", sourceTitle: "data:image/png;base64,AAAA" }).sourceTitle === undefined, "drops data sourceTitle");
+
 const traced = normalizeMessage({
   role: "bot",
   text: "ok",
@@ -118,6 +139,21 @@ assert(md.includes("这是一篇关于 X 的文章。"), "md has bot");
 assert(md.includes("extract_page"), "md has trace");
 assert(md.includes("含截图"), "md notes image");
 assert(!md.includes("data:image/jpeg"), "md no image bytes");
+
+const assetMd = sessionToMarkdown({
+  id: "asset-md",
+  messages: [{ role: "bot", text: '见图 ![架构图](asset:v2a_demo1 "1:02") 结束' }],
+  sideChats: [{
+    id: "sc1",
+    parentMessageId: "",
+    title: "旁注",
+    anchor: { quoteText: '![旁注图](asset:v2a_side1 "0:03")' },
+    messages: [{ role: "bot", text: "![裂变图](asset:v2a_side2)" }],
+  }],
+});
+assert(!assetMd.includes("asset:v2a_"), "md strips raw asset uri: " + assetMd);
+assert(assetMd.includes("架构图") && assetMd.includes("1:02"), "md keeps caption and time");
+assert(assetMd.includes("旁注图") && assetMd.includes("裂变图"), "side chat keeps readable captions");
 
 const json = sessionsToJSON([session]);
 const parsed = JSON.parse(json);
@@ -579,4 +615,35 @@ await deleteSession("fork-src");
 assert((await getArtifact(sharedArt.handle, forked.id))?.content === "shared artifact body", "forked session preserves shared artifact after original deleted");
 await deleteSession(forked.id);
 assert((await getArtifact(sharedArt.handle, forked.id)) == null, "shared artifact deleted once last referencing session is removed");
+
+const { getArticleAsset, saveArticleAsset } = await import("../lib/video-article-assets.js");
+const { idbGet } = await import("../lib/idb-kv.js");
+await saveArticleAsset({ id: "v2a_keepme", sessionId: "asset-reconcile", blob: new Uint8Array([1, 2]), caption: "keep" });
+await saveArticleAsset({ id: "v2a_dropme", sessionId: "asset-reconcile", blob: new Uint8Array([3, 4]), caption: "drop" });
+await saveSession({
+  id: "asset-reconcile",
+  messages: [{ role: "bot", text: '![留](asset:v2a_keepme "0:01") ![删](asset:v2a_dropme "0:02")' }],
+});
+assert((await getArticleAsset("v2a_keepme"))?.caption === "keep", "referenced asset stays");
+assert((await getArticleAsset("v2a_dropme"))?.caption === "drop", "second asset stays while referenced");
+await saveSession({
+  id: "asset-reconcile",
+  messages: [{ role: "bot", text: '![留](asset:v2a_keepme "0:01")' }],
+});
+assert((await getArticleAsset("v2a_keepme"))?.caption === "keep", "kept asset survives resave");
+assert(await getArticleAsset("v2a_dropme") == null, "removed asset is reconciled");
+const reconciledIndex = await idbGet("pl.v2a.idx.asset-reconcile");
+assert(Array.isArray(reconciledIndex) && reconciledIndex.length === 1 && reconciledIndex[0] === "v2a_keepme", "index only keeps referenced asset");
+await deleteSession("asset-reconcile");
+assert(await getArticleAsset("v2a_keepme") == null, "session deletion removes remaining assets");
+
+const priorIdb = globalThis.indexedDB;
+globalThis.indexedDB = undefined;
+const savedBare = await saveSession({
+  id: "no-idb-assets",
+  messages: [{ role: "bot", text: "![图](asset:v2a_missingref)" }],
+});
+assert(savedBare.id === "no-idb-assets", "save without indexedDB");
+await deleteSession("no-idb-assets");
+globalThis.indexedDB = priorIdb;
 console.log("PASS sessions");

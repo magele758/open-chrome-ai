@@ -1,7 +1,7 @@
 import { renderAttach } from "./composer.js";
 import { $ } from "./dom.js";
 import { capsuleFromMessages, updateHitlBadge } from "./hitl-ui.js";
-import { renderComposerChip } from "./media-chrome.js";
+import { renderContext } from "./media-chrome.js";
 import { revokeAllArticleObjectUrls } from "./video-article-cards.js";
 import { hostOf, renderMessages } from "./messages.js";
 import { fitInput, setSendButton } from "./model-line.js";
@@ -240,7 +240,7 @@ function syncActiveSessionUi({ focusInput = false } = {}) {
   setSendButton(Boolean(active?.busy));
   updateHitlBadge();
   renderAttach();
-  renderComposerChip();
+  renderContext();
   messageScroll?.reset();
   renderMessages();
   trustPanel.render();
@@ -289,6 +289,7 @@ function hydrateRecord(target, sessionData) {
     trace: m.trace,
     metrics: m.metrics,
     traceLog: m.traceLog,
+    sourceTitle: m.sourceTitle,
     image: null,
     ...(m.articleMeta && typeof m.articleMeta === "object" ? { articleMeta: { ...m.articleMeta } } : {}),
   }));
@@ -312,6 +313,7 @@ function hydrateRecord(target, sessionData) {
   target.hitlApprovedOrigins = new Set();
   target.sessionHitlOverride = null;
   target.image = null;
+  target.videoArticle = null;
   target.chatRef = null;
   target.draft = "";
   target.activeToolDomains = new Set();
@@ -338,6 +340,7 @@ async function openSessionRecord(sessionData) {
     target = createSessionSlot({}, { activate: true });
     hydrateRecord(target, sessionData);
   }
+  revokeAllArticleObjectUrls();
   notifySessionStore();
   syncActiveSessionUi();
   return target;
@@ -388,7 +391,7 @@ async function startNewSession({ forceNew = false } = {}) {
     active.image = null;
     active.chatRef = null;
     renderAttach();
-    renderComposerChip();
+    renderContext();
     setView("chat");
     $("input")?.focus?.();
     return active;
@@ -413,6 +416,7 @@ async function closeSlot(slotId) {
   abortAllSideChats(slot);
   await persistSessionRecord(slot, { ifDirty: true, keepActive: true }).catch(() => {});
   const wasActive = isSessionActive(slot);
+  if (wasActive) revokeAllArticleObjectUrls();
   const next = removeSessionSlot(slotId);
   if (wasActive) {
     syncActiveSessionUi();

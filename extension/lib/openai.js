@@ -24,6 +24,10 @@ function headersFor(model) {
   return headers;
 }
 
+function isReasoningPart(part) {
+  return /thinking|thought|reasoning/i.test(String(part?.type || ""));
+}
+
 export function normalizeContent(raw) {
   if (raw == null) return "";
   if (typeof raw === "string") return raw;
@@ -31,13 +35,13 @@ export function normalizeContent(raw) {
     return raw.map((part) => {
       if (typeof part === "string") return part;
       if (!part || typeof part !== "object") return "";
-      if (/thinking|thought|reasoning/i.test(String(part.type || ""))) return "";
+      if (isReasoningPart(part)) return "";
       if (typeof part.text === "string") return part.text;
       if (typeof part.content === "string") return part.content;
       return "";
     }).join("");
   }
-  if (typeof raw === "object" && typeof raw.text === "string") return raw.text;
+  if (typeof raw === "object" && !isReasoningPart(raw) && typeof raw.text === "string") return raw.text;
   return "";
 }
 
@@ -48,7 +52,7 @@ export function normalizeReasoning(raw) {
     return raw.map((part) => {
       if (typeof part === "string") return part;
       if (!part || typeof part !== "object") return "";
-      if (/thinking|thought|reasoning/i.test(String(part.type || ""))) {
+      if (isReasoningPart(part)) {
         return part.thinking || part.thought || part.reasoning || (typeof part.text === "string" ? part.text : "");
       }
       return "";
@@ -60,30 +64,27 @@ export function normalizeReasoning(raw) {
   return "";
 }
 
-export function messageText(json) {
-  const choice = json?.choices?.[0] || {};
-  const msg = choice.message || {};
-  const primary = normalizeContent(msg.content ?? choice.delta?.content ?? choice.text ?? "");
-  if (primary.trim()) return primary.trim();
-  return normalizeReasoning(
-    msg.reasoning_content ?? choice.delta?.reasoning_content ?? msg.reasoning ?? "",
-  ).trim();
+function assistantText(choice) {
+  return normalizeContent(choice?.message?.content ?? choice?.delta?.content ?? choice?.text ?? "").trim();
 }
 
-function parseSseDelta(line) {
-  const trimmed = line.trim();
-  if (!trimmed.startsWith("data:")) return null;
-  const data = trimmed.slice(5).trim();
-  if (!data || data === "[DONE]") return data === "[DONE]" ? "[DONE]" : null;
-  try {
-    const json = JSON.parse(data);
-    const choice = json.choices?.[0];
-    const piece = choice?.delta?.content ?? choice?.message?.content
-      ?? choice?.delta?.reasoning_content ?? choice?.message?.reasoning_content ?? "";
-    return typeof piece === "string" ? piece : normalizeContent(piece);
-  } catch {
-    return null;
-  }
+export function messageText(json) {
+  const choice = json?.choices?.[0] || {};
+  const primary = assistantText(choice);
+  if (primary) return primary;
+  return choiceReasoning(choice).trim();
+}
+
+function choiceReasoning(choice) {
+  const { delta, message } = choice || {};
+  const explicit = delta?.reasoning_content ?? message?.reasoning_content ?? delta?.reasoning ?? message?.reasoning;
+  const explicitText = explicit != null ? normalizeReasoning(explicit) : "";
+  if (explicitText.trim()) return explicitText;
+  const content = delta?.content ?? message?.content;
+  const fromContent = Array.isArray(content)
+    ? normalizeReasoning(content.filter(isReasoningPart))
+    : (isReasoningPart(content) ? normalizeReasoning(content) : "");
+  return fromContent || explicitText;
 }
 
 export function estimateTokens(text) {
@@ -136,12 +137,7 @@ function parseSseTurn(line) {
     } : null;
     return {
       content: normalizeContent(choice.delta?.content ?? choice.message?.content ?? choice.text ?? ""),
-      reasoning: normalizeReasoning(
-        choice.delta?.reasoning_content ?? choice.message?.reasoning_content
-          ?? choice.delta?.reasoning ?? choice.message?.reasoning
-          ?? (Array.isArray(choice.delta?.content) ? choice.delta.content : null)
-          ?? ""
-      ),
+      reasoning: choiceReasoning(choice),
       toolCalls: Array.isArray(choice.delta?.tool_calls)
         ? choice.delta.tool_calls
         : (Array.isArray(choice.message?.tool_calls) ? choice.message.tool_calls : []),
@@ -258,23 +254,22 @@ export function expandChatTokens(maxTokens) {
  * Non-streaming chat completion for short jobs (live translation).
  * Thinking models can spend max_tokens on reasoning and return empty content;
  * retry with a larger budget, then the same streaming path as sidepanel chat.
+ * Set retry to false for a single non-streaming request returning assistant text.
  */
-export async function completeChat(model, { messages, temperature = 0.2, maxTokens = 400, signal, rejectTruncated = false, lowLatency = false } = {}) {
+export async function completeChat(model, { messages, temperature = 0.2, maxTokens = 400, signal, rejectTruncated = false, lowLatency = false, retry = true } = {}) {
   const once = async (tokens) => {
     const response = await postChat(model, chatBody(model, { messages, temperature, maxTokens: tokens, stream: false, lowLatency }), signal);
     return response.json();
   };
   let json = await once(maxTokens);
-  let text = messageText(json);
-  let finish = String(json.choices?.[0]?.finish_reason || "");
-  if (maxTokens && isLengthFinish(finish)) {
+  if (retry && maxTokens && isLengthFinish(json.choices?.[0]?.finish_reason)) {
     json = await once(expandChatTokens(maxTokens));
-    text = messageText(json);
-    finish = String(json.choices?.[0]?.finish_reason || "");
-    if (rejectTruncated && isLengthFinish(finish)) {
-      throw new Error("译文超过输出上限，已跳过本段，避免播放不完整译文。");
-    }
   }
+  if (rejectTruncated && maxTokens && isLengthFinish(json.choices?.[0]?.finish_reason)) {
+    throw new Error("译文超过输出上限，已跳过本段，避免播放不完整译文。");
+  }
+  if (!retry) return assistantText(json.choices?.[0]);
+  let text = assistantText(json.choices?.[0]);
   if (!text) {
     text = String(await streamChat(model, { messages, temperature, signal, lowLatency }, () => {}) || "").trim();
   }
@@ -349,7 +344,7 @@ export async function listRemoteModels(model, { timeoutMs = 15000 } = {}) {
 
 /**
  * @param {object} model
- * @param {{ messages: any[], jsonMode?: boolean }} input
+ * @param {{ messages: any[], jsonMode?: boolean, onReasoningDelta?: (delta: string) => void }} input
  * @param {(delta: string) => void} onDelta
  */
 export async function streamChat(model, input, onDelta) {
@@ -363,8 +358,11 @@ export async function streamChat(model, input, onDelta) {
 
   if (!response.body || /application\/json/i.test(response.headers.get('content-type') || '')) {
     const json = await response.json();
-    const content = messageText(json);
-    if (content) onDelta(content);
+    const choice = json.choices?.[0];
+    const reasoning = choiceReasoning(choice);
+    const content = assistantText(choice);
+    if (reasoning) input.onReasoningDelta?.(reasoning);
+    if (content) onDelta?.(content);
     return content;
   }
 
@@ -372,6 +370,15 @@ export async function streamChat(model, input, onDelta) {
   const decoder = new TextDecoder();
   let buffer = "";
   let full = "";
+  const consume = (line) => {
+    const event = parseSseTurn(line);
+    if (event?.reasoning) input.onReasoningDelta?.(event.reasoning);
+    if (event?.content) {
+      full += event.content;
+      onDelta?.(event.content);
+    }
+    return event?.done;
+  };
   while (true) {
     const { value, done } = await reader.read();
     if (done) break;
@@ -379,21 +386,10 @@ export async function streamChat(model, input, onDelta) {
     const lines = buffer.split(/\r?\n/);
     buffer = lines.pop() || "";
     for (const line of lines) {
-      const delta = parseSseDelta(line);
-      if (delta === "[DONE]") return full;
-      if (typeof delta === "string" && delta) {
-        full += delta;
-        onDelta(delta);
-      }
+      if (consume(line)) return full;
     }
   }
-  if (buffer.trim()) {
-    const delta = parseSseDelta(buffer);
-    if (typeof delta === "string" && delta && delta !== "[DONE]") {
-      full += delta;
-      onDelta(delta);
-    }
-  }
+  if (buffer.trim()) consume(buffer);
   return full;
 }
 
@@ -511,7 +507,7 @@ export async function streamTurn(model, input, onTextDelta) {
   if (!response.body) {
     const json = await response.json();
     const choice = json.choices?.[0] || {};
-    content = messageText(json);
+    content = assistantText(choice);
     const nonStreamReasoning = normalizeReasoning(
       choice.message?.reasoning_content ?? choice.delta?.reasoning_content
         ?? choice.message?.reasoning ?? choice.delta?.reasoning
@@ -575,7 +571,7 @@ export async function streamTurn(model, input, onTextDelta) {
     const json = parseCompletionJson(rawAll + decoder.decode());
     if (json) {
       const choice = json.choices?.[0] || {};
-      content = messageText(json);
+      content = assistantText(choice);
       const fallbackReasoning = normalizeReasoning(
         choice.message?.reasoning_content ?? choice.delta?.reasoning_content
           ?? choice.message?.reasoning ?? choice.delta?.reasoning

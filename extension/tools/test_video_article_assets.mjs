@@ -110,11 +110,15 @@ const saved = await saveArticleAsset({
   sessionId: "sess-a",
   videoKey: "yt:abc",
   tSec: 12.5,
+  durationSec: 75,
   width: 1600,
   height: 900,
   mime: "image/webp",
   blob,
   caption: "分层",
+  visualClass: "architecture",
+  takeaway: "三层组件以单向调用相连",
+  screened: true,
   source: "capture",
   sha256: "abc123",
 });
@@ -128,6 +132,10 @@ const loaded = await getArticleAsset(saved.id);
 assert.equal(loaded.bytes, 32);
 assert.equal(loaded.blob.byteLength, 32);
 assert.equal(loaded.sha256, "abc123");
+assert.equal(loaded.durationSec, 75);
+assert.equal(loaded.visualClass, "architecture");
+assert.equal(loaded.takeaway, "三层组件以单向调用相连");
+assert.equal(loaded.screened, true);
 assert.deepEqual(await idbGet(V2A_SESSION_INDEX_PREFIX + "sess-a"), [saved.id]);
 
 await saveArticleAsset({ id: saved.id, sessionId: "sess-a", blob: new Uint8Array(8), caption: "again" });
@@ -140,6 +148,19 @@ const named = await saveArticleAsset({
   caption: "named",
 });
 assert.equal(named.id, "v2a_named");
+for (const field of ["durationSec", "visualClass", "takeaway", "screened"]) {
+  assert.equal(field in named, false, `legacy asset omits ${field}`);
+}
+const verified = await replaceArticleAsset(named.id, {
+  durationSec: 10,
+  visualClass: "chart",
+  takeaway: "第二组数据更高",
+  screened: true,
+});
+assert.equal(verified.visualClass, "chart");
+assert.equal(verified.takeaway, "第二组数据更高");
+assert.equal(verified.screened, true);
+assert.equal(verified.durationSec, 10);
 const listed = await listSessionArticleAssets("sess-a");
 assert.deepEqual(listed.map((item) => item.id), [saved.id, "v2a_named"]);
 
@@ -153,6 +174,10 @@ assert.equal(replaced.bytes, 20);
 assert.equal(replaced.caption, "replaced");
 assert.equal(replaced.tSec, 3.5);
 assert.equal(replaced.mime, "image/jpeg");
+assert.equal(replaced.durationSec, 10, "a frame edit retains the source duration");
+for (const field of ["visualClass", "takeaway", "screened"]) {
+  assert.equal(field in replaced, false, `changed pixels invalidate ${field}`);
+}
 assert.equal(replaced.createdAt, named.createdAt);
 assert.ok(replaced.updatedAt >= named.updatedAt);
 assert.equal(replaced.id, named.id);
@@ -171,12 +196,18 @@ const shared = await saveArticleAsset({
   sessionId: "fork-src",
   blob: new Uint8Array(16),
   caption: "shared",
+  visualClass: "diagram",
+  takeaway: "组件分组",
+  screened: true,
 });
 const copied = await copySessionArticleAssets("fork-src", "fork-dst");
 assert.equal(copied.length, 1);
 assert.notEqual(copied[0], shared.id);
 assert.equal((await getArticleAsset(copied[0])).caption, "shared");
 assert.equal((await getArticleAsset(copied[0])).sessionId, "fork-dst");
+assert.equal((await getArticleAsset(copied[0])).visualClass, "diagram");
+assert.equal((await getArticleAsset(copied[0])).takeaway, "组件分组");
+assert.equal((await getArticleAsset(copied[0])).screened, true);
 assert.equal((await listSessionArticleAssets("fork-dst"))[0].id, copied[0]);
 assert.deepEqual(await copySessionArticleAssets("empty-src", "nowhere"), []);
 assert.equal(await idbGet(V2A_SESSION_INDEX_PREFIX + "nowhere"), undefined);
@@ -201,14 +232,26 @@ const frameAsset = await saveArticleAsset({
 const cached = await saveVideoArticleCache("vid/a?b", {
   transcriptSig: "sig-1",
   durationSec: 95,
+  screeningVersion: 1,
   frames: [{
     id: frameAsset.id,
+    targetSec: 1,
     tSec: 1.25,
     width: 320,
     height: 180,
     mime: "image/webp",
     score: 0.75,
     caption: "关键帧",
+    sharpness: 120,
+    structureRatio: 0.6875,
+    edgeDensity: 0.23,
+    dHash64: 0xabcden,
+    blockGrid: Array.from({ length: 64 }, (_, i) => i),
+    isBlackOrBlank: false,
+    isBlurry: false,
+    visualClass: "table",
+    takeaway: "表格包含四列",
+    screened: true,
     blob: new Uint8Array(99),
   }],
   outline: { sections: ["开场"], blob: new Uint8Array(8) },
@@ -220,14 +263,36 @@ assert.deepEqual(cached.outline.sections, ["开场"]);
 const round = await loadVideoArticleCache("vid/a?b");
 assert.equal(round.transcriptSig, "sig-1");
 assert.equal(round.durationSec, 95);
+assert.equal(round.screeningVersion, 1);
 assert.equal(round.frames[0].id, frameAsset.id);
 assert.equal(round.frames[0].score, 0.75);
 assert.equal(round.frames[0].caption, "关键帧");
+assert.equal(round.frames[0].targetSec, 1);
+assert.equal(round.frames[0].sharpness, 120);
+assert.equal(round.frames[0].structureRatio, 0.6875);
+assert.equal(round.frames[0].edgeDensity, 0.23);
+assert.equal(round.frames[0].dHash64, "00000000000abcde");
+assert.deepEqual(round.frames[0].blockGrid, Array.from({ length: 64 }, (_, i) => i));
+assert.equal(round.frames[0].isBlackOrBlank, false);
+assert.equal(round.frames[0].isBlurry, false);
+assert.equal(round.frames[0].visualClass, "table");
+assert.equal(round.frames[0].takeaway, "表格包含四列");
+assert.equal(round.frames[0].screened, true);
 assert.equal("blob" in round.frames[0], false);
 assert.equal(JSON.stringify(round).includes("base64"), false);
 assert.ok(String((await idbGet(V2A_JOB_CACHE_PREFIX + encodeURIComponent("vid/a?b")))?.videoKey) === "vid/a?b");
 assert.equal(await loadVideoArticleCache(""), null);
 assert.equal(await saveVideoArticleCache("", { transcriptSig: "x" }), null);
+await idbSet(V2A_JOB_CACHE_PREFIX + "legacy", {
+  videoKey: "legacy",
+  durationSec: 95,
+  frames: [{ id: frameAsset.id, tSec: 1.25, caption: "旧图注" }],
+});
+const legacy = await loadVideoArticleCache("legacy");
+assert.equal(legacy.frames[0].caption, "旧图注");
+assert.equal(legacy.screeningVersion, undefined);
+assert.equal(legacy.frames[0].screened, undefined);
+assert.equal(legacy.frames[0].dHash64, undefined);
 
 console.log("prune");
 freshStore();
@@ -414,27 +479,43 @@ const mutable = await saveArticleAsset({
   sessionId: "edit-sess",
   videoKey: "yt:mutable",
   tSec: 10,
+  durationSec: 80,
   blob: new Uint8Array([10]),
   mime: "image/webp",
   caption: "ten",
+  visualClass: "formula",
+  takeaway: "x = 10",
+  screened: true,
 });
 await saveVideoArticleCache("yt:mutable", {
-  frames: [{ id: mutable.id, tSec: 10, mime: "image/webp", caption: "ten" }],
+  screeningVersion: 1,
+  frames: [{
+    id: mutable.id, tSec: 10, mime: "image/webp", caption: "ten",
+    visualClass: "formula", takeaway: "x = 10", screened: true, dHash64: "0000000000000010",
+  }],
 });
 const moved = await replaceArticleAsset(mutable.id, { blob: new Uint8Array([11]), tSec: 11 });
 assert.equal(moved.tSec, 11);
 assert.equal(moved.blob[0], 11);
 const cacheAfter = await loadVideoArticleCache("yt:mutable");
 assert.notEqual(cacheAfter.frames[0].id, mutable.id);
+assert.equal(cacheAfter.screeningVersion, 1);
+assert.equal(cacheAfter.frames[0].dHash64, "0000000000000010");
+assert.equal(cacheAfter.frames[0].screened, true);
 const frozen = await getArticleAsset(cacheAfter.frames[0].id);
 assert.equal(frozen.tSec, 10);
 assert.equal(frozen.blob[0], 10);
+assert.equal(frozen.durationSec, 80);
+assert.equal(frozen.visualClass, "formula");
+assert.equal(frozen.takeaway, "x = 10");
+assert.equal(frozen.screened, true);
 assert.equal((await getArticleAsset(mutable.id)).tSec, 11);
 
 await idbDeletePrefix("pl.v2a.");
 
 {
   let failWrites = false;
+  let failCacheWrites = false;
   const data = new Map();
   globalThis.indexedDB = {
     open() {
@@ -446,7 +527,7 @@ await idbDeletePrefix("pl.v2a.");
           return req;
         },
         put(value, key) {
-          if (failWrites) {
+          if (failWrites || (failCacheWrites && key.startsWith(V2A_JOB_CACHE_PREFIX))) {
             tx.error = Object.assign(new Error("quota"), { name: "QuotaExceededError" });
             queueMicrotask(() => tx.onabort?.());
             return { onsuccess: null, onerror: null };
@@ -457,6 +538,7 @@ await idbDeletePrefix("pl.v2a.");
         },
         delete(key) {
           data.delete(key);
+          queueMicrotask(() => tx.oncomplete?.());
           return { onsuccess: null };
         },
         getAll() {
@@ -494,6 +576,23 @@ await idbDeletePrefix("pl.v2a.");
   const reread = await getArticleAsset(keptAsset.id);
   assert.equal(reread.tSec, 4);
   assert.equal(reread.blob[0], 4);
+
+  failWrites = false;
+  const cacheAsset = await saveArticleAsset({
+    videoKey: "yt:quota", blob: new Uint8Array([6]), tSec: 6, visualClass: "chart", screened: true,
+  });
+  await saveVideoArticleCache("yt:quota", {
+    screeningVersion: 1,
+    frames: [{ id: cacheAsset.id, tSec: 6, visualClass: "chart", screened: true }],
+  });
+  const beforeCount = data.size;
+  failCacheWrites = true;
+  assert.equal(await replaceArticleAsset(cacheAsset.id, { blob: new Uint8Array([8]), tSec: 8 }), null);
+  assert.equal(data.size, beforeCount, "a failed freeze removes its unused copy");
+  assert.equal((await loadVideoArticleCache("yt:quota")).frames[0].id, cacheAsset.id);
+  const stillCached = await getArticleAsset(cacheAsset.id);
+  assert.equal(stillCached.blob[0], 6);
+  assert.equal(stillCached.screened, true);
 }
 
 console.log("video article assets ok");

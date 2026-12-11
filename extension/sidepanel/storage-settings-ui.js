@@ -1,4 +1,5 @@
 import {
+  clearArticleAssetStorage,
   clearDubCacheStorage,
   clearMediaArchiveStorage,
   inspectStorageUsage,
@@ -19,17 +20,46 @@ export function formatBytes(bytes) {
   return `${text} ${units[i]}`;
 }
 
+function createEl(root, tag) {
+  const doc = typeof root.createElement === "function" ? root : root.ownerDocument;
+  return doc.createElement(tag);
+}
+
+function ensureArticleAssetControls(root, find) {
+  if (!find("storage-usage-article")) {
+    const line = createEl(root, "p");
+    line.className = "hint";
+    line.id = "storage-usage-article";
+    line.textContent = "图文配图：—";
+    const other = find("storage-usage-other");
+    if (other?.parentElement) other.parentElement.insertBefore(line, other);
+    else find("settings-group-storage")?.querySelector(".inner")?.append(line);
+  }
+  if (!find("btn-storage-clear-article")) {
+    const button = createEl(root, "button");
+    button.type = "button";
+    button.className = "compact secondary";
+    button.id = "btn-storage-clear-article";
+    button.textContent = "清理图文配图";
+    const prune = find("btn-storage-prune");
+    if (prune?.parentElement) prune.parentElement.insertBefore(button, prune);
+    else find("settings-group-storage")?.querySelector(".inner")?.append(button);
+  }
+}
+
 export function bindStorageSettingsUi({
   root = document,
   inspect = inspectStorageUsage,
   clearDub = clearDubCacheStorage,
   clearArchives = clearMediaArchiveStorage,
+  clearArticleAssets = clearArticleAssetStorage,
   prune = pruneOversizedStorage,
 } = {}) {
   const find = id => root.querySelector(`#${id}`);
   const group = find("settings-group-storage");
   if (!group) return null;
-  const buttons = ["refresh", "clear-dub", "clear-archives", "prune"].map(name => find(`btn-storage-${name}`));
+  ensureArticleAssetControls(root, find);
+  const buttons = ["refresh", "clear-dub", "clear-archives", "clear-article", "prune"].map(name => find(`btn-storage-${name}`));
   const status = find("storage-cleanup-status");
   const setText = (id, text) => { const el = find(id); if (el) el.textContent = text; };
   let busy = false;
@@ -46,6 +76,7 @@ export function bindStorageSettingsUi({
     setText("storage-usage-dub", `配音缓存：${formatBytes(stats.dubCacheBytes)}（${stats.dubCacheCount || 0} 条）`);
     setText("storage-usage-archive", `配音归档：${formatBytes(stats.archiveBytes)}（${stats.archiveCount || 0} 个视频）`);
     setText("storage-usage-sessions", `历史会话：${formatBytes(stats.sessionBytes)}（${stats.sessionCount || 0} 个）`);
+    setText("storage-usage-article", `图文配图：${formatBytes(stats.articleAssetBytes)}（${stats.articleAssetCount || 0} 张）`);
     setText("storage-usage-other", `其他：${formatBytes((stats.otherBytes || 0) + (stats.chromeStorageBytes || 0))}`);
   }
 
@@ -88,6 +119,7 @@ export function bindStorageSettingsUi({
   });
   find("btn-storage-clear-dub")?.addEventListener("click", () => run(clearDub, freed));
   find("btn-storage-clear-archives")?.addEventListener("click", () => run(clearArchives, freed));
+  find("btn-storage-clear-article")?.addEventListener("click", () => run(clearArticleAssets, freed));
   find("btn-storage-prune")?.addEventListener("click", () => run(prune, result =>
     `已整理：过期归档 ${result.expiredArchives || 0}、超额归档 ${result.prunedArchives || 0}、配音缓存 ${result.prunedDubKeys || 0} 条，${freed(result)}`));
 

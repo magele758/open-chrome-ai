@@ -84,6 +84,21 @@ assert.ok(await idbGet("pl.sessions.item.s1"));
 assert.match($("storage-cleanup-status").textContent, /已释放/);
 assert.match($("storage-usage-archive").textContent, /0 B（0 个视频）/);
 
+console.log("article assets");
+await idbSet("pl.v2a.asset.v2a_ui", { id: "v2a_ui", blob: wav(2048) });
+$("btn-storage-refresh").click();
+await settle();
+assert.ok($("storage-usage-article"), "article usage row");
+assert.match($("storage-usage-article").textContent, /图文配图：/);
+assert.match($("storage-usage-article").textContent, /KB（1 张）/);
+assert.ok($("btn-storage-clear-article"), "article clear button");
+$("btn-storage-clear-article").click();
+await settle();
+assert.equal(await idbGet("pl.v2a.asset.v2a_ui"), undefined);
+assert.ok(await idbGet("pl.sessions.item.s1"));
+assert.match($("storage-usage-article").textContent, /0 B（0 张）/);
+assert.match($("storage-cleanup-status").textContent, /已释放/);
+
 console.log("prune");
 let pruneCalls = 0;
 const doc2 = new JSDOM(html).window.document;

@@ -55,7 +55,9 @@ export async function getCachedTranscript(url) {
   const id = await cacheId(url);
   const key = ITEM_PREFIX + id;
   const hit = await readCachedItem(key);
-  if (!hit?.text || hit.audioOnly !== true) return null;
+  if (!hit?.text) return null;
+  const cachedSource = hit.source || "asr-cache";
+  if (hit.audioOnly !== true && !(cachedSource === "dub-archive" && hit.complete === true)) return null;
   return {
     status: "ready",
     text: String(hit.text),
@@ -107,6 +109,7 @@ export async function loadPageCaptions(tabId, pageUrl) {
 }
 
 export function isAudioTranscript(caps) {
+  if (caps?.source === "dub-archive") return caps.complete === true;
   return ["asr-full", "asr", "asr-cache", "interpret", "subtitles", "subtitles-full"].includes(caps?.source);
 }
 

@@ -13,13 +13,17 @@ import { handleFs } from "../../native/pagelens-host.mjs";
 import { nativeFsWriteBytes } from "../lib/native-host.js";
 import {
   articleFolderRelPath,
+  clockLabel,
   readLibraryText,
+  readVideoDocFiles,
   setLibraryPath,
   setSavedHandle,
   videoIdentity,
   writeLibraryBytes,
   writeVideoArticleToLibrary,
 } from "../lib/library.js";
+import { isReusablePageTranscript } from "../lib/captions.js";
+import { clipDraftFromMessage } from "../sidepanel/clippings-ui.js";
 
 installRefIndexedDB();
 
@@ -292,9 +296,87 @@ try {
   assert.equal(seen.includes("stat"), true);
   assert.equal(seen.includes("writeBytes"), true);
   assert.equal(seen.includes("writeText"), true);
+
+  assert.equal(clockLabel(83), "1:23");
+  assert.equal(clockLabel(3665), "1:01:05");
+  assert.equal(clockLabel(3600), "1:00:00");
+  assert.equal(clockLabel(0), "0:00");
+
+  const quoted = await writeVideoArticleToLibrary({
+    title: "引号与时长",
+    url: "https://www.youtube.com/watch?v=dQw4w9wgGcQ",
+    videoKey: "yt:dQw4w9wgGcQ",
+    style: "笔记",
+    markdown: [
+      "![单引号](asset:quote1 '00:05')",
+      "![括号](asset:quote1 (1:02))",
+      "![长时](asset:hour1)",
+    ].join("\n"),
+    assets: [
+      { id: "quote1", bytes: WEBP, mime: "image/webp" },
+      { id: "hour1", tSec: 3665, mime: "image/webp" },
+    ],
+    createdAt: "2026-05-01T00:00:00.000Z",
+    id: "quote123",
+  });
+  assert.equal(quoted.assetCount, 3);
+  assert.deepEqual(quoted.writtenAssets, [
+    "PageLens/articles/2026-05-01-引号与时长-quote123/assets/quote1.webp",
+  ]);
+  const quotedText = fs.readFileSync(path.join(vault, quoted.indexPath), "utf8");
+  assert.match(quotedText, /!\[单引号\]\(\.\/assets\/quote1\.webp "00:05"\)/);
+  assert.match(quotedText, /!\[括号\]\(\.\/assets\/quote1\.webp "1:02"\)/);
+  assert.match(quotedText, /配图缺失：长时 · 1:01:05/);
+  assert.equal(quotedText.includes("asset:"), false);
 } finally {
   fs.rmSync(scratch, { recursive: true, force: true });
 }
+
+const vtt = "WEBVTT\n\n1\n00:00:01.000 --> 00:00:04.000\n你好字幕\n";
+const subtitleDoc = await readVideoDocFiles(async (rel) => ({
+  text: rel.endsWith(".vtt")
+    ? vtt
+    : JSON.stringify({ source: "subtitles", audioOnly: false, complete: true, duration: 12 }),
+}), "subs");
+assert.equal(subtitleDoc?.source, "subtitles");
+assert.equal(subtitleDoc.complete, true);
+assert.equal(subtitleDoc.duration, 12);
+assert.match(subtitleDoc.text, /你好字幕/);
+const fullDoc = await readVideoDocFiles(async (rel) => ({
+  text: rel.endsWith(".vtt")
+    ? vtt
+    : JSON.stringify({ source: "asr-full", audioOnly: true, complete: true, duration: 12 }),
+}), "full");
+assert.equal(fullDoc?.source, "asr-full");
+const rejectedDoc = await readVideoDocFiles(async (rel) => ({
+  text: rel.endsWith(".vtt")
+    ? vtt
+    : JSON.stringify({ source: "youtube", audioOnly: false, complete: true }),
+}), "other");
+assert.equal(rejectedDoc, null);
+
+assert.equal(isReusablePageTranscript({
+  status: "ready",
+  text: "完整口播归档",
+  source: "dub-archive",
+  complete: true,
+}), true);
+assert.equal(isReusablePageTranscript({
+  status: "ready",
+  text: "未完成归档",
+  source: "dub-archive",
+  complete: false,
+}), false);
+
+const clip = clipDraftFromMessage({
+  text: '见图 ![架构图](asset:v2a_clip1 "1:02")',
+  articleMeta: { title: "介绍文档", url: "https://www.youtube.com/watch?v=clip" },
+}, { title: "当前标签", url: "https://example.com/tab" });
+assert.equal(clip.title, "介绍文档");
+assert.equal(clip.url, "https://www.youtube.com/watch?v=clip");
+assert.equal(clip.text.includes("asset:v2a_"), false);
+assert.match(clip.text, /架构图/);
+assert.match(clip.text, /1:02/);
 
 console.log("PASS video-article-export");
 

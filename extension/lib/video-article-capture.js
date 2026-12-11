@@ -6,8 +6,8 @@
 import { MEDIA_HELPER, ensureMediaHelper, helperRequestInit, probeMediaHelper } from './full-transcript.js';
 import { videoIdentity } from './library.js';
 
-const STRUCTURED_NEEDS = new Set(['code', 'slide', 'chart', 'terminal']);
-const GAP_OVERRIDE_NEEDS = new Set(['code', 'slide']);
+const STRUCTURED_NEEDS = new Set(['code', 'slide', 'chart', 'diagram', 'terminal']);
+const GAP_OVERRIDE_NEEDS = new Set(['code', 'slide', 'chart', 'diagram']);
 const DRM_ERROR = '该视频受版权保护，无法截图';
 const HELPER_POLL_MS = 100;
 const HELPER_MAX_POLLS = 600;
@@ -39,10 +39,11 @@ function boxDownsample(luma, width, height, targetW, targetH) {
   return out;
 }
 
-function laplacianVariance(gray, width, height) {
-  if (width < 3 || height < 3) return 0;
+function laplacianStats(gray, width, height) {
+  if (width < 3 || height < 3) return { variance: 0, edgeDensity: 0 };
   let sum = 0;
   let sumSq = 0;
+  let hot = 0;
   let count = 0;
   for (let y = 1; y < height - 1; y++) {
     for (let x = 1; x < width - 1; x++) {
@@ -50,12 +51,40 @@ function laplacianVariance(gray, width, height) {
       const value = gray[index - width] + gray[index - 1] - 4 * gray[index] + gray[index + 1] + gray[index + width];
       sum += value;
       sumSq += value * value;
+      if (Math.abs(value) > 24) hot++;
       count++;
     }
   }
-  if (!count) return 0;
+  if (!count) return { variance: 0, edgeDensity: 0 };
   const mean = sum / count;
-  return Math.max(0, sumSq / count - mean * mean);
+  return { variance: Math.max(0, sumSq / count - mean * mean), edgeDensity: hot / count };
+}
+
+function laplacianVariance(gray, width, height) {
+  return laplacianStats(gray, width, height).variance;
+}
+
+function structureRatioOf(gray, width, height) {
+  const tiles = 8;
+  let hot = 0;
+  for (let ty = 0; ty < tiles; ty++) {
+    const y0 = Math.floor((ty * height) / tiles);
+    const y1 = Math.max(y0 + 1, Math.floor(((ty + 1) * height) / tiles));
+    for (let tx = 0; tx < tiles; tx++) {
+      const x0 = Math.floor((tx * width) / tiles);
+      const x1 = Math.max(x0 + 1, Math.floor(((tx + 1) * width) / tiles));
+      const tileW = x1 - x0;
+      const tileH = y1 - y0;
+      if (tileW < 3 || tileH < 3) continue;
+      const tile = new Float32Array(tileW * tileH);
+      for (let yy = y0; yy < y1; yy++) {
+        const row = yy * width;
+        for (let xx = x0; xx < x1; xx++) tile[(yy - y0) * tileW + (xx - x0)] = gray[row + xx];
+      }
+      if (laplacianVariance(tile, tileW, tileH) >= 12) hot++;
+    }
+  }
+  return hot / (tiles * tiles);
 }
 
 function sharpSize(width, height) {
@@ -87,12 +116,29 @@ export function analyzeFrameRgba(rgba, width, height) {
   const darkRatio = count ? dark / count : 0;
   const brightRatio = count ? bright / count : 0;
   const [sharpW, sharpH] = count ? sharpSize(w, h) : [0, 0];
-  const sharpness = count ? laplacianVariance(boxDownsample(luma, w, h, sharpW, sharpH), sharpW, sharpH) : 0;
+  const sharpGray = count ? boxDownsample(luma, w, h, sharpW, sharpH) : null;
+  const stats = sharpGray ? laplacianStats(sharpGray, sharpW, sharpH) : { variance: 0, edgeDensity: 0 };
+  const sharpness = stats.variance;
+  const edgeDensity = stats.edgeDensity;
+  const structureRatio = sharpGray ? structureRatioOf(sharpGray, sharpW, sharpH) : 0;
   const isBlackOrBlank = stdLuma < 8 && (darkRatio > 0.88 || brightRatio > 0.88);
   const isBlurry = !isBlackOrBlank && sharpness < 12;
   const dHash64 = count ? differenceHash(luma, w, h) : 0n;
   const blockGrid = count ? Array.from(boxDownsample(luma, w, h, 8, 8)) : Array(64).fill(0);
-  return { meanLuma, stdLuma, darkRatio, brightRatio, sharpness, isBlackOrBlank, isBlurry, dHash64, blockGrid };
+  return {
+    meanLuma,
+    lumaMean: meanLuma,
+    stdLuma,
+    darkRatio,
+    brightRatio,
+    sharpness,
+    edgeDensity,
+    structureRatio,
+    isBlackOrBlank,
+    isBlurry,
+    dHash64,
+    blockGrid,
+  };
 }
 
 function differenceHash(luma, width, height) {
@@ -114,9 +160,20 @@ function asHash(value) {
   if (typeof value === 'bigint') return value;
   if (typeof value === 'number' && Number.isFinite(value)) return BigInt(Math.trunc(value));
   if (typeof value === 'string' && value.trim()) {
-    try { return BigInt(value.trim()); } catch { return null; }
+    const text = value.trim();
+    try {
+      if (/^0x[0-9a-f]+$/i.test(text)) return BigInt(text);
+      if (/^[0-9a-f]{16}$/i.test(text)) return BigInt(`0x${text}`);
+      return BigInt(text);
+    } catch { return null; }
   }
   return null;
+}
+
+function hashToHex(value) {
+  const hash = asHash(value);
+  if (hash == null) return null;
+  return (hash & ((1n << 64n) - 1n)).toString(16).padStart(16, '0');
 }
 
 export function hammingDistance64(a, b) {
@@ -652,6 +709,23 @@ async function decodeImageRgba(blob, decodeImageImpl) {
   return null;
 }
 
+const HELPER_METRIC_KEYS = [
+  'sharpness', 'edgeDensity', 'structureRatio', 'isBlurry', 'lumaMean', 'darkRatio', 'brightRatio', 'dHash64', 'blockGrid',
+];
+
+function mergeFrameMetrics(frame, analysis) {
+  if (!analysis) return { ...frame };
+  const patch = {};
+  for (const key of HELPER_METRIC_KEYS) {
+    if (frame?.[key] !== undefined && frame?.[key] !== null) continue;
+    if (key === 'dHash64') patch.dHash64 = hashToHex(analysis.dHash64);
+    else if (key === 'lumaMean') patch.lumaMean = analysis.lumaMean ?? analysis.meanLuma;
+    else patch[key] = analysis[key];
+  }
+  if (frame?.isBlackOrBlank === undefined) patch.isBlackOrBlank = false;
+  return { ...frame, ...patch };
+}
+
 async function rejectBlankHelperFrames(frames, { decodeImageImpl } = {}) {
   const out = [];
   for (const frame of frames || []) {
@@ -669,10 +743,15 @@ async function rejectBlankHelperFrames(frames, { decodeImageImpl } = {}) {
     } catch {
       decoded = null;
     }
-    if (decoded && analyzeFrameRgba(decoded.rgba, decoded.width, decoded.height).isBlackOrBlank) {
-      out.push({ ...frame, ok: false, blank: true, isBlackOrBlank: true, blob: undefined, error: frame.error || 'blank-frame' });
-    } else {
+    if (!decoded) {
       out.push(frame);
+      continue;
+    }
+    const analysis = analyzeFrameRgba(decoded.rgba, decoded.width, decoded.height);
+    if (analysis.isBlackOrBlank) {
+      out.push({ ...frame, ...analysis, dHash64: frame.dHash64 ?? hashToHex(analysis.dHash64), ok: false, blank: true, isBlackOrBlank: true, blob: undefined, error: frame.error || 'blank-frame' });
+    } else {
+      out.push(mergeFrameMetrics(frame, analysis));
     }
   }
   return out;
@@ -704,6 +783,10 @@ async function materializeHelperFrames(jobId, described, { width, format, fetchI
       continue;
     }
     const blob = await frameResponse.blob();
+    const metrics = {};
+    for (const key of [...HELPER_METRIC_KEYS, 'isBlackOrBlank', 'settledOffsetSec', 'timestampSec']) {
+      if (describedFrame[key] !== undefined) metrics[key] = describedFrame[key];
+    }
     frames.push({
       index: frameIndex,
       ok: true,
@@ -713,9 +796,43 @@ async function materializeHelperFrames(jobId, described, { width, format, fetchI
       mime: blob.type || describedFrame.mime || `image/${format}`,
       width: describedFrame.width || width,
       height: describedFrame.height || null,
+      ...metrics,
     });
   }
   return frames;
+}
+
+function alignedHelperShotPlan(timestamps, windows) {
+  const times = [];
+  const aligned = [];
+  const rawTimes = Array.isArray(timestamps) ? timestamps : [];
+  const rawWindows = Array.isArray(windows) ? windows : [];
+  for (let index = 0; index < rawTimes.length; index += 1) {
+    const value = Number(rawTimes[index]);
+    if (!Number.isFinite(value)) continue;
+    times.push(value);
+    const win = rawWindows[index];
+    aligned.push(win && typeof win === 'object' ? win : {});
+  }
+  return { times, windows: aligned };
+}
+
+function helperWindowPayload(windows, times) {
+  if (!Array.isArray(windows) || !windows.length || !Array.isArray(times) || !times.length) return null;
+  const normalized = times.map((targetSec, index) => {
+    const win = windows[index] && typeof windows[index] === 'object' ? windows[index] : {};
+    const start = Number(win.windowStartSec ?? win.start);
+    const end = Number(win.windowEndSec ?? win.end);
+    const item = { targetSec: Number.isFinite(Number(win.targetSec)) ? Number(win.targetSec) : targetSec };
+    if (Number.isFinite(start)) item.windowStartSec = start;
+    if (Number.isFinite(end)) item.windowEndSec = end;
+    if (typeof win.visualNeed === 'string' && win.visualNeed) item.visualNeed = win.visualNeed;
+    if (typeof win.label === 'string' && win.label) item.label = win.label;
+    if (win.exact === true) item.exact = true;
+    return item;
+  });
+  const bounded = normalized.some((item) => item.exact === true || Number.isFinite(item.windowStartSec) || Number.isFinite(item.windowEndSec));
+  return bounded ? normalized : null;
 }
 
 export async function captureFramesViaMediaHelper({
@@ -725,13 +842,15 @@ export async function captureFramesViaMediaHelper({
   width = 1280,
   quality = 82,
   format = 'webp',
+  windows,
   signal,
   onProgress,
   fetchImpl = fetch,
   ensureHelperImpl,
   probeHelperImpl,
 } = {}) {
-  const times = Array.isArray(timestamps) ? timestamps.map(Number).filter((value) => Number.isFinite(value)) : [];
+  const shotPlan = alignedHelperShotPlan(timestamps, windows);
+  const times = shotPlan.times;
   if (!times.length) return { ok: false, fallbackReason: 'no-timestamps', frames: [] };
   const probeWith = () => (probeHelperImpl ? probeHelperImpl({ fetchImpl }) : probeMediaHelper({ fetchImpl }));
   const ensureWith = () => (ensureHelperImpl ? ensureHelperImpl({ fetchImpl, signal }) : ensureMediaHelper({ fetchImpl, signal }));
@@ -742,6 +861,8 @@ export async function captureFramesViaMediaHelper({
     probe = await probeWith();
   }
   if (!probe?.ok || probe.data?.frames !== true) return { ok: false, fallbackReason: 'helper-unavailable', frames: [] };
+  const framesVersion = Number(probe.data?.framesVersion);
+  const postedWindows = framesVersion >= 2 ? helperWindowPayload(shotPlan.windows, times) : null;
 
   let jobId = '';
   try {
@@ -749,7 +870,16 @@ export async function captureFramesViaMediaHelper({
     const createdResponse = await fetchImpl(`${MEDIA_HELPER}/jobs`, helperRequestInit({
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ url, mediaUrl, purpose: 'frames', timestamps: times, width, quality, format }),
+      body: JSON.stringify({
+        url,
+        mediaUrl,
+        purpose: 'frames',
+        timestamps: times,
+        width,
+        quality,
+        format,
+        ...(postedWindows ? { windows: postedWindows } : {}),
+      }),
       signal,
     }));
     throwIfAborted(signal);
@@ -771,10 +901,12 @@ export async function captureFramesViaMediaHelper({
         return { ok: false, fallbackReason: 'helper-error', error: body.error || `媒体服务错误 ${response?.status || 0}`, frames: [] };
       }
       job = await readJson(response);
-      const total = Number(job.total) || times.length;
-      const completed = Number.isFinite(Number(job.completed))
-        ? Number(job.completed)
-        : (Array.isArray(job.frames) ? job.frames.filter((frame) => frame?.ok !== false).length : 0);
+      const progress = job.framesProgress && typeof job.framesProgress === 'object' ? job.framesProgress : null;
+      const total = Number(progress?.total ?? job.total) || times.length;
+      const completedRaw = progress?.completed ?? progress?.done ?? job.completed;
+      const completed = Number.isFinite(Number(completedRaw))
+        ? Number(completedRaw)
+        : (Array.isArray(job.frames) ? job.frames.length : 0);
       onProgress?.({ channel: 'media-helper', completed, total });
       const status = String(job.status || '');
       if (status === 'error' || status === 'failed') {
@@ -791,7 +923,9 @@ export async function captureFramesViaMediaHelper({
       ? job.frames
       : times.map((tSec, index) => ({ index, ok: true, t: tSec }));
     const frames = await materializeHelperFrames(jobId, described, { width, format, fetchImpl, signal, times });
-    return { ok: true, channel: 'media-helper', duration: job.duration, frames: expandFramesToTimestamps(frames, times) };
+    const payload = { ok: true, channel: 'media-helper', duration: job.duration, frames: expandFramesToTimestamps(frames, times) };
+    if (Array.isArray(job.discovered)) payload.discovered = job.discovered;
+    return payload;
   } catch (error) {
     if (isAbortError(error, signal) && jobId) {
       try {
@@ -884,22 +1018,148 @@ export async function videoArticlePageTask(request = {}) {
 
   const immediateDrm = (el) => Boolean(el?.mediaKeys) || Boolean(el?.webkitKeys) || el?.__plDrmBlack === true;
 
-  const sampleStats = (imageData) => {
-    const data = imageData?.data;
-    if (!data || data.length < 4) return { mean: 0, std: 0, black: true };
+  const taintedError = (error) => error?.name === 'SecurityError' || /taint|security|cross-origin/i.test(String(error?.message || error));
+
+  const analyzePixels = (data, width, height) => {
+    const count = width * height;
+    const emptyGrid = [0, 0, 0, 0, 0, 0, 0, 0, 0];
+    if (!data || count < 1 || data.length < count * 4) {
+      return {
+        lumaMean: 0, darkRatio: 0, brightRatio: 0, sharpness: 0, edgeDensity: 0, structureRatio: 0,
+        isBlackOrBlank: true, isBlurry: false, dHash64: '0000000000000000', blockGrid: emptyGrid, centerBlack: true,
+      };
+    }
+    const luma = new Float64Array(count);
     let sum = 0;
     let sumSq = 0;
-    let n = 0;
-    for (let i = 0; i < data.length; i += 4) {
-      const y = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+    let dark = 0;
+    let bright = 0;
+    for (let i = 0, pixel = 0; i < count; i++, pixel += 4) {
+      const y = 0.299 * data[pixel] + 0.587 * data[pixel + 1] + 0.114 * data[pixel + 2];
+      luma[i] = y;
       sum += y;
       sumSq += y * y;
-      n++;
+      if (y <= 16) dark++;
+      else if (y >= 240) bright++;
     }
-    const mean = sum / n;
-    const variance = Math.max(0, sumSq / n - mean * mean);
-    const std = Math.sqrt(variance);
-    return { mean, std, black: std < 8 && mean < 16 };
+    const mean = sum / count;
+    const std = Math.sqrt(Math.max(0, sumSq / count - mean * mean));
+    const darkRatio = dark / count;
+    const brightRatio = bright / count;
+    const maxSide = 64;
+    let sharpW = width;
+    let sharpH = height;
+    if (width > maxSide || height > maxSide) {
+      if (width >= height) {
+        sharpW = maxSide;
+        sharpH = Math.max(3, Math.round((height * maxSide) / width));
+      } else {
+        sharpH = maxSide;
+        sharpW = Math.max(3, Math.round((width * maxSide) / height));
+      }
+    }
+    const downsample = (tw, th) => {
+      const out = new Float64Array(tw * th);
+      for (let y = 0; y < th; y++) {
+        const y0 = Math.floor((y * height) / th);
+        const y1 = Math.max(y0 + 1, Math.floor(((y + 1) * height) / th));
+        for (let x = 0; x < tw; x++) {
+          const x0 = Math.floor((x * width) / tw);
+          const x1 = Math.max(x0 + 1, Math.floor(((x + 1) * width) / tw));
+          let total = 0;
+          let seen = 0;
+          for (let yy = y0; yy < y1 && yy < height; yy++) {
+            const row = yy * width;
+            for (let xx = x0; xx < x1 && xx < width; xx++) {
+              total += luma[row + xx];
+              seen++;
+            }
+          }
+          out[y * tw + x] = seen ? total / seen : 0;
+        }
+      }
+      return out;
+    };
+    const lap = (gray, gw, gh) => {
+      if (gw < 3 || gh < 3) return { variance: 0, edgeDensity: 0 };
+      let acc = 0;
+      let accSq = 0;
+      let hot = 0;
+      let n = 0;
+      for (let y = 1; y < gh - 1; y++) {
+        for (let x = 1; x < gw - 1; x++) {
+          const index = y * gw + x;
+          const value = gray[index - gw] + gray[index - 1] - 4 * gray[index] + gray[index + 1] + gray[index + gw];
+          acc += value;
+          accSq += value * value;
+          if (Math.abs(value) > 24) hot++;
+          n++;
+        }
+      }
+      if (!n) return { variance: 0, edgeDensity: 0 };
+      const avg = acc / n;
+      return { variance: Math.max(0, accSq / n - avg * avg), edgeDensity: hot / n };
+    };
+    const gray = downsample(sharpW, sharpH);
+    const stats = lap(gray, sharpW, sharpH);
+    let hotTiles = 0;
+    const tiles = 8;
+    for (let ty = 0; ty < tiles; ty++) {
+      const y0 = Math.floor((ty * sharpH) / tiles);
+      const y1 = Math.max(y0 + 1, Math.floor(((ty + 1) * sharpH) / tiles));
+      for (let tx = 0; tx < tiles; tx++) {
+        const x0 = Math.floor((tx * sharpW) / tiles);
+        const x1 = Math.max(x0 + 1, Math.floor(((tx + 1) * sharpW) / tiles));
+        const tileW = x1 - x0;
+        const tileH = y1 - y0;
+        if (tileW < 3 || tileH < 3) continue;
+        const tile = new Float64Array(tileW * tileH);
+        for (let yy = y0; yy < y1; yy++) {
+          for (let xx = x0; xx < x1; xx++) tile[(yy - y0) * tileW + (xx - x0)] = gray[yy * sharpW + xx];
+        }
+        if (lap(tile, tileW, tileH).variance >= 12) hotTiles++;
+      }
+    }
+    const hashGray = downsample(9, 8);
+    let hash = 0n;
+    for (let y = 0; y < 8; y++) {
+      for (let x = 0; x < 8; x++) {
+        hash = (hash << 1n) | (hashGray[y * 9 + x] > hashGray[y * 9 + x + 1] ? 1n : 0n);
+      }
+    }
+    const grid = downsample(3, 3);
+    const blockGrid = Array.from(grid, (value) => Math.max(0, Math.min(255, Math.round(value / 16) * 16)));
+    const isBlackOrBlank = std < 8 && (darkRatio > 0.88 || brightRatio > 0.88);
+    let centerSum = 0;
+    let centerSq = 0;
+    let centerN = 0;
+    const cx0 = Math.floor(width * 0.35);
+    const cx1 = Math.max(cx0 + 1, Math.ceil(width * 0.65));
+    const cy0 = Math.floor(height * 0.35);
+    const cy1 = Math.max(cy0 + 1, Math.ceil(height * 0.65));
+    for (let y = cy0; y < cy1 && y < height; y++) {
+      for (let x = cx0; x < cx1 && x < width; x++) {
+        const yv = luma[y * width + x];
+        centerSum += yv;
+        centerSq += yv * yv;
+        centerN++;
+      }
+    }
+    const centerMean = centerN ? centerSum / centerN : 0;
+    const centerStd = centerN ? Math.sqrt(Math.max(0, centerSq / centerN - centerMean * centerMean)) : 0;
+    return {
+      lumaMean: mean,
+      darkRatio,
+      brightRatio,
+      sharpness: stats.variance,
+      edgeDensity: stats.edgeDensity,
+      structureRatio: hotTiles / (tiles * tiles),
+      isBlackOrBlank,
+      isBlurry: !isBlackOrBlank && stats.variance < 12,
+      dHash64: hash.toString(16).padStart(16, '0'),
+      blockGrid,
+      centerBlack: centerStd < 8 && centerMean < 16,
+    };
   };
 
   const drawFrame = (el, tSec) => {
@@ -912,12 +1172,9 @@ export async function videoArticlePageTask(request = {}) {
     if (!ctx) return { ok: false, tSec, error: 'no-canvas' };
     try {
       ctx.drawImage(el, 0, 0, canvas.width, canvas.height);
-      const sampleW = Math.min(canvas.width, 48);
-      const sampleH = Math.min(canvas.height, 48);
-      const originX = Math.max(0, Math.floor((canvas.width - sampleW) / 2));
-      const originY = Math.max(0, Math.floor((canvas.height - sampleH) / 2));
-      const stats = sampleStats(ctx.getImageData(originX, originY, sampleW, sampleH));
-      if (stats.black && (el.__plEncrypted === true || el.__plDrmBlack === true || Boolean(el.mediaKeys))) {
+      const image = ctx.getImageData(0, 0, canvas.width, canvas.height);
+      const metrics = analyzePixels(image.data, canvas.width, canvas.height);
+      if (metrics.centerBlack && (el.__plEncrypted === true || el.__plDrmBlack === true || Boolean(el.mediaKeys))) {
         return { ok: false, errorCode: 'DRM_PROTECTED', error: drmMessage, tSec };
       }
       const mime = request.format || 'image/webp';
@@ -929,10 +1186,20 @@ export async function videoArticlePageTask(request = {}) {
         width: canvas.width,
         height: canvas.height,
         mime,
-        blank: stats.black,
+        blank: metrics.isBlackOrBlank,
+        lumaMean: metrics.lumaMean,
+        darkRatio: metrics.darkRatio,
+        brightRatio: metrics.brightRatio,
+        sharpness: metrics.sharpness,
+        edgeDensity: metrics.edgeDensity,
+        structureRatio: metrics.structureRatio,
+        isBlackOrBlank: metrics.isBlackOrBlank,
+        isBlurry: metrics.isBlurry,
+        dHash64: metrics.dHash64,
+        blockGrid: metrics.blockGrid,
       };
     } catch (error) {
-      if (error?.name === 'SecurityError' || /taint|security|cross-origin/i.test(String(error?.message || error))) {
+      if (taintedError(error)) {
         return { ok: false, errorCode: 'CANVAS_TAINTED', error: '画布被跨域污染，无法读取画面', tSec };
       }
       throw error;
@@ -979,10 +1246,11 @@ export async function videoArticlePageTask(request = {}) {
         if (timeMatches(el.currentTime)) finish();
       }, 350);
     };
+    const seekLimit = Number(request.seekTimeoutMs) > 0 ? Number(request.seekTimeoutMs) : 8000;
     timer = setTimeout(() => {
       if (sawSeeked && timeMatches(el.currentTime)) finish();
       else finish(new Error('seek-timeout'));
-    }, 8000);
+    }, seekLimit);
     el.addEventListener?.('seeked', onSeeked);
     try { el.currentTime = target; } catch (error) { finish(error); return; }
     armFrameCallback();
@@ -1118,18 +1386,35 @@ export async function videoArticlePageTask(request = {}) {
       if (dur != null) next = Math.min(next, Math.max(0, dur - 0.05));
       return Math.max(0, next);
     };
-    const lo = Number.isFinite(Number(win.start)) ? Number(win.start) : target - 0.8;
-    const hi = Number.isFinite(Number(win.end)) ? Number(win.end) : target + 0.8;
+    const round = (value) => Math.round(clamp(value) * 1000) / 1000;
+    if (request.exact === true || win.exact === true) return [round(target)];
+    const start = Number(win.windowStartSec ?? win.start);
+    const end = Number(win.windowEndSec ?? win.end);
+    const lo = Number.isFinite(start) ? start : target - 2;
+    const hi = Number.isFinite(end) ? end : target + 6;
+    const need = String(win.visualNeed || '').toLowerCase();
+    const structured = need === 'code' || need === 'slide' || need === 'chart' || need === 'diagram' || need === 'terminal' || need === 'ui';
+    let postLo = Math.max(target + 0.4, Math.min(lo, hi));
+    let postHi = structured ? Math.max(lo, hi) : Math.min(Math.max(lo, hi), Math.max(postLo, target + 3));
+    if (postHi < postLo) postHi = postLo;
+    postLo = round(postLo);
+    postHi = round(postHi);
+    const span = Math.max(0, postHi - postLo);
+    const cap = Math.max(1, Math.min(4, Number(request.maxSamples) || 4));
+    const raw = cap <= 2
+      ? [postLo, postHi]
+      : [postLo, postLo + span * 0.45, postLo + span * 0.75, postHi];
     const seen = new Set();
     const times = [];
-    for (const value of [target, lo, (Number(lo) + Number(hi)) / 2, hi]) {
-      const next = Math.round(clamp(value) * 1000) / 1000;
+    for (const value of raw) {
+      const next = round(value);
       const key = String(next);
       if (seen.has(key)) continue;
       seen.add(key);
       times.push(next);
+      if (times.length >= cap) break;
     }
-    return times;
+    return times.length ? times : [round(target)];
   };
   try {
     el.muted = true;
@@ -1141,7 +1426,16 @@ export async function videoArticlePageTask(request = {}) {
         if (!sourceStillHere()) {
           return { ok: false, errorCode: 'SOURCE_MISMATCH', error: '当前标签已不是这篇文章的视频', frames };
         }
-        await seekVideo(el, sample);
+        try {
+          await seekVideo(el, sample);
+        } catch (error) {
+          const message = String(error?.message || error);
+          if (/seek-timeout|timeout/i.test(message)) {
+            frames.push({ ok: false, index, targetSec: target, tSec: sample, error: 'seek-timeout' });
+            continue;
+          }
+          throw error;
+        }
         if (!sourceStillHere()) {
           return { ok: false, errorCode: 'SOURCE_MISMATCH', error: '当前标签已不是这篇文章的视频', frames };
         }
@@ -1245,6 +1539,15 @@ function requestTarget(requests, index, fallback) {
   return Number.isFinite(sample) ? sample : NaN;
 }
 
+function gridChangeRatio(gridA, gridB) {
+  if (!gridA || !gridB || !gridA.length || gridA.length !== gridB.length) return 1;
+  let different = 0;
+  for (let i = 0; i < gridA.length; i++) {
+    if (Math.abs(Number(gridA[i]) - Number(gridB[i])) > 10) different++;
+  }
+  return different / gridA.length;
+}
+
 function acceptShotFrames(frames, requests) {
   const grouped = new Map();
   (frames || []).forEach((frame, position) => {
@@ -1255,25 +1558,50 @@ function acceptShotFrames(frames, requests) {
   const chosen = [];
   for (const [index, samples] of grouped) {
     const target = requestTarget(requests, index, samples[0]?.targetSec ?? samples[0]?.tSec);
-    const prepared = samples.map((sample) => ({
-      ...sample,
-      isBlackOrBlank: sample?.blank === true || sample?.isBlackOrBlank === true,
-      windowId: `shot-${index}`,
-      sharpness: Number.isFinite(target) && Math.abs(Number(sample?.tSec) - target) <= 0.25
-        ? Math.max(100, Number(sample?.sharpness) || 0)
-        : (Number(sample?.sharpness) || 10),
-    }));
-    const best = selectBestFrames(prepared, { maxFrames: 1, minGapSec: 0 })[0];
-    if (!best || best.blank || best.isBlackOrBlank || !frameHasBlob(best)) {
+    const usable = samples.filter((sample) => sample?.blank !== true && sample?.isBlackOrBlank !== true && frameHasBlob(sample));
+    if (!usable.length) {
+      const timedOut = samples.length > 0 && samples.every((sample) => sample?.error === 'seek-timeout');
       chosen.push({
         ok: false,
         index,
         tSec: Number.isFinite(target) ? target : samples[0]?.tSec,
-        blank: true,
-        error: 'blank-frame',
+        blank: !timedOut,
+        error: timedOut ? 'seek-timeout' : (samples.find((sample) => sample?.error)?.error || 'blank-frame'),
       });
       continue;
     }
+    const ordered = [...usable].sort((a, b) => (Number(a.tSec) || 0) - (Number(b.tSec) || 0));
+    const stable = ordered.map(() => false);
+    const fade = ordered.map(() => false);
+    const diffs = ordered.map(() => 1);
+    for (let i = 1; i < ordered.length; i++) {
+      diffs[i] = gridChangeRatio(ordered[i - 1].blockGrid, ordered[i].blockGrid);
+      const limit = (ordered[i].blockGrid?.length || 0) >= 64 ? 0.03 : 0.17;
+      if (diffs[i] < limit) {
+        stable[i] = true;
+        stable[i - 1] = true;
+      }
+    }
+    for (let i = 1; i < ordered.length - 1; i++) {
+      const limit = (ordered[i].blockGrid?.length || 0) >= 64 ? 0.08 : 0.22;
+      if (diffs[i] >= limit && diffs[i + 1] >= limit && !stable[i]) fade[i] = true;
+    }
+    const anyStable = stable.some(Boolean);
+    let best = null;
+    let bestScore = -Infinity;
+    ordered.forEach((sample, i) => {
+      if (fade[i] && anyStable) return;
+      const sharpness = Number(sample.sharpness) || 0;
+      const structure = Number(sample.structureRatio) || 0;
+      const blurry = sample.isBlurry === true || (sharpness < 12 && structure < 0.02);
+      const dist = Number.isFinite(target) ? Math.abs((Number(sample.tSec) || 0) - target) : 0;
+      const score = (blurry ? 0 : 1000) + (stable[i] ? 40 : 0) + structure * 400 + sharpness - dist * 0.05;
+      if (score > bestScore) {
+        bestScore = score;
+        best = sample;
+      }
+    });
+    if (!best) best = ordered[ordered.length - 1];
     chosen.push({ ...best, ok: true, index, blank: false, isBlackOrBlank: false });
   }
   return chosen;
@@ -1312,6 +1640,42 @@ function settleBrowserCapture(page, channel, mime, times, signal) {
   return { ok: true, channel, duration: page?.duration, frames };
 }
 
+function computeB1SampleTimes(target, win = {}, duration = null, { maxSamples = 2, exact = false } = {}) {
+  const dur = Number.isFinite(Number(duration)) && Number(duration) > 0 && Number(duration) !== Infinity ? Number(duration) : null;
+  const clamp = (value) => {
+    let next = Number(value);
+    if (!Number.isFinite(next)) return 0;
+    if (dur != null) next = Math.min(next, Math.max(0, dur - 0.05));
+    return Math.max(0, next);
+  };
+  const round = (value) => Math.round(clamp(value) * 1000) / 1000;
+  if (exact || win?.exact === true) return [round(target)];
+  const start = Number(win?.windowStartSec ?? win?.start);
+  const end = Number(win?.windowEndSec ?? win?.end);
+  const lo = Number.isFinite(start) ? start : target - 2;
+  const hi = Number.isFinite(end) ? end : target + 6;
+  const need = String(win?.visualNeed || '').toLowerCase();
+  const structured = STRUCTURED_NEEDS.has(need);
+  let postLo = Math.max(target + 0.4, Math.min(lo, hi));
+  let postHi = structured ? Math.max(lo, hi) : Math.min(Math.max(lo, hi), Math.max(postLo, target + 3));
+  if (postHi < postLo) postHi = postLo;
+  postLo = round(postLo);
+  postHi = round(postHi);
+  const cap = Math.max(1, Math.min(2, Number(maxSamples) || 2));
+  const raw = cap <= 1 ? [postLo] : [postLo, postHi];
+  const seen = new Set();
+  const times = [];
+  for (const value of raw) {
+    const next = round(value);
+    const key = String(next);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    times.push(next);
+    if (times.length >= cap) break;
+  }
+  return times.length ? times : [round(target)];
+}
+
 export async function captureFramesViaBrowser({
   tabId,
   url,
@@ -1322,35 +1686,53 @@ export async function captureFramesViaBrowser({
   format = 'image/webp',
   allowInPlace = false,
   interpretRunning = false,
+  isInterpretRunning,
+  exact = false,
   signal,
   onProgress,
   chromeApi = globalThis.chrome,
   referenceDuration,
   readyTimeoutMs = 20000,
+  seekTimeoutMs,
 } = {}) {
-  if (interpretRunning && allowInPlace) {
-    return {
-      ok: false,
-      channel: 'browser-b1',
-      errorCode: 'INTERPRET_RUNNING',
-      fallbackReason: 'interpret-running',
-      error: '同传进行中，不会改动当前播放器',
-      frames: [],
-    };
-  }
-  const times = Array.isArray(timestamps) ? timestamps.map(Number).filter((value) => Number.isFinite(value)) : [];
+  let leavePlayerAlone = false;
+  const interpretActive = () => {
+    if (leavePlayerAlone || interpretRunning) {
+      leavePlayerAlone = true;
+      return true;
+    }
+    if (typeof isInterpretRunning === 'function' && isInterpretRunning()) {
+      leavePlayerAlone = true;
+      return true;
+    }
+    return false;
+  };
+  const interpretBlockedResult = () => ({
+    ok: false,
+    channel: 'browser-b1',
+    errorCode: 'INTERPRET_RUNNING',
+    fallbackReason: 'interpret-running',
+    error: '同传进行中，不会改动当前播放器',
+    frames: [],
+  });
+  if (allowInPlace && interpretActive()) return interpretBlockedResult();
+  const shotPlan = alignedHelperShotPlan(timestamps, windows);
+  const times = shotPlan.times;
   if (!times.length) return { ok: false, fallbackReason: 'no-timestamps', frames: [] };
   if (!chromeApi?.tabs || !chromeApi?.scripting) return { ok: false, fallbackReason: 'browser-unavailable', frames: [] };
   const mime = browserFormat(format);
   const pageRequest = {
     mode: 'capture',
     timestamps: times,
-    windows: Array.isArray(windows) ? windows : [],
+    windows: shotPlan.windows,
     pageUrl: url || '',
     width,
     quality: browserQuality(quality),
     format: mime,
     restore: false,
+    maxSamples: allowInPlace ? 2 : 4,
+    exact: exact === true,
+    ...(Number(seekTimeoutMs) > 0 ? { seekTimeoutMs: Number(seekTimeoutMs) } : {}),
   };
 
   if (!allowInPlace) {
@@ -1387,6 +1769,10 @@ export async function captureFramesViaBrowser({
       const cloned = await chromeApi.tabs.create({ url: pageUrl, active: false });
       clonedId = cloned?.id;
       if (clonedId == null) return { ok: false, channel: 'browser-b0', fallbackReason: 'browser-failed', error: 'clone-failed', frames: [] };
+      try {
+        const muted = chromeApi.tabs.update?.(clonedId, { muted: true });
+        if (muted && typeof muted.then === 'function') await muted;
+      } catch { /* background capture must not play audio; a missing mute API still continues */ }
       const deadline = Date.now() + Math.max(0, readyTimeoutMs);
       let ready = false;
       let probe = null;
@@ -1427,8 +1813,10 @@ export async function captureFramesViaBrowser({
   let snapshot = null;
   try {
     throwIfAborted(signal);
+    if (interpretActive()) return interpretBlockedResult();
     const source = await runPage(chromeApi, tabId, { mode: 'probe' });
     throwIfAborted(signal);
+    if (interpretActive()) return interpretBlockedResult();
     if (source?.errorCode === 'DRM_PROTECTED' || source?.drm || source?.mediaKeys) {
       return { ok: false, channel: 'browser-b1', errorCode: 'DRM_PROTECTED', error: source.error || DRM_ERROR, frames: [] };
     }
@@ -1440,20 +1828,66 @@ export async function captureFramesViaBrowser({
     };
     const beforeCapture = await articleTabMatchesSource({ tabId, url, chromeApi });
     if (!beforeCapture.ok) return sourceMismatchResult(beforeCapture, 'browser-b1');
+    if (interpretActive()) return interpretBlockedResult();
     onProgress?.({ channel: 'browser-b1', completed: 0, total: times.length });
-    const page = await runPage(chromeApi, tabId, { ...pageRequest, restore: true });
+    const shotFrames = [];
+    let duration = source?.duration;
+    for (let index = 0; index < times.length; index += 1) {
+      if (signal?.aborted) break;
+      if (interpretActive()) return interpretBlockedResult();
+      const win = pageRequest.windows[index] || {};
+      const samples = computeB1SampleTimes(times[index], win, duration, {
+        maxSamples: pageRequest.maxSamples,
+        exact: exact === true,
+      });
+      let shotCount = 0;
+      for (const sample of samples) {
+        if (signal?.aborted) break;
+        if (interpretActive()) return interpretBlockedResult();
+        const page = await runPage(chromeApi, tabId, {
+          ...pageRequest,
+          timestamps: [sample],
+          windows: [{ ...win, exact: true }],
+          maxSamples: 1,
+          restore: false,
+        });
+        if (interpretActive()) return interpretBlockedResult();
+        if (page?.errorCode === 'DRM_PROTECTED' || page?.errorCode === 'CANVAS_TAINTED' || page?.errorCode === 'SOURCE_MISMATCH') {
+          return pageFailure(page, 'browser-b1');
+        }
+        if (Number.isFinite(Number(page?.duration))) duration = page.duration;
+        const frames = Array.isArray(page?.frames) ? page.frames : [];
+        for (const frame of frames) {
+          shotFrames.push({ ...frame, index, targetSec: times[index] });
+          shotCount += 1;
+        }
+      }
+      if (signal?.aborted) break;
+      if (!shotCount) {
+        shotFrames.push({
+          ok: false,
+          index,
+          tSec: times[index],
+          targetSec: times[index],
+          error: 'frame-failed',
+        });
+      }
+      onProgress?.({ channel: 'browser-b1', completed: index + 1, total: times.length });
+    }
     const afterCapture = await articleTabMatchesSource({ tabId, url, chromeApi });
     if (!afterCapture.ok) return sourceMismatchResult(afterCapture, 'browser-b1');
-    const settled = settleBrowserCapture(page, 'browser-b1', mime, times, signal);
+    const settled = settleBrowserCapture({ ok: true, duration, frames: shotFrames }, 'browser-b1', mime, times, signal);
     if (settled?.ok) onProgress?.({ channel: 'browser-b1', completed: times.length, total: times.length });
     return settled;
   } catch (error) {
     if (isAbortError(error, signal)) throw error?.name === 'AbortError' ? error : new DOMException('Aborted', 'AbortError');
     return { ok: false, channel: 'browser-b1', fallbackReason: 'browser-failed', error: String(error?.message || error), frames: [] };
   } finally {
-    if (snapshot) {
+    if (snapshot && !interpretActive()) {
       const still = await articleTabMatchesSource({ tabId, url, chromeApi });
-      if (still.ok) await runPage(chromeApi, tabId, { mode: 'restore', snapshot, pageUrl: url || '' }).catch(() => {});
+      if (still.ok && !interpretActive()) {
+        await runPage(chromeApi, tabId, { mode: 'restore', snapshot, pageUrl: url || '' }).catch(() => {});
+      }
     }
   }
 }
@@ -1568,6 +2002,39 @@ function mergePartialFrames(helper, browser, requests, missingIdx) {
   };
 }
 
+function framesArePerceptualDup(prev, next) {
+  const gridA = prev?.blockGrid;
+  const gridB = next?.blockGrid;
+  const hasGrid = Array.isArray(gridA) && Array.isArray(gridB) && gridA.length > 0 && gridA.length === gridB.length;
+  const hasHash = prev?.dHash64 != null && prev.dHash64 !== '' && next?.dHash64 != null && next.dHash64 !== '';
+  if (!hasGrid && !hasHash) return false;
+  const need = next?.visualNeed || prev?.visualNeed || 'demo';
+  if (STRUCTURED_NEEDS.has(need) && hasGrid) return gridChangeRatio(gridA, gridB) < 0.03;
+  if (!hasHash) return false;
+  return hammingDistance64(prev.dHash64, next.dHash64) <= 6;
+}
+
+function dedupeAlignedFrames(frames) {
+  const list = (frames || []).map((frame) => ({ ...frame }));
+  const kept = [];
+  for (let index = 0; index < list.length; index++) {
+    const frame = list[index];
+    if (!frameHasBlob(frame)) continue;
+    if (!kept.some((prev) => framesArePerceptualDup(prev, frame))) {
+      kept.push(frame);
+      continue;
+    }
+    list[index] = {
+      ...frame,
+      ok: false,
+      blob: undefined,
+      duplicate: true,
+      error: 'duplicate-frame',
+    };
+  }
+  return list;
+}
+
 function attachRequests(result, requests) {
   if (!result) return { ok: false, frames: [] };
   const frames = (result.frames || []).map((frame, index) => {
@@ -1580,7 +2047,7 @@ function attachRequests(result, requests) {
       captionHint: request.captionHint ?? frame.captionHint,
     };
   });
-  return { ...result, frames };
+  return { ...result, frames: dedupeAlignedFrames(frames) };
 }
 
 export async function captureKeyframes({
@@ -1590,6 +2057,7 @@ export async function captureKeyframes({
   requests,
   preferChannel = 'auto',
   interpretRunning = false,
+  isInterpretRunning,
   width = 1280,
   quality = 82,
   format = 'webp',
@@ -1620,7 +2088,24 @@ export async function captureKeyframes({
     }
   };
 
-  const helperOptions = { url, mediaUrl, timestamps, width, quality, format, signal, onProgress };
+  const helperOptions = {
+    url,
+    mediaUrl,
+    timestamps,
+    width,
+    quality,
+    format,
+    signal,
+    onProgress,
+    windows: list.map((request) => ({
+      targetSec: Number(request.targetSec),
+      windowStartSec: Number(request.windowStartSec),
+      windowEndSec: Number(request.windowEndSec),
+      visualNeed: request.visualNeed,
+      label: request.label,
+      ...(request.exact === true ? { exact: true } : {}),
+    })),
+  };
   const browserOptions = {
     tabId,
     url,
@@ -1631,6 +2116,8 @@ export async function captureKeyframes({
     signal,
     onProgress,
     interpretRunning,
+    isInterpretRunning,
+    exact: list.every((request) => request.exact === true),
   };
   const wantHelper = preferChannel === 'auto' || preferChannel === 'media-helper';
   const wantBrowser = preferChannel === 'auto' || preferChannel === 'browser' || preferChannel === 'browser-b0' || preferChannel === 'browser-b1' || preferChannel === 'inplace';
@@ -1640,8 +2127,15 @@ export async function captureKeyframes({
     const windows = requests.map((request) => ({
       start: Number(request.windowStartSec),
       end: Number(request.windowEndSec),
+      visualNeed: request.visualNeed || '',
+      ...(request.exact === true ? { exact: true } : {}),
     }));
-    const options = { ...browserOptions, timestamps, windows };
+    const options = {
+      ...browserOptions,
+      timestamps,
+      windows,
+      exact: requests.length > 0 && requests.every((request) => request.exact === true),
+    };
     if (preferChannel === 'browser-b1' || preferChannel === 'inplace') {
       if (interpretRunning) {
         return { ok: false, errorCode: 'INTERPRET_RUNNING', fallbackReason: 'interpret-running', error: '同传进行中，不会改动当前播放器', frames: [] };
@@ -1650,7 +2144,14 @@ export async function captureKeyframes({
     }
     const background = presentBrowser(await attempt(() => captureBrowser({ ...options, allowInPlace: false })), requests);
     if (background?.aborted && (background.frames || []).some((frame) => frameHasBlob(frame))) return background;
-    if (background?.ok || background?.errorCode === 'DRM_PROTECTED') return background;
+    if (background?.errorCode === 'CANVAS_TAINTED' || background?.errorCode === 'DRM_PROTECTED') {
+      const reason = background.errorCode === 'CANVAS_TAINTED' ? 'CANVAS_TAINTED' : 'DRM_OR_PROTECTED';
+      return {
+        ...background,
+        diagnostics: { ...(background.diagnostics || {}), reason },
+      };
+    }
+    if (background?.ok) return background;
     if (preferChannel === 'browser-b0') return background;
     if (interpretRunning) {
       return {
@@ -1721,7 +2222,11 @@ export async function captureSingleKeyframe({
   requestId,
   visualNeed,
   captionHint,
+  windowStartSec,
+  windowEndSec,
   interpretRunning = false,
+  isInterpretRunning,
+  exact = false,
   width = 1280,
   quality = 82,
   format = 'webp',
@@ -1733,9 +2238,18 @@ export async function captureSingleKeyframe({
     url,
     mediaUrl,
     tabId,
-    requests: [{ id: requestId, targetSec: tSec, visualNeed, captionHint }],
+    requests: [{
+      id: requestId,
+      targetSec: tSec,
+      visualNeed,
+      captionHint,
+      windowStartSec,
+      windowEndSec,
+      ...(exact ? { exact: true } : {}),
+    }],
     preferChannel,
     interpretRunning,
+    isInterpretRunning,
     width,
     quality,
     format,

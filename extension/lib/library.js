@@ -598,13 +598,15 @@ function normalizeCues(doc) {
   return [];
 }
 
-async function readVideoDocFiles(readText, folder) {
+const REUSABLE_DOC_SOURCES = new Set(["asr-full", "asr", "subtitles", "subtitles-full"]);
+
+export async function readVideoDocFiles(readText, folder) {
   const vtt = await readText(`${folder}/original.vtt`);
   const cues = parseVtt(vtt.text);
   if (!cues.length) return null;
   const formatted = formatTranscript(cues);
   const meta = await readText(`${folder}/meta.json`).then((r) => JSON.parse(r.text)).catch(() => ({}));
-  if (meta.audioOnly !== true && !["asr-full", "asr"].includes(meta.source)) return null;
+  if (meta.audioOnly !== true && !REUSABLE_DOC_SOURCES.has(meta.source)) return null;
   return { status: "ready", ...formatted, source: meta.source || "unknown", complete: meta.complete === true, duration: meta.duration };
 }
 
@@ -843,9 +845,13 @@ function extFromMime(mime) {
   return "webp";
 }
 
-function clockLabel(tSec) {
+export function clockLabel(tSec) {
   const s = Math.max(0, Math.floor(Number(tSec) || 0));
-  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const sec = s % 60;
+  if (h > 0) return `${h}:${String(m).padStart(2, "0")}:${String(sec).padStart(2, "0")}`;
+  return `${m}:${String(sec).padStart(2, "0")}`;
 }
 
 function missingImage(caption, timeLabel) {
@@ -870,7 +876,7 @@ function safeAssetFile(id, ext) {
 async function rewriteArticleAssets(markdown, folder, assets, request) {
   const map = indexAssets(assets);
   const src = String(markdown || "");
-  const re = /!\[([^\]]*)\]\(asset:([^)\s]+)(?:\s+"([^"]*)")?\)/g;
+  const re = /!\[([^\]]*)\]\(asset:([^)\s]+)(?:\s+(?:"([^"]*)"|'([^']*)'|\(([^)]*)\)))?\)/g;
   let out = "";
   let last = 0;
   let assetCount = 0;
@@ -881,7 +887,7 @@ async function rewriteArticleAssets(markdown, folder, assets, request) {
     assetCount += 1;
     const caption = match[1] || "";
     const id = match[2];
-    const title = match[3] || "";
+    const title = match[3] || match[4] || match[5] || "";
     const rec = map.get(id);
     const timeLabel = title || (rec && Number.isFinite(Number(rec.tSec)) ? clockLabel(rec.tSec) : "");
     out += src.slice(last, match.index);

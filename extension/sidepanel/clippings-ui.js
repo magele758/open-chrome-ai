@@ -12,6 +12,21 @@ import {
   getClippingsForUrl,
 } from "../lib/clippings.js";
 import { formatWhen } from "../lib/sessions.js";
+import { exportCleanMarkdown } from "../lib/video-article-planner.js";
+
+export function clipDraftFromMessage(msg, fallback = {}) {
+  const meta = msg?.articleMeta && typeof msg.articleMeta === "object" && !Array.isArray(msg.articleMeta)
+    ? msg.articleMeta
+    : {};
+  const metaTitle = typeof meta.title === "string" ? meta.title.trim() : "";
+  const metaUrl = typeof meta.url === "string" ? meta.url.trim() : "";
+  const title = metaTitle || (typeof msg?.title === "string" ? msg.title.trim() : "") || fallback.title || "未命名网页";
+  const url = metaUrl || (typeof msg?.url === "string" ? msg.url.trim() : "") || fallback.url || "";
+  const raw = typeof msg?.text === "string" && msg.text
+    ? msg.text
+    : (fallback.text || "");
+  return { title, url, text: exportCleanMarkdown(raw, { mode: "plain" }) };
+}
 
 function openClipModal(msg) {
   if (!msg) return;
@@ -19,8 +34,12 @@ function openClipModal(msg) {
   const modal = $("clip-modal");
   if (!modal) return;
 
-  const defaultTitle = msg.title || state.pack?.title || state.tab?.title || "未命名网页";
-  const defaultUrl = msg.url || state.pack?.url || state.tab?.url || "";
+  const draft = clipDraftFromMessage(msg, {
+    title: state.pack?.title || state.tab?.title || "未命名网页",
+    url: state.pack?.url || state.tab?.url || "",
+  });
+  const defaultTitle = draft.title;
+  const defaultUrl = draft.url;
 
   const titleInput = $("clip-input-title");
   const urlInput = $("clip-input-url");
@@ -32,7 +51,10 @@ function openClipModal(msg) {
   if (urlInput) urlInput.value = defaultUrl;
   if (noteInput) noteInput.value = "";
   if (tagsInput) tagsInput.value = "";
-  const previewText = msg.text || (state.share && defaultUrl === state.pack?.url ? state.pack?.text?.slice(0, 1200) : "") || "";
+  const pageText = !msg.text && state.share && defaultUrl === state.pack?.url
+    ? state.pack?.text?.slice(0, 1200) || ""
+    : "";
+  const previewText = draft.text || exportCleanMarkdown(pageText, { mode: "plain" });
   state.currentClipMsg = { ...msg, text: previewText };
   if (preview) preview.textContent = previewText;
   $("clip-learning-status")?.replaceChildren();

@@ -7,7 +7,8 @@
 
 import { copySessionArtifacts, deleteSessionArtifacts } from "./agent/artifact-store.js";
 import { idbDel, idbGet, idbGetAll, idbSet, idbSetAll } from "./idb-kv.js";
-import { claimSessionArticleAssets, deleteSessionArticleAssets, forkSessionArticleAssets, parseAssetRefs } from "./video-article-assets.js";
+import { claimSessionArticleAssets, deleteArticleAsset, deleteSessionArticleAssets, forkSessionArticleAssets, listSessionArticleAssets, loadVideoArticleCache, parseAssetRefs, V2A_SESSION_INDEX_PREFIX } from "./video-article-assets.js";
+import { exportCleanMarkdown } from "./video-article-planner.js";
 
 export const INDEX_KEY = "pl.sessions.index";
 export const ACTIVE_KEY = "pl.sessions.active";
@@ -273,6 +274,58 @@ function articleMetaText(value, max) {
   return text;
 }
 
+function finiteMetaNumber(value) {
+  const n = Number(value);
+  return Number.isFinite(n) ? n : null;
+}
+
+function sanitizeArticleWarnings(raw) {
+  if (!Array.isArray(raw)) return undefined;
+  const warnings = [];
+  for (const item of raw.slice(0, 20)) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    if (typeof Blob !== "undefined" && item instanceof Blob) continue;
+    if (item instanceof ArrayBuffer || ArrayBuffer.isView(item)) continue;
+    const warning = {};
+    const stage = articleMetaText(item.stage, 40);
+    const code = articleMetaText(item.code, 80);
+    const message = articleMetaText(item.message, 500);
+    if (stage) warning.stage = stage;
+    if (code) warning.code = code;
+    if (message) warning.message = message;
+    if (Object.keys(warning).length) warnings.push(warning);
+  }
+  return warnings.length ? warnings : undefined;
+}
+
+function sanitizeCaptureSummary(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  if (typeof Blob !== "undefined" && raw instanceof Blob) return undefined;
+  if (raw instanceof ArrayBuffer || ArrayBuffer.isView(raw)) return undefined;
+  const out = {};
+  const channel = articleMetaText(raw.channel, 40);
+  if (channel) out.channel = channel;
+  for (const key of ["planned", "captured", "reused", "tierAAccepted", "visionScreened", "qualified", "used", "plannedCount", "capturedCount"]) {
+    const n = finiteMetaNumber(raw[key]);
+    if (n != null && n >= 0 && n <= 1e9) out[key] = n;
+  }
+  for (const key of ["captureError", "captureErrorCode"]) {
+    const text = articleMetaText(raw[key], 200);
+    if (text) out[key] = text;
+  }
+  if (typeof raw.fallbackUsed === "boolean") out.fallbackUsed = raw.fallbackUsed;
+  if (raw.rejected && typeof raw.rejected === "object" && !Array.isArray(raw.rejected)) {
+    const rejected = {};
+    for (const [key, value] of Object.entries(raw.rejected).slice(0, 20)) {
+      const name = articleMetaText(key, 80);
+      const n = finiteMetaNumber(value);
+      if (name && n != null && n >= 0) rejected[name] = n;
+    }
+    if (Object.keys(rejected).length) out.rejected = rejected;
+  }
+  return Object.keys(out).length ? out : undefined;
+}
+
 function sanitizeArticleMeta(raw) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
   if (typeof Blob !== "undefined" && raw instanceof Blob) return undefined;
@@ -285,6 +338,10 @@ function sanitizeArticleMeta(raw) {
   if (typeof raw.tabId === "number" && Number.isInteger(raw.tabId) && raw.tabId >= 0 && raw.tabId <= 2147483647) {
     out.tabId = raw.tabId;
   }
+  const warnings = sanitizeArticleWarnings(raw.warnings);
+  if (warnings) out.warnings = warnings;
+  const captureSummary = sanitizeCaptureSummary(raw.captureSummary);
+  if (captureSummary) out.captureSummary = captureSummary;
   return Object.keys(out).length ? out : undefined;
 }
 
@@ -304,6 +361,7 @@ export function normalizeMessage(raw, index) {
   const traceLog = compactTraceLog(raw?.traceLog);
   const id = raw?.id ? String(raw.id) : (Number.isInteger(index) ? `m-${index}` : undefined);
   const articleMeta = sanitizeArticleMeta(raw?.articleMeta);
+  const sourceTitle = articleMetaText(raw?.sourceTitle, 300);
   return {
     ...(id ? { id } : {}),
     role: raw?.role === "user" ? "user" : "bot",
@@ -313,6 +371,7 @@ export function normalizeMessage(raw, index) {
     metrics,
     traceLog,
     hasImage: Boolean(raw?.image || raw?.hasImage) || undefined,
+    ...(sourceTitle ? { sourceTitle } : {}),
     ...(articleMeta ? { articleMeta } : {}),
   };
 }
@@ -536,21 +595,25 @@ export function sessionNoteRelPath(session) {
   return `PageLens/sessions/${day}-${sessionSlug(s)}-${short}.md`;
 }
 
+function articleExportText(text) {
+  return exportCleanMarkdown(String(text || ""), { mode: "plain" });
+}
+
 function sideChatToCallout(sc) {
   const statusLabel = sc.status === "resolved" ? "已掌握" : "思考中";
   const lines = [
     `> [!note] 旁注 · ${sc.title}（${statusLabel} · ${formatWhen(sc.updatedAt)}）`,
   ];
   if (sc.anchor?.quoteText) {
-    lines.push(`> **原句**：${String(sc.anchor.quoteText).replace(/\n+/g, " ")}`);
+    lines.push(`> **原句**：${articleExportText(sc.anchor.quoteText).replace(/\n+/g, " ")}`);
   }
   if (sc.pinnedNote) {
-    lines.push(`> **凝练批注**：${String(sc.pinnedNote).replace(/\n+/g, " ")}`);
+    lines.push(`> **凝练批注**：${articleExportText(sc.pinnedNote).replace(/\n+/g, " ")}`);
   }
   for (const m of sc.messages || []) {
     if (!m.text) continue;
     const prefix = m.role === "user" ? "**问**" : "**答**";
-    const body = String(m.text).split("\n").join("\n> ");
+    const body = articleExportText(m.text).split("\n").join("\n> ");
     lines.push(`> - ${prefix}：${body}`);
   }
   return lines.join("\n");
@@ -570,7 +633,7 @@ export function sessionToMarkdown(session) {
   }
   const turns = s.messages.map((m) => {
     const who = m.role === "user" ? "用户" : "PageLens";
-    const bits = [`## ${who}`, "", m.text || "（空）"];
+    const bits = [`## ${who}`, "", articleExportText(m.text) || "（空）"];
     if (m.hasImage) bits.push("", "（含截图，导出时未内嵌图片数据）");
     if (m.trace?.length) {
       bits.push("", `_工具：${m.trace.map((t) => (t.ok === false ? `${t.name} 失败` : t.name)).join(" → ")}_`);
@@ -797,11 +860,57 @@ export async function loadAllSessions() {
 
 function referencedArticleAssetIds(session) {
   const ids = [];
+  const texts = [];
   for (const message of session?.messages || []) {
-    if (typeof message?.text !== "string") continue;
-    for (const ref of parseAssetRefs(message.text)) ids.push(ref.assetId);
+    if (typeof message?.text === "string") texts.push(message.text);
+  }
+  for (const thread of session?.sideChats || []) {
+    if (typeof thread?.anchor?.quoteText === "string") texts.push(thread.anchor.quoteText);
+    for (const message of thread?.messages || []) {
+      if (typeof message?.text === "string") texts.push(message.text);
+    }
+  }
+  for (const text of texts) {
+    for (const ref of parseAssetRefs(text)) ids.push(ref.assetId);
   }
   return ids;
+}
+
+async function assetKeptForCache(record) {
+  if (!record?.videoKey || !record?.id) return false;
+  const cache = await loadVideoArticleCache(record.videoKey);
+  return Boolean(cache?.frames?.some((frame) => frame?.id === record.id));
+}
+
+async function reconcileSessionArticleAssets(session) {
+  try {
+    const referenced = new Set(referencedArticleAssetIds(session));
+    const previous = await listSessionArticleAssets(session.id);
+    for (const record of previous) {
+      const id = record?.id;
+      if (!id || referenced.has(id)) continue;
+      if (record.sessionId && record.sessionId !== session.id) continue;
+      if (await assetKeptForCache(record)) continue;
+      await deleteArticleAsset(id);
+    }
+    await claimSessionArticleAssets(session.id, [...referenced]);
+    const indexKey = V2A_SESSION_INDEX_PREFIX + session.id;
+    const raw = await idbGet(indexKey);
+    if (!Array.isArray(raw)) return;
+    const next = [];
+    const seen = new Set();
+    for (const item of raw) {
+      const id = typeof item === "string" ? item : "";
+      if (!id || !referenced.has(id) || seen.has(id)) continue;
+      seen.add(id);
+      next.push(id);
+    }
+    if (next.length !== raw.length || next.some((id, index) => id !== raw[index])) {
+      await idbSet(indexKey, next);
+    }
+  } catch {
+    // Session save must succeed in test environments without IndexedDB.
+  }
 }
 
 export function saveSession(raw, options = {}) {
@@ -833,7 +942,7 @@ async function storeSession(raw, options = {}) {
   }
   await writeSessionItem(session.id, session);
   await localSet(patch);
-  await claimSessionArticleAssets(session.id, referencedArticleAssetIds(session));
+  await reconcileSessionArticleAssets(session);
   await dropSessionItems(drop);
   await Promise.all(evictedIds.map((id) => deleteSessionArtifacts(id).catch(() => {})));
   await Promise.all(evictedIds.map((id) => deleteSessionArticleAssets(id).catch(() => {})));
