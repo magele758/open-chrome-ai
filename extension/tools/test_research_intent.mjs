@@ -299,3 +299,22 @@ test("the same utterance classifies the same way every time", () => {
   });
   assert.equal(first.mode, RESEARCH_MODES.NORMAL);
 });
+
+test("closing pages opened by a previous search stays normal", () => {
+  for (const text of [
+    "关闭你搜索打开的网页",
+    "请给出选型建议。做完之后关闭你搜索开启的网页",
+    "分析这个仓库…做完之后关闭你搜索开启的网页",
+  ]) {
+    const intent = classifyResearchIntent(text);
+    assert.equal(intent.mode, RESEARCH_MODES.NORMAL, text);
+    assert.notEqual(intent.reason, "zh_research", `${text} -> ${intent.reason}`);
+  }
+  expectIntent("搜索 Chrome 扩展权限", {}, { mode: "ephemeral", reason: "zh_research", keepRequested: false });
+  expectIntent("搜索 Chrome 扩展权限，做完之后关闭你搜索开启的网页", {}, {
+    mode: "ephemeral", reason: "zh_research", keepRequested: false,
+  });
+  expectIntent("请对比两个方案并给出选型建议。", {}, {
+    mode: "normal", reason: "no_research_signal", keepRequested: false,
+  });
+});

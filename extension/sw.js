@@ -22,6 +22,7 @@ import { installAgentGateway } from "./lib/bridge/gateway.js";
 import { installHubService } from "./lib/hub/client.js";
 import { createTemporaryMarkerWindow, focusOpenSavedGroup } from "./lib/agent/saved-group-focus.js";
 import { chooseNativeProductDirectory, nativeSend } from "./lib/native-host.js";
+import { installPanelBridgeServer } from "./lib/panel-port.js";
 import { OPEN_FULL_TAB_MENU_ID, OPEN_FULL_TAB_MSG, WHOAMI_WINDOW_MSG, isExtensionPanelSender, openOrFocusFullTab, resolvePanelSenderWindowId } from "./lib/panel-sender.js";
 import { installStorageMaintenanceAlarm, runStorageMigrationOnce } from "./lib/storage-maintenance.js";
 import { installNativeDebugLogSink, setDebugLogContext } from "./lib/debug-log.js";
@@ -31,13 +32,15 @@ installNativeDebugLogSink({ source: "pagelens" });
 
 applyOptionalLocalSettings().catch(() => {});
 const delegateManager = installDelegate();
+const panelBridge = installPanelBridgeServer();
 const researchWindows = installResearchWindowService({
   delegateManager,
   cdp: getCdp(),
+  panelBridge,
   singleton: true,
 });
 installDelegate({ researchWindows });
-installWindowMail(delegateManager, researchWindows);
+installWindowMail(delegateManager, researchWindows, { panelBridge });
 onAgentTaskEvent((ev) => {
   if (ev.type === AGENT_TASK_EVENTS.FINISHED) {
     completeHeadlessAgentPrompt().catch(() => {});

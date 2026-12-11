@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { getArticleAsset, loadVideoArticleCache } from "../lib/video-article-assets.js";
+import { getArticleAsset, loadVideoArticleCache, parseAssetRefs, saveArticleAsset, saveVideoArticleCache } from "../lib/video-article-assets.js";
+import { analyzeFrameRgba } from "../lib/video-article-capture.js";
 import {
   nudgeArticleKeyframe,
   replaceKeyframeWithCurrentPlayer,
@@ -32,16 +33,12 @@ function assertWindow(figure, durationSec) {
 }
 
 console.log("styles");
-assert.deepEqual(ARTICLE_STYLES, {
-  deep: { id: "deep", label: "深度图文长文", desc: "结构完整、论据充分的深度阅读文章" },
-  tutorial: { id: "tutorial", label: "实操步骤教程", desc: "按操作步骤拆解，突出命令、界面与关键截屏" },
-  notes: { id: "notes", label: "精炼图文笔记", desc: "高密度要点与关键画面速览" },
-});
-assert.deepEqual(ARTICLE_DENSITIES, {
-  compact: { id: "compact", label: "精简", min: 2, max: 5 },
-  balanced: { id: "balanced", label: "适中", min: 4, max: 9 },
-  rich: { id: "rich", label: "详尽", min: 7, max: 14 },
-});
+assert.deepEqual(Object.values(ARTICLE_STYLES).map(({ id }) => id), ["deep", "tutorial", "notes"]);
+assert.equal(ARTICLE_STYLES.deep.label, "内容介绍文档");
+assert.deepEqual(Object.values(ARTICLE_DENSITIES).map(({ id, min, max }) => [id, min, max]), [
+  ["compact", 0, 5], ["balanced", 0, 9], ["rich", 0, 14],
+]);
+assert.equal(ARTICLE_DENSITIES.balanced.label, "按需配图（复杂概念与图表）");
 
 console.log("cues");
 const normalized = normalizeCuesForArticle([
@@ -106,7 +103,7 @@ assert.equal(talk.max, Math.min(3, ARTICLE_DENSITIES.balanced.max));
 assert.equal(podcast.min, 0);
 assert.equal(podcast.max, Math.min(3, ARTICLE_DENSITIES.rich.max));
 assert.ok(tutorial.max > talk.max);
-assert.ok(tutorial.min >= ARTICLE_DENSITIES.balanced.min);
+assert.equal(tutorial.min, 0);
 assert.ok(tutorial.minGapSec < talk.minGapSec);
 const short = computeFigureBudget({ durationSec: 30, density: "balanced", style: "deep" });
 const mid = computeFigureBudget({ durationSec: 600, density: "balanced", style: "deep" });
@@ -140,13 +137,14 @@ const packed = normalizeCuesForArticle(longCues);
 const rawTranscript = packed.map((cue) => `[${cue.cueId}] ${cue.text}`).join("\n");
 assert.ok(rawTranscript.length > 24000);
 const condensed = condenseCueTranscript(packed);
-assert.ok(condensed.length <= 24000);
+assert.ok(condensed.length > 24000 && condensed.length <= 64000);
 assert.ok(condensed.includes("OPENING_MARKER"));
 assert.ok(condensed.includes("MIDDLE_MARKER"));
 assert.ok(condensed.includes("ENDING_MARKER"));
 assert.ok(condensed.indexOf("OPENING_MARKER") < condensed.indexOf("MIDDLE_MARKER"));
 assert.ok(condensed.indexOf("MIDDLE_MARKER") < condensed.indexOf("ENDING_MARKER"));
 assert.ok(condensed.includes("省略"));
+assert.ok(condenseCueTranscript(packed, { maxChars: 12000 }).length <= 12000);
 
 console.log("plan json");
 const baseCues = [
@@ -213,10 +211,29 @@ assert.equal(fenced.sections[0].figures[0].targetSec, 10.5);
 assertWindow(fenced.sections[0].figures[0], 100);
 assert.equal(fenced.sections[0].figures[0].windowStartSec, 8.5);
 assert.equal(fenced.sections[0].figures[0].windowEndSec, 16.5);
-const clamped = fenced.sections.flatMap((section) => section.figures).find((figure) => figure.id === "shot-b");
-assert.ok(clamped);
-assert.equal(clamped.targetSec, 100);
-assertWindow(clamped, 100);
+assert.equal(figureCount(fenced), 1);
+
+for (const requested of [[], [{ targetSec: 46, visualNeed: "diagram", windowStartSec: 44, windowEndSec: 52 }]]) {
+  const conceptual = await planVideoArticle({
+    title: "缓存架构与工作原理",
+    durationSec: 120,
+    cues: baseCues,
+    visualPeaks: [{ timestampSec: 46, structureRatio: 0.73 }],
+    completeChatImpl: async (_model, opts) => {
+      assert.match(opts.messages.map(({ content }) => content).join("\n"), /46/);
+      return JSON.stringify({
+        articleTitle: "缓存架构",
+        sections: [
+          { title: "定义", startSec: 40, endSec: 60, keyPoints: ["定义依赖关系"], figures: requested },
+          { title: "结果示例", startSec: 0, endSec: 18, keyPoints: ["说明更早出现的结果"], figures: [] },
+        ],
+      });
+    },
+  });
+  assert.deepEqual(conceptual.sections.map(({ startSec }) => startSec), [40, 0]);
+  assert.equal(figureCount(conceptual), requested.length);
+  if (requested.length) assert.equal(conceptual.sections[0].figures[0].windowEndSec, 52);
+}
 
 const capped = await planVideoArticle({
   title: "口播",
@@ -271,8 +288,7 @@ const fallback = await planVideoArticle({
 });
 assert.equal(plannerCalls, 1);
 assert.ok(fallback.sections.length >= 1);
-assert.equal(fallback.sections[0].startSec, 0);
-assert.equal(fallback.sections[fallback.sections.length - 1].endSec, 600);
+assert.equal(fallback.plannerFallback, true);
 assert.ok(figureCount(fallback) >= 1);
 assert.ok(figureCount(fallback) <= computeFigureBudget({
   durationSec: 600,
@@ -291,6 +307,15 @@ const thrown = await planVideoArticle({
 });
 assert.ok(thrown.sections.length >= 1);
 assert.equal(thrown.articleTitle, "异常也要成稿");
+const noVisualCues = Array.from({ length: 10 }, (_, index) => ({
+  start: index * 55, end: index * 55 + 20, text: "这种系统通过队列和背压隔离负载。",
+}));
+const noCueFallback = await planVideoArticle({
+  title: "事件驱动工作原理", durationSec: 600, density: "rich", cues: noVisualCues,
+  completeChatImpl: async () => "bad response",
+});
+assert.equal(figureCount(noCueFallback), 0);
+assert.notEqual(noCueFallback.contentType, "talking_head");
 
 console.log("placeholders");
 const sourceMd = [
@@ -337,6 +362,49 @@ const demoCues = [
   { start: 130, end: 140, text: "演示最后一屏 PPT" },
 ];
 
+function diagramPlan(times = [10, 50, 90, 130]) {
+  return JSON.stringify({
+    articleTitle: "系统的工作原理",
+    contentType: "concept_explainer",
+    summary: "把请求的职责拆成独立组件。",
+    sections: [{
+      id: "main",
+      title: "核心架构",
+      startSec: 0,
+      endSec: 180,
+      keyPoints: ["入口、调度和执行之间有明确边界。"],
+      figures: times.map((targetSec, index) => ({
+        id: `shot-${index}`, targetSec, visualNeed: "diagram", captionHint: `字幕提示 ${index}`,
+      })),
+    }],
+  });
+}
+
+function metrics(index = 0) {
+  return {
+    sharpness: 600,
+    structureRatio: 0.35,
+    edgeDensity: 0.18,
+    isBlackOrBlank: false,
+    isBlurry: false,
+    blockGrid: Array(64).fill(index * 28),
+  };
+}
+
+function capturedFrame(request, index) {
+  return {
+    ...metrics(index),
+    index,
+    requestId: request.id,
+    tSec: request.targetSec,
+    blob: Uint8Array.from([index + 1, Math.round(request.targetSec) % 255]),
+    width: 1280,
+    height: 720,
+    mime: "image/webp",
+    captionHint: request.captionHint,
+  };
+}
+
 function harness() {
   const captureCalls = [];
   const streamCalls = [];
@@ -347,40 +415,33 @@ function harness() {
     enrichCalls,
     deps: {
       async completeChatImpl() {
-        return "not-json";
+        return diagramPlan();
       },
       async enrichCaption({ asset }) {
         enrichCalls.push(asset.tSec);
-        if (Number(asset.tSec) < 30) throw new Error("vlm down");
         return "终端里的成功日志";
       },
       async captureKeyframes(options) {
         captureCalls.push(options);
         if (options.signal?.aborted) throw new DOMException("Aborted", "AbortError");
         assert.equal(typeof options.interpretRunning, "boolean");
+        options.onProgress({ channel: "media-helper", completed: 1, total: options.requests.length });
         return {
           ok: true,
           channel: "media-helper",
-          frames: options.requests.map((request, index) => ({
-            index,
-            requestId: request.id,
-            tSec: request.targetSec,
-            blob: Uint8Array.from([index + 1, Math.round(Number(request.targetSec)) % 255]),
-            width: 1280,
-            height: 720,
-            mime: "image/webp",
-            captionHint: request.captionHint,
-          })),
+          frames: options.requests.map(capturedFrame),
         };
       },
       async streamChat(_model, input, onDelta) {
         streamCalls.push(input);
         const body = input.messages.map((message) => message.content).join("\n");
-        const tokens = [...body.matchAll(/!\[[^\]]*\]\(asset:[a-zA-Z0-9_-]+ "[^"]*"\)/g)].map((item) => item[0]);
+        const tokens = [...body.matchAll(/!\[[^\]]*\]\(asset:v2a_[a-zA-Z0-9_-]+ "[^"]*"\)/g)].map((item) => item[0]);
         const text = [
           "# 生成稿",
           "",
           "这里接上真实截图。",
+          "",
+          tokens[0] || "",
           "",
           tokens[0] || "",
           "",
@@ -421,7 +482,7 @@ const article = await runVideoToArticle({
 assert.equal(article.videoKey, "yt:v2aPipeLine01");
 assert.equal(article.style, "deep");
 assert.equal(article.density, "balanced");
-assert.deepEqual(stages.map((event) => event.stage), ["transcript", "plan", "capture", "write", "done"]);
+assert.deepEqual(stages.map((event) => event.stage), ["transcript", "plan", "capture", "capture", "write", "done"]);
 assert.equal(stages[0].label, "获取文稿");
 assert.equal(stages[0].progress, 0.1);
 assert.ok(stages[0].detail);
@@ -429,10 +490,13 @@ assert.equal(stages[1].label, "规划章节与截图点");
 assert.equal(stages[1].progress, 0.25);
 assert.equal(stages[2].label, "抽取关键帧");
 assert.equal(stages[2].progress, 0.45);
-assert.equal(stages[3].label, "生成图文文章");
-assert.equal(stages[3].progress, 0.72);
-assert.equal(stages[4].label, "已完成");
-assert.equal(stages[4].progress, 1);
+assert.equal(stages[3].detail, "已处理 1/4 个截图点");
+assert.equal(stages[3].channel, "media-helper");
+assert.ok(stages[3].progress > 0.45 && stages[3].progress < 0.72);
+assert.equal(stages[4].label, "生成图文文章");
+assert.equal(stages[4].progress, 0.72);
+assert.equal(stages[5].label, "已完成");
+assert.equal(stages[5].progress, 1);
 assert.equal(main.captureCalls.length, 1);
 assert.equal(main.captureCalls[0].interpretRunning, true);
 assert.equal(main.captureCalls[0].tabId, 7);
@@ -441,15 +505,17 @@ assert.ok(deltas.length >= 2);
 assert.equal(deltas.join("").includes("asset:v2a_ghost99"), true);
 assert.equal(article.markdown.includes("asset:v2a_ghost99"), false);
 assert.equal(article.markdown.includes("https://evil.test"), false);
-assert.match(article.markdown, /> 幻觉（8:00）/);
-assert.match(article.markdown, /asset:v2a_[a-zA-Z0-9_-]+/);
+assert.doesNotMatch(article.markdown, /幻觉|外链/);
+assert.deepEqual(parseAssetRefs(article.markdown).map(({ assetId }) => assetId), [article.assets[0].id]);
 assert.equal(article.stats.assetCount, article.assets.length);
 assert.equal(article.stats.reusedCacheCount, 0);
 assert.equal(article.stats.captureChannel, "media-helper");
 assert.ok(article.stats.durationMs >= 0);
-assert.ok(main.enrichCalls.length === article.assets.length);
-const enriched = article.assets.find((asset) => Number(asset.tSec) >= 30);
-assert.equal(enriched.caption, "终端里的成功日志");
+assert.equal(main.enrichCalls.length, 4);
+assert.equal(article.captureSummary.qualified, 4);
+assert.equal(article.captureSummary.used, 1);
+assert.equal(article.assets[0].caption, "终端里的成功日志");
+assert.equal(article.assets[0].screened, true);
 const stored = await getArticleAsset(article.assets[0].id);
 assert.ok(stored?.blob);
 
@@ -475,7 +541,7 @@ assert.equal(again.style, "notes");
 assert.equal(againStages.at(-1).stage, "done");
 assert.ok(again.stats.reusedCacheCount > 0);
 assert.equal(main.captureCalls.length, 1);
-assert.equal(main.enrichCalls.length, article.assets.length);
+assert.equal(main.enrichCalls.length, 4);
 assert.ok(again.assets.length >= 1);
 assert.equal(again.stats.captureChannel, "cache");
 const firstIds = new Set(article.assets.map((asset) => asset.id));
@@ -565,8 +631,10 @@ const acquiredRun = await runVideoToArticle({
 });
 assert.equal(acquired, 1);
 assert.match(acquiredRun.markdown, /^# /);
-assert.match(acquiredRun.markdown, /asset:v2a_/);
-assert.equal(acquiredRun.stats.assetCount > 0, true);
+assert.doesNotMatch(acquiredRun.markdown, /asset:v2a_/);
+assert.equal(acquiredRun.stats.assetCount, 0);
+assert.ok(acquiredRun.warnings.some(({ code }) => code === "WRITER_FALLBACK"));
+assert.ok(acquiredRun.warnings.some(({ code }) => code === "VLM_SKIPPED"));
 
 console.log("nudge and replace");
 const assetId = article.assets[0].id;
@@ -668,6 +736,7 @@ cancelHarness.deps.captureKeyframes = async (options) => {
     aborted: true,
     channel: "media-helper",
     frames: [{
+      ...metrics(),
       index: 0,
       requestId: request.id,
       requestedSec: request.targetSec,
@@ -754,5 +823,324 @@ const blankArticle = await runVideoToArticle({
 });
 assert.equal(blankArticle.assets.length, 0);
 assert.equal(blankArticle.stats.assetCount, 0);
+assert.ok(blankArticle.warnings.some(({ code }) => code === "NO_QUALIFYING_FRAMES"));
+
+function testRun(key, { count = 8, deps = {}, ...options } = {}) {
+  return runVideoToArticle({
+    url: `https://youtu.be/${key}`,
+    cues: demoCues,
+    durationSec: 180,
+    title: "系统的工作原理",
+    density: "rich",
+    model: { model: "writer" },
+    deps: {
+      completeChatImpl: async () => diagramPlan(Array.from({ length: count }, (_, index) => 10 + index * 10)),
+      async captureKeyframes({ requests }) {
+        return { ok: true, channel: "media-helper", frames: requests.map(capturedFrame) };
+      },
+      async streamChat(_model, { messages }) {
+        return ["# 核心机制", "", ...parseAssetRefs(messages[1].content).map(({ raw }) => raw)].join("\n");
+      },
+      ...deps,
+    },
+    ...options,
+  });
+}
+
+console.log("technical frame filter");
+function pixelMetrics(pattern) {
+  const size = 64;
+  const rgba = new Uint8ClampedArray(size * size * 4);
+  for (let pixel = 0; pixel < size * size; pixel++) {
+    const luma = pattern(pixel % size, Math.floor(pixel / size));
+    rgba.set([luma, luma, luma, 255], pixel * 4);
+  }
+  return analyzeFrameRgba(rgba, size, size);
+}
+const slide = pixelMetrics((x, y) =>
+  (x % 16 > 4 && x % 16 < 10 && y % 16 > 3 && y % 16 < 13) || y % 16 === 8 ? 240 : 25);
+const chart = pixelMetrics((x, y) =>
+  y % 8 === 0 || (x > 36 && x % 10 < 6 && y > (x - 20) / 2) ? 10 : 225);
+const technicalSamples = [
+  pixelMetrics(() => 255),
+  pixelMetrics((x) => 90 + x / 30),
+  pixelMetrics((x, y) => x < 3 && y < 20 && y % 4 < 2 ? 210 : 125),
+  slide,
+  { ...slide, blockGrid: undefined, dHash64: slide.dHash64 ^ 3n, sharpness: slide.sharpness - 10 },
+  chart,
+  { ...chart, dHash64: undefined, sharpness: chart.sharpness - 10 },
+];
+const technical = await testRun("v2aTechnical", {
+  count: technicalSamples.length,
+  deps: {
+    async captureKeyframes({ requests }) {
+      return {
+        ok: true,
+        frames: requests.map((request, index) => ({
+          ...capturedFrame(request, index), ...technicalSamples[index],
+        })),
+      };
+    },
+  },
+});
+assert.deepEqual(technical.captureSummary.rejected, { blank: 1, blurry: 1, lowStructure: 1, duplicate: 2 });
+assert.deepEqual(technical.assets.map(({ tSec }) => tSec), [40, 60]);
+assert.ok(technical.warnings.some(({ code }) => code === "VLM_SKIPPED"));
+
+console.log("batched visual evidence and author placement");
+const screenedBatches = [];
+let inventory;
+const semantic = await testRun("v2aSemantic", {
+  deps: {
+    async screenFrames({ frames }) {
+      screenedBatches.push(frames.length);
+      const classes = ["diagram", "chart", "talking_head", "b_roll", "transition", "other", "code", "formula"];
+      return frames.map(({ id, tSec }) => {
+        const index = (tSec - 10) / 10;
+        return {
+          id, keep: index !== 5, visualClass: classes[index],
+          caption: index === 0 ? "可见画面 0，路径 C:\\" : `可见画面 ${index}`,
+          takeaway: index === 0 ? "入口由调度器连接到两个执行节点" : `可验证要点 ${index}`,
+        };
+      }).reverse();
+    },
+    async streamChat(_model, { messages }) {
+      inventory = messages[1].content;
+      const [diagramRef, chartRef] = parseAssetRefs(inventory);
+      return [
+        "# 内容介绍",
+        `\\${diagramRef.raw}`,
+        "",
+        `    ${chartRef.raw}`,
+        "",
+        "> ```md",
+        `> ${diagramRef.raw}`,
+        "> ```",
+        "调度器负责分配任务。",
+        diagramRef.raw,
+        "终端示例：",
+        "```md",
+        chartRef.raw,
+        "```",
+        '<img src="https://example.test/unknown.jpg">',
+        "![参考图][external]",
+        "[external]: https://example.test/unknown.jpg",
+        "结论",
+      ].join("\n");
+    },
+  },
+});
+assert.deepEqual(screenedBatches, [6, 2]);
+assert.match(inventory, /画面类别：diagram/);
+assert.match(inventory, /入口由调度器连接到两个执行节点/);
+assert.match(inventory, /画面类别：chart/);
+assert.match(inventory, /可验证要点 1/);
+assert.doesNotMatch(inventory, /可见画面 [2345]/);
+assert.deepEqual(semantic.assets.map(({ visualClass }) => visualClass), ["diagram"]);
+assert.equal(semantic.assets[0].takeaway, "入口由调度器连接到两个执行节点");
+assert.equal((await getArticleAsset(semantic.assets[0].id)).screened, true);
+assert.match(semantic.markdown, /调度器负责分配任务。\n!\[可见画面 0，路径 C:\\\\\]/);
+assert.equal(parseAssetRefs(semantic.markdown).length, 1);
+assert.doesNotMatch(semantic.markdown, /<img|!\[参考图\]/);
+assert.ok(semantic.markdown.endsWith("结论"));
+assert.equal(semantic.captureSummary.visionScreened, 8);
+assert.equal(semantic.captureSummary.rejected.visual, 4);
+assert.equal(semantic.captureSummary.qualified, 4);
+
+const omitted = await testRun("v2aOmitted", {
+  count: 1,
+  deps: {
+    async screenFrames({ frames }) {
+      return [{ id: frames[0].id, keep: true, visualClass: "chart", caption: "图表", takeaway: "时间趋势" }];
+    },
+    async streamChat(_model, { messages }) {
+      return `# 纯文\n\n标记 \`asset:${parseAssetRefs(messages[1].content)[0].assetId}\`。\n\n总结。`;
+    },
+  },
+});
+assert.equal(omitted.captureSummary.qualified, 1);
+assert.deepEqual(omitted.assets, []);
+assert.equal(parseAssetRefs(omitted.markdown).length, 0);
+assert.ok(omitted.markdown.endsWith("总结。"));
+
+console.log("single-request vision batches and circuit breaker");
+const visionCalls = [];
+const jpegSizes = [];
+const previousBitmap = globalThis.createImageBitmap;
+const previousCanvas = globalThis.OffscreenCanvas;
+try {
+  globalThis.createImageBitmap = async () => ({ width: 800, height: 1600, close() {} });
+  globalThis.OffscreenCanvas = class {
+    constructor(width, height) { this.width = width; this.height = height; }
+    getContext() { return { drawImage() {} }; }
+    async convertToBlob({ type }) {
+      jpegSizes.push([this.width, this.height, type]);
+      return new Blob([Uint8Array.of(255, 216, 255, 217)], { type });
+    }
+  };
+  const visionFailed = await testRun("v2aCircuit", {
+    count: 13,
+    multimodalModel: { model: "vision" },
+    deps: {
+      async captureKeyframes({ requests }) {
+        return {
+          ok: true,
+          channel: "media-helper",
+          frames: requests.map((request, index) => ({
+            ...capturedFrame(request, index),
+            blockGrid: Array.from({ length: 64 }, (_, cell) => cell % 16 === index ? 220 : 30),
+          })),
+        };
+      },
+      async completeChat(model, options) {
+        if (model.model !== "vision") return diagramPlan(Array.from({ length: 13 }, (_, index) => 10 + index * 10));
+        visionCalls.push(options);
+        if (visionCalls.length === 2) throw new Error("HTTP 400: image_url is unsupported");
+        const parts = options.messages[0].content;
+        return JSON.stringify(parts.filter(({ type }) => type === "text").slice(1).map(({ text }) => ({
+          id: JSON.parse(text).id, keep: false, visualClass: "talking_head", caption: "", takeaway: "",
+        })));
+      },
+    },
+  });
+  assert.equal(visionCalls.length, 2);
+  for (const { messages, retry, lowLatency } of visionCalls) {
+    assert.equal(retry, false);
+    assert.equal(lowLatency, true);
+    const images = messages[0].content.filter(({ type }) => type === "image_url");
+    assert.equal(images.length, 6);
+    assert.ok(images.every(({ image_url }) => image_url.url.startsWith("data:image/jpeg;base64,")));
+  }
+  assert.deepEqual(jpegSizes, Array.from({ length: 12 }, () => [256, 512, "image/jpeg"]));
+  assert.equal(visionFailed.captureSummary.rejected.visual, 6);
+  assert.equal(visionFailed.assets.length, 7);
+  assert.equal(visionFailed.warnings.find(({ code }) => code === "VLM_FALLBACK").remaining, 7);
+} finally {
+  globalThis.createImageBitmap = previousBitmap;
+  globalThis.OffscreenCanvas = previousCanvas;
+}
+
+console.log("capture warnings");
+const tainted = await testRun("v2aTainted", {
+  count: 1,
+  deps: {
+    captureDeps: {
+      async captureFramesViaMediaHelper() {
+        return { ok: false, fallbackReason: "helper-unavailable", frames: [] };
+      },
+      async captureFramesViaBrowser() {
+        return { ok: false, channel: "browser-b0", errorCode: "CANVAS_TAINTED", error: "画布无法读取", frames: [] };
+      },
+    },
+    captureKeyframes: undefined,
+  },
+});
+assert.deepEqual(tainted.warnings.map(({ stage, code }) => [stage, code]), [
+  ["capture", "HELPER_UNAVAILABLE"],
+  ["capture", "CANVAS_TAINTED"],
+  ["capture", "NO_QUALIFYING_FRAMES"],
+]);
+assert.equal(tainted.captureSummary.channel, "browser-b0");
+assert.equal(tainted.captureSummary.rejected.unavailable, 1);
+
+console.log("legacy cache invalidation and forced recapture");
+const legacyKey = "v2aLegacyScreen";
+const legacy = await saveArticleAsset({
+  videoKey: `yt:${legacyKey}`, tSec: 10, blob: Uint8Array.from([55]), caption: "旧口播截图",
+});
+await saveVideoArticleCache(`yt:${legacyKey}`, { frames: [{ ...legacy, ...metrics() }] });
+const fresh = await testRun(legacyKey, { count: 1 });
+assert.equal(fresh.stats.reusedCacheCount, 0);
+assert.notEqual(fresh.assets[0].caption, legacy.caption);
+assert.equal((await loadVideoArticleCache(`yt:${legacyKey}`)).screeningVersion, 1);
+const forced = await testRun(legacyKey, { count: 1, forceRecapture: true });
+assert.equal(forced.stats.reusedCacheCount, 0);
+assert.equal(forced.captureSummary.captured, 1);
+const refreshed = await testRun(legacyKey, {
+  count: 1,
+  forceRecapture: true,
+  deps: {
+    async screenFrames({ frames }) {
+      return [{ id: frames[0].id, keep: true, visualClass: "talking_head" }];
+    },
+  },
+});
+assert.equal(refreshed.captureSummary.rejected.visual, 1);
+assert.deepEqual((await loadVideoArticleCache(`yt:${legacyKey}`)).frames, []);
+assert.equal((await testRun(legacyKey, { count: 1 })).stats.reusedCacheCount, 0);
+
+const reclassified = await testRun("v2aPipeLine01", {
+  count: 1,
+  deps: {
+    async screenFrames({ frames }) {
+      return [{ id: frames[0].id, keep: false, visualClass: "b_roll" }];
+    },
+  },
+});
+assert.equal(reclassified.stats.reusedCacheCount, 1);
+assert.equal(reclassified.captureSummary.rejected.visual, 1);
+assert.deepEqual(reclassified.assets, []);
+
+console.log("nudge clamps source boundaries");
+for (const [deltaSec, expected] of [[900, 180], [-900, 0]]) {
+  const landed = await nudgeArticleKeyframe({
+    assetId: fresh.assets[0].id,
+    deltaSec,
+    deps: {
+      async captureSingleKeyframe({ tSec }) {
+        assert.equal(tSec, expected);
+        return { ok: true, frame: { blob: Uint8Array.of(55), tSec } };
+      },
+    },
+  });
+  assert.equal(landed.tSec, expected);
+}
+const atZero = await nudgeArticleKeyframe({
+  assetId: fresh.assets[0].id, deltaSec: 5, durationSec: 0,
+  deps: {
+    async captureSingleKeyframe({ tSec }) {
+      assert.equal(tSec, 0);
+      return { ok: true, frame: { blob: Uint8Array.of(25), tSec: 0.25 } };
+    },
+  },
+});
+assert.equal(atZero.tSec, 0);
+
+console.log("exact nudge stays on the requested second");
+const exactAsset = await saveArticleAsset({
+  videoKey: "yt:nudgeExact9",
+  tSec: 10,
+  blob: Uint8Array.of(1),
+  durationSec: 30,
+});
+const exactSeen = [];
+const exactNudge = await nudgeArticleKeyframe({
+  assetId: exactAsset.id,
+  deltaSec: -1,
+  durationSec: 30,
+  url: "https://www.youtube.com/watch?v=nudgeExact9",
+  deps: {
+    captureDeps: {
+      async captureFramesViaMediaHelper() {
+        return { ok: false, fallbackReason: "helper-unavailable", frames: [] };
+      },
+      async captureFramesViaBrowser(options) {
+        exactSeen.push(options);
+        return {
+          ok: true,
+          channel: "browser-b1",
+          frames: [{ index: 0, ok: true, tSec: options.exact ? options.timestamps[0] : 12, blob: Uint8Array.of(9) }],
+        };
+      },
+    },
+  },
+});
+assert.equal(exactSeen.length, 1);
+assert.equal(exactSeen[0].exact, true);
+assert.deepEqual(exactSeen[0].timestamps, [9]);
+assert.equal(exactSeen[0].windows?.[0]?.exact, true);
+assert.equal(exactSeen[0].timestamps.some((value) => value >= 11), false);
+assert.equal(exactNudge.ok, true);
+assert.equal(exactNudge.tSec, 9);
 
 console.log("ok");

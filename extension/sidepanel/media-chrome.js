@@ -14,12 +14,14 @@ import { $ } from "./dom.js";
 import { formatDuration, formatTokenCount, hostOf, pushError, renderSkills } from "./messages.js";
 import { syncComposerHints } from "./model-line.js";
 import { setView } from "./session.js";
+import { listOpenSessions } from "./session-store.js";
 import { state } from "./state.js";
 import { clearPinnedTab, isMediaPlaybackActive, isVideoUrl, packForMedia, refreshTab, snapshotTab } from "./tab-context.js";
-import { applyCaptions, canStartInterpret, startInterpret } from "./video-actions.js";
+import { applyCaptions, canStartInterpret, readArticleSource, startInterpret } from "./video-actions.js";
 import { formatTime } from "../lib/prompts.js";
 import { getSharedAudioContext } from "../lib/streaming-audio-player.js";
 import { wrapUntrusted } from "../lib/untrusted.js";
+import { ARTICLE_DENSITIES, ARTICLE_STYLES } from "../lib/video-article-planner.js";
 
 function currentMediaTitle() {
   if (state.mediaTab) {
@@ -40,30 +42,26 @@ function mediaShouldShow() {
   return hasPlayer || running.length > 0 || compact || Boolean(state.videoSummary) || isMediaPlaybackActive() || state.videoArticle?.status === "running";
 }
 
-const VIDEO_ARTICLE_STAGES = ["transcript", "plan", "capture", "write"];
+const VIDEO_ARTICLE_STAGES = ["transcript", "plan", "capture", "screen", "write"];
 
 function renderVideoArticleChrome() {
   const articleBtn = $("btn-video-article");
-  const runPresetBtn = $("btn-video-article-run-preset");
+  const popover = $("video-article-popover");
   const job = state.videoArticle;
   const articleRunning = job?.status === "running";
-  const recording = isTranscribing();
-  const mediaId = state.mediaTab?.id || state.tab?.id;
-  const articleErrored = job?.status === "error" && (job.tabId == null || mediaId == null || job.tabId === mediaId);
-  const videoCount = Number(state.pack?.videoCount) || (Array.isArray(state.pack?.videos) ? state.pack.videos.length : 0);
-  const interpreting = Boolean(mediaId && interpretController.isRunning(mediaId));
-  const hasPlayer = Boolean(state.pack?.video) || videoCount > 0 || interpreting || Boolean(state.mediaTab);
-  const canShare = Boolean(state.share && state.tab);
-  const actionDisabled = recording || Boolean(state.busy) || (!hasPlayer && !canShare);
+  const articleErrored = job?.status === "error";
+  const disabled = articleRunning || Boolean(state.busy) || !readArticleSource().hasVideo;
+  const preset = state.videoArticlePreset;
+  const style = ARTICLE_STYLES[preset?.style] || ARTICLE_STYLES.deep;
+  const density = ARTICLE_DENSITIES[preset?.density] || ARTICLE_DENSITIES.balanced;
   if (articleBtn) {
-    articleBtn.innerHTML = articleRunning
-      ? "停止生成"
-      : '<svg class="ico"><use href="#i-file"/></svg>一键转图文';
     articleBtn.classList.toggle("busy", articleRunning);
-    articleBtn.disabled = articleRunning ? false : actionDisabled;
+    articleBtn.disabled = disabled;
+    articleBtn.title = `一键转图文 · ${style.label} · ${density.label}`;
   }
-  if (runPresetBtn) {
-    runPresetBtn.disabled = articleRunning || actionDisabled;
+  for (const id of ["btn-video-article-preset", "btn-video-article-run-preset"]) {
+    const button = $(id);
+    if (button) button.disabled = disabled;
   }
   const progress = $("video-article-progress");
   if (progress) {
@@ -77,31 +75,43 @@ function renderVideoArticleChrome() {
       const stageIndex = VIDEO_ARTICLE_STAGES.indexOf(el.dataset.stage);
       const isErrStage = articleErrored && el.dataset.stage === current;
       const done = current === "done" || (index >= 0 && stageIndex >= 0 && stageIndex < index);
-      const active = !done && !isErrStage && (el.dataset.stage === current || (current === "done" && el.dataset.stage === "write"));
+      const active = articleRunning && el.dataset.stage === current;
       el.classList.toggle("is-done", done);
       el.classList.toggle("is-active", active);
       el.classList.toggle("is-error", isErrStage);
+      if (active) el.setAttribute("aria-current", "step");
+      else el.removeAttribute("aria-current");
     });
     const detail = $("video-article-progress-detail");
-    if (detail) detail.textContent = showProgress ? (job.detail || job.label || "") : "";
+    const detailText = showProgress ? (job.detail || job.label || "") : "";
+    if (detail && detail.textContent !== detailText) detail.textContent = detailText;
     const cancelBtn = $("btn-video-article-cancel");
     if (cancelBtn) {
       cancelBtn.hidden = !articleRunning;
       cancelBtn.classList.toggle("hidden", !articleRunning);
     }
   }
-  const preset = state.videoArticlePreset || { style: "deep", density: "balanced" };
-  const root = progress?.ownerDocument || articleBtn?.ownerDocument || globalThis.document;
-  root?.querySelectorAll?.("[data-v2a-style]").forEach((el) => {
-    const on = el.getAttribute("data-v2a-style") === preset.style;
+  popover?.querySelectorAll("[data-v2a-style]").forEach((el) => {
+    const on = el.dataset.v2aStyle === style.id;
     el.classList.toggle("is-active", on);
-    el.setAttribute("aria-pressed", on ? "true" : "false");
+    el.setAttribute("aria-pressed", String(on));
   });
-  root?.querySelectorAll?.("[data-v2a-density]").forEach((el) => {
-    const on = el.getAttribute("data-v2a-density") === preset.density;
+  popover?.querySelectorAll("[data-v2a-density]").forEach((el) => {
+    const on = el.dataset.v2aDensity === density.id;
     el.classList.toggle("is-active", on);
-    el.setAttribute("aria-pressed", on ? "true" : "false");
+    el.setAttribute("aria-pressed", String(on));
   });
+  for (const [key, presetOption] of Object.entries({ style, density })) {
+    const description = popover?.querySelector(`[data-v2a-description="${key}"]`);
+    if (description && description.textContent !== presetOption.desc) description.textContent = presetOption.desc;
+  }
+  const zone = $("media-zone");
+  const runningInDock = articleRunning || listOpenSessions().some((session) => session.videoArticle?.status === "running");
+  const dockStatus = runningInDock ? "running" : articleErrored ? "error" : undefined;
+  if (zone && zone.dataset.videoArticleStatus !== dockStatus) {
+    if (dockStatus) zone.dataset.videoArticleStatus = dockStatus;
+    else delete zone.dataset.videoArticleStatus;
+  }
 }
 
 function applyMediaLayout() {
@@ -538,7 +548,7 @@ async function startBackgroundInterpret(tab) {
       tab,
       settings: state.settings,
       onCaptionsReady: (captions) => {
-        applyCaptions({ ...captions, tabId: captions.tabId ?? tab.id });
+        applyCaptions({ ...captions, tabId: captions.tabId ?? tab.id }, tab.url);
       },
     });
     $("media-task-picker")?.classList.add("hidden");
@@ -595,11 +605,12 @@ function renderTranscribeAction() {
   const videoCount = Number(state.pack?.videoCount) || (Array.isArray(state.pack?.videos) ? state.pack.videos.length : 0);
   const hasPlayer = Boolean(state.pack?.video) || videoCount > 0 || interpreting || Boolean(state.mediaTab);
   if (actions) actions.classList.toggle("hidden", !canShare && !recording && !interpreting && !hasPlayer);
-  const draftLabel = recording ? "停止" : asrCaps ? "重新取文稿" : "只要文稿";
+  const isolatedRecording = recording && !state.workAbort;
+  const draftLabel = recording ? (isolatedRecording ? "提取文稿中…" : "停止") : asrCaps ? "重新取文稿" : "只要文稿";
   if (btn) {
     btn.textContent = draftLabel;
     btn.classList.toggle("busy", Boolean(recording));
-    btn.disabled = !hasPlayer && !canShare && !recording;
+    btn.disabled = isolatedRecording || (!hasPlayer && !canShare && !recording);
   }
   if (sum) {
     sum.innerHTML = recording
@@ -754,8 +765,8 @@ function renderTranscribeAction() {
       $("si-src").textContent = si?.hint || "";
     }
   }
-  renderVideoArticleChrome();
   if (typeof renderMediaChrome === "function") renderMediaChrome();
+  else renderVideoArticleChrome();
 }
 
 
@@ -782,6 +793,7 @@ export {
   toggleVideoPicker,
   startBackgroundInterpret,
   formatStatusError,
+  renderVideoArticleChrome,
   renderContext,
   isTranscribing,
   renderTranscribeAction,

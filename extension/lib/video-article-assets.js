@@ -14,8 +14,13 @@ export const V2A_MAX_BYTES = 200 * 1024 * 1024;
 export const V2A_TTL_MS = 14 * 24 * 60 * 60 * 1000;
 export const V2A_ORPHAN_GRACE_MS = 60 * 60 * 1000;
 export const ASSET_REF_RE = /!\[([^\]\n]*)\]\(asset:([a-zA-Z0-9_-]{4,80})(?:\s+(?:"([^"]*)"|'([^']*)'))?\)/g;
+export const ARTICLE_VISUAL_CLASSES = Object.freeze([
+  "diagram", "chart", "architecture", "slide", "code", "ui_demo", "formula",
+  "table", "talking_head", "b_roll", "transition", "other",
+]);
 
 const ASSET_ID_RE = /^[a-zA-Z0-9_-]{4,80}$/;
+const VISUAL_METADATA_FIELDS = ["visualClass", "takeaway", "screened"];
 
 function cleanAssetId(id) {
   if (id == null) return "";
@@ -44,6 +49,18 @@ function byteSize(blob) {
 function textField(value, max) {
   if (value == null) return "";
   return String(value).slice(0, max);
+}
+
+function nonNegativeNumber(value) {
+  return Number.isFinite(value) && value >= 0;
+}
+
+function sanitizeVisualMetadata(src) {
+  const metadata = {};
+  if (ARTICLE_VISUAL_CLASSES.includes(src.visualClass)) metadata.visualClass = src.visualClass;
+  if (typeof src.takeaway === "string") metadata.takeaway = src.takeaway.slice(0, 1000);
+  if (typeof src.screened === "boolean") metadata.screened = src.screened;
+  return metadata;
 }
 
 function assetKey(id) {
@@ -150,17 +167,20 @@ export async function claimSessionArticleAssets(sessionId, assetIds = []) {
 export async function cloneArticleAsset(asset, overrides = {}) {
   const src = asset && typeof asset === "object" ? asset : {};
   const patch = overrides && typeof overrides === "object" ? overrides : {};
+  const hasNewBlob = patch.blob != null && patch.blob !== src.blob;
   return saveArticleAsset({
     sessionId: patch.sessionId ?? src.sessionId ?? "",
     videoKey: patch.videoKey ?? src.videoKey,
     tSec: patch.tSec ?? src.tSec,
+    durationSec: patch.durationSec ?? src.durationSec,
     width: patch.width ?? src.width,
     height: patch.height ?? src.height,
     mime: patch.mime ?? src.mime,
     blob: copyBlob(patch.blob ?? src.blob),
     caption: patch.caption ?? src.caption,
     source: patch.source ?? src.source,
-    sha256: patch.sha256 ?? src.sha256,
+    sha256: patch.sha256 ?? (hasNewBlob ? "" : src.sha256),
+    ...sanitizeVisualMetadata(hasNewBlob ? patch : { ...src, ...patch }),
   });
 }
 
@@ -175,6 +195,7 @@ export async function saveArticleAsset(input = {}) {
     sessionId: sessionIdOf(src.sessionId),
     videoKey: textField(src.videoKey, 4000),
     tSec: numOrNull(src.tSec),
+    ...(nonNegativeNumber(src.durationSec) ? { durationSec: src.durationSec } : {}),
     width: numOrNull(src.width),
     height: numOrNull(src.height),
     mime: textField(src.mime, 80),
@@ -182,6 +203,7 @@ export async function saveArticleAsset(input = {}) {
     caption: textField(src.caption, 2000),
     source: textField(src.source, 80),
     sha256: textField(src.sha256, 128),
+    ...sanitizeVisualMetadata(src),
     bytes: byteSize(blob),
     createdAt: previous && typeof previous === "object" && Number(previous.createdAt) ? Number(previous.createdAt) : now,
     updatedAt: now,
@@ -204,52 +226,51 @@ export async function getArticleAsset(id) {
 async function freezeCachedFrame(existing) {
   const videoKey = existing?.videoKey;
   const id = existing?.id;
-  if (!videoKey || !id) return;
+  if (!videoKey || !id) return true;
   const cache = await loadVideoArticleCache(videoKey);
-  if (!cache?.frames?.some((frame) => frame.id === id)) return;
-  const frozen = await saveArticleAsset({
-    sessionId: existing.sessionId || "",
-    videoKey,
-    tSec: existing.tSec,
-    width: existing.width,
-    height: existing.height,
-    mime: existing.mime,
-    blob: copyBlob(existing.blob),
-    caption: existing.caption,
-    source: existing.source || "cache",
-    sha256: existing.sha256,
-  });
-  if (!frozen?.id || frozen.id === id) return;
-  await saveVideoArticleCache(videoKey, {
-    transcriptSig: cache.transcriptSig,
-    durationSec: cache.durationSec,
-    outline: cache.outline,
+  if (!cache?.frames.some((frame) => frame.id === id)) return true;
+  const frozen = await cloneArticleAsset(existing, { source: existing.source || "cache" });
+  if (!frozen?.id || frozen.id === id) return false;
+  const stored = await saveVideoArticleCache(videoKey, {
+    ...cache,
     frames: cache.frames.map((frame) => (frame.id === id ? { ...frame, id: frozen.id } : frame)),
   });
+  if (stored) return true;
+  await deleteArticleAsset(frozen.id);
+  return false;
 }
 
 export async function replaceArticleAsset(id, patch = {}) {
   const existing = await getArticleAsset(id);
   if (!existing) return null;
   const src = patch && typeof patch === "object" ? patch : {};
-  if ("blob" in src || "tSec" in src) await freezeCachedFrame(existing);
+  const replacesBlob = "blob" in src;
+  if ((replacesBlob || "tSec" in src) && !await freezeCachedFrame(existing)) return null;
   const next = { ...existing, id: existing.id, updatedAt: Date.now() };
   if ("tSec" in src) next.tSec = numOrNull(src.tSec);
+  if ("durationSec" in src) {
+    if (nonNegativeNumber(src.durationSec)) next.durationSec = src.durationSec;
+    else delete next.durationSec;
+  }
   if ("width" in src) next.width = numOrNull(src.width);
   if ("height" in src) next.height = numOrNull(src.height);
   if ("mime" in src) next.mime = textField(src.mime, 80);
   if ("caption" in src) next.caption = textField(src.caption, 2000);
   if ("source" in src) next.source = textField(src.source, 80);
-  if ("sha256" in src) next.sha256 = textField(src.sha256, 128);
-  if ("blob" in src) {
+  if (replacesBlob || "sha256" in src) next.sha256 = textField(src.sha256, 128);
+  if (replacesBlob) {
     next.blob = src.blob ?? null;
     next.bytes = byteSize(src.blob);
   }
+  for (const key of VISUAL_METADATA_FIELDS) {
+    if (replacesBlob || key in src) delete next[key];
+  }
+  Object.assign(next, sanitizeVisualMetadata(src));
   if (await idbSet(assetKey(existing.id), next) === false) return null;
   const stored = await getArticleAsset(existing.id);
   if (!stored) return null;
   if ("tSec" in src && stored.tSec !== next.tSec) return null;
-  if ("blob" in src && byteSize(stored.blob) !== byteSize(next.blob)) return null;
+  if (replacesBlob && byteSize(stored.blob) !== byteSize(next.blob)) return null;
   return stored;
 }
 
@@ -383,6 +404,32 @@ function sanitizeOutline(outline) {
   }
 }
 
+function cacheHash(value) {
+  if (typeof value === "bigint" || Number.isSafeInteger(value)) {
+    return BigInt.asUintN(64, BigInt(value)).toString(16).padStart(16, "0");
+  }
+  if (typeof value !== "string") return "";
+  return /^(?:0x)?([\da-f]{1,16})$/i.exec(value.trim())?.[1].toLowerCase().padStart(16, "0") || "";
+}
+
+function sanitizeFrameMetrics(frame) {
+  const metrics = {};
+  for (const key of ["targetSec", "sharpness", "structureRatio", "edgeDensity"]) {
+    if (nonNegativeNumber(frame[key])) metrics[key] = frame[key];
+  }
+  for (const key of ["isBlurry", "isBlackOrBlank"]) {
+    if (typeof frame[key] === "boolean") metrics[key] = frame[key];
+  }
+  const hash = cacheHash(frame.dHash64);
+  if (hash) metrics.dHash64 = hash;
+  const grid = frame.blockGrid;
+  if (Array.isArray(grid) && grid.length > 0 && grid.length <= 64
+      && Array.from(grid).every((value) => nonNegativeNumber(value) && value <= 255)) {
+    metrics.blockGrid = grid.slice();
+  }
+  return metrics;
+}
+
 function sanitizeFrame(frame) {
   if (!frame || typeof frame !== "object" || Array.isArray(frame)) return null;
   const rawId = frame.id == null ? "" : String(frame.id).trim().slice(0, 80);
@@ -395,7 +442,15 @@ function sanitizeFrame(frame) {
     mime: typeof frame.mime === "string" ? frame.mime.slice(0, 80) : "",
     score: numOrNull(frame.score),
     caption: typeof frame.caption === "string" ? frame.caption.slice(0, 500) : "",
+    ...sanitizeFrameMetrics(frame),
+    ...sanitizeVisualMetadata(frame),
   };
+}
+
+function cacheVersionFields(version) {
+  if (Number.isSafeInteger(version) && version >= 0) return { screeningVersion: version };
+  if (typeof version === "string" && version.trim()) return { screeningVersion: version.trim().slice(0, 80) };
+  return {};
 }
 
 export async function saveVideoArticleCache(videoKey, data = {}) {
@@ -408,11 +463,11 @@ export async function saveVideoArticleCache(videoKey, data = {}) {
     updatedAt: Date.now(),
     transcriptSig: typeof src.transcriptSig === "string" ? src.transcriptSig.slice(0, 500) : "",
     durationSec: numOrNull(src.durationSec),
+    ...cacheVersionFields(src.screeningVersion),
     frames,
     outline: sanitizeOutline(src.outline),
   };
-  await idbSet(key, record);
-  return record;
+  return await idbSet(key, record) ? record : null;
 }
 
 export async function loadVideoArticleCache(videoKey) {
@@ -426,6 +481,7 @@ export async function loadVideoArticleCache(videoKey) {
     updatedAt: Number(raw.updatedAt) || 0,
     transcriptSig: typeof raw.transcriptSig === "string" ? raw.transcriptSig : "",
     durationSec: numOrNull(raw.durationSec),
+    ...cacheVersionFields(raw.screeningVersion),
     frames,
     outline: sanitizeOutline(raw.outline),
   };

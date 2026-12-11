@@ -10,6 +10,7 @@ import { decideToolCall } from "../agent/trust/decide.js";
 import { IRREVERSIBLE_ITEMS, matchIrreversible, normalizeIrreversibleActions } from "../agent/trust/irreversible.js";
 import { READ_ONLY_TOOLS } from "../agent/trust/tool-classes.js";
 import { isSensitiveSetting } from "../agent/settings-tools.js";
+import { splitArticlePlatforms } from "../../flows/article-publish/doocs-source.js";
 import { BridgeError, ERROR_CODES } from "./protocol.js";
 import { isSensitiveUploadPath } from "./tools-browser.js";
 
@@ -67,6 +68,18 @@ export function matchTokenIrreversible(toolName, args = {}, settings = {}, { tar
     if (!normalizeIrreversibleActions(settings?.irreversibleActions).publish_send) return null;
     return { id: "publish_send", label: "保存 Shopee 店铺尺码表", reason: "新建并保存 Shopee 店铺尺码表" };
   }
+  if (toolName === "article_publish_draft") {
+    const { otherPlatforms } = splitArticlePlatforms(args?.platforms, { defaultToWechat: true });
+    const sendsOutside = otherPlatforms.length > 0 && (args?.confirmOtherPlatforms === true || args?.mode === "publish");
+    if (sendsOutside) {
+      if (!normalizeIrreversibleActions(settings?.irreversibleActions).publish_send) return null;
+      const { id, label } = IRREVERSIBLE_ITEMS.find((i) => i.id === "publish_send");
+      const reason = args?.confirmOtherPlatforms === true
+        ? `通过 Doocs COSE 同步到外部平台：${otherPlatforms.join("、")}`
+        : `向外部平台发布：${otherPlatforms.join("、")}`;
+      return { id, label, reason };
+    }
+  }
   const name = IRREVERSIBLE_ALIASES[toolName] || toolName;
   return matchIrreversible(name, args, settings, { targetUrl, elementText });
 }
@@ -77,8 +90,8 @@ export function matchTokenIrreversible(toolName, args = {}, settings = {}, { tar
  *   | { ok: false, code: "EGRESS_NOT_ALLOWED", egress: object }
  *   | { ok: false, code: "CONFIRMATION_REQUIRED", irreversible: object }}
  */
-export function checkTokenCall(toolName, args = {}, { record, settings = {}, targetUrl = "", elementText = "" } = {}) {
-  const egress = checkEgress(EGRESS_ALIASES[toolName] || toolName, args, { targetUrl, policy: tokenEgressPolicy(record) });
+export function checkTokenCall(toolName, args = {}, { record, settings = {}, targetUrl = "", sourceTabUrl = "", elementText = "" } = {}) {
+  const egress = checkEgress(EGRESS_ALIASES[toolName] || toolName, args, { targetUrl, sourceTabUrl, policy: tokenEgressPolicy(record) });
   if (!egress.ok) return { ok: false, code: ERROR_CODES.EGRESS_NOT_ALLOWED, egress };
   const irreversible = toolWillReject(toolName, args) ? null : matchTokenIrreversible(toolName, args, settings, { targetUrl, elementText });
   if (!irreversible) return { ok: true, irreversible: null };
@@ -90,8 +103,8 @@ export function checkTokenCall(toolName, args = {}, { record, settings = {}, tar
  * 判定并落实：放行返回 { confirmed, irreversible, optOut }；否则抛 BridgeError。
  * approvals：approval-queue（enqueue / consumeApproved / consumeRejected）。
  */
-export async function enforceTokenGuards(toolName, args = {}, { record, settings = {}, targetUrl = "", elementText = "", approvals, sessionId = "" } = {}) {
-  const verdict = checkTokenCall(toolName, args, { record, settings, targetUrl, elementText });
+export async function enforceTokenGuards(toolName, args = {}, { record, settings = {}, targetUrl = "", sourceTabUrl = "", elementText = "", approvals, sessionId = "" } = {}) {
+  const verdict = checkTokenCall(toolName, args, { record, settings, targetUrl, sourceTabUrl, elementText });
   if (verdict.ok) return { confirmed: false, irreversible: verdict.irreversible?.id || null, optOut: verdict.optOut === true };
 
   if (verdict.code === ERROR_CODES.EGRESS_NOT_ALLOWED) {
@@ -146,9 +159,12 @@ const BRIDGE_READ_ONLY_TOOLS = new Set([
   "events_subscribe",
   "events_unsubscribe",
   "events_poll",
+  "article_publish_status",
 ]);
 
 const TASK_TRUST_ALIASES = Object.freeze({
+  article_publish_status: "article_wechat_status",
+  article_publish_accounts: "article_platform_accounts",
   set_input_value: "fill",
   paste_rich_trusted: "paste_into_page",
   activate_tab: "switch_tab",
@@ -348,6 +364,9 @@ function collectReferencedTabIds(args, ctx) {
   const out = [];
   if (Number.isInteger(ctx?.tab?.id)) out.push(ctx.tab.id);
   if (Number.isInteger(args?.tabId)) out.push(args.tabId);
+  if (args?.sourceTabId != null && args?.sourceTabId !== "" && Number.isInteger(Number(args.sourceTabId))) {
+    out.push(Number(args.sourceTabId));
+  }
   if (Number.isInteger(args?.source?.tabId)) out.push(args.source.tabId);
   if (Number.isInteger(args?.groupWithTab)) out.push(args.groupWithTab);
   if (Array.isArray(args?.tabIds)) {
@@ -419,8 +438,19 @@ export function enforceTaskTokenGuards(record, request, ctx = {}) {
   const boundWindowId = Number.isInteger(bind.windowId) ? bind.windowId : null;
   const allowNewTabs = bind.allowNewTabs === true;
 
-  if (toolName === "open_tab" || toolName === "create_window") {
-    if (!allowNewTabs) {
+  if (
+    toolName === "open_tab"
+    || toolName === "create_window"
+    || toolName === "article_publish_draft"
+    || (toolName === "article_publish_status" && args?.reverify === true)
+  ) {
+    const { hasWechat } = toolName === "article_publish_draft"
+      ? splitArticlePlatforms(args?.platforms, { defaultToWechat: true })
+      : { hasWechat: false };
+    const createsTabs = toolName !== "article_publish_draft"
+      || hasWechat
+      || !(args?.legacyDoocsCose === true && args?.confirmOtherPlatforms === false);
+    if (createsTabs && !allowNewTabs) {
       throw new BridgeError(ERROR_CODES.TASK_SCOPE_VIOLATION, `任务 token 未允许新建标签或窗口（allowNewTabs=false）：${toolName}`, {
         retryable: false,
         details: { tool: toolName, allowNewTabs: false },
@@ -466,6 +496,7 @@ export function enforceTaskTokenGuards(record, request, ctx = {}) {
       toolName: mappedTool,
       args,
       targetUrl,
+      sourceTabUrl: String(ctx.sourceTabUrl || ""),
       userUrl: sourceUrl,
       capsule: record.capsule || null,
       taint: record.taint || "data",

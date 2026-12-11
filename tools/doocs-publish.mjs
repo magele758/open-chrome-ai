@@ -18,16 +18,41 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   ARTICLE_CLI_EXIT_CODES,
   ARTICLE_ERROR_CODES,
   ARTICLE_STATES,
 } from "../extension/flows/article-publish/contracts.js";
 
-const INBOX = path.join(os.homedir(), ".pagelens", "agent-inbox");
-const OUTBOX = path.join(os.homedir(), ".pagelens", "agent-outbox");
+const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
+const EXTENSION_ID_RE = /^[a-p]{32}$/;
 const DIALOG = "[role='dialog'], [aria-modal='true'], dialog[open]";
+
+function pagelensHome() {
+  return process.env.PAGELENS_HOME || path.join(os.homedir(), ".pagelens");
+}
+
+function resolveOptionalExtensionId(flagValue) {
+  for (const raw of [flagValue, process.env.PAGELENS_EXTENSION_ID]) {
+    const clean = typeof raw === "string" ? raw.trim() : "";
+    if (clean && EXTENSION_ID_RE.test(clean)) return clean;
+  }
+  const candidates = [
+    path.resolve(SCRIPT_DIR, "..", "extension", "local-development.json"),
+    path.join(pagelensHome(), "config.json"),
+  ];
+  for (const file of candidates) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(file, "utf8"));
+      const id = String(parsed?.extensionId || "").trim();
+      if (EXTENSION_ID_RE.test(id)) return id;
+    } catch {
+      // Ignore missing or unreadable local config.
+    }
+  }
+  return "";
+}
 
 export function parseArgs(argv) {
   const out = {};
@@ -73,26 +98,50 @@ export function classifyDoocsDialog(snapshot) {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-async function bridgeCall(tool, args = {}, timeoutMs = 60000) {
-  fs.mkdirSync(INBOX, { recursive: true });
-  fs.mkdirSync(OUTBOX, { recursive: true });
-  const id = crypto.randomUUID();
-  const job = { id, createdAt: new Date().toISOString(), action: "bridge_call", request: { tool, args } };
-  fs.writeFileSync(path.join(INBOX, `${id}.json`), JSON.stringify(job), "utf8");
-  const outPath = path.join(OUTBOX, `${id}.json`);
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (fs.existsSync(outPath)) {
-      const res = JSON.parse(fs.readFileSync(outPath, "utf8"));
-      if (!res.ok) {
-        const e = res.error;
-        throw new Error(`${tool} 失败: ${typeof e === "string" ? e : `${e?.code || ""} ${e?.message || ""}`}`.trim());
+function createBridgeCall(extensionId = "") {
+  const home = pagelensHome();
+  const inboxDir = extensionId
+    ? path.join(home, "agent-inbox", extensionId)
+    : path.join(home, "agent-inbox");
+  const outboxDir = path.join(home, "agent-outbox");
+  return async function bridgeCall(tool, args = {}, timeoutMs = 60000) {
+    fs.mkdirSync(inboxDir, { recursive: true, mode: 0o700 });
+    fs.mkdirSync(outboxDir, { recursive: true, mode: 0o700 });
+    const id = crypto.randomUUID();
+    const job = {
+      id,
+      createdAt: new Date().toISOString(),
+      action: "bridge_call",
+      followUp: true,
+      request: { tool, args },
+    };
+    const jobPath = path.join(inboxDir, `${id}.json`);
+    const tmpPath = path.join(inboxDir, `.${id}.${crypto.randomUUID()}.tmp`);
+    fs.writeFileSync(tmpPath, JSON.stringify(job), { encoding: "utf8", mode: 0o600 });
+    fs.renameSync(tmpPath, jobPath);
+    const outPath = path.join(outboxDir, `${id}.json`);
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (fs.existsSync(outPath)) {
+        try {
+          const res = JSON.parse(fs.readFileSync(outPath, "utf8"));
+          if (!res.ok) {
+            const e = res.error;
+            throw new Error(`${tool} 失败: ${typeof e === "string" ? e : `${e?.code || ""} ${e?.message || ""}`}`.trim());
+          }
+          return res.result;
+        } catch (err) {
+          if (err instanceof SyntaxError) {
+            await sleep(150);
+            continue;
+          }
+          throw err;
+        }
       }
-      return res.result;
+      await sleep(300);
     }
-    await sleep(700);
-  }
-  throw new Error(`${tool}: 等待 outbox 超时（inbox 轮询约 6s；确认浏览器和扩展在运行）`);
+    throw new Error(`${tool}: 等待 outbox 超时（确认 Chrome 和 PageLens 扩展已开启文件 inbox）`);
+  };
 }
 
 function includesWechatPlatform(wanted) {
@@ -165,7 +214,8 @@ return { open, dialogCount, checkCount, text, checkedLabels, confirmFound, confi
  * `deps.bridgeCall` / `deps.write` exist so tests can prove set_checks is skipped.
  */
 export async function runDoocsPublish(args, deps = {}) {
-  const call = deps.bridgeCall || bridgeCall;
+  const extId = resolveOptionalExtensionId(args["extension-id"]);
+  const call = deps.bridgeCall || createBridgeCall(extId);
   const pause = deps.sleep || sleep;
   const write = deps.write || ((line) => console.log(line));
   const wanted = String(args.platforms || "")

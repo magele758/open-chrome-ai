@@ -125,6 +125,112 @@ export function updateAssetTimestampInMarkdown(markdown, assetId, newSec) {
     ref.assetId === assetId ? `![${ref.caption}](asset:${ref.assetId} "${label}")` : null);
 }
 
+const VISUAL_CLASS_LABELS = {
+  diagram: "图解",
+  chart: "图表",
+  architecture: "架构图",
+  code: "代码",
+  slide: "幻灯片",
+  ui_demo: "演示",
+  formula: "公式",
+  table: "表格",
+};
+
+function visualClassBadge(visualClass) {
+  const key = String(visualClass || "").trim();
+  const label = VISUAL_CLASS_LABELS[key];
+  if (!label) return null;
+  const badge = el("span", "pl-shot-badge", label);
+  badge.dataset.visual = key;
+  badge.title = label;
+  return badge;
+}
+
+/** `<figure>` / missing cards are block elements; lift them out of `<p>`. */
+function unwrapFromParagraph(node) {
+  const parent = node?.parentElement;
+  if (!parent || parent.tagName !== "P") return;
+  const kids = [...parent.childNodes];
+  const meaningful = kids.filter((child) => !(child.nodeType === 3 && !String(child.textContent || "").trim()));
+  if (meaningful.length === 1 && meaningful[0] === node) {
+    parent.replaceWith(node);
+    return;
+  }
+  const before = document.createElement("p");
+  const after = document.createElement("p");
+  let passed = false;
+  for (const child of kids) {
+    if (child === node) {
+      passed = true;
+      continue;
+    }
+    (passed ? after : before).appendChild(child);
+  }
+  const frag = document.createDocumentFragment();
+  if ([...before.childNodes].some((child) => child.nodeType !== 3 || String(child.textContent || "").trim())) frag.appendChild(before);
+  frag.appendChild(node);
+  if ([...after.childNodes].some((child) => child.nodeType !== 3 || String(child.textContent || "").trim())) frag.appendChild(after);
+  parent.replaceWith(frag);
+}
+
+function shotRaw(assetId, caption, t) {
+  const title = t ? ` "${t}"` : "";
+  return `![${caption || ""}](asset:${assetId}${title})`;
+}
+
+function neighborLines(markdown, raw) {
+  const src = String(markdown || "");
+  const at = raw ? src.indexOf(raw) : -1;
+  if (at < 0) return { prevLine: "", nextLine: "" };
+  const prev = src.slice(0, at).split("\n").map((line) => line.trim()).filter(Boolean);
+  const next = src.slice(at + raw.length).split("\n").map((line) => line.trim()).filter(Boolean);
+  return { prevLine: prev.at(-1) || "", nextLine: next[0] || "" };
+}
+
+function removalSnapshot(markdown, assetId, caption, t) {
+  const before = typeof markdown === "string" ? markdown : "";
+  const ref = parseAssetRefs(before).find((item) => item.assetId === assetId);
+  const raw = ref?.raw || shotRaw(assetId, caption, t);
+  return {
+    before,
+    after: removeAssetFromMarkdown(before, assetId),
+    raw,
+    ...neighborLines(before, ref?.raw || ""),
+  };
+}
+
+function collapseBlankLines(lines) {
+  const out = [];
+  for (const line of lines) {
+    if (!String(line).trim() && out.length && !String(out[out.length - 1]).trim()) continue;
+    out.push(line);
+  }
+  return out;
+}
+
+/** Put a removed shot back between its original neighbors when later edits changed the doc. */
+export function restoreAssetInMarkdown(current, snapshot) {
+  if (!snapshot) return String(current || "");
+  const src = String(current || "");
+  if (typeof snapshot.before === "string" && src === snapshot.after) return snapshot.before;
+  const raw = snapshot.raw || "";
+  if (!raw || src.includes(raw)) return src;
+  const lines = src.split("\n");
+  const prev = String(snapshot.prevLine || "").trim();
+  const next = String(snapshot.nextLine || "").trim();
+  const prevIdx = prev ? lines.findIndex((line) => line.trim() === prev) : -1;
+  const nextIdx = next ? lines.findIndex((line) => line.trim() === next) : -1;
+  let at = lines.length;
+  if (prevIdx >= 0) at = prevIdx + 1;
+  else if (nextIdx >= 0) at = nextIdx;
+  const block = [];
+  if (at > 0 && String(lines[at - 1] || "").trim()) block.push("");
+  block.push(raw);
+  if (at < lines.length && String(lines[at] || "").trim()) block.push("");
+  lines.splice(at, 0, ...block);
+  return collapseBlankLines(lines).join("\n");
+}
+
 function el(tag, className, text) {
   const node = document.createElement(tag);
   if (className) node.className = className;
@@ -177,10 +283,78 @@ function openLightbox(card, url, caption) {
   dialog.setAttribute("open", "");
 }
 
-function createMissing({ caption, t, onSeekTimestamp }) {
+function makeShotPlaceholder(assetId, caption, t) {
+  const again = el("button", "pl-shot");
+  again.type = "button";
+  again.dataset.asset = assetId;
+  again.dataset.caption = caption || "";
+  if (t) again.dataset.t = t;
+  again.textContent = `${caption || "关键帧截图"}${t ? ` (${t})` : ""}`;
+  return again;
+}
+
+async function commitShotRemoval(node, { assetId, caption, t, msg, opts, root, pool, preset }) {
+  const fromPool = typeof pool?.get === "function" ? pool.get(assetId) : null;
+  const read = opts.getAssetImpl || getArticleAsset;
+  let fetched = null;
+  try {
+    fetched = await read(assetId);
+  } catch {
+    fetched = null;
+  }
+  const record = (fromPool && fromPool.blob ? fromPool : null) || preset || fetched || null;
+  const savedRecord = record && typeof record === "object" ? { ...record } : null;
+  const snap = typeof msg?.text === "string" ? removalSnapshot(msg.text, assetId, caption, t) : null;
+  let pendingDeleteSave = Promise.resolve();
+  if (snap && msg) {
+    msg.text = snap.after;
+    pendingDeleteSave = Promise.resolve(opts.onMutateMessage?.(msg)).catch(() => {});
+  }
+  opts.onDeleteAsset?.(assetId);
+  const banner = el("div", "pl-shot-undo");
+  banner.append(document.createTextNode("已移除配图 "));
+  const undo = el("button", "pl-shot-undo-btn", "撤销");
+  undo.type = "button";
+  undo.addEventListener("click", async () => {
+    undo.disabled = true;
+    await pendingDeleteSave;
+    if (savedRecord) {
+      await opts.onRestoreAsset?.(savedRecord);
+    }
+    if (snap && msg) {
+      msg.text = restoreAssetInMarkdown(msg.text, snap);
+      await Promise.resolve(opts.onMutateMessage?.(msg)).catch(() => {});
+    }
+    const again = makeShotPlaceholder(assetId, caption, t);
+    banner.replaceWith(again);
+    await hydrateArticleShots(again.parentNode || root, { ...opts, msg, pool });
+  });
+  banner.appendChild(undo);
+  node.replaceWith(banner);
+}
+
+function createMissing({ caption, t, assetId, onSeekTimestamp, onDelete, onRetry }) {
   const box = el("div", "pl-shot-missing");
+  if (assetId) box.dataset.asset = assetId;
   box.append(el("span", "pl-shot-missing-cap", caption || "关键帧截图"), document.createTextNode(" · 配图已过期 "));
   if (t) box.appendChild(tsButton(t, onSeekTimestamp));
+  const retry = el("button", "pl-shot-act pl-shot-missing-retry", "重试");
+  retry.type = "button";
+  retry.title = "重新读取或截取此配图";
+  retry.setAttribute("aria-label", "重试");
+  retry.addEventListener("click", (e) => {
+    e.stopPropagation();
+    onRetry?.(retry);
+  });
+  const del = el("button", "pl-shot-act pl-shot-missing-delete is-danger", "删除");
+  del.type = "button";
+  del.title = "从文章中移除此配图";
+  del.setAttribute("aria-label", "删除");
+  del.addEventListener("click", (e) => {
+    e.stopPropagation();
+    onDelete?.(del);
+  });
+  box.append(retry, del);
   return box;
 }
 
@@ -189,8 +363,33 @@ async function hydrateOne(placeholder, ctx) {
   const assetId = placeholder.dataset.asset;
   const caption = placeholder.dataset.caption || "";
   let t = placeholder.dataset.t || "";
+  const showMissing = () => {
+    if (!placeholder.parentNode) return;
+    let box;
+    box = createMissing({
+      caption,
+      t,
+      assetId,
+      onSeekTimestamp: opts.onSeekTimestamp,
+      onDelete: () => commitShotRemoval(box, { assetId, caption, t, msg, opts, root, pool }),
+      onRetry: async () => {
+        if (typeof opts.onRetryAsset === "function") {
+          try {
+            await opts.onRetryAsset(assetId);
+          } catch {
+            /* fall through and re-read the asset */
+          }
+        }
+        const again = makeShotPlaceholder(assetId, caption, t);
+        box.replaceWith(again);
+        await hydrateOne(again, ctx);
+      },
+    });
+    placeholder.replaceWith(box);
+    unwrapFromParagraph(box);
+  };
   if (msg && typeof msg.text === "string" && !parseAssetRefs(msg.text).some((ref) => ref.assetId === assetId)) {
-    placeholder.replaceWith(createMissing({ caption, t, onSeekTimestamp: opts.onSeekTimestamp }));
+    showMissing();
     return;
   }
   const read = opts.getAssetImpl || getArticleAsset;
@@ -205,11 +404,11 @@ async function hydrateOne(placeholder, ctx) {
   const blob = asset?.blob;
   const articleKey = msg?.articleMeta?.videoKey;
   if (articleKey && asset?.videoKey && asset.videoKey !== articleKey) {
-    placeholder.replaceWith(createMissing({ caption, t, onSeekTimestamp: opts.onSeekTimestamp }));
+    showMissing();
     return;
   }
   if (!asset || !blob) {
-    placeholder.replaceWith(createMissing({ caption, t, onSeekTimestamp: opts.onSeekTimestamp }));
+    showMissing();
     return;
   }
   if (!t && Number.isFinite(Number(asset.tSec))) t = formatClock(asset.tSec);
@@ -242,6 +441,8 @@ async function hydrateOne(placeholder, ctx) {
   status.setAttribute("role", "status");
   const toolbar = el("div", "pl-shot-toolbar");
   const cap = el("figcaption", "pl-shot-cap");
+  const badge = visualClassBadge(asset.visualClass);
+  if (badge) cap.appendChild(badge);
   cap.appendChild(el("span", "pl-shot-cap-text", caption));
   let tsHolder = el("span", "pl-shot-ts-wrap");
   const paintTs = () => {
@@ -319,41 +520,15 @@ async function hydrateOne(placeholder, ctx) {
   addAction("−1s", "向前 1 秒重新截图", () => runAsync(() => opts.onNudgeAsset?.(assetId, -1)));
   addAction("+1s", "向后 1 秒重新截图", () => runAsync(() => opts.onNudgeAsset?.(assetId, 1)));
   addAction("当前画面", "用播放器当前画面替换", () => runAsync(() => opts.onCaptureCurrentFrame?.(assetId)));
-  addAction("删除", "从文章中移除此配图", () => {
-    const before = msg?.text;
-    if (typeof before === "string") {
-      msg.text = removeAssetFromMarkdown(before, assetId);
-      opts.onMutateMessage?.(msg);
-    }
-    opts.onDeleteAsset?.(assetId);
-    const after = msg?.text;
-    const banner = el("div", "pl-shot-undo");
-    banner.append(document.createTextNode("已移除配图 "));
-    const undo = el("button", "pl-shot-undo-btn", "撤销");
-    undo.type = "button";
-    undo.addEventListener("click", () => {
-      if (typeof before === "string" && msg) {
-        const ref = parseAssetRefs(before).find((r) => r.assetId === assetId)?.raw;
-        // Restore the exact text unless the user edited other figures meanwhile.
-        msg.text = msg.text === after ? before : `${msg.text}\n\n${ref || ""}`.trimEnd();
-        opts.onMutateMessage?.(msg);
-      }
-      const again = el("button", "pl-shot");
-      again.type = "button";
-      again.dataset.asset = assetId;
-      again.dataset.caption = caption;
-      if (t) again.dataset.t = t;
-      again.textContent = caption || "关键帧截图";
-      banner.replaceWith(again);
-      hydrateArticleShots(again.parentNode || root, { ...opts, msg, pool });
-    });
-    banner.appendChild(undo);
-    figure.replaceWith(banner);
+  const removeBtn = addAction("删除", "从文章中移除此配图", () => {
+    commitShotRemoval(figure, { assetId, caption, t, msg, opts, root, pool, preset: current });
   });
+  removeBtn.classList.add("is-danger");
 
-  media.appendChild(toolbar);
+  cap.appendChild(toolbar);
   figure.append(media, status, cap);
   placeholder.replaceWith(figure);
+  unwrapFromParagraph(figure);
 }
 
 export function hydrateArticleShots(root, opts = {}) {

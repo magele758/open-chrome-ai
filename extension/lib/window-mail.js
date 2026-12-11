@@ -1,6 +1,7 @@
 import { DELEGATE_STORAGE_KEY, MAX_CONCURRENT_TASKS } from "./agent/delegate.js";
-import { isExtensionPanelSender, resolvePanelSenderWindowId } from "./panel-sender.js";
 import { debugLog } from "./debug-log.js";
+import { sendPanelBridgeRpc } from "./panel-port.js";
+import { inspectPanelSenderWindow, isExtensionPanelSender, resolvePanelSenderWindowId } from "./panel-sender.js";
 
 export const mailKey = (id) => `pl.windowMail.${id}`;
 export const WORK_STATUS = { running: "执行中", done: "已完成", failed: "失败", cancelled: "已取消", needs_approval: "待批准" };
@@ -20,22 +21,46 @@ function taskEntry(t) {
   };
 }
 
+function mailError(errorCode, message) {
+  const err = new Error(message);
+  err.errorCode = errorCode;
+  return err;
+}
+
+function failureResponse(err, fallback = "窗口消息发送失败。") {
+  const error = err?.message || fallback;
+  return { ok: false, error, ...(err?.errorCode ? { errorCode: err.errorCode } : {}) };
+}
+
+function throwMailResponse(response, fallback) {
+  if (response?.ok) return response;
+  throw mailError(response?.errorCode, response?.error || fallback);
+}
+
+export async function sendWindowMail(from, to, kind, text, capsule, requestKey, extra = {}) {
+  const response = await sendPanelBridgeRpc({
+    type: "pl.windowMail.send", from, to, kind, text, capsule, requestKey,
+    ephemeral: Boolean(extra?.ephemeral),
+    parentLeaseId: extra?.parentLeaseId || null,
+  }, { retryOnDisconnect: false });
+  return throwMailResponse(response, "窗口消息发送失败。").entry;
+}
+
+export async function cancelWindowMail(from, id) {
+  const response = await sendPanelBridgeRpc(
+    { type: "pl.windowMail.cancel", from, id },
+    { retryOnDisconnect: false },
+  );
+  throwMailResponse(response, "取消窗口任务失败。");
+  return response;
+}
+
 export async function readWindowMail(windowId) {
   const key = mailKey(windowId);
   const data = await chrome.storage.session.get([key, DELEGATE_STORAGE_KEY]);
   const tasks = (data[DELEGATE_STORAGE_KEY] || []).filter(t =>
     Number.isInteger(t.requesterWindowId) && (t.windowId === windowId || t.requesterWindowId === windowId));
   return [...(data[key] || []), ...tasks.map(taskEntry)].sort((a, b) => b.at - a.at);
-}
-
-export async function sendWindowMail(from, to, kind, text, capsule, requestKey, extra = {}) {
-  const response = await chrome.runtime.sendMessage({
-    type: "pl.windowMail.send", from, to, kind, text, capsule, requestKey,
-    ephemeral: Boolean(extra?.ephemeral),
-    parentLeaseId: extra?.parentLeaseId || null,
-  });
-  if (!response?.ok) throw new Error(response?.error || "窗口消息发送失败。");
-  return response.entry;
 }
 
 // Subscribe before the first read so a fast return cannot race the subscription.
@@ -48,7 +73,7 @@ export function waitForWindowResult(from, id, signal) {
     }
     async function abort() {
       try {
-        await chrome.runtime.sendMessage({ type: "pl.windowMail.cancel", from, id });
+        await cancelWindowMail(from, id);
       } catch { /* 本地等待仍要结束 */ }
       finish(reject, new Error("已停止等待，该委派已取消，不会再有结果进收件箱。"));
     }
@@ -67,26 +92,25 @@ export function waitForWindowResult(from, id, signal) {
   });
 }
 
-function requireSidePanelSender(sender, { from = null, kind = null } = {}) {
-  if (!isExtensionPanelSender(sender)) {
-    debugLog("window_mail.denied", {
-      level: "warn",
-      component: "window-mail",
-      errorCode: "NOT_SIDE_PANEL",
-      boundWindowId: null,
-      fromWindowId: from ?? null,
-      kind: kind || null,
-      hasTab: Boolean(sender?.tab),
-    });
-    throw new Error("仅侧栏或独立标签页可发送窗口消息。");
-  }
+function isBlankPageUrl(url) {
+  const value = String(url || "");
+  return value === "" || value === "about:blank" || value.startsWith("chrome://newtab");
 }
 
-function boundWindowId(sender) {
-  return resolvePanelSenderWindowId(sender);
+function isBlankMailTab(tab) {
+  if (!tab || typeof tab !== "object") return false;
+  if (tab.pendingUrl && !isBlankPageUrl(tab.pendingUrl)) return false;
+  return isBlankPageUrl(tab.url);
+}
+
+function claimedFrom(msg) {
+  if (Number.isInteger(msg?.from)) return msg.from;
+  if (Number.isInteger(msg?.fromWindowId)) return msg.fromWindowId;
+  return msg?.from ?? null;
 }
 
 export function installWindowMail(manager, researchWindows = null, options = {}) {
+  const { panelBridge } = options;
   const minGapMs = options.minWindowGapMs ?? 250;
   const maxGapMs = options.maxWindowGapMs ?? 550;
   let lastWindowCreateAt = 0;
@@ -99,25 +123,70 @@ export function installWindowMail(manager, researchWindows = null, options = {})
     }
     docWindowById.set(docId, windowId);
   }
-  async function deliver(msg, sender) {
-    const { from, to, kind } = msg;
-    requireSidePanelSender(sender, { from, kind });
-    const bound = await boundWindowId(sender);
-    if (bound == null || bound !== from) {
-      const sameDocument = Boolean(sender?.documentId && from != null && docWindowById.get(sender.documentId) === from);
-      debugLog("window_mail.denied", {
-        level: "warn",
-        component: "window-mail",
-        errorCode: "WINDOW_SCOPE",
-        boundWindowId: bound ?? null,
-        fromWindowId: from ?? null,
-        kind: kind || null,
-        sameDocument,
-        hasTab: Boolean(sender?.tab),
-      });
-      throw new Error("发送侧栏与窗口不匹配。");
+  async function logDenied({ errorCode, sender, from, kind, bound, viaPort }) {
+    let inspection = {};
+    try {
+      inspection = await inspectPanelSenderWindow(sender);
+    } catch {
+      inspection = {};
     }
-    rememberDocWindow(sender?.documentId, bound);
+    debugLog("window_mail.denied", {
+      level: "warn",
+      component: "window-mail",
+      errorCode,
+      boundWindowId: bound ?? null,
+      fromWindowId: from ?? null,
+      kind: kind || null,
+      sameDocument: Boolean(sender?.documentId && from != null && docWindowById.get(sender.documentId) === from),
+      hasTab: Boolean(sender?.tab),
+      reason: inspection.reason ?? null,
+      hasDocumentId: Boolean(inspection.hasDocumentId),
+      contextWindowId: inspection.contextWindowId ?? null,
+      rowCount: inspection.rowCount ?? 0,
+      viaPort: Boolean(viaPort),
+    });
+  }
+  async function authorize(msg, sender, portCtx) {
+    const kind = msg?.kind || null;
+    const claimed = claimedFrom(msg);
+    const viaPort = Boolean(portCtx?.isPortBound);
+    if (!isExtensionPanelSender(sender)) {
+      await logDenied({ errorCode: "NOT_SIDE_PANEL", sender, from: claimed, kind, bound: null, viaPort });
+      throw mailError("NOT_SIDE_PANEL", "仅侧栏或独立标签页可发送窗口消息。");
+    }
+    const bound = viaPort
+      ? (Number.isInteger(portCtx.boundWindowId) && portCtx.boundWindowId >= 0 ? portCtx.boundWindowId : null)
+      : await resolvePanelSenderWindowId(sender);
+    const aliasMismatch = Number.isInteger(msg?.from) && Number.isInteger(msg?.fromWindowId) && msg.from !== msg.fromWindowId;
+    if (bound == null) {
+      await logDenied({ errorCode: "PANEL_WINDOW_UNBOUND", sender, from: claimed, kind, bound: null, viaPort });
+      throw mailError("PANEL_WINDOW_UNBOUND", "发送侧栏与窗口不匹配。");
+    }
+    // The Port binding is the service worker's window. A forged from / fromWindowId never replaces it.
+    if (aliasMismatch || bound !== claimed) {
+      await logDenied({ errorCode: "WINDOW_SCOPE", sender, from: claimed, kind, bound, viaPort });
+      throw mailError("WINDOW_SCOPE", "发送侧栏与窗口不匹配。");
+    }
+    rememberDocWindow(sender?.documentId || portCtx?.documentId, bound);
+    return bound;
+  }
+  async function seedTabId(win) {
+    const created = win?.tabs?.[0]?.id;
+    if (Number.isInteger(created)) return created;
+    const [active] = await chrome.tabs.query({ windowId: win.id, active: true }).catch(() => []);
+    return Number.isInteger(active?.id) ? active.id : null;
+  }
+  async function rollbackBlankWindow(win) {
+    const tabs = await chrome.tabs.query({ windowId: win.id }).catch(() => []);
+    if (tabs.length !== 1 || !isBlankMailTab(tabs[0])) return;
+    const seedId = win.tabs?.[0]?.id;
+    if (seedId != null && tabs[0].id !== seedId) return;
+    await chrome.windows.remove(win.id).catch(() => {});
+  }
+  async function deliver(msg, sender, portCtx) {
+    const kind = msg?.kind;
+    const from = await authorize(msg, sender, portCtx);
+    const to = msg?.to;
     const text = String(msg.text ?? "").trim();
     if (!text || text.length > 8000) throw new Error("消息长度须为 1 至 8000 个字符。");
     const requestKey = typeof msg.requestKey === "string" ? msg.requestKey.slice(0, 500) : "";
@@ -125,10 +194,12 @@ export function installWindowMail(manager, researchWindows = null, options = {})
       const [tab] = await chrome.tabs.query({ windowId, active: true });
       const task = await manager.start({
         peerRequestKey: requestKey, requesterWindowId: from, windowId, tabId: tab?.id, sourceUrl: tab?.url || "",
-        prompt: text, capsule: kind === "auto_task" ? (msg.capsule || {}) : msg.capsule,
+        prompt: text, capsule: msg.capsule,
         session: { agentName: `窗口 ${from}`, tokenId: `panel-window:${from}`, modelPlanned: kind === "auto_task" || kind === "task" },
         ephemeral: Boolean(ephemeral),
         blankTabId,
+        autoTask: kind === "auto_task",
+        mergePromptNavigate: kind === "auto_task",
       });
       return taskEntry(task);
     }
@@ -152,9 +223,11 @@ export function installWindowMail(manager, researchWindows = null, options = {})
         const win = await chrome.windows.create(msg.ephemeral === true && parent.state === "fullscreen"
           ? { type: "normal", state: "minimized", incognito: parent.incognito, url: "about:blank" }
           : { type: "normal", incognito: parent.incognito, focused: false, url: "about:blank" });
-        const blankTabId = win.tabs?.[0]?.id ?? null;
+        const blankTabId = await seedTabId(win);
+        let started = null;
         try {
           const entry = await startInWindow(win.id, { ephemeral: Boolean(msg.ephemeral), blankTabId });
+          started = entry;
           if (msg.ephemeral === true && researchWindows?.registerParallelWindow) {
             await researchWindows.registerParallelWindow({
               leaseId: `pt_${entry.id}`,
@@ -166,16 +239,15 @@ export function installWindowMail(manager, researchWindows = null, options = {})
               anchorTabId: blankTabId,
               incognito: Boolean(parent.incognito),
               mode: "ephemeral",
-            }).catch(() => {});
+            });
+            if (blankTabId != null && typeof researchWindows.registerParallelTab === "function") {
+              await researchWindows.registerParallelTab(entry.id, blankTabId);
+            }
           }
           return entry;
         } catch (err) {
-          // Roll back only the original empty work window if the user hasn't used it.
-          const tabs = await chrome.tabs.query({ windowId: win.id }).catch(() => []);
-          if (tabs.length === 1 && tabs[0].id === win.tabs?.[0]?.id &&
-              tabs[0].url === "about:blank" && !tabs[0].pendingUrl) {
-            await chrome.windows.remove(win.id).catch(() => {});
-          }
+          if (started?.id && typeof manager.cancel === "function") await manager.cancel(started.id).catch(() => {});
+          await rollbackBlankWindow(win);
           throw err;
         }
       });
@@ -197,21 +269,35 @@ export function installWindowMail(manager, researchWindows = null, options = {})
       return entry;
     });
   }
-  async function cancelWaiting(msg, sender) {
-    requireSidePanelSender(sender);
-    const bound = await boundWindowId(sender);
-    if (bound == null || bound !== msg.from) return;
-    const task = (await manager.list()).find(t => t.id === msg.id && t.requesterWindowId === bound && t.status === "running");
-    if (task) await manager.cancel(task.id);
+  async function cancelWaiting(msg, sender, portCtx) {
+    try {
+      const bound = await authorize(msg, sender, portCtx);
+      const task = (await manager.list()).find(t => t.id === msg.id && t.requesterWindowId === bound && t.status === "running");
+      if (task) await manager.cancel(task.id);
+      return { ok: true };
+    } catch (err) {
+      return failureResponse(err, "取消窗口任务失败。");
+    }
   }
+  panelBridge?.registerHandler?.("pl.windowMail.", async (msg, ctx) => {
+    if (msg?.type === "pl.windowMail.cancel") return cancelWaiting(msg, ctx?.sender, ctx);
+    if (msg?.type === "pl.windowMail.send") {
+      try {
+        return { ok: true, entry: await deliver(msg, ctx?.sender, ctx) };
+      } catch (err) {
+        return failureResponse(err);
+      }
+    }
+    return { ok: false, error: "未知消息类型。" };
+  });
   chrome.runtime.onMessage.addListener((msg, sender, respond) => {
     if (sender.id !== chrome.runtime.id) return false;
     if (msg?.type === "pl.windowMail.cancel") {
-      cancelWaiting(msg, sender).then(() => respond({ ok: true }), err => respond({ ok: false, error: err.message }));
+      cancelWaiting(msg, sender).then(respond);
       return true;
     }
     if (msg?.type !== "pl.windowMail.send") return false;
-    deliver(msg, sender).then(entry => respond({ ok: true, entry }), err => respond({ ok: false, error: err.message }));
+    deliver(msg, sender).then(entry => respond({ ok: true, entry }), err => respond(failureResponse(err)));
     return true;
   });
   chrome.windows.onRemoved.addListener(async id => {

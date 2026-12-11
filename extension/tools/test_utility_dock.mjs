@@ -2,6 +2,9 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { JSDOM } from "jsdom";
+import { renderMediaChrome } from "../sidepanel/media-chrome.js";
+import { activateSessionSlot, createSessionSlot, resetSessionStoreForTest } from "../sidepanel/session-store.js";
+import { state } from "../sidepanel/state.js";
 import { initUtilityDock } from "../sidepanel/utility-dock.js";
 
 const indexHtml = readFileSync(new URL("../sidepanel/index.html", import.meta.url), "utf8");
@@ -423,6 +426,51 @@ test("media availability and playback update the dub pill, empty state, and top-
   queueItems.replaceChildren();
   await domTurn();
   assertEmptyMedia();
+});
+
+test("the closed dock's pill shows article activity across session switches", async (t) => {
+  const { document, init, badge, pill, assertState } = createFixture(t);
+  const previousDocument = globalThis.document;
+  globalThis.document = document;
+  t.after(() => {
+    if (previousDocument === undefined) delete globalThis.document;
+    else globalThis.document = previousDocument;
+    resetSessionStoreForTest();
+  });
+  const owner = resetSessionStoreForTest();
+  owner.id = "article-owner";
+  const other = createSessionSlot({ id: "other-session" }, { activate: false });
+  init();
+  const status = badge("dub-queue");
+  const trigger = pill("dub-queue");
+
+  state.videoArticle = { sessionId: owner.id, status: "running", stage: "write", label: "撰写文档" };
+  renderMediaChrome();
+  await domTurn();
+  assertState(null);
+  assert.equal(status.textContent, "图文生成中");
+  assert.ok(trigger.classList.contains("is-busy"));
+
+  activateSessionSlot(other.slotId);
+  renderMediaChrome();
+  await domTurn();
+  assert.equal(status.textContent, "图文生成中", "background generation stays visible in the toolbar");
+  assert.ok(trigger.classList.contains("is-busy"));
+
+  activateSessionSlot(owner.slotId);
+  state.videoArticle = { ...state.videoArticle, status: "error", detail: "生成失败" };
+  renderMediaChrome();
+  await domTurn();
+  assertState(null);
+  assert.equal(status.textContent, "图文失败");
+  assert.ok(trigger.classList.contains("has-error"));
+  assert.equal(trigger.classList.contains("is-busy"), false);
+
+  activateSessionSlot(other.slotId);
+  renderMediaChrome();
+  await domTurn();
+  assert.equal(status.textContent, "");
+  assert.equal(trigger.classList.contains("has-error"), false);
 });
 
 test("window mail keeps the ID in the panel, treats the summary as text, and mirrors the log count", async (t) => {

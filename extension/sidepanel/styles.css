@@ -13,6 +13,16 @@
   --danger-bg: #fff7f6;
   --danger-line: #e4b4b0;
   --ok: #3f7d4e;
+  --code-bg: #f3f0ea;
+  --subtle-bg: #faf9f6;
+  --warning-bg: #fff8eb;
+  --warning-border: #e6d3a3;
+  --warning-text: #8a5a12;
+  --warning-line: #e6d3a3;
+  --warning-ink: #8a5a12;
+  --success-bg: #eef6ef;
+  --success-text: #276738;
+  --success-line: #b7d4bc;
   --ui-font: 13px;
   --reading-font: "LXGW WenKai", "Songti SC", "PingFang SC", serif;
 }
@@ -23,6 +33,24 @@
   font-weight: 400;
   font-display: swap;
   src: url("fonts/LXGWWenKai-Regular.woff2") format("woff2");
+}
+html[data-theme="cyber"] {
+  --code-bg: #0b0b1e;
+  --subtle-bg: #18122e;
+  --warning-bg: #332839;
+  --warning-border: #8c6c49;
+  --warning-text: #f5d197;
+  --success-bg: #193036;
+  --success-text: #a7d9ad;
+}
+html[data-theme="terminal"] {
+  --code-bg: #0d0f0b;
+  --subtle-bg: #1c1e18;
+  --warning-bg: #342d1e;
+  --warning-border: #827047;
+  --warning-text: #e8c68c;
+  --success-bg: #25301d;
+  --success-text: #b1cd91;
 }
 html[data-font="lg"] { --ui-font: 15px; }
 html[data-font="xl"] { --ui-font: 17px; }
@@ -1256,13 +1284,13 @@ button { cursor: pointer; }
 .msg.bot .msg-actions {
   display: flex;
   align-items: safe center;
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
   gap: 5px;
   min-width: 0;
   width: 100%;
   max-width: 100%;
-  overflow-x: auto;
-  overflow-y: hidden;
+  overflow-x: visible;
+  overflow-y: visible;
 }
 .msg.bot .msg-actions > button {
   flex: none;
@@ -3320,19 +3348,26 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 1
   margin-top: 2px;
 }
 .msg.bot .btn-copy-answer,
-.msg.bot .btn-obsidian-answer {
+.msg.bot .btn-obsidian-answer,
+.msg.bot .btn-export-video-article {
   display: inline-flex;
   align-items: center;
   gap: 4px;
   background: transparent;
   border: 0;
   padding: 2px 0;
+  min-height: 24px;
   font-size: 11px;
   color: var(--muted);
   cursor: pointer;
 }
 .msg.bot .btn-copy-answer:hover,
-.msg.bot .btn-obsidian-answer:hover { color: var(--accent); }
+.msg.bot .btn-obsidian-answer:hover,
+.msg.bot .btn-export-video-article:hover { color: var(--accent); }
+.msg.bot .btn-export-video-article:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
 
 @media (max-width: 420px) {
   .header { padding: 0 8px 0 12px; }

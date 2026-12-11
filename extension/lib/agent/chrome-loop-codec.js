@@ -26,6 +26,29 @@ function reasoningOf(parts) {
     .join("");
 }
 
+function parallelTaskRows(content) {
+  const trimmed = String(content || "").trim();
+  if (!trimmed.startsWith("[") || !trimmed.endsWith("]")) return null;
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (!Array.isArray(parsed) || !parsed.length) return null;
+    if (!parsed.every((item) => item && typeof item === "object" && typeof item.status === "string" && "text" in item)) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+/** Replay flag. Structured parallel rows win over a quoted failure phrase inside a successful child. */
+export function toolResultOk(content) {
+  const text = String(content || "");
+  const rows = parallelTaskRows(text);
+  if (rows) return !rows.every((item) => item.status === "failed");
+  if (/已拦截|unknown tool/.test(text)) return false;
+  if (text.includes("并行任务全部失败")) return false;
+  return !/失败/.test(text);
+}
+
 export function chromeMessageToParts(msg) {
   if (!msg) return [];
   if (msg.role === "tool") {
@@ -34,7 +57,7 @@ export function chromeMessageToParts(msg) {
         type: "tool_result",
         toolCallId: msg.tool_call_id || "",
         name: msg.name || "",
-        ok: !/已拦截|unknown tool|失败/.test(String(msg.content || "")),
+        ok: toolResultOk(msg.content),
         content: String(msg.content || ""),
       },
     ];

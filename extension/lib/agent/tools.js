@@ -85,6 +85,23 @@ import {
   probeCompanions,
 } from "./companions.js";
 import { reconcileWechatDraftStatus, runWechatDraftWorkflow } from "../../flows/article-publish/runtime.js";
+import {
+  DEFAULT_DOOCS_SELECTOR,
+  DEFAULT_DOOCS_URL_INCLUDES,
+  readArticleFromDoocsTab,
+  summarizeArticlePublishResult,
+} from "../../flows/article-publish/doocs-source.js";
+import {
+  checkMultiPlatformAccounts,
+  listBuiltinPlatforms,
+  runMultiPlatformPublish,
+} from "../../flows/article-publish/multi-platform-runtime.js";
+import {
+  BUILTIN_MULTI_PLATFORM_IDS,
+  canonicalPlatformId,
+  parseExplicitSourceUrl,
+  willReadArticleSourceTab,
+} from "../../flows/article-publish/contracts.js";
 import { searchArtifacts, readArtifactPage } from "./artifact-store.js";
 
 const NOTES_KEY = "pagelensNotes";
@@ -409,6 +426,15 @@ export function createAgentTools(ctx) {
       throw err;
     }
   }
+  async function listOwnedScopeTabs(currentWindow) {
+    const ownerTabs = await chrome.tabs.query(tabQuery(ctx.getWindowId?.(), currentWindow));
+    const researchWindow = ctx.researchWindow;
+    const researchWindowId = researchWindow?.getWindowId?.();
+    if (researchWindowId == null) return ownerTabs;
+    const researchTabs = (await chrome.tabs.query({ windowId: researchWindowId }))
+      .filter((tab) => tab.windowId === researchWindowId && researchWindow.isOwnedTab(tab.id));
+    return [...ownerTabs.filter((tab) => tab.windowId !== researchWindowId), ...researchTabs];
+  }
   const snapshots = new Map();
   // HITL 需要按编号操作的控件文字来匹配不可逆清单（「发布」「删除」类按钮）
   ctx.exposeRefLabel?.((tabId, index) => {
@@ -484,10 +510,13 @@ export function createAgentTools(ctx) {
         let tabIds = rawIds;
         if (!tabIds.length) {
           const currentWindow = args?.currentWindow !== false;
-          const tabs = await chrome.tabs.query(tabQuery(ctx.getWindowId?.(), currentWindow));
+          const tabs = await listOwnedScopeTabs(currentWindow);
           const needle = String(args?.query || "").trim().toLowerCase();
           tabIds = [];
+          const seen = new Set();
           for (const tab of tabs) {
+            if (seen.has(tab.id)) continue;
+            seen.add(tab.id);
             if (restrictedUrl(tab.url)) continue;
             if (needle && !`${tab.title || ""} ${tab.url || ""}`.toLowerCase().includes(needle)) continue;
             tabIds.push(tab.id);
@@ -976,17 +1005,26 @@ export function createAgentTools(ctx) {
         if (!isHttpUrl(url)) return `只能打开 http(s) URL，收到：${url}`;
         const hostDenied = await requireHostUrl(url);
         if (hostDenied) return hostDenied;
+        let ownerCreateAlreadyPaced = false;
         if (ctx.researchWindow) {
-          const res = await runPacedNav(url, () => ctx.researchWindow.openTab({ url, active: Boolean(args.active) }));
-          if (res?.pacedError) return res.pacedError;
-          return toToolText({
-            opened: compactTab(res.tab),
-            groupId: null,
-            researchWindowId: res.windowId,
-            autoCleanup: ctx.researchWindow.mode === "ephemeral",
-          });
+          try {
+            const res = await runPacedNav(url, () => ctx.researchWindow.openTab({ url, active: Boolean(args.active) }));
+            if (res?.pacedError) return res.pacedError;
+            return toToolText({
+              opened: compactTab(res.tab),
+              groupId: null,
+              researchWindowId: res.windowId,
+              autoCleanup: ctx.researchWindow.mode === "ephemeral",
+            });
+          } catch (err) {
+            // Unbound side panel only. A real cross-window denial must not open in the owner window.
+            if (err?.code !== "PANEL_WINDOW_UNBOUND") throw err;
+            // The failed attempt already reserved this origin's gap.
+            ownerCreateAlreadyPaced = true;
+          }
         }
-        const created = await runPacedNav(url, () => chrome.tabs.create({ ...tabQuery(ctx.getWindowId?.(), false), url, active: Boolean(args.active) }));
+        const createOwnerTab = () => chrome.tabs.create({ ...tabQuery(ctx.getWindowId?.(), false), url, active: Boolean(args.active) });
+        const created = ownerCreateAlreadyPaced ? await createOwnerTab() : await runPacedNav(url, createOwnerTab);
         if (created?.pacedError) return created.pacedError;
         const tab = created;
         if (tab?.id != null) {
@@ -1106,7 +1144,11 @@ export function createAgentTools(ctx) {
         const tabId = await resolveTabId(ctx, args);
         const updated = await runPacedNav(url, () => chrome.tabs.update(tabId, { url }));
         if (updated?.pacedError) return updated.pacedError;
-        const tab = updated;
+        let tab = updated;
+        if (tab?.id != null && !Number.isInteger(tab.windowId) && typeof chrome.tabs?.get === "function") {
+          const live = await chrome.tabs.get(tab.id).catch(() => null);
+          if (live) tab = live;
+        }
         await ctx.onTabsMutated?.();
         return toToolText({ navigated: compactTab(tab), groupId: tab.groupId >= 0 ? tab.groupId : null });
       },
@@ -1540,11 +1582,16 @@ export function createAgentTools(ctx) {
     },
     {
       name: "article_wechat_draft",
-      description: "仅保存微信公众号草稿并独立回读核验 appmsgid，永久不点击发表。",
+      description:
+        "仅保存微信公众号草稿并独立回读核验 appmsgid，永久不点击发表。若用户已在 localhost:8080（Doocs MD）排好版，直接传 fromDoocs=true 即可自动读取 #output 内联 HTML 与标题，无需把大段 HTML 放进对话。",
       parameters: obj(
         {
-          title: { type: "string", description: "文章标题" },
-          wechatHtml: { type: "string", description: "已渲染的微信 HTML。不要传 Markdown，也不要带 style 或 script" },
+          title: { type: "string", description: "文章标题；fromDoocs=true 或 sourceTabId 时可省略（自动取正文首个标题）" },
+          fromDoocs: { type: "boolean", description: "从已打开的 localhost:8080 Doocs 标签直接读取已渲染内联 HTML；wechatHtml 缺省时默认 true" },
+          sourceTabId: { type: "integer", minimum: 1, description: "显式指定读取渲染 HTML 的标签 id，可选" },
+          tabUrlIncludes: { type: "string", description: `定位 Doocs 标签页的 URL 子串，默认 ${DEFAULT_DOOCS_URL_INCLUDES}` },
+          sourceSelector: { type: "string", description: `提取渲染 HTML 的 CSS 选择器，默认 ${DEFAULT_DOOCS_SELECTOR}` },
+          wechatHtml: { type: "string", description: "已渲染的微信 HTML（可选；不要传 Markdown，也不要带 style 或 script）" },
           html: { type: "string", description: "wechatHtml 缺省时的 HTML" },
           digest: { type: "string", description: "摘要，可选" },
           author: { type: "string", description: "作者，可选" },
@@ -1555,24 +1602,68 @@ export function createAgentTools(ctx) {
           coverPolicy: { type: "string", enum: ["optional", "required"], description: "封面策略，默认 optional" },
           id: { type: "string", description: "可选任务 id" },
         },
-        ["title"],
+        [],
       ),
       async execute(args) {
         try {
-          return toToolText(
-            await runWechatDraftWorkflow(
-              { ...(args || {}), mode: "draft" },
+          const input = { ...(args || {}), mode: "draft" };
+          const hasHtml = [input.wechatHtml, input.html].some((v) => typeof v === "string" && v.trim().length > 0);
+          const shouldReadDoocs = willReadArticleSourceTab("article_wechat_draft", input);
+          let source = null;
+          if (shouldReadDoocs) {
+            const boundWindowId = ctx.getWindowId?.();
+            const scopedWindow = Number.isInteger(boundWindowId) && boundWindowId >= 0 ? boundWindowId : null;
+            const enforceWindow = ctx.requireWindowId === true || scopedWindow != null;
+            source = await readArticleFromDoocsTab(
               {
-                cdp: cdpEnabled ? cdp : undefined,
-                cdpEnabled,
-                tabGate,
-                originPacer,
-                windowId: ctx.getWindowId?.(),
-                requireWindowId: ctx.requireWindowId === true,
-                signal: ctx.getAbortSignal?.(),
+                sourceTabId: input.sourceTabId,
+                tabUrlIncludes: input.tabUrlIncludes || DEFAULT_DOOCS_URL_INCLUDES,
+                sourceSelector: input.sourceSelector || DEFAULT_DOOCS_SELECTOR,
               },
-            ),
-          );
+              {
+                tabs: chrome.tabs,
+                inject,
+                authorizeTab: enforceWindow
+                  ? async (tid) => {
+                      if (scopedWindow == null) throw new Error("缺少已绑定任务窗口，禁止跨窗口读取源标签。");
+                      return tabInWindow(tid, scopedWindow);
+                    }
+                  : null,
+                listTabs: enforceWindow
+                  ? async () => {
+                      if (scopedWindow == null) return [];
+                      return chrome.tabs.query(tabQuery(scopedWindow));
+                    }
+                  : null,
+              },
+            );
+            if (!hasHtml) input.wechatHtml = source.wechatHtml;
+            if (!String(input.title || "").trim() && source.inferredTitle) input.title = source.inferredTitle;
+          }
+          const result = await runWechatDraftWorkflow(input, {
+            cdp: cdpEnabled ? cdp : undefined,
+            cdpEnabled,
+            tabGate,
+            originPacer,
+            windowId: ctx.getWindowId?.(),
+            requireWindowId: ctx.requireWindowId === true,
+            signal: ctx.getAbortSignal?.(),
+          });
+          return toToolText({
+            ...result,
+            summary: summarizeArticlePublishResult({ wechat: result }),
+            ...(source
+              ? {
+                  source: {
+                    tabId: source.tabId,
+                    tabUrl: source.tabUrl,
+                    selector: source.selector,
+                    inferredTitle: source.inferredTitle || null,
+                    stats: source.stats,
+                  },
+                }
+              : {}),
+          });
         } catch (err) {
           return toToolText({
             ok: false,
@@ -1606,6 +1697,131 @@ export function createAgentTools(ctx) {
           return toToolText({
             ok: false,
             published: false,
+            code: err?.code || "INVALID_INPUT",
+            error: err?.message || String(err),
+          });
+        }
+      },
+    },
+    {
+      name: "article_multi_draft",
+      description:
+        "一站式内置多平台文章草稿/同步工具：支持 微信公众号（独立回读核验，永远只存草稿、不发表）以及 PageLens 内置的 知乎、小红书、B站、抖音、掘金、CSDN、头条、网易号，无需安装外部 COSE 扩展。若用户已在 localhost:8080（Doocs MD）排好版，直接 fromDoocs=true 即可自动读取渲染 HTML、Markdown 与标题，无需把正文放进对话。mode 默认 draft；mode=publish 仅对支持自动发布的非微信平台生效，微信始终保持草稿。",
+      parameters: obj(
+        {
+          platforms: {
+            type: "array",
+            items: { type: "string" },
+            description: "目标平台列表，如 ['微信公众号','知乎','掘金']，默认 ['微信公众号']",
+          },
+          mode: { type: "string", enum: ["draft", "publish"], description: "draft（默认）或 publish；微信公众号始终只存草稿" },
+          fromDoocs: { type: "boolean", description: "从已打开的 localhost:8080 Doocs 标签读取内容；未传正文时默认 true" },
+          sourceTabId: { type: "integer", minimum: 1, description: "显式指定读取内容的标签 id，可选" },
+          tabUrlIncludes: { type: "string", description: `定位 Doocs 标签页的 URL 子串，默认 ${DEFAULT_DOOCS_URL_INCLUDES}` },
+          sourceSelector: { type: "string", description: `提取渲染 HTML 的 CSS 选择器，默认 ${DEFAULT_DOOCS_SELECTOR}` },
+          title: { type: "string", description: "文章标题；从 Doocs 读取时可省略" },
+          wechatHtml: { type: "string", description: "已渲染的微信 HTML（可选）" },
+          html: { type: "string", description: "wechatHtml 缺省时的 HTML" },
+          markdown: { type: "string", description: "Markdown 正文（可选）" },
+          digest: { type: "string", description: "摘要，可选" },
+          author: { type: "string", description: "作者，可选" },
+          articleId: { type: "string", description: "稳定文章 id，可选" },
+          expectedAccountId: { type: "string", description: "期望公众号账号 id，可选" },
+          expectedAccountName: { type: "string", description: "期望公众号名称，可选" },
+          coverPolicy: { type: "string", enum: ["optional", "required"], description: "封面策略，默认 optional" },
+        },
+        [],
+      ),
+      async execute(args) {
+        try {
+          const input = { ...(args || {}) };
+          if (!Array.isArray(input.platforms) || !input.platforms.length) input.platforms = ["微信公众号"];
+          input.mode = input.mode === "publish" ? "publish" : "draft";
+          const shouldReadDoocs = willReadArticleSourceTab("article_multi_draft", input);
+          let source = null;
+          if (shouldReadDoocs) {
+            const boundWindowId = ctx.getWindowId?.();
+            const scopedWindow = Number.isInteger(boundWindowId) && boundWindowId >= 0 ? boundWindowId : null;
+            const enforceWindow = ctx.requireWindowId === true || scopedWindow != null;
+            source = await readArticleFromDoocsTab(
+              {
+                sourceTabId: input.sourceTabId,
+                tabUrlIncludes: input.tabUrlIncludes || DEFAULT_DOOCS_URL_INCLUDES,
+                sourceSelector: input.sourceSelector || DEFAULT_DOOCS_SELECTOR,
+              },
+              {
+                tabs: chrome.tabs,
+                inject,
+                authorizeTab: enforceWindow
+                  ? async (tid) => {
+                      if (scopedWindow == null) throw new Error("缺少已绑定任务窗口，禁止跨窗口读取源标签。");
+                      return tabInWindow(tid, scopedWindow);
+                    }
+                  : null,
+                listTabs: enforceWindow
+                  ? async () => {
+                      if (scopedWindow == null) return [];
+                      return chrome.tabs.query(tabQuery(scopedWindow));
+                    }
+                  : null,
+              },
+            );
+            if (!String(input.wechatHtml || input.html || "").trim() && source.wechatHtml) input.wechatHtml = source.wechatHtml;
+            if (!String(input.markdown || "").trim() && source.markdown) input.markdown = source.markdown;
+            if (!String(input.title || "").trim() && source.inferredTitle) input.title = source.inferredTitle;
+          }
+          const result = await runMultiPlatformPublish(input, {
+            cdp: cdpEnabled ? cdp : undefined,
+            cdpEnabled,
+            tabGate,
+            originPacer,
+            windowId: ctx.getWindowId?.(),
+            requireWindowId: ctx.requireWindowId === true,
+            signal: ctx.getAbortSignal?.(),
+          });
+          return toToolText({
+            ...result,
+            ...(source
+              ? {
+                  source: {
+                    tabId: source.tabId,
+                    tabUrl: source.tabUrl,
+                    selector: source.selector,
+                    inferredTitle: source.inferredTitle || null,
+                    stats: source.stats,
+                  },
+                }
+              : {}),
+          });
+        } catch (err) {
+          return toToolText({
+            ok: false,
+            published: false,
+            code: err?.code || "INVALID_INPUT",
+            error: err?.message || String(err),
+          });
+        }
+      },
+    },
+    {
+      name: "article_platform_accounts",
+      description: "只读检查 微信公众号 及内置 8 个平台（知乎、小红书、B站、抖音、掘金、CSDN、头条、网易号）的登录状态，不改页面、不发布。",
+      parameters: obj({
+        platforms: { type: "array", items: { type: "string" }, description: "要检查的平台，省略则检查全部" },
+      }),
+      async execute(args) {
+        try {
+          return toToolText(
+            await checkMultiPlatformAccounts(Array.isArray(args?.platforms) && args.platforms.length ? args.platforms : null, {
+              originPacer,
+              windowId: ctx.getWindowId?.(),
+              requireWindowId: ctx.requireWindowId === true,
+              signal: ctx.getAbortSignal?.(),
+            }),
+          );
+        } catch (err) {
+          return toToolText({
+            ok: false,
             code: err?.code || "INVALID_INPUT",
             error: err?.message || String(err),
           });
@@ -2190,6 +2406,8 @@ export const TOOL_DOMAINS = {
     "cose_publish",
     "article_wechat_draft",
     "article_wechat_status",
+    "article_multi_draft",
+    "article_platform_accounts",
     "remember",
     "recall",
     "notify",
@@ -2255,6 +2473,13 @@ export async function resolveHitlTargetUrl(toolName, args = {}, { getTabId, getT
   if (ORIGIN_SCOPED_NAV_TOOLS.has(toolName)) return String(args?.url || "").trim();
   if (toolName === "download_file") return String(args?.url || "").trim();
   if (toolName === "article_wechat_draft" || toolName === "article_wechat_status") return "https://mp.weixin.qq.com/";
+  if (toolName === "article_multi_draft" || toolName === "article_platform_accounts") {
+    const wanted = Array.isArray(args?.platforms) && args.platforms.length ? args.platforms : ["微信公众号"];
+    const ids = wanted.map((p) => canonicalPlatformId(p)).filter(Boolean);
+    if (ids.includes("wechat")) return "https://mp.weixin.qq.com/";
+    const first = listBuiltinPlatforms().find((p) => p.id === ids[0]);
+    return String(first?.publishUrl || first?.url || "");
+  }
   if (!TAB_TARGET_TOOLS.has(toolName)) return "";
   const raw = args?.tabId;
   const tabId = raw != null && raw !== "" ? Number(raw) : getTabId?.();
@@ -2264,6 +2489,60 @@ export async function resolveHitlTargetUrl(toolName, args = {}, { getTabId, getT
   } catch {
     return "";
   }
+}
+
+/**
+ * 解析工具调用涉及的全部目标 URL 校验项（多平台工具会返回全部目标平台及 Doocs 源页）。
+ * 每项为 `{ label, urls }`；调用方需确保每一项至少有一个 http(s) URL 落入授权范围。
+ */
+export async function resolveHitlTargetUrls(toolName, args = {}, opts = {}) {
+  if (toolName === "article_multi_draft" || toolName === "article_wechat_draft") {
+    const catalog = new Map(listBuiltinPlatforms().map((p) => [p.id, p]));
+    const wanted = toolName === "article_wechat_draft"
+      ? ["微信公众号"]
+      : (Array.isArray(args?.platforms) && args.platforms.length ? args.platforms : ["微信公众号"]);
+    const checks = [];
+    for (const rawLabel of wanted) {
+      const id = canonicalPlatformId(rawLabel);
+      if (id === "wechat") {
+        checks.push({ label: String(rawLabel), urls: ["https://mp.weixin.qq.com/"] });
+        continue;
+      }
+      const desc = id ? catalog.get(id) : null;
+      const urls = desc?.publishUrl ? [desc.publishUrl] : [];
+      checks.push({ label: String(rawLabel), urls });
+    }
+    if (willReadArticleSourceTab(toolName, args)) {
+      let doocsUrl = "";
+      if (args?.sourceTabId != null && typeof opts.getTabUrl === "function") {
+        try {
+          doocsUrl = String((await opts.getTabUrl(Number(args.sourceTabId))) || "").trim();
+        } catch {
+          doocsUrl = "";
+        }
+      } else if (args?.sourceTabId == null) {
+        doocsUrl = parseExplicitSourceUrl(args?.tabUrlIncludes || DEFAULT_DOOCS_URL_INCLUDES);
+      }
+      checks.push({ label: "Doocs", urls: doocsUrl ? [doocsUrl] : [] });
+    }
+    return checks;
+  }
+  if (toolName === "article_platform_accounts") {
+    const catalog = new Map(listBuiltinPlatforms().map((p) => [p.id, p]));
+    const wanted = Array.isArray(args?.platforms) && args.platforms.length
+      ? args.platforms
+      : ["wechat", ...BUILTIN_MULTI_PLATFORM_IDS];
+    return wanted.map((rawLabel) => {
+      const id = canonicalPlatformId(rawLabel);
+      const desc = id ? catalog.get(id) : null;
+      const urls = desc ? [...new Set([desc.url, desc.publishUrl].filter(Boolean))] : [];
+      return { label: String(rawLabel), urls };
+    });
+  }
+  const single = typeof opts.fallbackTargetUrl === "string"
+    ? opts.fallbackTargetUrl
+    : await resolveHitlTargetUrl(toolName, args, opts);
+  return /^https?:/i.test(single) ? [{ label: toolName, urls: [single] }] : [];
 }
 
 /** HITL 判定：按来源授权（胶囊 / 污点 / 出站 / 不可逆清单），见 trust/decide.js */

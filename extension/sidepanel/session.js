@@ -1,7 +1,7 @@
 import { renderAttach } from "./composer.js";
 import { $ } from "./dom.js";
 import { capsuleFromMessages, updateHitlBadge } from "./hitl-ui.js";
-import { renderComposerChip } from "./media-chrome.js";
+import { renderContext } from "./media-chrome.js";
 import { revokeAllArticleObjectUrls } from "./video-article-cards.js";
 import { hostOf, renderMessages } from "./messages.js";
 import { fitInput, setSendButton } from "./model-line.js";
@@ -25,6 +25,7 @@ import { state } from "./state.js";
 import { trustPanel } from "./trust-runtime.js";
 import { createTaintState } from "../lib/agent/trust/taint.js";
 import { restrictedUrl } from "../lib/chrome.js";
+import { sendPanelBridgeRpc } from "../lib/panel-port.js";
 import { WHOAMI_WINDOW_MSG } from "../lib/panel-sender.js";
 import { clearActiveId, mergePage, saveSession, setActiveId } from "../lib/sessions.js";
 
@@ -100,9 +101,10 @@ async function resolveWindowId({ fresh = false } = {}) {
     } catch { /* fall through to sidepanel resolution */ }
   }
   if (!fresh && Number.isInteger(state.windowId) && state.windowId >= 0) return state.windowId;
-  if (typeof chrome !== "undefined" && typeof chrome.runtime?.sendMessage === "function") {
+  const runtime = globalThis.chrome?.runtime;
+  if (typeof runtime?.connect === "function" || typeof runtime?.sendMessage === "function") {
     try {
-      const res = await chrome.runtime.sendMessage({ type: WHOAMI_WINDOW_MSG });
+      const res = await sendPanelBridgeRpc({ type: WHOAMI_WINDOW_MSG }, { retryOnDisconnect: true });
       if (res?.ok && Number.isInteger(res.windowId) && res.windowId >= 0) {
         state.windowId = res.windowId;
         return state.windowId;
@@ -238,7 +240,7 @@ function syncActiveSessionUi({ focusInput = false } = {}) {
   setSendButton(Boolean(active?.busy));
   updateHitlBadge();
   renderAttach();
-  renderComposerChip();
+  renderContext();
   messageScroll?.reset();
   renderMessages();
   trustPanel.render();
@@ -287,6 +289,7 @@ function hydrateRecord(target, sessionData) {
     trace: m.trace,
     metrics: m.metrics,
     traceLog: m.traceLog,
+    sourceTitle: m.sourceTitle,
     image: null,
     ...(m.articleMeta && typeof m.articleMeta === "object" ? { articleMeta: { ...m.articleMeta } } : {}),
   }));
@@ -310,6 +313,7 @@ function hydrateRecord(target, sessionData) {
   target.hitlApprovedOrigins = new Set();
   target.sessionHitlOverride = null;
   target.image = null;
+  target.videoArticle = null;
   target.chatRef = null;
   target.draft = "";
   target.activeToolDomains = new Set();
@@ -336,6 +340,7 @@ async function openSessionRecord(sessionData) {
     target = createSessionSlot({}, { activate: true });
     hydrateRecord(target, sessionData);
   }
+  revokeAllArticleObjectUrls();
   notifySessionStore();
   syncActiveSessionUi();
   return target;
@@ -386,7 +391,7 @@ async function startNewSession({ forceNew = false } = {}) {
     active.image = null;
     active.chatRef = null;
     renderAttach();
-    renderComposerChip();
+    renderContext();
     setView("chat");
     $("input")?.focus?.();
     return active;
@@ -411,6 +416,7 @@ async function closeSlot(slotId) {
   abortAllSideChats(slot);
   await persistSessionRecord(slot, { ifDirty: true, keepActive: true }).catch(() => {});
   const wasActive = isSessionActive(slot);
+  if (wasActive) revokeAllArticleObjectUrls();
   const next = removeSessionSlot(slotId);
   if (wasActive) {
     syncActiveSessionUi();

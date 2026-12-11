@@ -40,6 +40,119 @@ export async function resolvePanelSenderWindowId(sender, api = globalThis.chrome
   return mine.windowId;
 }
 
+export function getExtensionPanelOrigin(api = globalThis.chrome) {
+  try {
+    const url = new URL(api.runtime.getURL(PANEL_PATH));
+    // Chrome serializes the sender's extension origin even if URL.origin is opaque.
+    if (url.protocol === "chrome-extension:" && url.origin === "null") {
+      return `${url.protocol}//${url.host}`;
+    }
+    return url.origin === "null" ? null : url.origin;
+  } catch {
+    return null;
+  }
+}
+
+function hasValidPanelContextShape(row) {
+  return row && typeof row === "object" && !Array.isArray(row)
+    && typeof row.contextType === "string"
+    && typeof row.documentUrl === "string"
+    && Number.isInteger(row.windowId) && row.windowId >= -1
+    && (row.documentId == null || (typeof row.documentId === "string" && row.documentId.length > 0))
+    && (row.documentOrigin == null || typeof row.documentOrigin === "string")
+    && (row.documentLifecycle == null || typeof row.documentLifecycle === "string")
+    && (row.frameId == null || Number.isInteger(row.frameId))
+    && (row.incognito == null || typeof row.incognito === "boolean");
+}
+
+export async function inspectPanelSenderWindow(sender, api = globalThis.chrome, onContextIncognito) {
+  const hasTab = Boolean(sender?.tab);
+  const hasDocumentId = typeof sender?.documentId === "string" && sender.documentId.length > 0;
+  const hasFrameId = sender?.frameId != null;
+  const expectedType = hasTab ? "TAB" : "SIDE_PANEL";
+  const diagnostics = {
+    windowId: null,
+    reason: "invalid_sender",
+    expectedType,
+    hasTab,
+    hasDocumentId,
+    hasFrameId,
+    rowCount: 0,
+    contextWindowId: null,
+    compatibleForPort: false,
+    matchingContexts: [],
+  };
+  if (!isExtensionPanelSender(sender, api)) return diagnostics;
+  const origin = getExtensionPanelOrigin(api);
+  if ((sender.origin != null && sender.origin !== origin)
+    || (hasFrameId && sender.frameId !== 0)
+    || (sender.documentId != null && !hasDocumentId)
+    || (sender.documentLifecycle != null && sender.documentLifecycle !== "active")) return diagnostics;
+
+  if (hasTab && !hasDocumentId) {
+    diagnostics.reason = "sender_document_id_missing";
+    return diagnostics;
+  }
+
+  const query = { contextTypes: [expectedType] };
+  if (hasTab) query.documentIds = [sender.documentId];
+  let rows;
+  try {
+    rows = await api.runtime.getContexts(query);
+  } catch {
+    diagnostics.reason = "lookup_error";
+    return diagnostics;
+  }
+  if (!Array.isArray(rows)) {
+    diagnostics.reason = "invalid_context_shape";
+    return diagnostics;
+  }
+  diagnostics.rowCount = rows.length;
+  if (!rows.length) {
+    diagnostics.reason = "lookup_empty";
+    return diagnostics;
+  }
+  for (const row of rows) {
+    if (!hasValidPanelContextShape(row)) {
+      diagnostics.reason = "invalid_context_shape";
+      return diagnostics;
+    }
+  }
+
+  diagnostics.reason = "context_mismatch";
+  if (rows.some(row => row.contextType !== expectedType)) return diagnostics;
+  const candidates = hasDocumentId ? rows.filter(row => row.documentId === sender.documentId) : rows;
+  if (hasDocumentId && candidates.length !== 1) return diagnostics;
+  const matching = candidates.filter(row => isExtensionPanelUrl(row.documentUrl, api)
+    && (row.frameId == null || row.frameId === 0)
+    && (row.documentLifecycle == null || row.documentLifecycle === "active"));
+  if (!matching.length || matching.some(row => row.documentOrigin != null && row.documentOrigin !== origin)) {
+    return diagnostics;
+  }
+  diagnostics.matchingContexts = matching.map((row) => ({
+    windowId: row.windowId,
+    incognito: typeof row.incognito === "boolean" ? row.incognito : null,
+    documentId: row.documentId || null,
+  }));
+  const [first] = matching;
+  if (Number.isInteger(sender.tab?.windowId) && sender.tab.windowId !== first.windowId) return diagnostics;
+  // Without a sender document ID, sibling panels only provide shared context evidence.
+  if (matching.every(row => row.windowId === first.windowId)) diagnostics.contextWindowId = first.windowId;
+  if (typeof first.incognito === "boolean" && matching.every(row => row.incognito === first.incognito)) {
+    onContextIncognito?.(first.incognito);
+  }
+  diagnostics.compatibleForPort = !hasTab && (!hasDocumentId || first.windowId !== 0);
+  if (!hasDocumentId) {
+    diagnostics.reason = "sender_document_id_missing";
+  } else if (first.windowId === -1) {
+    diagnostics.reason = "window_id_none";
+  } else {
+    diagnostics.windowId = first.windowId;
+    diagnostics.reason = "ok";
+  }
+  return diagnostics;
+}
+
 export function buildFullTabUrl({ sessionId = "", sourceWindowId = null, sourceTabId = null } = {}, api = globalThis.chrome) {
   const url = new URL(api.runtime.getURL(PANEL_PATH));
   url.searchParams.set("mode", FULL_TAB_MODE);

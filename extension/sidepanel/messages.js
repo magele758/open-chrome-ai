@@ -9,16 +9,17 @@ import { persistMessageSession } from "./session.js";
 import { state } from "./state.js";
 import { bindToolCardState, toolCardOpen } from "./tool-card-state.js";
 import { hydrateArticleShots } from "./video-article-cards.js";
+import { toolResultOk } from "../lib/agent/chrome-loop-codec.js";
 import { redactSettingsArgs } from "../lib/agent/settings-tools.js";
 import { injectVideo } from "../lib/chrome.js";
 import { writeClipboardRich } from "../lib/clipboard.js";
 import { highlightQuote } from "../lib/extract.js";
-import { writeVideoArticleToLibrary } from "../lib/library.js";
+import { videoIdentity, writeVideoArticleToLibrary } from "../lib/library.js";
 import { articleTabMatchesSource } from "../lib/video-article-capture.js";
 import { isLangfuseConfigured, sendTraceToLangfuse } from "../lib/langfuse.js";
 import { bindMarkdownLinks, decorateInlines, enhanceMermaid, formatAnswer, splitThinking } from "../lib/markdown.js";
 import { visibleSkills } from "../lib/prompts.js";
-import { getArticleAsset, parseAssetRefs } from "../lib/video-article-assets.js";
+import { getArticleAsset, parseAssetRefs, saveArticleAsset } from "../lib/video-article-assets.js";
 import { nudgeArticleKeyframe, replaceKeyframeWithCurrentPlayer } from "../lib/video-article-pipeline.js";
 import { exportCleanMarkdown } from "../lib/video-article-planner.js";
 import { isModelReady, resolveModel } from "../lib/storage.js";
@@ -148,11 +149,12 @@ function pushTraceItem(botMsg, item) {
 
 function finishTraceTool(botMsg, ev) {
   const running = [...(botMsg.trace || [])].reverse().find((t) => t.name === ev.name && t.status === "running");
+  const ok = ev.name === "run_parallel_tasks" && ev.ok !== false ? toolResultOk(ev.content || "") : ev.ok;
   const next = {
     kind: "tool",
     name: ev.name,
-    ok: ev.ok,
-    status: ev.ok ? "ok" : "fail",
+    ok,
+    status: ok ? "ok" : "fail",
     args: pickToolArgs(ev, running?.args),
     preview: ev.content || "",
     durationMs: ev.durationMs || 0,
@@ -246,14 +248,75 @@ function articleSourceError(match) {
   return "当前标签已不是这篇文章的视频";
 }
 
+function articleExpectedKey(msg) {
+  const url = msg?.articleMeta?.url || "";
+  const videoKey = String(msg?.articleMeta?.videoKey || "").trim();
+  return videoKey || (url ? videoIdentity(url) : "");
+}
+
+function tabMatchesArticle(tab, expected, url) {
+  if (tab?.id == null) return false;
+  const ident = videoIdentity(tab.url || "");
+  if (expected && ident && ident === expected) return true;
+  if (!url || !tab.url) return false;
+  if (ident && ident === videoIdentity(url)) return true;
+  try {
+    const actual = new URL(tab.url);
+    const wanted = new URL(url);
+    actual.hash = "";
+    wanted.hash = "";
+    return actual.href === wanted.href;
+  } catch {
+    return false;
+  }
+}
+
+async function recoverOpenArticleTab(msg, staleId) {
+  const url = msg?.articleMeta?.url || "";
+  const expected = articleExpectedKey(msg);
+  if (!expected && !url) return null;
+  const candidates = [];
+  if (state.tab) candidates.push(state.tab);
+  if (state.mediaTab && state.mediaTab !== state.tab) candidates.push(state.mediaTab);
+  const query = globalThis.chrome?.tabs?.query;
+  if (typeof query === "function") {
+    try {
+      const tabs = await query({});
+      if (Array.isArray(tabs)) candidates.push(...tabs);
+    } catch {
+      /* closed window or missing tabs permission */
+    }
+  }
+  const seen = new Set();
+  for (const tab of candidates) {
+    if (tab?.id == null || seen.has(tab.id)) continue;
+    seen.add(tab.id);
+    if (staleId != null && tab.id === staleId) continue;
+    if (tabMatchesArticle(tab, expected, url)) return tab;
+  }
+  return null;
+}
+
 async function guardArticleTab(msg) {
-  const tabId = articleTabId(msg);
   const url = msg?.articleMeta?.url || "";
   const videoKey = msg?.articleMeta?.videoKey || "";
-  if (tabId == null) return { ok: false, error: "原视频页已关闭" };
-  const match = await articleTabMatchesSource({ tabId, url, videoKey });
-  if (!match.ok) return { ok: false, error: articleSourceError(match) };
-  return { ok: true, tabId, url, videoKey };
+  const tabId = articleTabId(msg);
+  let closedOrMissing = tabId == null;
+  if (tabId != null) {
+    const match = await articleTabMatchesSource({ tabId, url, videoKey });
+    if (match.ok) return { ok: true, tabId, url, videoKey };
+    closedOrMissing = match.reason === "tab-closed" || match.reason === "missing-tab";
+    if (!closedOrMissing && match.reason !== "source-mismatch") {
+      return { ok: false, error: articleSourceError(match) };
+    }
+  }
+  const recovered = await recoverOpenArticleTab(msg, tabId);
+  if (recovered?.id != null) {
+    if (msg?.articleMeta && typeof msg.articleMeta === "object") msg.articleMeta.tabId = recovered.id;
+    return { ok: true, tabId: recovered.id, url, videoKey };
+  }
+  if (!closedOrMissing && tabId != null) return { ok: false, error: "当前标签已不是这篇文章的视频" };
+  return { ok: false, error: "原视频页已关闭" };
 }
 
 async function articleInterpretRunning(tabId) {
@@ -285,7 +348,81 @@ async function exportVideoArticle(msg) {
     },
     { request: true },
   );
-  flashStatus(`已导出图文到 ${saved.folder}（共 ${saved.assetCount} 张图）`, true);
+  const written = saved?.writtenAssets?.length ?? saved?.assetCount ?? 0;
+  flashStatus(`已导出图文到 ${saved.folder}（写入 ${written} 张图）`, true);
+}
+
+function escapeHtmlText(value) {
+  return String(value || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function isVideoArticleCopy(msg) {
+  return Boolean(msg?.articleMeta) || /asset:v2a_/.test(String(msg?.text || ""));
+}
+
+function imageMime(blob) {
+  const type = String(blob?.type || "").split(";")[0].trim().toLowerCase();
+  return /^image\/[a-z0-9.+-]+$/.test(type) ? type : "image/png";
+}
+
+async function blobToDataUrl(blob) {
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  let binary = "";
+  const step = 0x8000;
+  for (let i = 0; i < bytes.length; i += step) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + step));
+  }
+  return `data:${imageMime(blob)};base64,${btoa(binary)}`;
+}
+
+function articleHtmlWithDataImages(markdown, images) {
+  const text = String(markdown || "");
+  const refs = parseAssetRefs(text);
+  let html = "";
+  let cursor = 0;
+  for (const ref of refs) {
+    const at = text.indexOf(ref.raw, cursor);
+    if (at < 0) continue;
+    const chunk = text.slice(cursor, at);
+    if (chunk.trim()) html += formatAnswer(chunk);
+    const src = images.get(ref.assetId);
+    const caption = escapeHtmlText(ref.caption || "");
+    const time = escapeHtmlText(ref.timeLabel || "");
+    if (src) {
+      const cap = caption || time ? `<figcaption>${caption}${time ? `${caption ? " " : ""}(${time})` : ""}</figcaption>` : "";
+      html += `<figure><img src="${src}" alt="${caption || "视频截图"}">${cap}</figure>`;
+    } else {
+      const stamp = time ? ` ${time}` : "";
+      html += `<blockquote>[视频截图${stamp}] ${caption || "视频截图"}</blockquote>`;
+    }
+    cursor = at + ref.raw.length;
+  }
+  const rest = text.slice(cursor);
+  if (rest.trim()) html += formatAnswer(rest);
+  return html;
+}
+
+async function buildVideoArticleClipboard(msg, { getAsset } = {}) {
+  const text = String(msg?.text || "");
+  const plain = exportCleanMarkdown(text, { mode: "plain" });
+  const read = getAsset || ((id) => getArticleAsset(id).catch(() => null));
+  const images = new Map();
+  await Promise.all(parseAssetRefs(text).map(async (ref) => {
+    if (images.has(ref.assetId)) return;
+    try {
+      const asset = await read(ref.assetId);
+      if (!asset?.blob) return;
+      const url = await blobToDataUrl(asset.blob);
+      if (url.startsWith("data:image/")) images.set(ref.assetId, url);
+    } catch {
+      /* missing or unreadable asset: plain-text fallback */
+    }
+  }));
+  return { text: plain, html: articleHtmlWithDataImages(text, images), imageCount: images.size };
 }
 
 function createMessageFooter(msg, { sessionEnded = false } = {}) {
@@ -366,8 +503,14 @@ function createMessageFooter(msg, { sessionEnded = false } = {}) {
     copyBtn.addEventListener("click", async (e) => {
       e.stopPropagation();
       try {
-        const plain = isArticle ? exportCleanMarkdown(msg.text, { mode: "plain" }) : msg.text;
-        await writeClipboardRich({ text: plain, html: isArticle ? formatAnswer(plain) : formatAnswer(msg.text) });
+        let plain = msg.text;
+        let html = formatAnswer(msg.text);
+        if (isVideoArticleCopy(msg)) {
+          const built = await buildVideoArticleClipboard(msg);
+          plain = built.text;
+          html = built.html;
+        }
+        await writeClipboardRich({ text: plain, html });
         const label = copyBtn.querySelector("span");
         label.textContent = "已复制";
         copyBtn.classList.add("is-done");
@@ -707,6 +850,30 @@ function continuesAssistant(msg, prev) {
 }
 
 function describeLive(msg, now = Date.now()) {
+  const stage = msg?.articleMeta?.liveStage;
+  if (stage && typeof stage === "object" && (stage.label || stage.stage)) {
+    if (!liveStarts.has(msg)) liveStarts.set(msg, state.run?.startedAt || now);
+    const elapsedMs = Math.max(0, now - liveStarts.get(msg));
+    const base = liveLines({
+      phase: "waiting",
+      elapsedMs,
+      tokens: 0,
+      showDots: false,
+      research: msg.research || null,
+    });
+    const detail = String(stage.detail || "").trim();
+    const progress = Number(stage.progress);
+    const progressText = Number.isFinite(progress) ? `${Math.round(Math.min(1, Math.max(0, progress)) * 100)}%` : "";
+    const pace = [detail, progressText].filter(Boolean).join(" · ");
+    return {
+      ...base,
+      phaseKey: String(stage.stage || "article"),
+      phase: String(stage.label || stage.stage),
+      pace: pace || base.elapsed,
+      showDots: false,
+      showTool: false,
+    };
+  }
   const toolName = runningToolName(msg.trace);
   const { thinking, answer, isStreamingThinking } = splitThinking(msg.text, msg.thinking);
   const output = liveModelOutput(msg, now);
@@ -890,13 +1057,47 @@ function updateThinkingBox(details, thinking, { isStreaming = false } = {}) {
   }
 }
 
+function articleWarningText(item) {
+  if (typeof item === "string") return item.trim();
+  if (!item || typeof item !== "object") return "";
+  return String(item.message || item.detail || item.code || "").trim();
+}
+
+function mountArticleWarnings(body, msg) {
+  const warnings = msg?.articleMeta?.warnings;
+  if (!Array.isArray(warnings) || !warnings.length) return;
+  const lines = warnings.map(articleWarningText).filter(Boolean);
+  if (!lines.length) return;
+  const banner = document.createElement("div");
+  banner.className = "pl-article-warnings";
+  banner.setAttribute("role", "note");
+  for (const text of lines) {
+    const line = document.createElement("p");
+    line.textContent = text;
+    banner.appendChild(line);
+  }
+  body.prepend(banner);
+}
+
+function shotsStillStreaming(msg) {
+  return !msg || msg.streaming || Boolean(msg.articleMeta?.liveStage);
+}
+
 function fillBotBody(body, text, { mermaid = false, msg = null } = {}) {
   body.innerHTML = formatAnswer(text);
   decorateInlines(body, { baseUrl: state.pack?.url || state.tab?.url });
   bindMarkdownLinks(body);
   bindAnswerActions(body);
   if (mermaid) enhanceMermaid(body);
-  if (body.querySelector(".pl-shot")) hydrateShots(body, msg);
+  if (shotsStillStreaming(msg)) {
+    for (const btn of body.querySelectorAll("button.pl-shot")) {
+      btn.classList.add("pl-shot-pending");
+      btn.setAttribute("aria-busy", "true");
+    }
+    return;
+  }
+  mountArticleWarnings(body, msg);
+  if (body.querySelector("button.pl-shot")) hydrateShots(body, msg);
 }
 
 function messageOwnsAsset(msg, assetId) {
@@ -922,9 +1123,8 @@ function hydrateShots(body, msg) {
     msg,
     requireConnected: true,
     onSeekTimestamp: seek,
-    onMutateMessage: () => {
-      void persistMessageSession(msg).catch(() => {});
-    },
+    onMutateMessage: () => persistMessageSession(msg).catch(() => {}),
+    onRestoreAsset: (record) => saveArticleAsset(record),
     onNudgeAsset: async (assetId, deltaSec) => {
       if (!messageOwnsAsset(msg, assetId)) return { ok: false, error: "missing-asset" };
       const gate = await guardArticleTab(msg);
@@ -935,6 +1135,7 @@ function hydrateShots(body, msg) {
         url: meta.url || "",
         videoKey: meta.videoKey || "",
         tabId,
+        durationSec: msg?.articleMeta?.durationSec,
         interpretRunning: gate.ok ? await articleInterpretRunning(tabId) : false,
       });
     },
@@ -1028,6 +1229,9 @@ export {
   createThinkingBox,
   updateThinkingBox,
   fillBotBody,
+  describeLive,
+  guardArticleTab,
+  buildVideoArticleClipboard,
   parseTimestamp,
   bindAnswerActions,
   pushError,

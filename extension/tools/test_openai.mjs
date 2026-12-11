@@ -20,6 +20,12 @@ assert.equal(messageText({
 assert.equal(messageText({
   choices: [{ message: { content: null, reasoning_content: "  分段笔记  " } }],
 }), "分段笔记");
+assert.equal(messageText({
+  choices: [{ message: { content: { type: "reasoning", text: "  单推理对象  " } } }],
+}), "单推理对象");
+assert.equal(messageText({
+  choices: [{ message: { reasoning_content: "   ", content: { type: "reasoning", text: "  空白字段回退  " } } }],
+}), "空白字段回退");
 
 const model = {
   baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
@@ -73,6 +79,58 @@ globalThis.fetch = async (_url, opts) => {
 };
 assert.equal(await completeChat(model, { messages: [{ role: "user", content: "sum" }] }), "章节 00:01");
 assert.ok(n >= 2, "empty non-stream content falls back to the streaming path");
+
+for (const finishReason of ["length", "stop"]) {
+  let requests = 0;
+  globalThis.fetch = async (_url, opts) => {
+    requests += 1;
+    const body = JSON.parse(opts.body);
+    assert.equal(body.stream, false);
+    assert.equal(body.max_tokens, 1000);
+    return Response.json({
+      choices: [{ message: { reasoning_content: '{"frames":[]}' }, finish_reason: finishReason }],
+    });
+  };
+  assert.equal(await completeChat(model, { messages: [], maxTokens: 1000, retry: false }), "");
+  assert.equal(requests, 1, `single-request mode must not retry an empty ${finishReason} response`);
+}
+
+for (const content of [null, ""]) {
+  let calls = 0;
+  globalThis.fetch = async (_url, opts) => {
+    const body = JSON.parse(opts.body);
+    calls += 1;
+    if (!body.stream) {
+      return Response.json({
+        choices: [{ message: { content, reasoning_content: "只是推理" }, finish_reason: "stop" }],
+      });
+    }
+    const ev = JSON.stringify({ choices: [{ delta: { content: "规划正文" } }] });
+    return new Response(`data: ${ev}\n\ndata: [DONE]\n\n`, {
+      headers: { "Content-Type": "text/event-stream" },
+    });
+  };
+  assert.equal(
+    await completeChat(model, { messages: [{ role: "user", content: "plan" }] }),
+    "规划正文",
+    `empty content (${JSON.stringify(content)}) must not return reasoning`,
+  );
+  assert.equal(calls, 2, "reasoning-only JSON falls through to the streaming path");
+}
+
+{
+  let calls = 0;
+  globalThis.fetch = async (_url, opts) => {
+    calls += 1;
+    const body = JSON.parse(opts.body);
+    assert.equal(body.stream, false);
+    return Response.json({
+      choices: [{ message: { content: "", reasoning_content: "只是推理" }, finish_reason: "stop" }],
+    });
+  };
+  assert.equal(await completeChat(model, { messages: [], retry: false }), "");
+  assert.equal(calls, 1, "retry:false returns empty assistant text, not reasoning");
+}
 
 globalThis.fetch = async () => Response.json({
   choices: [{ message: { content: [{ type: "text", text: "hello " }, { text: "world" }] } }],
@@ -155,6 +213,37 @@ function delayedSse(chunks, { delayMs = 25, close = false } = {}) {
   }), { headers: { "Content-Type": "text/event-stream" } });
 }
 
+const proseFrames = [
+  `data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: "scratch" } }] })}\n\n`,
+  `data: ${JSON.stringify({ choices: [{ delta: { content: [
+    { type: "thinking", thinking: "draft" }, { type: "text", text: "In" }, "tro",
+  ] } }] })}\n\n`,
+  `data: ${JSON.stringify({ choices: [{ delta: { content: { type: "reasoning", text: "private" } } }] })}\n\n`,
+  `data: ${JSON.stringify({ choices: [{ delta: { content: " document" } }] })}\n\n`,
+  `data: ${JSON.stringify({ choices: [{ message: { reasoning_content: "last" } }] })}`,
+];
+for (const optIn of [false, true]) {
+  globalThis.fetch = async () => sseResponse(proseFrames);
+  const textDeltas = [];
+  const reasoningDeltas = [];
+  const input = { messages: [] };
+  if (optIn) input.onReasoningDelta = (delta) => reasoningDeltas.push(delta);
+  const result = await streamChat(model, input, (delta) => textDeltas.push(delta));
+  assert.equal(result, "Intro document");
+  assert.deepEqual(textDeltas, ["Intro", " document"]);
+  assert.deepEqual(reasoningDeltas, optIn ? ["scratch", "draft", "private", "last"] : []);
+}
+
+globalThis.fetch = async () => Response.json({
+  choices: [{ message: { content: null, reasoning_content: "hidden JSON reasoning" } }],
+});
+assert.equal(await streamChat(model, { messages: [] }, assert.fail), "");
+const jsonReasoning = [];
+assert.equal(await streamChat(model, {
+  messages: [], onReasoningDelta: (delta) => jsonReasoning.push(delta),
+}, assert.fail), "");
+assert.deepEqual(jsonReasoning, ["hidden JSON reasoning"]);
+
 const liveDeltas = [];
 let sawFirstDelta;
 const firstDelta = new Promise((resolve) => { sawFirstDelta = resolve; });
@@ -230,6 +319,42 @@ globalThis.fetch = async () => Response.json({
   choices: [{ message: { content: "非流式正文" }, finish_reason: "stop" }],
 });
 assert.equal((await streamTurn(model, { messages: [] })).content, "非流式正文");
+
+globalThis.fetch = async () => {
+  const response = Response.json({
+    choices: [{ message: { content: null, reasoning_content: "无正文推理" }, finish_reason: "stop" }],
+  });
+  Object.defineProperty(response, "body", { value: null });
+  return response;
+};
+{
+  const textDeltas = [];
+  const reasoningDeltas = [];
+  const noBody = await streamTurn(model, {
+    messages: [],
+    onReasoningDelta: (delta) => reasoningDeltas.push(delta),
+  }, (delta) => textDeltas.push(delta));
+  assert.deepEqual(textDeltas, [], "reasoning-only JSON must not call onTextDelta");
+  assert.equal(noBody.content, "");
+  assert.equal(noBody.reasoning, "无正文推理");
+  assert.deepEqual(reasoningDeltas, ["无正文推理"]);
+}
+
+globalThis.fetch = async () => new Response(JSON.stringify({
+  choices: [{ message: { content: "", reasoning_content: "原始推理" }, finish_reason: "stop" }],
+}), { headers: { "Content-Type": "application/json" } });
+{
+  const textDeltas = [];
+  const reasoningDeltas = [];
+  const rawJson = await streamTurn(model, {
+    messages: [],
+    onReasoningDelta: (delta) => reasoningDeltas.push(delta),
+  }, (delta) => textDeltas.push(delta));
+  assert.deepEqual(textDeltas, [], "raw JSON reasoning must not call onTextDelta");
+  assert.equal(rawJson.content, "");
+  assert.equal(rawJson.reasoning, "原始推理");
+  assert.deepEqual(reasoningDeltas, ["原始推理"]);
+}
 
 const localModel = { baseUrl: "http://127.0.0.1:3425/v1", model: "auto/gpt-6.1-sol" };
 const requests = [

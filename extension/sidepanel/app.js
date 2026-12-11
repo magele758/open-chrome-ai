@@ -52,6 +52,7 @@ import {
   renderComposerChip,
   renderMediaChrome,
   renderContext,
+  renderVideoArticleChrome,
   toggleMiniPlayback,
   toggleVideoPicker,
 } from "./media-chrome.js";
@@ -84,7 +85,7 @@ import {
   startNewSession,
   switchToSlot,
 } from "./session.js";
-import { getSessionById, hasAnyBusySession, subscribeSessionStore } from "./session-store.js";
+import { getSessionById, hasAnyBusySession, listOpenSessions, subscribeSessionStore } from "./session-store.js";
 import { initSessionTabs } from "./session-tabs.js";
 import { initOriginPacerBar } from "./origin-pacer-bar.js";
 import { initUtilityDock } from "./utility-dock.js";
@@ -699,10 +700,10 @@ function wire() {
     caret?.setAttribute("aria-expanded", "false");
   };
   const runVideoArticleAction = () => {
+    const forceRecapture = $("video-article-force-recapture")?.checked === true;
     closeVideoArticlePopover();
-    startVideoToArticle().catch((err) => {
+    startVideoToArticle({ forceRecapture }).catch((err) => {
       console.error("[pagelens] video-article", err);
-      pushError("视频转图文失败：" + (err?.message || err));
     });
   };
   $("btn-video-article")?.addEventListener("click", runVideoArticleAction);
@@ -746,8 +747,11 @@ function wire() {
     if (event.key !== "Escape") return;
     const pop = $("video-article-popover");
     if (!pop || pop.hidden) return;
+    event.preventDefault();
+    event.stopPropagation();
     closeVideoArticlePopover();
-  });
+    $("btn-video-article-preset")?.focus();
+  }, { capture: true });
   $("btn-video-article-cancel")?.addEventListener("click", () => stopVideoToArticle());
   window.addEventListener("pagelens:persist-session", () => {
     persistSession();
@@ -1284,6 +1288,7 @@ function wire() {
     refreshTab().catch(() => {});
   });
   window.addEventListener("pagehide", () => {
+    for (const session of listOpenSessions()) stopVideoToArticle(session);
     revokeAllArticleObjectUrls();
     flushDebugLog();
     focusSidebar?.dispose?.();
@@ -1345,6 +1350,7 @@ async function boot() {
     syncHistSortControls(state.histSort);
     markWired();
     applyMediaLayout();
+    renderVideoArticleChrome();
     renderComposerChip();
     syncComposerHints();
     renderModelLine();

@@ -9,9 +9,12 @@ import {
   createDelegateManager,
   memoryTaskStorage,
   onAgentTaskEvent,
+  mergeAutoTaskCapsule,
   resolveDelegateCapsule,
   sessionTaskStorage,
 } from "../lib/agent/delegate.js";
+import { capsuleCovers } from "../lib/agent/trust/capsule.js";
+import { decideToolCall } from "../lib/agent/trust/decide.js";
 import { createApprovalQueue, memoryAdapter } from "../lib/agent/trust/approval-queue.js";
 import { createTokenRecord } from "../lib/bridge/auth.js";
 import { createBridge } from "../lib/bridge/index.js";
@@ -721,6 +724,164 @@ for (const status of [TASK_STATUS.DONE, TASK_STATUS.FAILED, TASK_STATUS.CANCELLE
     globalThis.chrome = previousChrome;
   }
   console.log("PASS createSwRun does not assign the focused window");
+}
+
+{
+  const prompt = "打开 https://github.com/coollabsio/coolify 和 https://coolify.io/ 然后 `$ rm -rf /` 并发布到知乎";
+  const merged = mergeAutoTaskCapsule({ actions: ["parallel"] }, prompt);
+  assert.ok(merged.actions.includes("parallel"));
+  assert.ok(merged.actions.includes("navigate"));
+  assert.equal(merged.actions.includes("shell"), false);
+  assert.equal(merged.actions.includes("publish"), false);
+  assert.equal(merged.actions.includes("input"), false);
+  assert.equal(merged.actions.includes("write"), false);
+  assert.deepEqual(merged.commands, []);
+  assert.equal(merged.platforms.includes("zhihu"), false);
+  assert.equal(capsuleCovers(merged, { toolName: "open_tab", args: { url: "https://github.com/coollabsio/coolify" } }).covered, true);
+  assert.equal(capsuleCovers(merged, { toolName: "open_tab", args: { url: "https://coolify.io/" } }).covered, true);
+  assert.equal(capsuleCovers(merged, { toolName: "open_tab", args: { url: "https://evil.example/x" } }).covered, false);
+  const open = decideToolCall({
+    toolName: "open_tab",
+    args: { url: "https://github.com/coollabsio/coolify" },
+    capsule: merged,
+    attended: false,
+    taint: "data",
+  });
+  assert.equal(open.decision, "allow");
+  const shell = decideToolCall({
+    toolName: "run_shell",
+    args: { command: "rm -rf /" },
+    capsule: merged,
+    attended: false,
+    taint: "data",
+  });
+  assert.notEqual(shell.decision, "allow");
+  const { manager } = makeManager();
+  const started = await manager.start({
+    prompt,
+    capsule: { actions: ["parallel"] },
+    mergePromptNavigate: true,
+    autoTask: true,
+  });
+  assert.equal(started.autoTask, true);
+  assert.deepEqual(started.capsule.origins, []);
+  assert.ok(started.capsule.navigateOrigins.includes("github.com"));
+  assert.ok(started.capsule.navigateOrigins.includes("coolify.io"));
+  assert.ok(started.capsule.navigateUrls.includes("https://github.com/coollabsio/coolify"));
+  assert.ok(started.capsule.navigateUrls.includes("https://coolify.io/"));
+  assert.equal(started.capsule.actions.includes("publish"), false);
+  assert.equal(started.capsule.actions.includes("shell"), false);
+  await manager.cancel(started.id);
+  console.log("PASS auto_task capsule merges subtask URLs without escalating shell or publish");
+}
+
+{
+  const parent = { actions: ["read", "navigate", "input"], origins: ["site-a.com"] };
+  const child = mergeAutoTaskCapsule(parent, "阅读 https://site-b.com/docs 的说明");
+  assert.deepEqual(child.origins, ["site-a.com"]);
+  assert.deepEqual(child.urls, []);
+  assert.ok(child.navigateOrigins.includes("site-b.com"));
+  assert.ok(child.navigateUrls.includes("https://site-b.com/docs"));
+  assert.equal(child.actions.includes("shell"), false);
+  assert.equal(child.actions.includes("publish"), false);
+  assert.equal(child.actions.includes("write"), false);
+  const target = "https://site-b.com/docs";
+  const open = decideToolCall({ toolName: "open_tab", args: { url: target }, capsule: child, attended: false });
+  const hop = decideToolCall({ toolName: "navigate_tab", args: { url: target }, capsule: child, attended: false });
+  const typed = decideToolCall({
+    toolName: "act_element",
+    args: { action: "fill", value: "secret", index: 1 },
+    targetUrl: target,
+    capsule: child,
+    attended: false,
+  });
+  const input = decideToolCall({ toolName: "fill", args: { value: "secret" }, targetUrl: target, capsule: child, attended: false });
+  assert.equal(open.decision, "allow");
+  assert.equal(hop.decision, "allow");
+  assert.equal(typed.decision, "deny");
+  assert.equal(input.decision, "deny");
+  assert.equal(capsuleCovers(child, { toolName: "open_tab", args: { url: target } }).covered, true);
+  assert.equal(capsuleCovers(child, { toolName: "act_element", args: { action: "fill" }, targetUrl: target }).covered, false);
+
+  const { manager: noParentMgr } = makeManager();
+  const noParent = await noParentMgr.start({
+    prompt: "打开 https://site-b.com/docs 并填写表单提交",
+    mergePromptNavigate: true,
+    autoTask: true,
+  });
+  assert.deepEqual(noParent.capsule.origins, [], "omitted parent capsule must not promote child prompt origins");
+  assert.equal(noParent.capsule.actions.includes("input"), false, "omitted parent capsule must not grant input from child prompt");
+  assert.ok(noParent.capsule.navigateOrigins.includes("site-b.com"));
+  assert.equal(
+    decideToolCall({ toolName: "act_element", args: { action: "fill", value: "x" }, targetUrl: "https://site-b.com/docs", capsule: noParent.capsule, attended: false }).decision,
+    "deny",
+  );
+  assert.equal(
+    decideToolCall({ toolName: "open_tab", args: { url: "https://site-b.com/docs" }, capsule: noParent.capsule, attended: false }).decision,
+    "allow",
+  );
+  await noParentMgr.cancel(noParent.id);
+  console.log("PASS subtask URLs navigate without widening input");
+}
+
+{
+  const previousChrome = globalThis.chrome;
+  globalThis.chrome = {
+    tabs: {
+      get: async (id) => ({ id, windowId: 4, url: "about:blank" }),
+    },
+  };
+  try {
+    const { createSwRun, FORBIDDEN_DELEGATE_TOOLS } = await import("../lib/agent/delegate-sw.js");
+    assert.deepEqual([...FORBIDDEN_DELEGATE_TOOLS].sort(), ["hub_delegate", "hub_propose_delegate", "hub_read_output", "hub_send_message"]);
+    const settings = { text: { baseUrl: "http://127.0.0.1:11434/v1", model: "m", apiKey: "" }, nativeShell: false };
+    const capsule = mergeAutoTaskCapsule({ actions: ["parallel"] }, "打开 https://github.com/coollabsio/coolify");
+    const blank = await createSwRun({
+      task: {
+        id: "sw-blank",
+        prompt: "打开 https://github.com/coollabsio/coolify",
+        windowId: 4,
+        tabId: 7,
+        sourceUrl: "about:blank",
+        requesterWindowId: 1,
+        autoTask: true,
+        ephemeral: true,
+        blankTabId: 7,
+        capsule,
+        agentName: "",
+      },
+      settings,
+      signal: new AbortController().signal,
+    });
+    const names = new Set(blank.activeTools(blank.tools).map((tool) => tool.name));
+    assert.ok(names.has("open_tab") || names.has("navigate_tab"), [...names].join(","));
+    assert.equal(names.has("run_js"), false);
+    assert.match(blank.systemPrompt, /空白页/);
+    assert.match(blank.systemPrompt, /不要对它调用 extract_page/);
+    assert.match(blank.systemPrompt, /open_tab|navigate_tab/);
+    const newtab = await createSwRun({
+      task: {
+        id: "sw-newtab",
+        prompt: "读 https://coolify.io/ 的首页",
+        windowId: 4,
+        tabId: 8,
+        sourceUrl: "chrome://newtab/",
+        requesterWindowId: 1,
+        autoTask: true,
+        capsule,
+        agentName: "",
+      },
+      settings,
+      signal: new AbortController().signal,
+    });
+    const newtabNames = new Set(newtab.activeTools(newtab.tools).map((tool) => tool.name));
+    assert.ok(newtabNames.has("navigate_tab") || newtabNames.has("open_tab"));
+    assert.equal(newtabNames.has("run_js"), false);
+    assert.match(newtab.systemPrompt, /chrome:\/\/newtab/);
+  } finally {
+    globalThis.chrome = previousChrome;
+  }
+  console.log("PASS blank auto_task mounts open_tab on turn 1 and does not offer run_js");
 }
 
 console.log("ALL PASS test_agent_delegate");

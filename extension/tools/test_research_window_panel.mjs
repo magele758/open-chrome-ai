@@ -398,3 +398,120 @@ test("settings defaults/normalization and liveLines researchBadge work together"
   const normalBadge = liveLines({ phase: "waiting", elapsedMs: 100, tokens: 0, research: null });
   assert.equal(normalBadge.researchBadge, "");
 });
+
+test("extract_pages without tabIds includes owned research tabs and skips foreign ones", async () => {
+  const env = installIntegrationChrome();
+  const manager = createResearchWindowManager({ chromeApi: env.chrome, cdp: { async detach() {} } });
+  const client = createResearchRunClient({
+    leaseId: "rw-extract",
+    ownerWindowId: 1,
+    mode: "ephemeral",
+    manager,
+    locks: navigator.locks,
+  });
+  const opened = await client.openTab({ url: "https://owned.example/doc" });
+  const foreign = await env.chrome.tabs.create({ windowId: opened.windowId, url: "https://foreign.example/x", active: false });
+  const tools = createAgentTools({
+    researchWindow: client,
+    getWindowId: () => 1,
+    getTabId: () => 10,
+    refreshPack: async () => ({ title: "Current", url: "https://user-current.example/article", text: "owner body" }),
+    settings: defaultSettings(),
+  });
+  const byName = new Map(tools.map((t) => [t.name, t]));
+  const listed = JSON.parse(await byName.get("list_tabs").execute({}));
+  const listedIds = listed.tabs.map((t) => t.id);
+  assert.ok(listedIds.includes(opened.tab.id));
+  assert.ok(!listedIds.includes(foreign.id));
+  assert.equal(listed.tabs.find((t) => t.id === opened.tab.id).research, true);
+
+  const pages = JSON.parse(await byName.get("extract_pages").execute({}));
+  const pageIds = pages.pages.map((p) => p.tabId);
+  assert.ok(pageIds.includes(10), JSON.stringify(pageIds));
+  assert.ok(pageIds.includes(opened.tab.id), JSON.stringify(pageIds));
+  assert.ok(!pageIds.includes(foreign.id), JSON.stringify(pageIds));
+  assert.match(pages.pages.find((p) => p.tabId === opened.tab.id).text, /owned\.example/);
+});
+
+test("open_tab falls back only when the side panel window is unbound", async () => {
+  const env = installIntegrationChrome();
+  const settings = defaultSettings();
+  function clientFor(code) {
+    return createResearchRunClient({
+      leaseId: `rw-${code}`,
+      ownerWindowId: 1,
+      mode: "ephemeral",
+      locks: navigator.locks,
+      sendMessage: async () => ({
+        ok: false,
+        error: code === "PANEL_WINDOW_UNBOUND"
+          ? "侧栏窗口绑定不可用，无法确认研究会话所属窗口。"
+          : "无权访问其他窗口的研究会话。",
+        errorCode: code,
+      }),
+    });
+  }
+  const unboundTools = createAgentTools({
+    researchWindow: clientFor("PANEL_WINDOW_UNBOUND"),
+    getWindowId: () => 1,
+    getTabId: () => 10,
+    settings,
+  });
+  const before = new Set(env.tabs.keys());
+  const opened = JSON.parse(await unboundTools.find((t) => t.name === "open_tab").execute({
+    url: "https://fallback.example/a",
+    active: false,
+  }));
+  const created = [...env.tabs.values()].filter((t) => !before.has(t.id));
+  assert.equal(env.windows.size, 1);
+  assert.equal(created.length, 1);
+  assert.equal(created[0].windowId, 1);
+  assert.equal(created[0].active, false);
+  assert.equal(opened.opened.id, created[0].id);
+  assert.equal(opened.researchWindowId, undefined);
+
+  const scopeTools = createAgentTools({
+    researchWindow: clientFor("WINDOW_SCOPE"),
+    getWindowId: () => 1,
+    getTabId: () => 10,
+    settings,
+  });
+  const tabCount = env.tabs.size;
+  let thrown = null;
+  try {
+    await scopeTools.find((t) => t.name === "open_tab").execute({ url: "https://denied.example/a" });
+  } catch (err) {
+    thrown = err;
+  }
+  assert.equal(thrown?.code, "WINDOW_SCOPE");
+  assert.match(thrown?.message || "", /无权访问/);
+  assert.equal(env.tabs.size, tabCount);
+  assert.equal(env.windows.size, 1);
+});
+
+test("navigate_tab does not mark an existing tab as task-owned", async () => {
+  const env = installIntegrationChrome();
+  const tracked = [];
+  const manager = createResearchWindowManager({ chromeApi: env.chrome, cdp: { async detach() {} } });
+  const client = createResearchRunClient({
+    leaseId: "rw-nav",
+    ownerWindowId: 1,
+    mode: "ephemeral",
+    manager,
+    locks: navigator.locks,
+  });
+  const opened = await client.openTab({ url: "https://owned.example/a" });
+  const tools = createAgentTools({
+    researchWindow: client,
+    getWindowId: () => 1,
+    getTabId: () => 10,
+    refreshPack: async () => ({ title: "Current", url: "https://user-current.example/article", text: "body" }),
+    onOwnedTabCreated: (id) => { tracked.push(id); },
+    settings: defaultSettings(),
+  });
+  const nav = tools.find((t) => t.name === "navigate_tab");
+  await nav.execute({ tabId: 10, url: "https://owner.example/next" });
+  assert.deepEqual(tracked, [], "a user-dragged tab in the task window is not auto-closed");
+  await nav.execute({ tabId: opened.tab.id, url: "https://owned.example/b" });
+  assert.deepEqual(tracked, [], "navigating an existing research tab does not call onOwnedTabCreated");
+});

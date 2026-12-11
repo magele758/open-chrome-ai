@@ -170,7 +170,7 @@ def health_payload():
         'audioAnalysis': True,
         'audioAnalysisVersion': 2,
         'frames': True,
-        'framesVersion': 1,
+        'framesVersion': 2,
         'port': PORT,
         'bins': bins,
         'ready': all(bins.values()),
@@ -907,8 +907,11 @@ def frame_extension(fmt):
     return 'jpg' if fmt == 'jpeg' else 'webp'
 
 
-def normalize_frame_timestamps(value):
-    """Coerce a 1..36 list of finite seconds. Dedup by millisecond, keep first-seen order."""
+def normalize_frame_timestamps(value, *, dedupe=True):
+    """Coerce a 1..36 list of finite seconds. Dedup by millisecond, keep first-seen order.
+
+    dedupe=False keeps every valid entry so each timestamp can pair with its own window.
+    """
     if isinstance(value, (str, bytes)) or not isinstance(value, (list, tuple)):
         raise ValueError('invalid timestamps')
     if not 1 <= len(value) <= FRAME_MAX_COUNT:
@@ -926,21 +929,27 @@ def normalize_frame_timestamps(value):
             raise ValueError('invalid timestamps')
         if not math.isfinite(number) or number < 0:
             raise ValueError('invalid timestamps')
-        key = round(number, 3)
-        if key in seen:
-            continue
-        seen.add(key)
+        if dedupe:
+            key = round(number, 3)
+            if key in seen:
+                continue
+            seen.add(key)
         ordered.append(float(number))
     if not ordered:
         raise ValueError('invalid timestamps')
     return ordered
 
 
-def parse_frame_request(data):
-    timestamps = normalize_frame_timestamps(data.get('timestamps'))
+def frame_encode_options(data):
     width = clamp_frame_int(data.get('width') if 'width' in data else None, FRAME_DEFAULT_WIDTH, FRAME_MIN_WIDTH, FRAME_MAX_WIDTH)
     quality = clamp_frame_int(data.get('quality') if 'quality' in data else None, FRAME_DEFAULT_QUALITY, FRAME_MIN_QUALITY, FRAME_MAX_QUALITY)
     fmt = normalize_frame_format(data.get('format') if 'format' in data else None)
+    return width, quality, fmt
+
+
+def parse_frame_request(data):
+    timestamps = normalize_frame_timestamps(data.get('timestamps'))
+    width, quality, fmt = frame_encode_options(data)
     return timestamps, width, quality, fmt
 
 
@@ -1020,6 +1029,523 @@ def is_blank_image_file(path):
         return std < 8.0 and (dark_ratio > 0.88 or bright_ratio > 0.88)
     except Exception:
         return False
+
+
+STRUCTURED_VISUAL_NEEDS = frozenset({'code', 'slide', 'chart', 'diagram', 'terminal', 'ui'})
+
+
+def _finite_float(value):
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(number):
+        return None
+    return number
+
+
+def _clamp_sample_time(value, duration_sec):
+    moment = _finite_float(value)
+    if moment is None:
+        moment = 0.0
+    moment = max(0.0, moment)
+    duration = _finite_float(duration_sec)
+    if duration is not None and duration > 0:
+        moment = min(moment, max(0.0, duration - 0.1))
+    return moment
+
+
+def settle_sample_times(target_sec, win_start, win_end, visual_need, duration_sec, *, exact=False):
+    """At most four post-cue timestamps inside the window, biased after the spoken cue.
+
+    exact=True returns the clamped target once and does not shift +0.4s..+3s.
+    """
+    if exact:
+        return [round(_clamp_sample_time(target_sec, duration_sec), 3)]
+    target = _finite_float(target_sec)
+    if target is None:
+        target = 0.0
+    lo = _finite_float(win_start)
+    hi = _finite_float(win_end)
+    if lo is None:
+        lo = target - 2.0
+    if hi is None:
+        hi = target + 6.0
+    if hi < lo:
+        lo, hi = hi, lo
+    need = str(visual_need or '').strip().lower()
+    post_lo = max(target + 0.4, lo)
+    if need in STRUCTURED_VISUAL_NEEDS:
+        post_hi = hi
+    else:
+        post_hi = min(hi, max(post_lo, target + 3.0))
+    if post_hi < post_lo:
+        post_hi = post_lo
+    post_lo = _clamp_sample_time(post_lo, duration_sec)
+    post_hi = _clamp_sample_time(max(post_lo, post_hi), duration_sec)
+    span = max(0.0, post_hi - post_lo)
+    raw = (
+        post_lo,
+        post_lo + span * 0.45,
+        post_lo + span * 0.75,
+        post_hi,
+    )
+    seen = set()
+    times = []
+    for value in raw:
+        moment = round(_clamp_sample_time(value, duration_sec), 3)
+        if moment in seen:
+            continue
+        seen.add(moment)
+        times.append(moment)
+        if len(times) >= 4:
+            break
+    if not times:
+        times.append(round(_clamp_sample_time(target, duration_sec), 3))
+    return times
+
+
+def _box_downsample(pixels, width, height, target_w, target_h):
+    out = []
+    for y in range(target_h):
+        y0 = (y * height) // target_h
+        y1 = max(y0 + 1, ((y + 1) * height) // target_h)
+        for x in range(target_w):
+            x0 = (x * width) // target_w
+            x1 = max(x0 + 1, ((x + 1) * width) // target_w)
+            total = 0.0
+            count = 0
+            for yy in range(y0, min(y1, height)):
+                row = yy * width
+                for xx in range(x0, min(x1, width)):
+                    total += pixels[row + xx]
+                    count += 1
+            out.append((total / count) if count else 0.0)
+    return out
+
+
+def _sharp_size(width, height, max_side=64):
+    if width <= max_side and height <= max_side:
+        return width, height
+    if width >= height:
+        return max_side, max(3, int(math.floor((height * max_side) / width + 0.5)))
+    return max(3, int(math.floor((width * max_side) / height + 0.5))), max_side
+
+
+def _laplacian_stats(gray, width, height):
+    if width < 3 or height < 3:
+        return 0.0, 0.0
+    sum_v = 0.0
+    sum_sq = 0.0
+    hot = 0
+    count = 0
+    for y in range(1, height - 1):
+        row = y * width
+        for x in range(1, width - 1):
+            index = row + x
+            value = gray[index - width] + gray[index - 1] - 4.0 * gray[index] + gray[index + 1] + gray[index + width]
+            sum_v += value
+            sum_sq += value * value
+            if abs(value) > 24.0:
+                hot += 1
+            count += 1
+    if not count:
+        return 0.0, 0.0
+    mean = sum_v / count
+    variance = max(0.0, sum_sq / count - mean * mean)
+    return variance, hot / count
+
+
+def _structure_ratio(gray, width, height):
+    tiles = 8
+    hot = 0
+    for ty in range(tiles):
+        y0 = (ty * height) // tiles
+        y1 = max(y0 + 1, ((ty + 1) * height) // tiles)
+        for tx in range(tiles):
+            x0 = (tx * width) // tiles
+            x1 = max(x0 + 1, ((tx + 1) * width) // tiles)
+            tile_w = x1 - x0
+            tile_h = y1 - y0
+            if tile_w < 3 or tile_h < 3:
+                continue
+            tile = []
+            for yy in range(y0, y1):
+                row = yy * width
+                tile.extend(gray[row + x0:row + x1])
+            variance, _edge = _laplacian_stats(tile, tile_w, tile_h)
+            if variance >= 12.0:
+                hot += 1
+    return hot / float(tiles * tiles)
+
+
+def _dhash_hex(pixels, width, height):
+    small = _box_downsample(pixels, width, height, 9, 8)
+    bits = 0
+    for y in range(8):
+        for x in range(8):
+            left = small[y * 9 + x]
+            right = small[y * 9 + x + 1]
+            bits = (bits << 1) | (1 if left > right else 0)
+    return f'{bits & ((1 << 64) - 1):016x}'
+
+
+def _block_grid_3x3(pixels, width, height):
+    means = _box_downsample(pixels, width, height, 3, 3)
+    grid = []
+    for value in means:
+        level = int(max(0, min(255, round(value / 16.0) * 16)))
+        grid.append(level)
+    return grid
+
+
+def score_gray_frame(raw, width, height):
+    """Lightweight luma metrics for one grayscale buffer. Pure Python, no extra deps."""
+    width = int(width or 0)
+    height = int(height or 0)
+    count = width * height
+    pixels = list(raw[:count]) if raw is not None else []
+    empty = {
+        'lumaMean': 0.0,
+        'darkRatio': 0.0,
+        'brightRatio': 0.0,
+        'sharpness': 0.0,
+        'edgeDensity': 0.0,
+        'structureRatio': 0.0,
+        'isBlackOrBlank': True,
+        'isBlurry': False,
+        'dHash64': '0' * 16,
+        'blockGrid': [0] * 9,
+    }
+    if width < 1 or height < 1 or len(pixels) < count:
+        return empty
+    total = float(sum(pixels))
+    mean = total / count
+    variance = sum((px - mean) ** 2 for px in pixels) / count
+    std = math.sqrt(variance)
+    dark_ratio = sum(1 for px in pixels if px <= 16) / count
+    bright_ratio = sum(1 for px in pixels if px >= 240) / count
+    sharp_w, sharp_h = _sharp_size(width, height)
+    if sharp_w == width and sharp_h == height:
+        gray = [float(px) for px in pixels]
+    else:
+        gray = _box_downsample(pixels, width, height, sharp_w, sharp_h)
+    sharpness, edge_density = _laplacian_stats(gray, sharp_w, sharp_h)
+    structure = _structure_ratio(gray, sharp_w, sharp_h)
+    blank = std < 8.0 and (dark_ratio > 0.88 or bright_ratio > 0.88)
+    return {
+        'lumaMean': round(mean, 4),
+        'darkRatio': round(dark_ratio, 4),
+        'brightRatio': round(bright_ratio, 4),
+        'sharpness': round(sharpness, 4),
+        'edgeDensity': round(edge_density, 4),
+        'structureRatio': round(structure, 4),
+        'isBlackOrBlank': bool(blank),
+        'isBlurry': bool((not blank) and sharpness < 12.0),
+        'dHash64': _dhash_hex(pixels, width, height),
+        'blockGrid': _block_grid_3x3(pixels, width, height),
+    }
+
+
+def score_image_file(path):
+    """Decode a 64x64 gray preview with ffmpeg. Never raises; returns None when unavailable."""
+    binary = find_executable('ffmpeg')
+    if not binary:
+        return None
+    try:
+        proc = subprocess.run(
+            [binary, '-nostdin', '-v', 'error', '-i', str(path), '-vf', 'scale=64:64,format=gray', '-f', 'rawvideo', 'pipe:1'],
+            check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=5,
+        )
+    except Exception:
+        return None
+    raw = proc.stdout or b''
+    if proc.returncode != 0 or len(raw) < 64 * 64:
+        return None
+    return score_gray_frame(raw[:64 * 64], 64, 64)
+
+
+def _grid_diff_ratio(grid_a, grid_b, threshold=10.0):
+    if not grid_a or not grid_b or len(grid_a) != len(grid_b):
+        return 1.0
+    different = sum(1 for left, right in zip(grid_a, grid_b) if abs(float(left) - float(right)) > threshold)
+    return different / float(len(grid_a))
+
+
+def pick_settled(candidates):
+    """Sharpest non-blank settled frame. Later stable structure beats a sharp mid-fade."""
+    usable = []
+    for item in candidates or []:
+        if not isinstance(item, dict):
+            continue
+        if item.get('ok') is False and not item.get('timestampSec') and item.get('timestampSec') != 0:
+            continue
+        if item.get('isBlackOrBlank') or item.get('blank'):
+            continue
+        if item.get('ok') is False and not item.get('sharpness') and not item.get('structureRatio'):
+            continue
+        usable.append(item)
+    if not usable:
+        return None
+    ordered = sorted(usable, key=lambda item: float(item.get('timestampSec') if item.get('timestampSec') is not None else item.get('tSec') or 0))
+    diffs = [1.0] * len(ordered)
+    for index in range(1, len(ordered)):
+        diffs[index] = _grid_diff_ratio(ordered[index - 1].get('blockGrid'), ordered[index].get('blockGrid'))
+    stable = [False] * len(ordered)
+    fade = [False] * len(ordered)
+    for index in range(1, len(ordered)):
+        limit = 0.03 if len(ordered[index].get('blockGrid') or []) >= 64 else 0.17
+        if diffs[index] < limit:
+            stable[index] = True
+            stable[index - 1] = True
+    for index in range(1, len(ordered) - 1):
+        limit = 0.08 if len(ordered[index].get('blockGrid') or []) >= 64 else 0.22
+        if diffs[index] >= limit and diffs[index + 1] >= limit and not stable[index]:
+            fade[index] = True
+    any_stable = any(stable)
+    best = None
+    best_key = None
+    for index, item in enumerate(ordered):
+        if fade[index] and any_stable:
+            continue
+        sharp = float(item.get('sharpness') or 0)
+        structure = float(item.get('structureRatio') or 0)
+        blurry = bool(item.get('isBlurry')) or (sharp < 12.0 and structure < 0.02)
+        moment = float(item.get('timestampSec') if item.get('timestampSec') is not None else item.get('tSec') or 0)
+        key = (
+            0 if blurry else 1,
+            0 if fade[index] else 1,
+            1 if stable[index] else 0,
+            round(structure, 6),
+            round(sharp, 6),
+            moment,
+        )
+        if best_key is None or key > best_key:
+            best_key = key
+            best = item
+    return best
+
+
+def normalize_frame_windows(value, timestamps):
+    if value is None:
+        return None
+    if isinstance(value, (str, bytes)) or not isinstance(value, (list, tuple)):
+        raise ValueError('invalid windows')
+    if len(value) != len(timestamps):
+        raise ValueError('invalid windows')
+    windows = []
+    for item, target in zip(value, timestamps):
+        if not isinstance(item, dict):
+            raise ValueError('invalid windows')
+        start = item.get('windowStartSec', item.get('start'))
+        end = item.get('windowEndSec', item.get('end'))
+        if isinstance(start, bool) or isinstance(end, bool):
+            raise ValueError('invalid windows')
+        start_n = _finite_float(start) if start is not None else None
+        end_n = _finite_float(end) if end is not None else None
+        if start is not None and start_n is None:
+            raise ValueError('invalid windows')
+        if end is not None and end_n is None:
+            raise ValueError('invalid windows')
+        if start_n is not None and end_n is not None and start_n > end_n:
+            raise ValueError('invalid windows')
+        window_target = item.get('targetSec', target)
+        if isinstance(window_target, bool):
+            raise ValueError('invalid windows')
+        target_n = _finite_float(window_target)
+        if target_n is None:
+            target_n = float(target)
+        visual = item.get('visualNeed')
+        label = item.get('label')
+        normalized = {
+            'targetSec': target_n,
+            'windowStartSec': start_n,
+            'windowEndSec': end_n,
+        }
+        if isinstance(visual, str) and visual.strip():
+            normalized['visualNeed'] = visual.strip()
+        if isinstance(label, str) and label.strip():
+            normalized['label'] = label.strip()
+        if item.get('exact') is True:
+            normalized['exact'] = True
+        windows.append(normalized)
+    return windows
+
+
+def dedupe_aligned_frame_slots(timestamps, windows):
+    """Drop a later slot only when its millisecond, window, and exact identity already occurred.
+
+    Identity is round(timestamp, 3) plus windowStartSec, windowEndSec, visualNeed, and exact.
+    The same timestamp with a different window or exact flag is kept. Lengths stay equal.
+    """
+    if len(timestamps) != len(windows):
+        raise ValueError('invalid windows')
+    seen = set()
+    kept_times = []
+    kept_windows = []
+    for timestamp, window in zip(timestamps, windows):
+        identity = (
+            round(float(timestamp), 3),
+            round(float(window.get('targetSec', timestamp)), 3),
+            window.get('windowStartSec'),
+            window.get('windowEndSec'),
+            window.get('visualNeed'),
+            bool(window.get('exact')),
+        )
+        if identity in seen:
+            continue
+        seen.add(identity)
+        kept_times.append(float(timestamp))
+        kept_windows.append(window)
+    if not kept_times:
+        raise ValueError('invalid timestamps')
+    return kept_times, kept_windows
+
+
+def normalize_frame_discover(value):
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise ValueError('invalid discover')
+    enabled = bool(value.get('enabled'))
+    raw_peaks = value.get('maxPeaks', 8)
+    if isinstance(raw_peaks, bool):
+        raise ValueError('invalid discover')
+    try:
+        max_peaks = int(raw_peaks)
+    except (TypeError, ValueError):
+        raise ValueError('invalid discover')
+    max_peaks = max(1, min(24, max_peaks))
+    duration = _finite_float(value.get('durationSec'))
+    return {'enabled': enabled, 'maxPeaks': max_peaks, 'durationSec': duration}
+
+
+def discover_visual_peaks(source_path, duration_sec, max_peaks=8):
+    """Best-effort low-res structure peaks. Empty on any failure; never raises."""
+    try:
+        duration = float(duration_sec or 0)
+        peaks_wanted = max(1, min(24, int(max_peaks or 8)))
+    except (TypeError, ValueError):
+        return []
+    if not math.isfinite(duration) or duration <= 1 or not source_path or not Path(source_path).is_file():
+        return []
+    binary = find_executable('ffmpeg')
+    if not binary:
+        return []
+    probes = min(12, max(6, peaks_wanted * 2))
+    deadline = time.monotonic() + 8.0
+    scored = []
+    for index in range(probes):
+        if time.monotonic() > deadline:
+            break
+        moment = round(duration * (index + 1) / (probes + 1), 3)
+        try:
+            proc = subprocess.run(
+                [binary, '-nostdin', '-v', 'error', '-ss', f'{moment:.3f}', '-i', str(source_path), '-frames:v', '1', '-vf', 'scale=96:54,format=gray', '-f', 'rawvideo', 'pipe:1'],
+                check=False,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=2,
+            )
+        except Exception:
+            continue
+        raw = proc.stdout or b''
+        if proc.returncode != 0 or len(raw) < 96 * 54:
+            continue
+        metrics = score_gray_frame(raw[:96 * 54], 96, 54)
+        metrics['timestampSec'] = moment
+        metrics['width'] = 96
+        metrics['height'] = 54
+        scored.append(metrics)
+    found = []
+    for index in range(1, len(scored) - 1):
+        cur = scored[index]
+        prev = scored[index - 1]
+        nxt = scored[index + 1]
+        if cur.get('isBlackOrBlank') or cur.get('structureRatio', 0) < 0.08:
+            continue
+        if cur['structureRatio'] < prev.get('structureRatio', 0) or cur['structureRatio'] < nxt.get('structureRatio', 0):
+            continue
+        if _grid_diff_ratio(prev.get('blockGrid'), cur.get('blockGrid')) < 0.22 and _grid_diff_ratio(cur.get('blockGrid'), nxt.get('blockGrid')) < 0.22:
+            continue
+        found.append({
+            'timestampSec': cur['timestampSec'],
+            'score': round(float(cur.get('structureRatio') or 0), 4),
+            'width': 96,
+            'height': 54,
+            'sharpness': cur.get('sharpness'),
+            'structureRatio': cur.get('structureRatio'),
+            'dHash64': cur.get('dHash64'),
+            'blockGrid': cur.get('blockGrid'),
+        })
+    found.sort(key=lambda item: item.get('score') or 0, reverse=True)
+    deduped = []
+    for item in found:
+        if any(abs(item['timestampSec'] - kept['timestampSec']) < 8 for kept in deduped):
+            continue
+        deduped.append(item)
+        if len(deduped) >= peaks_wanted:
+            break
+    return deduped
+
+
+def _attach_discovered(job, source_path, duration_sec):
+    spec = job.get('frameDiscover')
+    if not isinstance(spec, dict) or not spec.get('enabled'):
+        return
+    try:
+        peaks = discover_visual_peaks(source_path, spec.get('durationSec') or duration_sec, spec.get('maxPeaks') or 8)
+    except Exception:
+        peaks = []
+    job['discovered'] = peaks if isinstance(peaks, list) else []
+
+
+def _metric_fields(score, requested, actual):
+    if not isinstance(score, dict):
+        return {'timestampSec': round(float(actual), 3), 'settledOffsetSec': round(float(actual) - float(requested), 3)}
+    return {
+        'timestampSec': round(float(actual), 3),
+        'settledOffsetSec': round(float(actual) - float(requested), 3),
+        'lumaMean': score.get('lumaMean'),
+        'darkRatio': score.get('darkRatio'),
+        'brightRatio': score.get('brightRatio'),
+        'sharpness': score.get('sharpness'),
+        'edgeDensity': score.get('edgeDensity'),
+        'structureRatio': score.get('structureRatio'),
+        'isBlackOrBlank': bool(score.get('isBlackOrBlank')),
+        'isBlurry': bool(score.get('isBlurry')),
+        'dHash64': score.get('dHash64'),
+        'blockGrid': score.get('blockGrid'),
+    }
+
+
+def build_settled_frame_ffmpeg_args(src, out_path, timestamp, width, quality, fmt):
+    """Fast input seek, then a short output seek so the decoded frame is the requested sample."""
+    fmt = normalize_frame_format(fmt)
+    width = clamp_frame_int(width, FRAME_DEFAULT_WIDTH, FRAME_MIN_WIDTH, FRAME_MAX_WIDTH)
+    quality = clamp_frame_int(quality, FRAME_DEFAULT_QUALITY, FRAME_MIN_QUALITY, FRAME_MAX_QUALITY)
+    moment = max(0.0, float(timestamp))
+    coarse = max(0.0, moment - 0.5)
+    fine = max(0.0, moment - coarse)
+    args = [
+        ffmpeg_bin(), '-nostdin', '-y', '-v', 'error',
+        '-ss', f'{coarse:.3f}',
+        '-i', str(src),
+        '-ss', f'{fine:.3f}',
+        '-frames:v', '1',
+        '-vf', f"scale='min({width},iw)':-2",
+    ]
+    if fmt == 'jpeg':
+        args.extend(['-q:v', str(jpeg_qscale(quality))])
+    else:
+        args.extend(['-c:v', 'libwebp', '-quality', str(quality)])
+    args.append(str(out_path))
+    return args
 
 
 def build_frame_ffmpeg_args(src, out_path, timestamp, width, quality, fmt, headers=None):
@@ -1242,7 +1768,215 @@ def _append_frame(job, entry, total):
         job['framesProgress'] = {'completed': len(frames), 'total': total}
 
 
+def extract_settled_frames(job, url, media_url, timestamps, width, quality, fmt):
+    """One cached <=720p download, then local accurate seeks and a settled pick per window."""
+    source_path = None
+    try:
+        windows = list(job.get('frameWindows') or [])
+        timestamps = normalize_frame_timestamps(timestamps, dedupe=not windows)
+        width = clamp_frame_int(width, FRAME_DEFAULT_WIDTH, FRAME_MIN_WIDTH, FRAME_MAX_WIDTH)
+        quality = clamp_frame_int(quality, FRAME_DEFAULT_QUALITY, FRAME_MIN_QUALITY, FRAME_MAX_QUALITY)
+        fmt = normalize_frame_format(fmt)
+        ext = frame_extension(fmt)
+        mime = FRAME_MIME[ext]
+        total = len(timestamps)
+        job['frameFormat'] = fmt
+        job['frameExt'] = ext
+        job['frames'] = []
+        job['framesProgress'] = {'completed': 0, 'total': total}
+        targets = download_targets(url, media_url)
+        if not targets:
+            raise RuntimeError('未找到可下载的媒体地址。')
+        root = Path(job['dir'])
+        info = None
+        target = None
+        last_error = None
+        for candidate in targets:
+            if job['cancel'].is_set():
+                return
+            try:
+                info = probe_media(job, candidate)
+                target = candidate
+                break
+            except Exception as exc:
+                last_error = exc
+                if '直播' in str(exc) or '单个视频' in str(exc):
+                    raise
+                log_event({'event': 'media.target-fallback', 'stage': 'probe', 'reason': str(exc)})
+        if not target:
+            raise last_error or RuntimeError('媒体提取失败：链接已失效或格式不受支持。请更新 yt-dlp 后重试。')
+        duration_s = float(info.get('duration') or 0)
+        if duration_s > 0:
+            job['duration'] = duration_s
+        source_path = download_frame_source(job, target, root)
+        if job['cancel'].is_set():
+            return
+        success = 0
+        slot_cache = {}
+        for index, requested in enumerate(timestamps):
+            if job['cancel'].is_set():
+                return
+            window = windows[index] if index < len(windows) and isinstance(windows[index], dict) else {}
+            slot_key = (
+                round(float(requested), 3),
+                round(float(window.get('targetSec', requested)), 3),
+                window.get('windowStartSec', window.get('start')),
+                window.get('windowEndSec', window.get('end')),
+                window.get('visualNeed'),
+                bool(window.get('exact')),
+            )
+            cached = slot_cache.get(slot_key)
+            if cached is not None:
+                cached_entry, cached_path = cached
+                entry = dict(cached_entry)
+                entry['index'] = index
+                if entry.get('ok') and cached_path is not None and cached_path.is_file():
+                    out_path = root / f'frame-{index:05d}.{ext}'
+                    shutil.copy2(cached_path, out_path)
+                    success += 1
+                _append_frame(job, entry, total)
+                continue
+            moments = settle_sample_times(
+                window.get('targetSec', requested),
+                window.get('windowStartSec', window.get('start')),
+                window.get('windowEndSec', window.get('end')),
+                window.get('visualNeed'),
+                duration_s,
+                exact=bool(window.get('exact')),
+            )
+            cand_paths = []
+            picked = []
+            requested_sec = round(float(requested), 3)
+            entry = {
+                'index': index,
+                'requestedSec': requested_sec,
+                'actualSec': moments[-1] if moments else requested_sec,
+                'timestampSec': moments[-1] if moments else requested_sec,
+                'ok': False,
+                'error': 'frame-failed',
+            }
+            try:
+                for ordinal, moment in enumerate(moments):
+                    if job['cancel'].is_set():
+                        return
+                    cand = root / f'cand-{index:05d}-{ordinal}.{ext}'
+                    cand_paths.append(cand)
+                    try:
+                        try:
+                            run(job, build_settled_frame_ffmpeg_args(str(source_path), cand, moment, width, quality, fmt))
+                        except Exception as exc:
+                            message = str(exc).lower()
+                            if fmt == 'webp' and not job['cancel'].is_set() and ('libwebp' in message or 'encoder' in message) and not ffmpeg_has_webp_encoder():
+                                fmt = 'jpeg'
+                                ext = frame_extension(fmt)
+                                mime = FRAME_MIME[ext]
+                                job['frameFormat'] = fmt
+                                job['frameExt'] = ext
+                                cand = root / f'cand-{index:05d}-{ordinal}.{ext}'
+                                cand_paths.append(cand)
+                                run(job, build_settled_frame_ffmpeg_args(str(source_path), cand, moment, width, quality, fmt))
+                            else:
+                                raise
+                        if not cand.is_file() or cand.stat().st_size <= 0:
+                            continue
+                        try:
+                            pixel_w, pixel_h = read_image_size(cand, job)
+                        except Exception:
+                            pixel_w, pixel_h = 0, 0
+                        score = score_image_file(cand)
+                        blank = is_blank_image_file(cand) or bool(score and score.get('isBlackOrBlank'))
+                        row = {
+                            'timestampSec': round(float(moment), 3),
+                            'path': cand,
+                            'ok': not blank,
+                            'blank': blank,
+                            'isBlackOrBlank': blank,
+                            'width': pixel_w,
+                            'height': pixel_h,
+                        }
+                        if isinstance(score, dict):
+                            row.update(score)
+                            row['isBlackOrBlank'] = blank or bool(score.get('isBlackOrBlank'))
+                            row['blank'] = row['isBlackOrBlank']
+                            row['ok'] = not row['blank']
+                        picked.append(row)
+                    except Exception as exc:
+                        if job['cancel'].is_set():
+                            raise
+                        log_event({'event': 'media.frame-candidate', 'reason': sanitize_event_error(exc)})
+                winner = pick_settled(picked)
+                out_path = root / f'frame-{index:05d}.{ext}'
+                if winner is None:
+                    entry = {
+                        'index': index,
+                        'requestedSec': requested_sec,
+                        'actualSec': moments[-1] if moments else requested_sec,
+                        'timestampSec': moments[-1] if moments else requested_sec,
+                        'ok': False,
+                        'blank': True,
+                        'isBlackOrBlank': True,
+                        'error': 'blank-frame',
+                    }
+                else:
+                    actual = round(float(winner.get('timestampSec') or requested_sec), 3)
+                    src_path = Path(winner['path'])
+                    out_path.unlink(missing_ok=True)
+                    if src_path.is_file():
+                        os.replace(src_path, out_path)
+                    if not out_path.is_file() or out_path.stat().st_size <= 0:
+                        raise RuntimeError('关键帧为空')
+                    entry = {
+                        'index': index,
+                        'requestedSec': requested_sec,
+                        'actualSec': actual,
+                        'width': int(winner.get('width') or 0),
+                        'height': int(winner.get('height') or 0),
+                        'bytes': out_path.stat().st_size,
+                        'mime': mime,
+                        'ok': True,
+                    }
+                    entry.update(_metric_fields(winner, requested_sec, actual))
+                    entry['isBlackOrBlank'] = False
+                    entry['blank'] = False
+                    success += 1
+            finally:
+                for path in cand_paths:
+                    try:
+                        if path.is_file():
+                            path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+            cached_out = root / f'frame-{index:05d}.{ext}'
+            slot_cache[slot_key] = (dict(entry), cached_out if entry.get('ok') and cached_out.is_file() else None)
+            _append_frame(job, entry, total)
+        if job['cancel'].is_set():
+            return
+        _attach_discovered(job, source_path, duration_s)
+        if success <= 0:
+            job.update(status='error', error='关键帧提取失败。')
+            log_event('media.job-error', jobId=job.get('id'), error='关键帧提取失败。')
+        else:
+            job['status'] = 'ready'
+    except Exception as exc:
+        if not job['cancel'].is_set():
+            if any(item.get('ok') for item in job.get('frames') or []):
+                job['status'] = 'ready'
+            else:
+                job.update(status='error', error=str(exc))
+            log_event('media.job-error', jobId=job.get('id'), error=sanitize_event_error(exc))
+    finally:
+        if source_path is not None:
+            try:
+                Path(source_path).unlink(missing_ok=True)
+            except OSError:
+                pass
+        if job['cancel'].is_set():
+            shutil.rmtree(job['dir'], ignore_errors=True)
+
+
 def extract_frames(job, url, media_url, timestamps, width, quality, fmt):
+    if job.get('frameWindows'):
+        return extract_settled_frames(job, url, media_url, timestamps, width, quality, fmt)
     source_path = None
     try:
         timestamps = normalize_frame_timestamps(timestamps)
@@ -1383,6 +2117,7 @@ def extract_frames(job, url, media_url, timestamps, width, quality, fmt):
             cursor += 1
         if job['cancel'].is_set():
             return
+        _attach_discovered(job, source_path, duration_s)
         if success <= 0:
             job.update(status='error', error='关键帧提取失败。')
             log_event('media.job-error', jobId=job.get('id'), error='关键帧提取失败。')
@@ -1520,7 +2255,17 @@ class Handler(BaseHTTPRequestHandler):
             purpose = data.get('purpose', 'audio')
             if purpose not in ('audio', 'transcript', 'frames'):
                 raise ValueError('Invalid purpose')
-            frame_request = parse_frame_request(data) if purpose == 'frames' else None
+            frame_windows = None
+            frame_discover = None
+            if purpose == 'frames' and 'windows' in data and data.get('windows') is not None:
+                raw_timestamps = normalize_frame_timestamps(data.get('timestamps'), dedupe=False)
+                frame_windows = normalize_frame_windows(data.get('windows'), raw_timestamps)
+                width, quality, fmt = frame_encode_options(data)
+                frame_request = (raw_timestamps, width, quality, fmt)
+            else:
+                frame_request = parse_frame_request(data) if purpose == 'frames' else None
+            if frame_request is not None and 'discover' in data and data.get('discover') is not None:
+                frame_discover = normalize_frame_discover(data.get('discover'))
             with LOCK:
                 purposes = FRAME_PURPOSES if purpose == 'frames' else AUDIO_PURPOSES
                 if active_job_count(purposes) >= MAX_ACTIVE_JOBS:
@@ -1533,6 +2278,10 @@ class Handler(BaseHTTPRequestHandler):
                     job['frameExt'] = frame_extension(fmt)
                     job['frames'] = []
                     job['framesProgress'] = {'completed': 0, 'total': len(timestamps)}
+                    if frame_windows is not None:
+                        job['frameWindows'] = frame_windows
+                    if frame_discover is not None:
+                        job['frameDiscover'] = frame_discover
                 JOBS[key] = job
             if frame_request:
                 threading.Thread(target=extract_frames, args=(job, data['url'], data.get('mediaUrl'), *frame_request), daemon=True).start()
@@ -1566,7 +2315,10 @@ class Handler(BaseHTTPRequestHandler):
         if len(pieces) == 3 and pieces[2] == 'subtitles':
             return self.reply(200, {'subtitles': job.get('subtitles') or []})
         if len(pieces) == 2:
-            return self.reply(200, {k: job[k] for k in ('id', 'status', 'error', 'duration', 'parts', 'subtitles', 'subtitlesComplete', 'frames', 'framesProgress') if k in job})
+            payload = {k: job[k] for k in ('id', 'status', 'error', 'duration', 'parts', 'subtitles', 'subtitlesComplete', 'frames', 'framesProgress') if k in job}
+            if 'discovered' in job:
+                payload['discovered'] = job['discovered']
+            return self.reply(200, payload)
         if len(pieces) == 4 and pieces[2] == 'frame' and pieces[3].isdigit():
             return self.reply_frame(job, int(pieces[3]))
         if len(pieces) == 4 and pieces[2] in ('audio', 'background') and pieces[3].isdigit() and job['status'] == 'ready':

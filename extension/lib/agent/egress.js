@@ -5,6 +5,13 @@
  * 纯函数，侧栏拦截器与 bridge 共用；超出即 EGRESS_NOT_ALLOWED。
  */
 import { isUrlAllowed } from "../bridge/policy.js";
+import {
+  BUILTIN_MULTI_PLATFORM_IDS,
+  canonicalPlatformId,
+  parseExplicitSourceUrl,
+  willReadArticleSourceTab,
+} from "../../flows/article-publish/contracts.js";
+import { DEFAULT_DOOCS_URL_INCLUDES, splitArticlePlatforms } from "../../flows/article-publish/doocs-source.js";
 import { hostMatchesDomain, platformDomains } from "./trust/capsule.js";
 import { TAINT_HIGH, taintLevel } from "./trust/taint.js";
 import { urlHost, urlOrigin } from "./trust/tool-classes.js";
@@ -37,6 +44,14 @@ export function buildEgressPolicy({ capsule = null, tokenEgress = [], sourceUrl 
       if (includeSource && origin === source) return true;
       if (includeApproved && approved.has(origin)) return true;
       return false;
+    },
+    isNavigateAllowed(url) {
+      if (this.isAllowed(url)) return true;
+      const raw = String(url || "");
+      const target = /^[a-z][a-z0-9+.-]*:/i.test(raw) ? raw : `https://${raw}`;
+      const host = urlHost(target);
+      if (!host) return false;
+      return (capsule?.navigateOrigins || []).some((d) => hostMatchesDomain(host, d));
     },
   };
 }
@@ -104,6 +119,111 @@ export function shellNetworkDestinations(command) {
 }
 
 const INPUT_DATA_TOOLS = new Set(["fill", "trusted_type", "paste_into_page"]);
+const BUILTIN_NON_WECHAT = new Set(BUILTIN_MULTI_PLATFORM_IDS);
+
+function doocsPageUrl(args) {
+  const rawHost = String(args?.tabUrlIncludes || DEFAULT_DOOCS_URL_INCLUDES).trim() || DEFAULT_DOOCS_URL_INCLUDES;
+  return parseExplicitSourceUrl(rawHost);
+}
+
+function checkArticleSourceEgress(toolName, args, allowed, where, { sourceTabUrl = "" } = {}) {
+  if (!willReadArticleSourceTab(toolName, args)) return { ok: true };
+  if (args?.sourceTabId != null) {
+    if (!sourceTabUrl) {
+      return hit("input", "", "按标签 ID 读取源页时无法确认来源站点，已拦截");
+    }
+    if (!allowed(sourceTabUrl)) {
+      return hit("input", sourceTabUrl, `源标签页 ${where(sourceTabUrl)} 不在声明的目的地里`);
+    }
+    return { ok: true };
+  }
+  const srcUrl = doocsPageUrl(args);
+  if (!srcUrl) {
+    return hit("input", "", "源页面匹配规则过于宽泛，无法确定来源站点");
+  }
+  if (!allowed(srcUrl)) {
+    return hit("input", srcUrl, `源页面 ${where(srcUrl)} 不在声明的目的地里`);
+  }
+  return { ok: true };
+}
+
+function classifyNonWechatPlatforms(otherPlatforms) {
+  const builtin = [];
+  const unknown = [];
+  for (const label of otherPlatforms || []) {
+    const id = canonicalPlatformId(label);
+    if (id && BUILTIN_NON_WECHAT.has(id)) builtin.push({ id, label });
+    else unknown.push(label);
+  }
+  return { builtin, unknown };
+}
+
+const PLATFORM_ORIGIN_PROBES = Object.freeze({
+  wechat: ["https://mp.weixin.qq.com/"],
+  zhihu: ["https://zhihu.com/", "https://www.zhihu.com/", "https://zhuanlan.zhihu.com/"],
+  xiaohongshu: ["https://xiaohongshu.com/", "https://creator.xiaohongshu.com/"],
+  bilibili: ["https://bilibili.com/", "https://member.bilibili.com/"],
+  douyin: ["https://douyin.com/", "https://creator.douyin.com/"],
+  juejin: ["https://juejin.cn/"],
+  csdn: ["https://csdn.net/", "https://blog.csdn.net/", "https://editor.csdn.net/"],
+  toutiao: ["https://toutiao.com/", "https://mp.toutiao.com/"],
+  wangyihao: ["https://mp.163.com/", "https://163.com/"],
+});
+
+function platformDestinationAllowed(id, allowed) {
+  const probes = PLATFORM_ORIGIN_PROBES[id];
+  if (probes && probes.some((url) => allowed(url))) return true;
+  const domains = platformDomains(id);
+  return domains.length > 0 && domains.some((d) => allowed(`https://${d}`));
+}
+
+/**
+ * WeChat always needs mp.weixin.qq.com.
+ * Built-in non-WeChat draft calls may stay on an allowed Doocs origin (legacy tests use
+ * localhost:8080 plus 知乎 without zhihu.com). mode=publish never uses that fallback:
+ * each target platform domain must be allowed. Native execute still authorizeUrl's the
+ * real publish URL.
+ */
+function checkArticlePublishEgress(toolName, args, allowed, where, { doocsFallback, sourceTabUrl = "" }) {
+  const sourceCheck = checkArticleSourceEgress(toolName, args, allowed, where, { sourceTabUrl });
+  if (!sourceCheck.ok) return sourceCheck;
+
+  const { hasWechat, otherPlatforms } = splitArticlePlatforms(args?.platforms, { defaultToWechat: true });
+  if (hasWechat && !allowed("https://mp.weixin.qq.com/")) {
+    return hit("input", "https://mp.weixin.qq.com/", "微信公众号草稿写入不在声明的目的地里");
+  }
+  if (!otherPlatforms.length) return { ok: true };
+
+  const { builtin, unknown } = classifyNonWechatPlatforms(otherPlatforms);
+  const publishMode = args?.mode === "publish";
+  const doocsUrl = doocsPageUrl(args);
+  const doocsAllowed = Boolean(doocsUrl) && allowed(doocsUrl);
+  const explicitLegacyDoocs = args?.legacyDoocsCose === true || typeof args?.confirmOtherPlatforms === "boolean";
+
+  if (doocsFallback && explicitLegacyDoocs && !publishMode) {
+    if (!doocsAllowed) {
+      return hit("publish", doocsUrl, `Doocs 多平台发布页 ${where(doocsUrl)} 不在声明的目的地里`);
+    }
+    return { ok: true };
+  }
+
+  for (const item of builtin) {
+    if (!platformDestinationAllowed(item.id, allowed)) {
+      const domains = platformDomains(item.id);
+      return hit("publish", domains[0] ? `https://${domains[0]}/` : "", `发布平台 ${item.label} 不在声明的目的地里`);
+    }
+  }
+  for (const label of unknown) {
+    const id = canonicalPlatformId(label);
+    const domains = platformDomains(id || String(label || "").toLowerCase());
+    if (domains.length > 0 && domains.some((d) => allowed(`https://${d}`))) continue;
+    if (doocsFallback && args?.confirmOtherPlatforms === true) {
+      return hit("publish", doocsUrl, `Doocs 多平台发布页 ${where(doocsUrl)} 不在声明的目的地里`);
+    }
+    return hit("publish", domains[0] ? `https://${domains[0]}/` : doocsUrl, `发布平台 ${label} 不在声明的目的地里`);
+  }
+  return { ok: true };
+}
 
 function hit(channel, destination, reason) {
   return { ok: false, code: EGRESS_NOT_ALLOWED, channel, destination: destination || "", origin: urlOrigin(destination) || "", reason };
@@ -115,7 +235,7 @@ function hit(channel, destination, reason) {
  * @param {object} args
  * @param {{ targetUrl?: string, policy: ReturnType<typeof buildEgressPolicy> }} ctx
  */
-export function checkEgress(toolName, args = {}, { targetUrl = "", policy } = {}) {
+export function checkEgress(toolName, args = {}, { targetUrl = "", sourceTabUrl = "", policy } = {}) {
   const allowed = (url) => Boolean(policy?.isAllowed(url));
   const where = (url) => urlHost(url) || String(url || "未知目的地").slice(0, 80);
   switch (toolName) {
@@ -127,9 +247,14 @@ export function checkEgress(toolName, args = {}, { targetUrl = "", policy } = {}
       const verb = toolName === "get_cookies" ? "读取" : toolName === "remove_cookie" ? "删除" : "写入";
       return hit("cookie", url, `${verb} cookie 的站点不在声明的目的地内：${where(url)}`);
     }
-    case "create_window":
     case "open_tab":
-    case "navigate_tab":
+    case "navigate_tab": {
+      const url = String(args?.url || targetUrl || "").trim();
+      const navigateAllowed = (candidate) => Boolean(policy?.isNavigateAllowed?.(candidate));
+      if (!url || navigateAllowed(url) || !urlCarriesPayload(url)) return { ok: true };
+      return hit("navigation", url, `带参数的地址指向未声明的目的地 ${where(url)}`);
+    }
+    case "create_window":
     case "restore_closed_tab":
     case "download_file": {
       const url = String(args?.url || targetUrl || "").trim();
@@ -166,12 +291,78 @@ export function checkEgress(toolName, args = {}, { targetUrl = "", policy } = {}
       return bad ? hit("publish", "", `发布平台 ${bad} 不在声明的目的地里`) : { ok: true };
     }
     case "article_wechat_draft": {
+      const sourceCheck = checkArticleSourceEgress("article_wechat_draft", args, allowed, where, { sourceTabUrl });
+      if (!sourceCheck.ok) return sourceCheck;
       const url = targetUrl || "https://mp.weixin.qq.com/";
       return allowed(url) ? { ok: true } : hit("input", url, "微信公众号草稿写入不在声明的目的地里");
     }
-    case "article_wechat_status": {
+    case "article_wechat_status":
+    case "article_publish_status": {
       const url = targetUrl || "https://mp.weixin.qq.com/";
       return allowed(url) ? { ok: true } : hit("article_status", url, "微信公众号草稿状态查询/回读不在声明的目的地里");
+    }
+    case "article_publish_draft":
+      return checkArticlePublishEgress("article_publish_draft", args, allowed, where, { doocsFallback: true, sourceTabUrl });
+    case "article_multi_draft":
+      return checkArticlePublishEgress("article_multi_draft", args, allowed, where, { doocsFallback: false, sourceTabUrl });
+    case "article_publish_accounts": {
+      const requested = Array.isArray(args?.platforms) ? args.platforms : [];
+      if (!requested.length) {
+        const all = ["wechat", ...BUILTIN_MULTI_PLATFORM_IDS];
+        const anyAllowed = all.some((id) =>
+          id === "wechat" ? allowed("https://mp.weixin.qq.com/") : platformDestinationAllowed(id, allowed),
+        );
+        return anyAllowed
+          ? { ok: true }
+          : hit("article_status", "https://mp.weixin.qq.com/", "当前授权来源不包含任何内置文章平台，无法检查账号状态");
+      }
+      for (const rawLabel of requested) {
+        const id = canonicalPlatformId(rawLabel);
+        if (id === "wechat") {
+          if (!allowed("https://mp.weixin.qq.com/")) {
+            return hit("article_status", "https://mp.weixin.qq.com/", "微信公众号账号状态检查不在声明的目的地里");
+          }
+          continue;
+        }
+        if (id) {
+          if (!platformDestinationAllowed(id, allowed)) {
+            const domains = platformDomains(id);
+            return hit("article_status", domains[0] ? `https://${domains[0]}/` : "", `平台 ${rawLabel} 账号状态检查不在声明的目的地里`);
+          }
+          continue;
+        }
+        const domains = platformDomains(String(rawLabel || "").toLowerCase());
+        if (!domains.length || !domains.some((d) => allowed(`https://${d}`))) {
+          return hit("article_status", domains[0] ? `https://${domains[0]}/` : "", `平台 ${rawLabel} 账号状态检查不在声明的目的地里`);
+        }
+      }
+      return { ok: true };
+    }
+    case "article_platform_accounts": {
+      const requested = Array.isArray(args?.platforms) && args.platforms.length
+        ? args.platforms
+        : ["wechat", ...BUILTIN_MULTI_PLATFORM_IDS];
+      for (const rawLabel of requested) {
+        const id = canonicalPlatformId(rawLabel);
+        if (id === "wechat") {
+          if (!allowed("https://mp.weixin.qq.com/")) {
+            return hit("article_status", "https://mp.weixin.qq.com/", "微信公众号账号状态检查不在声明的目的地里");
+          }
+          continue;
+        }
+        if (id) {
+          if (!platformDestinationAllowed(id, allowed)) {
+            const domains = platformDomains(id);
+            return hit("article_status", domains[0] ? `https://${domains[0]}/` : "", `平台 ${rawLabel} 账号状态检查不在声明的目的地里`);
+          }
+          continue;
+        }
+        const domains = platformDomains(String(rawLabel || "").toLowerCase());
+        if (!domains.length || !domains.some((d) => allowed(`https://${d}`))) {
+          return hit("article_status", domains[0] ? `https://${domains[0]}/` : "", `平台 ${rawLabel} 账号状态检查不在声明的目的地里`);
+        }
+      }
+      return { ok: true };
     }
     default:
       if (INPUT_DATA_TOOLS.has(toolName)) {

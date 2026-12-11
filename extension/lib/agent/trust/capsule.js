@@ -2,6 +2,13 @@
  * 意图胶囊：在任何页面内容进入上下文之前，从委托人（用户 prompt / 持 token 的外部 Agent）的指令里
  * 确定性地抽出授权范围。页面、PDF、字幕、工具结果永远不进入这里。
  */
+import {
+  BUILTIN_MULTI_PLATFORM_IDS,
+  DEFAULT_ARTICLE_SOURCE_HOST,
+  canonicalPlatformId,
+  parseExplicitSourceUrl,
+  willReadArticleSourceTab,
+} from "../../../flows/article-publish/contracts.js";
 import { ACTION_CATEGORIES, toolCategory, urlHost, urlOrigin } from "./tool-classes.js";
 
 export const CAPSULE_VERSION = 1;
@@ -17,6 +24,7 @@ export const KNOWN_PLATFORMS = Object.freeze([
   { id: "bilibili", re: /[bB]站|哔哩|bilibili/i, domains: ["bilibili.com"] },
   { id: "douyin", re: /抖音|douyin/i, domains: ["douyin.com"] },
   { id: "toutiao", re: /头条号|今日头条|toutiao/i, domains: ["toutiao.com"] },
+  { id: "wangyihao", re: /网易号|网易|wangyihao/i, domains: ["mp.163.com", "163.com"] },
   { id: "x", re: /推特|twitter|\bx\.com\b|\btweet/i, domains: ["x.com", "twitter.com"] },
   { id: "github", re: /github/i, domains: ["github.com"] },
   { id: "gmail", re: /gmail|谷歌邮箱/i, domains: ["mail.google.com"] },
@@ -132,6 +140,8 @@ export function emptyCapsule(principal = "user") {
     commands: [],
     hubs: [],
     delegations: [],
+    navigateOrigins: [],
+    navigateUrls: [],
     widened: false,
   };
 }
@@ -213,6 +223,11 @@ export function normalizeCapsule(raw, { principal } = {}) {
   c.actions = stringList(raw.actions).filter((a) => ACTION_CATEGORIES.includes(a));
   c.urls = stringList(raw.urls).filter((u) => urlOrigin(u));
   c.origins = uniq([...stringList(raw.origins, normalizeDomain), ...c.urls.map(normalizeDomain)]);
+  c.navigateUrls = stringList(raw.navigateUrls).filter((u) => urlOrigin(u));
+  c.navigateOrigins = uniq([
+    ...stringList(raw.navigateOrigins, normalizeDomain),
+    ...c.navigateUrls.map(normalizeDomain),
+  ]);
   c.platforms = stringList(raw.platforms).filter((p) => PLATFORM_BY_ID.has(p));
   for (const id of c.platforms) c.origins = uniq([...c.origins, ...PLATFORM_BY_ID.get(id).domains]);
   c.recipients = stringList(raw.recipients).slice(0, 50);
@@ -240,6 +255,8 @@ export function mergeCapsules(a, b) {
     commands: uniq([...a.commands, ...b.commands]),
     hubs: uniq([...(a.hubs || []), ...(b.hubs || [])]),
     delegations: uniq([...(a.delegations || []), ...(b.delegations || [])]),
+    navigateOrigins: uniq([...(a.navigateOrigins || []), ...(b.navigateOrigins || [])]),
+    navigateUrls: uniq([...(a.navigateUrls || []), ...(b.navigateUrls || [])]),
     widened: Boolean(a.widened || b.widened),
   };
 }
@@ -314,12 +331,17 @@ function pathUnder(path, roots) {
   });
 }
 
-/** 对平台 id 或域名判断胶囊是否声明了该发布目标 */
+/** 对平台 id、中文别名或域名判断胶囊是否声明了该发布目标 */
 export function platformInCapsule(capsule, platform) {
-  const id = String(platform || "").toLowerCase();
+  const raw = String(platform || "").trim();
+  const id = canonicalPlatformId(raw) || raw.toLowerCase();
+  if (!id) return false;
   if (capsule.platforms.includes(id)) return true;
   const known = PLATFORM_BY_ID.get(id);
-  return Boolean(known && known.domains.some((d) => capsule.origins.some((o) => hostMatchesDomain(d, o))));
+  if (!known) return false;
+  return known.domains.some((d) =>
+    capsule.origins.some((o) => hostMatchesDomain(d, o) || hostMatchesDomain(o, d)),
+  );
 }
 
 export function platformDomains(platform) {
@@ -335,6 +357,42 @@ export function capsuleCovers(capsule, { toolName, args = {}, targetUrl = "", so
   const category = toolCategory(toolName, args);
   const has = (a) => capsule.actions.includes(a);
   const target = targetUrl || String(args?.url || "");
+  if (toolName === "article_platform_accounts" || toolName === "article_publish_accounts") {
+    const requested = Array.isArray(args?.platforms) && args.platforms.length
+      ? args.platforms
+      : ["wechat", ...BUILTIN_MULTI_PLATFORM_IDS];
+    const missing = requested.filter((p) => !platformInCapsule(capsule, p));
+    return missing.length
+      ? { covered: false, why: `平台 ${missing.join("、")} 账号状态检查未授权` }
+      : { covered: true, why: "检查授权平台账号状态" };
+  }
+  if (toolName === "article_multi_draft" || toolName === "article_publish_draft" || toolName === "article_wechat_draft") {
+    const isWechatOnly = toolName === "article_wechat_draft";
+    const requested = isWechatOnly
+      ? ["微信公众号"]
+      : (Array.isArray(args?.platforms) && args.platforms.length ? args.platforms : ["微信公众号"]);
+    const needsPublish = !isWechatOnly && category === "publish";
+    if (needsPublish ? !has("publish") : (!has("input") && !has("publish") && !has("send"))) {
+      return { covered: false, why: needsPublish ? "未授权发布" : "未授权文章草稿写入" };
+    }
+    const missing = requested.filter((p) => !platformInCapsule(capsule, p));
+    if (missing.length) {
+      return { covered: false, why: `平台 ${missing.join("、")} 未授权` };
+    }
+    if (willReadArticleSourceTab(toolName, args)) {
+      if (args?.sourceTabId != null) {
+        return { covered: false, why: "按标签 ID 读取源页不在授权胶囊内" };
+      }
+      const srcUrl = parseExplicitSourceUrl(args?.tabUrlIncludes || DEFAULT_ARTICLE_SOURCE_HOST);
+      if (!srcUrl) {
+        return { covered: false, why: "源页面匹配规则不明确，不在授权胶囊内" };
+      }
+      if (!originInCapsule(capsule, srcUrl) && !sameOrigin(srcUrl, sourceUrl)) {
+        return { covered: false, why: `源页面 ${urlHost(srcUrl)} 不在授权胶囊内` };
+      }
+    }
+    return { covered: true, why: needsPublish ? "发布到授权平台" : "写入授权平台草稿" };
+  }
   switch (category) {
     case "read":
       return { covered: true, why: "只读" };
@@ -342,11 +400,17 @@ export function capsuleCovers(capsule, { toolName, args = {}, targetUrl = "", so
       if (toolName === "web_search") return { covered: has("navigate"), why: "搜索" };
       if (toolName === "open_saved_tab_group") return { covered: has("navigate") || has("write"), why: "打开已保存标签组" };
       if (!target) return { covered: false, why: "目标未知" };
-      if (capsule.urls.includes(target) || originInCapsule(capsule, target)) return { covered: true, why: `打开 ${urlHost(target)}` };
+      const navigateHost = (capsule.navigateOrigins || []).some((d) => hostMatchesDomain(urlHost(target), d));
+      if (capsule.urls.includes(target) || originInCapsule(capsule, target)
+        || (capsule.navigateUrls || []).includes(target) || navigateHost) {
+        return { covered: true, why: `打开 ${urlHost(target)}` };
+      }
       if ((toolName === "switch_tab" || toolName === "reload_tab") && sameOrigin(target, sourceUrl)) return { covered: true, why: "当前任务页" };
       return { covered: false, why: `${urlHost(target) || "目标"} 不在授权站点里` };
     }
     case "input": {
+      // input / download / upload / publish / write stay on capsule.origins only.
+      // navigateOrigins is navigation, never a grant to type, fetch, or publish.
       if (!has("input") && !has("publish") && !has("send")) return { covered: false, why: "未授权页面输入" };
       if (!target) return { covered: false, why: "目标页未知" };
       if (originInCapsule(capsule, target) || sameOrigin(target, sourceUrl)) return { covered: true, why: `在 ${urlHost(target)} 操作` };

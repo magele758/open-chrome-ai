@@ -3,6 +3,7 @@
  * 无人值守时返回 CONFIRMATION_REQUIRED 进入待批准队列。清单本身是安全设置，Agent 不能修改。
  */
 
+import { splitArticlePlatforms } from "../../../flows/article-publish/doocs-source.js";
 import { ORIGIN_SCOPED_NAV_TOOLS } from "./tool-classes.js";
 
 export const IRREVERSIBLE_ITEMS = Object.freeze([
@@ -96,6 +97,15 @@ export function matchIrreversible(toolName, args = {}, settings = {}, ctx = {}) 
   const isClick = CLICK_TOOLS.has(toolName) && (toolName !== "act_element" || String(args?.action || "") === "click");
 
   if (toolName === "cose_publish") hits.push(item("publish_send", "COSE 发布到外部平台"));
+  if (toolName === "article_multi_draft" && args?.mode === "publish") {
+    hits.push(item("publish_send", "内置多平台公开发布"));
+  }
+  if (toolName === "article_publish_draft") {
+    const { otherPlatforms } = splitArticlePlatforms(args?.platforms, { defaultToWechat: true });
+    if (otherPlatforms.length > 0 && (args?.mode === "publish" || args?.confirmOtherPlatforms === true)) {
+      hits.push(item("publish_send", `向外部平台发布：${otherPlatforms.join("、")}`));
+    }
+  }
   if (isClick && buttonText && PUBLISH_TEXT_RE.test(buttonText)) hits.push(item("publish_send", `点击「${buttonText.slice(0, 40)}」`));
 
   if (toolName === "close_task_group") hits.push(item("delete", "批量关闭任务分组标签"));

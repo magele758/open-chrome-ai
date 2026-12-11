@@ -155,6 +155,7 @@ export function createUtilityDock({
   const mediaStatus = dub?.querySelector("#media-status-label");
   const mediaEmpty = dub?.querySelector("#media-empty-state");
   const mediaMeta = dub?.querySelector("#dock-media-meta");
+  const articlePopover = dub?.querySelector("#video-article-popover");
   const mediaPause = root?.querySelector("#utility-dock-bar #btn-dock-media-pause");
   const mediaPauseIcon = mediaPause?.querySelector("use");
   const mail = panels.get("window-mail");
@@ -209,17 +210,29 @@ export function createUtilityDock({
     const mediaPlayback = mediaAvailable && mediaZone.dataset.mediaPlayback === "true";
     const mediaPaused = mediaZone?.dataset.mediaPaused === "true";
     const mediaError = mediaAvailable && mediaState === "error" && !isMediaBusy && queueActive === 0;
-    const badgeText = isMediaBusy
+    const articleStatus = mediaZone?.dataset.videoArticleStatus;
+    const articleRunning = articleStatus === "running";
+    const articleError = articleStatus === "error";
+    const articleLabel = articleRunning ? "图文生成中" : articleError ? "图文失败" : "";
+    const mediaBadge = isMediaBusy
       ? (busyLabel || "运行中")
       : mediaError ? "失败" : (queueActive ? String(queueActive) : queueCountText);
-    updateBadge("dub-queue", badgeText, isMediaBusy || queueActive > 0, mediaError);
-    pills.get("dub-queue")?.classList.toggle("has-media", mediaAvailable && !isMediaBusy);
+    updateBadge(
+      "dub-queue",
+      articleLabel || mediaBadge,
+      articleRunning || isMediaBusy || queueActive > 0,
+      articleError || (!articleRunning && mediaError),
+    );
+    pills.get("dub-queue")?.classList.toggle("has-media", mediaAvailable && !isMediaBusy && !articleRunning);
 
     let metaText = "";
     if (mediaAvailable) {
       metaText = mediaError ? "同传失败" : (mediaZone.dataset.mediaStatusText || mediaStatus?.textContent.trim() || "检测到视频");
     } else if (queueActive > 0) {
       metaText = `${queueActive} 个处理中`;
+    }
+    if (articleLabel) {
+      metaText = (isMediaBusy || mediaError || queueActive > 0) && metaText ? `${metaText} · ${articleLabel}` : articleLabel;
     }
     if (mediaMeta && mediaMeta.textContent !== metaText) mediaMeta.textContent = metaText;
 
@@ -278,6 +291,7 @@ export function createUtilityDock({
       if (event.key !== "Escape" || event.defaultPrevented || isPinned()) return;
       const id = activePanel();
       if (!id || doc.querySelector("dialog[open]")) return;
+      if (id === "dub-queue" && getDubTab() === "live" && articlePopover && !articlePopover.hidden) return;
       event.preventDefault();
       close(id);
       pills.get(id)?.focus();
@@ -298,7 +312,7 @@ export function createUtilityDock({
     attributes: true,
     attributeFilter: [
       "class", "data-media-available", "data-media-state", "data-media-active",
-      "data-media-playback", "data-media-paused", "data-media-status-text",
+      "data-media-playback", "data-media-paused", "data-media-status-text", "data-video-article-status",
     ],
   });
   observe([mediaTitle, mediaStatus], syncDub, textChanges);

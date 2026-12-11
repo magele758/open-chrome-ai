@@ -33,6 +33,7 @@ MCP 配置（用户在 PageLens 设置 → 外部 Agent 建 token 后生成）�
 
 | 用户要的事 | 做法 |
 |---|---|
+| 发文章到公众号草稿 / 九个内置平台（Doocs `localhost:8080` 或内联 HTML / Markdown） | 直接调 **`article_publish_draft`**。PageLens 已内置微信公众号、知乎、小红书、B站、抖音、掘金、CSDN、头条、网易号，不需要外部 COSE 扩展。默认 `mode: "draft"`。微信永远只存草稿并回读核验，不点发表。`mode: "publish"` 只让知乎、小红书、B站、抖音自动提交，掘金、CSDN、头条、网易号仍只填编辑器。查草稿用 **`article_publish_status`**，查哪些平台已登录用 **`article_publish_accounts`**。侧栏对应工具是 `article_multi_draft` 与 `article_platform_accounts` |
 | 打开、切换、读取、点击、填写、截图、下载 | 直接调 MCP 工具 |
 | 总结视频、配音、按页面内容写稿再发出去 | `run_agent_task`，自己轮询 |
 | 富文本编辑器（公众号、知乎等）贴正文 | 直接走下面的粘贴流程，成功与否靠回读 |

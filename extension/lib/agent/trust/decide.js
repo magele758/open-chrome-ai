@@ -81,6 +81,7 @@ export function decideToolCall({
   hitlMode = "balanced",
   sessionOverride = false,
   targetUrl = "",
+  sourceTabUrl = "",
   userUrl = "",
   approvedOrigins,
   injectionSuspected = null,
@@ -114,7 +115,7 @@ export function decideToolCall({
 
   // 2. 出站 / 敏感路径 / 不可逆清单
   const policy = buildEgressPolicy({ capsule, tokenEgress, sourceUrl: userUrl, approvedOrigins, taint: level });
-  const egress = checkEgress(toolName, args, { targetUrl, policy });
+  const egress = checkEgress(toolName, args, { targetUrl, sourceTabUrl, policy });
   const irreversible = skipIrreversible ? null : matchIrreversible(toolName, args, settings, { elementText, targetUrl });
   const coverage = capsuleCovers(capsule, { toolName, args, targetUrl, sourceUrl: userUrl });
   Object.assign(base, { egress: egress.ok ? null : egress, irreversible, inCapsule: coverage.covered });
