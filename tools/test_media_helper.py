@@ -257,6 +257,95 @@ class TranscriptTest(unittest.TestCase):
                 cues = helper.fetch_subtitles(job, 'https://fixture.test/video', info, Path(root))
             self.assertEqual([c['src'] for c in cues], ['Hello world.'])
 
+    def test_region_tagged_language_matches_base_orig_auto_captions_first(self):
+        with tempfile.TemporaryDirectory() as root:
+            job = {'cancel': threading.Event()}
+            info = {
+                'language': 'en-US',
+                'subtitles': {},
+                'automatic_captions': {
+                    'zh-Hans': [{'ext': 'json3', 'url': 'https://fixture.test/zh-429'}],
+                    'ar-orig': [{'ext': 'json3', 'url': 'https://fixture.test/ar-orig'}],
+                    'en': [{'ext': 'json3', 'url': 'https://fixture.test/en-429'}],
+                    'en-orig': [{'ext': 'json3', 'url': 'https://fixture.test/en-orig'}],
+                },
+            }
+            body = json.dumps({'events': [{'tStartMs': 0, 'dDurationMs': 2000, 'segs': [{'utf8': 'Safe'}, {'utf8': ' factory.', 'tOffsetMs': 500}]}]})
+            requested = []
+            def urlopen(req, timeout=0):
+                requested.append(req.full_url)
+                if req.full_url.endswith('/en-orig'):
+                    return io.BytesIO(body.encode())
+                raise TimeoutError('429')
+            with patch.object(helper.urllib.request, 'urlopen', side_effect=urlopen), patch.object(helper, 'run') as run:
+                cues = helper.fetch_subtitles(job, 'https://fixture.test/video', info, Path(root))
+            self.assertEqual([c['src'] for c in cues], ['Safe factory.'])
+            self.assertEqual(requested, ['https://fixture.test/en-orig'])
+            run.assert_not_called()
+
+    def test_live_chat_in_subtitles_does_not_block_automatic_captions(self):
+        with tempfile.TemporaryDirectory() as root:
+            job = {'cancel': threading.Event()}
+            info = {
+                'language': 'en-US',
+                'subtitles': {
+                    'live_chat': [{'ext': 'json', 'url': 'https://fixture.test/live_chat.json'}],
+                },
+                'automatic_captions': {
+                    'zh-Hans': [{'ext': 'json3', 'url': 'https://fixture.test/zh-429'}],
+                    'en-orig': [{'ext': 'json3', 'url': 'https://fixture.test/en-orig'}],
+                },
+            }
+            body = json.dumps({'events': [{'tStartMs': 0, 'dDurationMs': 2000, 'segs': [{'utf8': 'Replay'}, {'utf8': ' captions.', 'tOffsetMs': 500}]}]})
+            def urlopen(req, timeout=0):
+                if req.full_url.endswith('/en-orig'):
+                    return io.BytesIO(body.encode())
+                raise TimeoutError('unexpected url')
+            with patch.object(helper.urllib.request, 'urlopen', side_effect=urlopen), patch.object(helper, 'run') as run:
+                cues = helper.fetch_subtitles(job, 'https://fixture.test/video', info, Path(root))
+            self.assertEqual([c['src'] for c in cues], ['Replay captions.'])
+            run.assert_not_called()
+
+    def test_failed_human_subtitles_fall_back_to_original_auto_captions(self):
+        with tempfile.TemporaryDirectory() as root:
+            job = {'cancel': threading.Event()}
+            info = {
+                'language': 'en-GB',
+                'subtitles': {
+                    'zh-Hans': [{'ext': 'json3', 'url': 'https://fixture.test/human-zh'}],
+                },
+                'automatic_captions': {
+                    'en-orig': [{'ext': 'json3', 'url': 'https://fixture.test/en-orig'}],
+                },
+            }
+            body = json.dumps({'events': [{'tStartMs': 0, 'dDurationMs': 2000, 'segs': [{'utf8': 'Fallback'}, {'utf8': ' ok.', 'tOffsetMs': 500}]}]})
+            def urlopen(req, timeout=0):
+                if req.full_url.endswith('/en-orig'):
+                    return io.BytesIO(body.encode())
+                raise TimeoutError('broken human track')
+            with patch.object(helper.urllib.request, 'urlopen', side_effect=urlopen), patch.object(helper, 'downloader_args', return_value=['yt-dlp']), patch.object(helper, 'run', side_effect=RuntimeError('429')):
+                cues = helper.fetch_subtitles(job, 'https://fixture.test/video', info, Path(root))
+            self.assertEqual([c['src'] for c in cues], ['Fallback ok.'])
+
+    def test_missing_language_prefers_orig_auto_caption_track(self):
+        with tempfile.TemporaryDirectory() as root:
+            job = {'cancel': threading.Event()}
+            info = {
+                'automatic_captions': {
+                    'zh-Hans': [{'ext': 'json3', 'url': 'https://fixture.test/zh-429'}],
+                    'en-orig': [{'ext': 'json3', 'url': 'https://fixture.test/en-orig'}],
+                },
+            }
+            body = json.dumps({'events': [{'tStartMs': 0, 'dDurationMs': 2000, 'segs': [{'utf8': 'Auto'}, {'utf8': ' orig.', 'tOffsetMs': 500}]}]})
+            def urlopen(req, timeout=0):
+                if req.full_url.endswith('/en-orig'):
+                    return io.BytesIO(body.encode())
+                raise TimeoutError('429')
+            with patch.object(helper.urllib.request, 'urlopen', side_effect=urlopen), patch.object(helper, 'run') as run:
+                cues = helper.fetch_subtitles(job, 'https://fixture.test/video', info, Path(root))
+            self.assertEqual([c['src'] for c in cues], ['Auto orig.'])
+            run.assert_not_called()
+
     def test_no_tracks_avoids_repeated_metadata_lookup(self):
         with patch.object(helper, 'run') as run:
             self.assertEqual(helper.fetch_subtitles({'cancel': threading.Event()}, 'https://fixture.test', {}, Path('/unused')), [])

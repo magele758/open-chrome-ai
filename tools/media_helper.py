@@ -524,48 +524,111 @@ def parse_vtt_srt_cues(text):
     return cues
 
 
-def pick_sub_track_list(sub_dict):
+SUPPORTED_SUBTITLE_EXTS = ('json3', 'vtt', 'srt')
+
+
+def has_supported_sub_track(tracks):
+    return isinstance(tracks, list) and any(
+        isinstance(t, dict) and t.get('ext') in SUPPORTED_SUBTITLE_EXTS
+        for t in tracks
+    )
+
+
+def pick_sub_track_entry(sub_dict):
     if not isinstance(sub_dict, dict):
-        return None
+        return None, None
     # 1. Exact match preferred Chinese variants and English
     for key in ('zh-Hans', 'zh-CN', 'zh', 'zh-Hant', 'zh-TW', 'en', 'en-US', 'en-GB'):
-        if sub_dict.get(key):
-            return sub_dict[key]
+        val = sub_dict.get(key)
+        if has_supported_sub_track(val):
+            return key, val
     # 2. Prefix match Chinese variants (e.g. zh-*)
     for key, val in sub_dict.items():
-        if key.startswith('zh') and val and isinstance(val, list):
-            return val
+        if key != 'live_chat' and key.startswith('zh') and has_supported_sub_track(val):
+            return key, val
     # 3. Prefix match English variants (e.g. en-* such as en-j3PyPqV-e1s)
     for key, val in sub_dict.items():
-        if key.startswith('en') and val and isinstance(val, list):
-            return val
-    # 4. Any available language
+        if key != 'live_chat' and key.startswith('en') and has_supported_sub_track(val):
+            return key, val
+    # 4. Any available language with a supported caption format (skip non-caption feeds like live_chat)
     for key, val in sub_dict.items():
-        if val and isinstance(val, list):
-            return val
-    return None
+        if key != 'live_chat' and has_supported_sub_track(val):
+            return key, val
+    return None, None
+
+
+def pick_sub_track_list(sub_dict):
+    _, tracks = pick_sub_track_entry(sub_dict)
+    return tracks
+
+
+def original_auto_caption_keys(auto, original):
+    if not isinstance(auto, dict) or not auto:
+        return []
+    candidates = []
+
+    def add(key):
+        if key and key != 'live_chat' and key not in candidates and has_supported_sub_track(auto.get(key)):
+            candidates.append(key)
+
+    lang = str(original or '').strip()
+    if lang:
+        base = re.split(r'[-_]', lang, maxsplit=1)[0]
+        add(f'{lang}-orig')
+        if base and base != lang:
+            add(f'{base}-orig')
+        if base:
+            base_low = base.lower()
+            for key in auto:
+                if key.endswith('-orig') and re.split(r'[-_]', key, maxsplit=1)[0].lower() == base_low:
+                    add(key)
+        add(lang)
+        if base and base != lang:
+            add(base)
+    else:
+        for key in ('zh-Hans-orig', 'zh-CN-orig', 'zh-orig', 'zh-Hant-orig', 'zh-TW-orig', 'en-orig', 'en-US-orig', 'en-GB-orig'):
+            add(key)
+        for prefix in ('zh', 'en', ''):
+            for key in auto:
+                if key.endswith('-orig') and (not prefix or key.startswith(prefix)):
+                    add(key)
+    return candidates
 
 
 def fetch_subtitles(job, target, info, root):
-    tracks = pick_sub_track_list(info.get('subtitles')) or pick_sub_track_list(info.get('automatic_captions'))
-    if not tracks:
-        return []
-    # One selected language; a failed direct URL must still reach the fallback.
-    language = next((key for group in ('subtitles', 'automatic_captions')
-                     for key, value in (info.get(group) or {}).items() if value is tracks), None)
-    cues = fetch_track(job, target, tracks, language, root)
-    if cues or job['cancel'].is_set():
-        return cues
-    # YouTube throttles auto-translated tracks (HTTP 429) far more than the
-    # original-language captions; try those once before giving up to ASR.
+    human_lang, human_tracks = pick_sub_track_entry(info.get('subtitles'))
+    if human_tracks:
+        cues = fetch_track(job, target, human_tracks, human_lang, root)
+        if cues or job['cancel'].is_set():
+            return cues
+
+    # For automatic captions, YouTube throttles auto-translated tracks (HTTP 429)
+    # far more aggressively than the original spoken-language (-orig) track, and
+    # info['language'] often carries a region tag (e.g. 'en-US' -> 'en-orig').
     auto = info.get('automatic_captions') or {}
-    original = info.get('language')
-    if language in auto and original and not language.startswith(original):
-        for key in (f'{original}-orig', original):
-            if auto.get(key) and auto[key] is not tracks:
-                cues = fetch_track(job, target, auto[key], key, root)
-                if cues or job['cancel'].is_set():
-                    return cues
+    if not isinstance(auto, dict) or not auto:
+        return []
+
+    attempts = []
+    seen = set()
+
+    def queue(key):
+        if key and key not in seen and has_supported_sub_track(auto.get(key)):
+            seen.add(key)
+            attempts.append((key, auto[key]))
+
+    orig_keys = original_auto_caption_keys(auto, info.get('language'))
+    for key in orig_keys[:2]:
+        queue(key)
+    auto_lang, _ = pick_sub_track_entry(auto)
+    queue(auto_lang)
+
+    for language, tracks in attempts[:3]:
+        if job['cancel'].is_set():
+            return []
+        cues = fetch_track(job, target, tracks, language, root)
+        if cues or job['cancel'].is_set():
+            return cues
     return []
 
 
