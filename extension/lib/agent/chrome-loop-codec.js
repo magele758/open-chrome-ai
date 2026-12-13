@@ -374,10 +374,14 @@ export function toOpenAIMessages(systemPrompt, sessionMessages, { stripTools = f
 
 export function fromChromeModelResult(result) {
   const parts = [];
-  const content = result?.content && result.content !== result?.reasoning ? String(result.content) : "";
-  if (result?.reasoning) parts.push({ type: "reasoning", text: String(result.reasoning) });
-  if (content) parts.push({ type: "text", text: content });
+  const rawContent = String(result?.content || "");
+  const rawReasoning = String(result?.reasoning || "");
+  const content = rawContent.trim() === rawReasoning.trim() ? "" : rawContent;
   const calls = (result?.toolCalls || []).filter((c) => c && c.name);
+  const hasText = Boolean(content.trim());
+  // The loop promotes standalone reasoning to text, so keep it out of reasoning-only turns.
+  if (rawReasoning && (hasText || calls.length)) parts.push({ type: "reasoning", text: rawReasoning });
+  if (hasText) parts.push({ type: "text", text: content });
   for (const [i, call] of calls.entries()) {
     parts.push({
       type: "tool_call",

@@ -568,9 +568,23 @@ export function extractToolResultDigest(toolName, callArgs, content, maxChars = 
   return clampDigestPreservingHandle(parts.join(" | "), limit, existingHandle);
 }
 
+function hasSubstantiveAssistantContent(message) {
+  if (message?.role !== "assistant") return false;
+  if (Array.isArray(message.parts)) {
+    return message.parts.some(
+      (p) =>
+        (p?.type === "text" && typeof p.text === "string" && p.text.trim().length > 0) ||
+        p?.type === "tool_call",
+    );
+  }
+  if (typeof message.content === "string" && message.content.trim().length > 0) return true;
+  if (Array.isArray(message.tool_calls) && message.tool_calls.length > 0) return true;
+  return false;
+}
+
 function assistantFollowsToolResult(messages, msgIdx) {
   for (let i = msgIdx + 1; i < messages.length; i += 1) {
-    if (messages[i]?.role === "assistant") return true;
+    if (hasSubstantiveAssistantContent(messages[i])) return true;
   }
   return false;
 }
@@ -909,25 +923,75 @@ function leadingSystemCount(messages) {
 }
 
 function findFirstRealUserIndex(messages) {
-  const idx = messages.findIndex((m) => m?.role === "user" && m?.key !== "compact-summary");
-  if (idx >= 0) return idx;
-  return messages.findIndex((m) => m?.role === "user");
+  return messages.findIndex((m) => m?.role === "user" && m?.key !== "compact-summary");
 }
 
 function findLatestRealUserIndex(messages) {
   for (let i = messages.length - 1; i >= 0; i -= 1) {
     if (messages[i]?.role === "user" && messages[i]?.key !== "compact-summary") return i;
   }
-  for (let i = messages.length - 1; i >= 0; i -= 1) {
-    if (messages[i]?.role === "user") return i;
-  }
   return -1;
+}
+
+export function rangeHasUnseenToolResult(messages, range) {
+  if (!Array.isArray(messages) || !range || range.start >= range.end) return false;
+  for (let i = range.start; i < range.end; i += 1) {
+    const parts = messages[i]?.parts;
+    if (!Array.isArray(parts)) continue;
+    if (parts.some((p) => p?.type === "tool_result") && !assistantFollowsToolResult(messages, i)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isSummaryRange(messages, range) {
+  if (!range || range.start >= range.end) return false;
+  for (let i = range.start; i < range.end; i += 1) {
+    if (messages[i]?.key !== "compact-summary") return false;
+  }
+  return true;
+}
+
+function isSystemRange(messages, range) {
+  if (!range || range.start >= range.end) return false;
+  for (let i = range.start; i < range.end; i += 1) {
+    if (messages[i]?.role !== "system") return false;
+  }
+  return true;
+}
+
+function isRecoverySystemRange(messages, range) {
+  if (!isSystemRange(messages, range)) return false;
+  for (let i = range.start; i < range.end; i += 1) {
+    if (messageTextOf(messages[i]).startsWith("[recovery]")) return true;
+  }
+  return false;
+}
+
+function isEmptyAssistantRange(messages, range) {
+  if (!range || range.start >= range.end) return false;
+  for (let i = range.start; i < range.end; i += 1) {
+    const m = messages[i];
+    if (m?.role !== "assistant" || hasSubstantiveAssistantContent(m)) return false;
+  }
+  return true;
+}
+
+function isRealContentRange(messages, range) {
+  return (
+    !isSummaryRange(messages, range) &&
+    !isSystemRange(messages, range) &&
+    !isEmptyAssistantRange(messages, range)
+  );
 }
 
 /**
  * CJK-aware fold budgeter compatible with `io.applyFoldBudget`.
  * Pins leading system messages, initial user goal, any `compact-summary` node,
- * and the latest user message, while preserving tool_call/tool_result pairing.
+ * the latest user message, any unseen tool-result range (and its paired tool_call),
+ * the final range, and any trailing `system` `[recovery]` range, while preserving
+ * tool_call/tool_result pairing.
  */
 export function createCjkFoldBudgeter({ getHistoryBudgetTokens } = {}) {
   return function applyFoldBudget(session, foldedMessages) {
@@ -946,12 +1010,50 @@ export function createCjkFoldBudgeter({ getHistoryBudgetTokens } = {}) {
     const firstUserIdx = findFirstRealUserIndex(foldedMessages);
     const latestUserIdx = findLatestRealUserIndex(foldedMessages);
 
-    const pinned = ranges.map((range) => {
+    const unseenRangeFlags = ranges.map((range) => rangeHasUnseenToolResult(foldedMessages, range));
+    const unseenCallIds = new Set();
+    ranges.forEach((range, idx) => {
+      if (!unseenRangeFlags[idx]) return;
+      for (let i = range.start; i < range.end; i += 1) {
+        if (assistantFollowsToolResult(foldedMessages, i)) continue;
+        for (const id of toolResultIdsOf(foldedMessages[i])) {
+          unseenCallIds.add(id);
+        }
+      }
+    });
+
+    let trailingRealBeforeRecoveryIdx = -1;
+    const trailingRecoveryIndices = new Set();
+    for (let idx = ranges.length - 1; idx >= 0; idx -= 1) {
+      if (isRecoverySystemRange(foldedMessages, ranges[idx])) {
+        trailingRecoveryIndices.add(idx);
+      } else if (
+        isSystemRange(foldedMessages, ranges[idx]) ||
+        isSummaryRange(foldedMessages, ranges[idx]) ||
+        isEmptyAssistantRange(foldedMessages, ranges[idx])
+      ) {
+        continue;
+      } else {
+        if (trailingRecoveryIndices.size > 0) {
+          trailingRealBeforeRecoveryIdx = idx;
+        }
+        break;
+      }
+    }
+
+    const pinned = ranges.map((range, idx) => {
       if (range.start < sysCount) return true;
       if (firstUserIdx >= range.start && firstUserIdx < range.end) return true;
       if (latestUserIdx >= range.start && latestUserIdx < range.end) return true;
+      if (idx === ranges.length - 1) return true;
+      if (trailingRecoveryIndices.has(idx)) return true;
+      if (idx === trailingRealBeforeRecoveryIdx) return true;
+      if (unseenRangeFlags[idx]) return true;
       for (let i = range.start; i < range.end; i += 1) {
         if (foldedMessages[i]?.key === "compact-summary") return true;
+        if (unseenCallIds.size > 0 && toolCallIdsOf(foldedMessages[i]).some((id) => unseenCallIds.has(id))) {
+          return true;
+        }
       }
       return false;
     });
@@ -1086,7 +1188,7 @@ function extractUrlsAndTitles(messages, maxItems = 10) {
   return findings;
 }
 
-function buildDeterministicWorkingSummary({ initialGoal, replacedMessages }) {
+function buildDeterministicWorkingSummary({ initialGoal, currentRequest = "", replacedMessages }) {
   const callIndex = buildToolCallIndex(replacedMessages);
   const ledgerMap = new Map();
   const handleSources = new Map();
@@ -1139,6 +1241,9 @@ function buildDeterministicWorkingSummary({ initialGoal, replacedMessages }) {
   const lines = ["[working-memory compact-summary]"];
   if (initialGoal) {
     lines.push(`Initial Goal: ${initialGoal}`);
+  }
+  if (currentRequest && currentRequest !== initialGoal) {
+    lines.push(`Current Request: ${currentRequest}`);
   }
   if (handleSources.size > 0) {
     lines.push("Active Artifact Handles (recall via search_tool_artifact / read_tool_page):");
@@ -1193,14 +1298,6 @@ function isRangeClosed(messages, range) {
   }
   for (const id of calls) {
     if (!results.has(id)) return false;
-  }
-  return true;
-}
-
-function isSummaryRange(messages, range) {
-  if (range.start >= range.end) return false;
-  for (let i = range.start; i < range.end; i += 1) {
-    if (messages[i]?.key !== "compact-summary") return false;
   }
   return true;
 }
@@ -1281,6 +1378,11 @@ export function createKernelAutoCompactor({
     const ranges = atomicRanges(folded);
     const sysCount = leadingSystemCount(folded);
     const firstUserIdx = findFirstRealUserIndex(folded);
+    const latestUserIdx = findLatestRealUserIndex(folded);
+    const latestUserRangeIdx =
+      latestUserIdx >= 0
+        ? ranges.findIndex((r) => latestUserIdx >= r.start && latestUserIdx < r.end)
+        : -1;
 
     // Protect leading system messages and initial user goal
     let headEndRangeIdx = 0;
@@ -1293,93 +1395,241 @@ export function createKernelAutoCompactor({
       }
     }
 
-    // Exclude compact-summary nodes when counting real waves so multi-pass compaction
-    // never counts a trailing compact-summary as a kept tail wave or stalls on a prior summary.
-    const realRangeIndices = [];
-    for (let idx = headEndRangeIdx; idx < ranges.length; idx += 1) {
-      if (!isSummaryRange(folded, ranges[idx])) {
-        realRangeIndices.push(idx);
-      }
-    }
-
-    if (realRangeIndices.length < 2) {
-      return { compacted: false, replaced: undefined };
-    }
-
-    const effectiveKeepTail =
-      force || realRangeIndices.length <= keepTailWaves ? 1 : Math.max(1, keepTailWaves);
-    const compactableRealCount = realRangeIndices.length - effectiveKeepTail;
-    if (compactableRealCount < 1) {
-      return { compacted: false, replaced: undefined };
-    }
-
-    const firstCandidateIdx = realRangeIndices[0];
-    const maxCandidateEnd = realRangeIndices[compactableRealCount - 1];
-
-    // Walk contiguous closed ranges from firstCandidateIdx up to maxCandidateEnd
     const rangeTokens = ranges.map((r) => {
       let t = 0;
       for (let i = r.start; i < r.end; i += 1) t += estimateSessionMessageTokens(folded[i]);
       return t;
     });
 
-    let chosenEnd = -1;
-    let reclaimedTokens = 0;
-    let selectedRealCount = 0;
+    const unseenRangeFlags = ranges.map((r) => rangeHasUnseenToolResult(folded, r));
+    const firstUserSeq = firstUserIdx >= 0 ? folded[firstUserIdx]?.seq : null;
+    const latestUserSeq = latestUserIdx >= 0 ? folded[latestUserIdx]?.seq : null;
+    const unseenSeqs = new Set();
+    ranges.forEach((r, idx) => {
+      if (!unseenRangeFlags[idx]) return;
+      for (let i = r.start; i < r.end; i += 1) {
+        const seq = folded[i]?.seq;
+        if (Number.isInteger(seq)) unseenSeqs.add(seq);
+      }
+    });
+
+    const sliceViolatesProtection = (startSeq, endSeq) => {
+      if (Number.isInteger(firstUserSeq) && firstUserSeq >= startSeq && firstUserSeq <= endSeq) {
+        return true;
+      }
+      if (Number.isInteger(latestUserSeq) && latestUserSeq >= startSeq && latestUserSeq <= endSeq) {
+        return true;
+      }
+      for (const seq of unseenSeqs) {
+        if (seq >= startSeq && seq <= endSeq) return true;
+      }
+      return false;
+    };
+
     const targetTokens = targetRatio * budget;
     const summaryAllowance = 450;
 
-    for (let rIdx = firstCandidateIdx; rIdx <= maxCandidateEnd; rIdx += 1) {
-      if (!isRangeClosed(folded, ranges[rIdx])) break;
-      chosenEnd = rIdx;
-      if (!isSummaryRange(folded, ranges[rIdx])) {
-        reclaimedTokens += rangeTokens[rIdx];
-        selectedRealCount += 1;
+    const evaluateRegionCandidate = (regionId, regionStart, regionEnd, keepTail) => {
+      if (regionStart < 0 || regionEnd < regionStart || regionEnd >= ranges.length) {
+        return null;
       }
-      if (!force && selectedRealCount > 0 && usedTokens - reclaimedTokens + summaryAllowance <= targetTokens) {
-        break;
-      }
-    }
 
-    if (chosenEnd < firstCandidateIdx || selectedRealCount === 0) {
+      // Exclude compact-summary nodes and standalone system messages (e.g. trailing [recovery])
+      // when counting real waves so neither counts as a kept tail wave or stalls multi-pass compaction.
+      let firstUnseenRangeIdx = -1;
+      const regionRealIndices = [];
+      for (let idx = regionStart; idx <= regionEnd; idx += 1) {
+        if (firstUnseenRangeIdx === -1 && unseenRangeFlags[idx]) {
+          firstUnseenRangeIdx = idx;
+        }
+        if (isRealContentRange(folded, ranges[idx])) {
+          regionRealIndices.push(idx);
+        }
+      }
+
+      if (regionRealIndices.length === 0) {
+        return null;
+      }
+
+      const realBeforeUnseen =
+        firstUnseenRangeIdx >= 0
+          ? regionRealIndices.filter((idx) => idx < firstUnseenRangeIdx)
+          : regionRealIndices;
+
+      let compactableRealCount;
+      if (!keepTail) {
+        // Region 1: prior completed turns before latestUserRangeIdx.
+        compactableRealCount = realBeforeUnseen.length;
+      } else {
+        // Region 2: keep effectiveKeepTail real tail waves (counting unseen tail ranges
+        // as already-kept) while staying strictly before the earliest unseen tool-result range.
+        const regionRealCount = regionRealIndices.length;
+        const effectiveKeepTail =
+          force || regionRealCount <= keepTailWaves ? 1 : Math.max(1, keepTailWaves);
+        compactableRealCount = Math.min(regionRealCount - effectiveKeepTail, realBeforeUnseen.length);
+      }
+
+      if (compactableRealCount < 1) {
+        return null;
+      }
+
+      const maxCandidateEnd = realBeforeUnseen[compactableRealCount - 1];
+
+      // Try starting from realBeforeUnseen[0]; if a leading range is unclosed or coupled to a
+      // prior tool_call across a steer boundary, advance to the next compactable real range so
+      // subsequent closed waves in the region never stall permanently.
+      for (let startPos = 0; startPos < compactableRealCount; startPos += 1) {
+        const firstCandidateIdx = realBeforeUnseen[startPos];
+        let chosenEnd = -1;
+        let reclaimedTokens = 0;
+        let selectedRealCount = 0;
+
+        for (let rIdx = firstCandidateIdx; rIdx <= maxCandidateEnd; rIdx += 1) {
+          if (!isRangeClosed(folded, ranges[rIdx])) break;
+          if (unseenRangeFlags[rIdx]) break;
+          chosenEnd = rIdx;
+          if (isRealContentRange(folded, ranges[rIdx])) {
+            reclaimedTokens += rangeTokens[rIdx];
+            selectedRealCount += 1;
+          } else if (isSystemRange(folded, ranges[rIdx]) || isEmptyAssistantRange(folded, ranges[rIdx])) {
+            reclaimedTokens += rangeTokens[rIdx];
+          }
+          if (
+            keepTail &&
+            !force &&
+            selectedRealCount > 0 &&
+            usedTokens - reclaimedTokens + summaryAllowance <= targetTokens
+          ) {
+            break;
+          }
+        }
+
+        if (chosenEnd < firstCandidateIdx || selectedRealCount === 0) {
+          continue;
+        }
+
+        // Verify seq closure + zero overlap with firstUserIdx, latestUserIdx, or any unseen tool-result range
+        let startSeq = null;
+        let endSeq = null;
+        while (chosenEnd >= firstCandidateIdx) {
+          const candidateStart = folded[ranges[firstCandidateIdx].start]?.seq;
+          const candidateEnd = folded[ranges[chosenEnd].end - 1]?.seq;
+          if (
+            isSeqSliceClosed(folded, candidateStart, candidateEnd) &&
+            !sliceViolatesProtection(candidateStart, candidateEnd)
+          ) {
+            const sliceMsgs = folded.filter(
+              (m) => Number.isInteger(m?.seq) && m.seq >= candidateStart && m.seq <= candidateEnd,
+            );
+            if (
+              sliceMsgs.some(
+                (m) =>
+                  m?.key !== "compact-summary" &&
+                  m?.role !== "system" &&
+                  (m?.role !== "assistant" || hasSubstantiveAssistantContent(m)),
+              )
+            ) {
+              startSeq = candidateStart;
+              endSeq = candidateEnd;
+              break;
+            }
+          }
+          chosenEnd -= 1;
+        }
+
+        if (startSeq == null || endSeq == null) {
+          continue;
+        }
+
+        let verifiedReclaimedTokens = 0;
+        for (let rIdx = firstCandidateIdx; rIdx <= chosenEnd; rIdx += 1) {
+          if (!isSummaryRange(folded, ranges[rIdx])) {
+            verifiedReclaimedTokens += rangeTokens[rIdx];
+          }
+        }
+
+        return {
+          regionId,
+          regionStart,
+          regionEnd,
+          startSeq,
+          endSeq,
+          reclaimedTokens: verifiedReclaimedTokens,
+        };
+      }
+
+      return null;
+    };
+
+    const hasSeparateLatestUser = latestUserIdx > firstUserIdx && latestUserRangeIdx >= 0;
+    const candidates = [];
+    if (hasSeparateLatestUser && latestUserRangeIdx > headEndRangeIdx) {
+      const region1 = evaluateRegionCandidate("region1", headEndRangeIdx, latestUserRangeIdx - 1, false);
+      if (region1) candidates.push(region1);
+    }
+    const region2Start = hasSeparateLatestUser
+      ? Math.max(headEndRangeIdx, latestUserRangeIdx + 1)
+      : headEndRangeIdx;
+    const region2 = evaluateRegionCandidate("region2", region2Start, ranges.length - 1, true);
+    if (region2) candidates.push(region2);
+
+    if (candidates.length === 0) {
       return { compacted: false, replaced: undefined };
     }
 
-    // Verify seq closure and shrink if needed
-    let startSeq = null;
-    let endSeq = null;
-    while (chosenEnd >= firstCandidateIdx) {
-      const candidateStart = folded[ranges[firstCandidateIdx].start]?.seq;
-      const candidateEnd = folded[ranges[chosenEnd].end - 1]?.seq;
-      if (isSeqSliceClosed(folded, candidateStart, candidateEnd)) {
-        startSeq = candidateStart;
-        endSeq = candidateEnd;
-        break;
+    // Pick whichever valid region yields the largest reclaimable tokens (tie-break: Region 1 first).
+    let chosen = candidates[0];
+    for (let i = 1; i < candidates.length; i += 1) {
+      if (candidates[i].reclaimedTokens > chosen.reclaimedTokens) {
+        chosen = candidates[i];
       }
-      chosenEnd -= 1;
     }
 
-    if (startSeq == null || endSeq == null) {
-      return { compacted: false, replaced: undefined };
-    }
-
+    const { startSeq, endSeq, regionStart, regionEnd } = chosen;
     const replacedMessages = folded.filter(
       (m) => Number.isInteger(m?.seq) && m.seq >= startSeq && m.seq <= endSeq,
     );
-    if (!replacedMessages.some((m) => m?.key !== "compact-summary")) {
+    if (!replacedMessages.some((m) => m?.key !== "compact-summary" && m?.role !== "system")) {
       return { compacted: false, replaced: undefined };
     }
-    const outsidePriorSummaries = folded.filter(
-      (m) => m?.key === "compact-summary" && (!Number.isInteger(m?.seq) || m.seq < startSeq || m.seq > endSeq),
-    );
-    const consolidationSource = outsidePriorSummaries.length
-      ? [...outsidePriorSummaries, ...replacedMessages]
+
+    // Only merge outside compact-summary nodes that belong to the same region being replaced;
+    // do not duplicate or hide a surviving compact-summary that remains intact in the other region.
+    const regionMsgStart = ranges[regionStart].start;
+    const regionMsgEnd = ranges[regionEnd].end;
+    const sameRegionOutsideSummaries = [];
+    const otherRegionSummaries = [];
+    for (let i = 0; i < folded.length; i += 1) {
+      const m = folded[i];
+      if (m?.key !== "compact-summary") continue;
+      if (Number.isInteger(m?.seq) && m.seq >= startSeq && m.seq <= endSeq) continue;
+      if (i >= regionMsgStart && i < regionMsgEnd) {
+        sameRegionOutsideSummaries.push(m);
+      } else {
+        otherRegionSummaries.push(m);
+      }
+    }
+
+    const canHideSameRegionSummaries =
+      sameRegionOutsideSummaries.length > 0 &&
+      ((typeof store.hideRange === "function" &&
+        sameRegionOutsideSummaries.every((m) => Number.isInteger(m?.seq))) ||
+        (otherRegionSummaries.length === 0 && typeof store.hideByKey === "function"));
+    const mergeSummaries = canHideSameRegionSummaries ? sameRegionOutsideSummaries : [];
+    const consolidationSource = mergeSummaries.length
+      ? [...mergeSummaries, ...replacedMessages]
       : replacedMessages;
 
     const initialGoal = extractInitialGoalText(folded, firstUserIdx);
+    const rawCurrentRequest =
+      latestUserIdx >= 0 && latestUserIdx !== firstUserIdx
+        ? extractInitialGoalText(folded, latestUserIdx)
+        : "";
+    const currentRequest = rawCurrentRequest && rawCurrentRequest !== initialGoal ? rawCurrentRequest : "";
     const activeHandles = extractAllHandles(consolidationSource);
     const deterministicSummary = buildDeterministicWorkingSummary({
       initialGoal,
+      currentRequest,
       replacedMessages: consolidationSource,
     });
 
@@ -1388,6 +1638,7 @@ export function createKernelAutoCompactor({
       try {
         const res = await summarizeFn(consolidationSource, {
           initialGoal,
+          currentRequest,
           deterministicSummary,
           handles: activeHandles,
           startSeq,
@@ -1413,7 +1664,17 @@ export function createKernelAutoCompactor({
       }
     }
 
-    if (outsidePriorSummaries.length > 0 && typeof store.hideByKey === "function") {
+    const useHideRange =
+      mergeSummaries.length > 0 &&
+      typeof store.hideRange === "function" &&
+      mergeSummaries.every((m) => Number.isInteger(m?.seq));
+    const useHideByKey =
+      mergeSummaries.length > 0 &&
+      !useHideRange &&
+      otherRegionSummaries.length === 0 &&
+      typeof store.hideByKey === "function";
+
+    if (useHideByKey) {
       store.hideByKey(walSessionId, "compact-summary");
     }
 
@@ -1424,6 +1685,12 @@ export function createKernelAutoCompactor({
       key: "compact-summary",
       parts: [{ type: "text", text: summary }],
     });
+
+    if (useHideRange) {
+      for (const m of mergeSummaries) {
+        store.hideRange(walSessionId, m.seq, m.seq);
+      }
+    }
 
     return {
       compacted: true,

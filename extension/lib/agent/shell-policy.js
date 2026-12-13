@@ -4,6 +4,7 @@
 
 export const REPEAT_TOOL_LIMIT = 2;
 export const REPEAT_LOOKUP_TOOL_LIMIT = 1;
+export const PAGINATION_REPEAT_LIMIT = 12;
 export const DIR_BROWSE_LIMIT = 8;
 export const BLOCKED_SHELL_STREAK = 3;
 export const SEARCH_SHELL_LIMIT = 4;
@@ -33,6 +34,115 @@ export function isLookupTool(name) {
 
 export function isHistoryLookupTool(name) {
   return HISTORY_LOOKUP_TOOLS.has(String(name || ""));
+}
+
+export const PAGINATION_SCROLL_TOOLS = new Set(["scroll_page", "press_key", "press_keys"]);
+export const PAGINATION_CLICK_TOOLS = new Set(["click", "trusted_click", "act_element"]);
+
+const PAGINATION_ARG_KEYS = [
+  "page",
+  "offset",
+  "cursor",
+  "pageToken",
+  "page_token",
+  "nextToken",
+  "after",
+  "start",
+  "skip",
+  "before",
+];
+const PAGINATION_TARGET_RE = /next|more|page|下一页|加载更多|翻页/i;
+
+export function isPaginationActionTool(name) {
+  const tool = String(name || "");
+  return PAGINATION_SCROLL_TOOLS.has(tool) || PAGINATION_CLICK_TOOLS.has(tool);
+}
+
+function isPlainObject(value) {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function isNonEmptyPaginationValue(value) {
+  if (value == null) return false;
+  if (typeof value === "string") return value.trim() !== "";
+  return true;
+}
+
+export function paginationArgValue(args) {
+  if (!isPlainObject(args)) return "";
+  const collected = {};
+  for (const key of PAGINATION_ARG_KEYS) {
+    if (!Object.prototype.hasOwnProperty.call(args, key)) continue;
+    const value = args[key];
+    if (!isNonEmptyPaginationValue(value)) continue;
+    collected[key] = value;
+  }
+  return Object.keys(collected).length ? JSON.stringify(collected) : "";
+}
+
+export function hasPaginationArg(args) {
+  return Boolean(paginationArgValue(args));
+}
+
+function historyCallName(call) {
+  return call?.function?.name || call?.name || "";
+}
+
+function historyCallArgs(call) {
+  return call?.function?.arguments || call?.arguments || "{}";
+}
+
+function completedHistoryCalls(history) {
+  const callsById = new Map();
+  for (const message of history || []) {
+    if (message?.role !== "assistant" || !Array.isArray(message.tool_calls)) continue;
+    for (const call of message.tool_calls) {
+      if (!call?.id) continue;
+      callsById.set(String(call.id), {
+        name: historyCallName(call),
+        args: historyCallArgs(call),
+      });
+    }
+  }
+  const completed = [];
+  (history || []).forEach((message, index) => {
+    if (message?.role !== "tool") return;
+    const call = callsById.get(String(message.tool_call_id || ""));
+    if (!call) return;
+    completed.push({
+      index,
+      name: call.name,
+      args: call.args,
+      content: String(message.content ?? ""),
+    });
+  });
+  return completed;
+}
+
+export function isPaginationProgressCall(history, name, rawArgs) {
+  const tool = String(name || "");
+  if (PAGINATION_SCROLL_TOOLS.has(tool)) return true;
+  if (!PAGINATION_CLICK_TOOLS.has(tool)) return false;
+  const argText = typeof rawArgs === "string" ? rawArgs : JSON.stringify(rawArgs || {});
+  if (PAGINATION_TARGET_RE.test(argText)) return true;
+
+  const sig = canonicalToolSignature(tool, rawArgs);
+  const completed = completedHistoryCalls(history);
+  const sameSig = completed.filter((row) => canonicalToolSignature(row.name, row.args) === sig);
+  if (!sameSig.length) return false;
+
+  const last = sameSig[sameSig.length - 1];
+  if (completed.some((row) => (
+    row.index > last.index
+    && row.name
+    && row.name !== tool
+    && !/已拦截/.test(String(row.content || ""))
+  ))) return true;
+
+  const nonempty = sameSig
+    .map((row) => String(row.content || ""))
+    .filter((text) => text.trim() && !/已拦截/.test(text));
+  return nonempty.length > 0 && new Set(nonempty).size > 1;
 }
 
 const GUI_OPEN = /(?:^|[\s;&|`($'"])(?:\/(?:usr\/)?bin\/)?open\s+(?:(?:-[A-Za-z]+|--)\s+)*['"]?(?:\/|~|\.|\.\.\/|\$HOME)/i;

@@ -196,6 +196,7 @@ async function runLoop(host, userText, options) {
 
     turnsUsed += 1;
     if (!result || typeof result !== "object") result = { content: "", reasoning: "", toolCalls: [] };
+    if (result.content && result.reasoning && String(result.content).trim() === String(result.reasoning).trim()) result.content = "";
     const turnInput = Number(result.usage?.promptTokens) || 0;
     const turnOutput = Number(result.usage?.completionTokens) || 0;
     totalInputTokens += turnInput;
@@ -370,7 +371,7 @@ async function runToolList(host, calls, signal, onEvent, sessionId = "default", 
           ? countSimilarSearchRuns(history, command)
           : 0;
         const lookupBudget = checkLookupBudget(gate, call.name, sig);
-        if (prior >= repeatLimitForTool(call.name)) {
+        if (prior >= repeatLimitForTool(call.name, { history, rawArgs: call.arguments })) {
           ok = false;
           content = buildRepeatBlockMessage(gate, { name: call.name, sig, prior, args });
           noteDuplicateBlock(gate, call.name);

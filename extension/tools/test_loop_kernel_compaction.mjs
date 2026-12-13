@@ -319,6 +319,60 @@ function assertWalReplacement({ out, modelInputs, summaries, evidence, initialGo
   console.log("PASS kernel Tier 2 writes a budget-triggered summary to WAL and preserves the newest tool wave");
 }
 
+{
+  const initialGoal = "Research coding agent evaluations and record their source evidence.";
+  const currentRequest = "Compare the two studies' benchmark methodology and scoring.";
+  const firstAnswer = "I found the two studies and recorded their sources.";
+  const finalAnswer = "The studies use different scoring methods.";
+  const summary = "Working memory retains the earlier study evidence.";
+  const firstWaves = ["study-a", "study-b"];
+  const secondWaves = ["method-a", "method-b", "scoring-tail"];
+  const tailId = secondWaves.at(-1);
+  const evidence = new Map([...firstWaves, ...secondWaves].map((id) => [
+    id,
+    `${id}\n${"来源证据".repeat(id === tailId ? 375 : 210)}\nEND_${id}`,
+  ]));
+  const tool = { name: "extract_page", execute: async ({ id }) => evidence.get(id) };
+  const summaries = [];
+  const secondInputs = [];
+  let firstWave = 0;
+  let secondWave = 0;
+  const loop = kernel("kernel-tier2-multi-turn", 6000, [tool], async ({ messages, tools }) => {
+    if (tools.length === 0) {
+      summaries.push(messages);
+      return answer(summary);
+    }
+    const latestUser = messages.findLast(({ role }) => role === "user");
+    if (latestUser?.content === initialGoal) {
+      const id = firstWaves[firstWave++];
+      return id ? toolTurn(call(id, tool.name, { id })) : answer(firstAnswer);
+    }
+    secondInputs.push(messages);
+    const id = secondWaves[secondWave++];
+    return id ? toolTurn(call(id, tool.name, { id })) : answer(finalAnswer);
+  });
+
+  const first = await loop.run(initialGoal);
+  assert.equal(first.text, firstAnswer);
+  assert.ok(first.traceSteps.every(({ type }) => type !== "compressed"));
+  assert.deepEqual([...toolResults(first.history).keys()], firstWaves);
+  const second = await loop.run(currentRequest, { history: first.history });
+  assert.equal(second.reason, "stop");
+  assert.equal(second.text, finalAnswer);
+  assert.equal(secondInputs.length, secondWaves.length + 1);
+  assert.equal(summaries.length, 1);
+  assert.deepEqual(second.traceSteps.filter(({ type }) => type === "compressed").map(({ turn }) => turn), [secondWaves.length]);
+  const nextInput = secondInputs.at(-1);
+  const userTexts = nextInput.filter(({ role }) => role === "user").map(({ content }) => content);
+  assert.ok(userTexts.includes(initialGoal), "the prior goal survives as a verbatim user message");
+  assert.ok(userTexts.includes(currentRequest), "the current request survives as a verbatim user message");
+  assert.ok(userTexts.includes(summary), "the next provider turn receives the WAL replacement");
+  assertPairedTools(nextInput);
+  assert.equal(toolResults(nextInput).get(tailId), evidence.get(tailId), "the unseen result reaches the provider verbatim");
+  assert.equal(toolResults(second.history).get(tailId), evidence.get(tailId), "the unseen result survives the WAL replacement");
+  console.log("PASS kernel multi-turn WAL compaction preserves both user requests and the unseen tail wave verbatim");
+}
+
 for (const { label, overflow, summaryReply } of [
   {
     label: "HTTP 413",
@@ -329,6 +383,11 @@ for (const { label, overflow, summaryReply } of [
     label: "Chinese context limit",
     overflow: new Error("上下文长度超过模型限制"),
     summaryReply: () => { throw new Error("summary provider unavailable"); },
+  },
+  {
+    label: "mirrored reasoning in the summary response",
+    overflow: Object.assign(new Error("HTTP request exceeded server limits"), { status: 413 }),
+    summaryReply: () => ({ ...answer(" private summary thought "), reasoning: "private summary thought" }),
   },
 ]) {
   const inputTokens = 12000;

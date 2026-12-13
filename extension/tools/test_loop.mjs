@@ -114,7 +114,7 @@ const uncapped = createAgentLoop({
       uncappedCalls += 1;
       if (uncappedCalls < 15) {
         assert.ok(tools.length, "unlimited must keep tools open");
-        return { content: "", toolCalls: [{ id: `u${uncappedCalls}`, name: "extract_page", arguments: "{}" }] };
+        return { content: "", toolCalls: [{ id: `u${uncappedCalls}`, name: "extract_page", arguments: JSON.stringify({ page: uncappedCalls }) }] };
       }
       return { content: "done after 15", toolCalls: [] };
     },
@@ -523,4 +523,242 @@ console.log("PASS canonical lookup signatures drop defaults and sort keys");
   assert.equal(fillExec, 10);
   assert.equal(pageExec, 5);
   console.log("PASS form-filling mutations + pagination do not forceAnswer");
+}
+
+{
+  let dupTurns = 0;
+  let sawClose = false;
+  const dupLoop = await createAgentLoop({
+    maxTurns: 0,
+    systemPrompt: "test",
+    tools: [{ name: "extract_page", execute: async () => "PAGE" }],
+    model: {
+      async runTurn({ tools }) {
+        dupTurns += 1;
+        assert.ok(dupTurns <= 5, "non-lookup duplicate loop must close tools within 5 turns");
+        if (!tools.length) {
+          sawClose = true;
+          return { content: "stopped duplicate extract", toolCalls: [] };
+        }
+        return {
+          content: "",
+          toolCalls: [{ id: `dup${dupTurns}`, name: "extract_page", arguments: "{}" }],
+        };
+      },
+    },
+  }).run("dup extract");
+  assert.equal(sawClose, true);
+  assert.ok(dupTurns <= 5, `duplicate extract_page must close within 5 turns, got ${dupTurns}`);
+  const dupBlocked = dupLoop.history.filter((m) => m.role === "tool" && /已拦截重复工具调用/.test(m.content || ""));
+  assert.ok(dupBlocked.length >= 1);
+  assert.ok(dupBlocked.length < 16, "must not stay open for 16 duplicate blocks");
+  console.log("PASS non-lookup duplicate extract_page closes tools");
+}
+
+{
+  let clickExec = 0;
+  let extractExec = 0;
+  let pageTurns = 0;
+  const paged = await createAgentLoop({
+    maxTurns: 0,
+    systemPrompt: "test",
+    tools: [
+      {
+        name: "click",
+        execute: async (args) => {
+          clickExec += 1;
+          return `clicked ${args.selector} page ${clickExec}`;
+        },
+      },
+      {
+        name: "extract_page",
+        execute: async () => {
+          extractExec += 1;
+          return `PAGE ${extractExec}`;
+        },
+      },
+    ],
+    model: {
+      async runTurn({ tools }) {
+        pageTurns += 1;
+        assert.ok(tools.length, "click pagination must keep tools open");
+        if (pageTurns <= 6) {
+          return {
+            content: "",
+            toolCalls: [
+              {
+                id: `clk${pageTurns}`,
+                name: "click",
+                arguments: JSON.stringify({ selector: ".next-page" }),
+              },
+              {
+                id: `ext${pageTurns}`,
+                name: "extract_page",
+                arguments: "{}",
+              },
+            ],
+          };
+        }
+        return { content: "clicked through 6 pages", toolCalls: [] };
+      },
+    },
+  }).run("paginate by click");
+  assert.equal(paged.reason, "stop");
+  assert.equal(paged.text, "clicked through 6 pages");
+  assert.equal(clickExec, 6);
+  assert.equal(extractExec, 6);
+  assert.equal(paged.traceSteps.some((s) => s.forceAnswerReason), false);
+  console.log("PASS click next-page pagination does not forceAnswer");
+}
+
+{
+  let scrollExec = 0;
+  let scrollTurns = 0;
+  const scrolled = await createAgentLoop({
+    maxTurns: 0,
+    systemPrompt: "test",
+    tools: [{
+      name: "scroll_page",
+      execute: async (args) => {
+        scrollExec += 1;
+        return `scrolled ${args.direction} ${scrollExec}`;
+      },
+    }],
+    model: {
+      async runTurn({ tools }) {
+        scrollTurns += 1;
+        assert.ok(tools.length, "scroll pagination must keep tools open");
+        if (scrollTurns <= 6) {
+          return {
+            content: "",
+            toolCalls: [{
+              id: `sc${scrollTurns}`,
+              name: "scroll_page",
+              arguments: JSON.stringify({ direction: "down" }),
+            }],
+          };
+        }
+        return { content: "scrolled 6 times", toolCalls: [] };
+      },
+    },
+  }).run("scroll pages");
+  assert.equal(scrolled.reason, "stop");
+  assert.equal(scrolled.text, "scrolled 6 times");
+  assert.equal(scrollExec, 6);
+  assert.equal(scrolled.traceSteps.some((s) => s.forceAnswerReason), false);
+  console.log("PASS consecutive scroll_page pagination does not forceAnswer");
+}
+
+{
+  let searchExec = 0;
+  let searchTurns = 0;
+  const searched = await createAgentLoop({
+    maxTurns: 0,
+    systemPrompt: "test",
+    tools: [{
+      name: "web_search",
+      execute: async (args) => {
+        searchExec += 1;
+        return JSON.stringify({
+          text: args.text,
+          page: args.page,
+          results: [{ title: `hit-${args.page}`, url: `https://example.com/traces/${args.page}` }],
+        });
+      },
+    }],
+    model: {
+      async runTurn({ tools }) {
+        searchTurns += 1;
+        assert.ok(tools.length, "web_search pagination must keep tools open");
+        if (searchTurns <= 8) {
+          return {
+            content: "",
+            toolCalls: [{
+              id: `ws${searchTurns}`,
+              name: "web_search",
+              arguments: JSON.stringify({ text: "agent traces", page: searchTurns }),
+            }],
+          };
+        }
+        return { content: "searched 8 pages", toolCalls: [] };
+      },
+    },
+  }).run("search pages");
+  assert.equal(searched.reason, "stop");
+  assert.equal(searched.text, "searched 8 pages");
+  assert.equal(searchExec, 8);
+  assert.equal(searched.traceSteps.some((s) => s.forceAnswerReason), false);
+  console.log("PASS web_search page pagination does not forceAnswer");
+}
+
+{
+  let readExec = 0;
+  let readTurns = 0;
+  const readPages = await createAgentLoop({
+    maxTurns: 0,
+    systemPrompt: "test",
+    tools: [{
+      name: "read_tool_page",
+      execute: async (args) => {
+        readExec += 1;
+        return `page ${args.page} of ${args.handle}`;
+      },
+    }],
+    model: {
+      async runTurn({ tools }) {
+        readTurns += 1;
+        assert.ok(tools.length, "read_tool_page pagination must keep tools open");
+        if (readTurns <= 10) {
+          return {
+            content: "",
+            toolCalls: [{
+              id: `rp${readTurns}`,
+              name: "read_tool_page",
+              arguments: JSON.stringify({ handle: "art_big", page: readTurns }),
+            }],
+          };
+        }
+        return { content: "read 10 pages", toolCalls: [] };
+      },
+    },
+  }).run("read artifact pages");
+  assert.equal(readPages.reason, "stop");
+  assert.equal(readPages.text, "read 10 pages");
+  assert.equal(readExec, 10);
+  assert.equal(readPages.traceSteps.some((s) => s.forceAnswerReason), false);
+  console.log("PASS read_tool_page pagination does not forceAnswer");
+}
+
+{
+  let stuckExec = 0;
+  let stuckTurns = 0;
+  const stuck = await createAgentLoop({
+    maxTurns: 0,
+    systemPrompt: "test",
+    tools: [{
+      name: "click",
+      execute: async () => {
+        stuckExec += 1;
+        return "clicked #submit";
+      },
+    }],
+    model: {
+      async runTurn({ tools }) {
+        stuckTurns += 1;
+        assert.ok(stuckTurns <= 6, "stuck identical clicks must not keep executing");
+        if (!tools.length) return { content: "stopped stuck clicks", toolCalls: [] };
+        return {
+          content: "",
+          toolCalls: [{
+            id: `st${stuckTurns}`,
+            name: "click",
+            arguments: JSON.stringify({ selector: "#submit" }),
+          }],
+        };
+      },
+    },
+  }).run("click submit");
+  assert.equal(stuckExec, 2, "identical non-pagination clicks must still cap at 2");
+  assert.ok(stuck.history.some((m) => m.role === "tool" && /已拦截重复工具调用/.test(m.content || "")));
+  console.log("PASS stuck identical clicks still cap at repeat limit");
 }

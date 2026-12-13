@@ -5,6 +5,7 @@ import {
   createCjkFoldBudgeter,
   createKernelAutoCompactor,
   estimateSessionMessagesTokens,
+  rangeHasUnseenToolResult,
 } from "../lib/agent/view-compactor.js";
 import {
   clearAllMemoryArtifacts,
@@ -626,6 +627,140 @@ console.log("--- 6. createCjkFoldBudgeter ---");
   // Verify zero orphaned tool_result / split tool_call
   assert.strictEqual(ids.includes("a2"), ids.includes("t2"), "wave 2 call/result paired atomically");
   assert.ok(estimateSessionMessagesTokens(clamped) <= 5000, "clamped result fits within CJK token budget");
+
+  // 6b. Tight budget (< pinned messages): drops older consumed waves while ALWAYS preserving
+  //     leading system, firstUserIdx, latestUserIdx, compact-summary, unseen tail tool results,
+  //     and trailing system [recovery] ranges.
+  const leadSys = makeMsg("sys_lead", 1, "system", [{ type: "text", text: "System instructions" }]);
+  const firstU = makeMsg("u_first", 2, "user", [{ type: "text", text: "第一轮目标：搜索开源 agent 评测" }]);
+  const oldWave1A = makeMsg("oa1", 3, "assistant", [
+    { type: "tool_call", toolCallId: "ow1", name: "search_history", input: { query: "old1" } },
+  ]);
+  const oldWave1T = makeMsg("ot1", 4, "tool", [
+    { type: "tool_result", toolCallId: "ow1", name: "search_history", ok: true, content: "已消费旧结果一。".repeat(300) },
+  ]);
+  const oldAns = makeMsg("oans1", 5, "assistant", [{ type: "text", text: "第一轮已回复总结。" }]);
+  const sumPin = makeMsg(
+    "sum_pin",
+    6,
+    "user",
+    [{ type: "text", text: "[working-memory compact-summary]\nInitial Goal: 搜索开源 agent 评测" }],
+    { key: "compact-summary" },
+  );
+  const latestU = makeMsg("u_cur", 7, "user", [{ type: "text", text: "当前追问：直接分析下面刚抓取的正文" }]);
+  const oldWave2A = makeMsg("oa2", 8, "assistant", [
+    { type: "tool_call", toolCallId: "ow2", name: "search_history", input: { query: "old2" } },
+  ]);
+  const oldWave2T = makeMsg("ot2", 9, "tool", [
+    { type: "tool_result", toolCallId: "ow2", name: "search_history", ok: true, content: "已消费旧结果二。".repeat(300) },
+  ]);
+  const unseenA = makeMsg("ua3", 10, "assistant", [
+    { type: "tool_call", toolCallId: "uw3", name: "extract_page", input: { tabId: 88 } },
+  ]);
+  const unseenT = makeMsg("ut3", 11, "tool", [
+    {
+      type: "tool_result",
+      toolCallId: "uw3",
+      name: "extract_page",
+      ok: true,
+      content: `UNSEEN_BUDGET_SENTINEL ${"未消费正文关键证据。".repeat(250)}`,
+    },
+  ]);
+  const rec1 = makeMsg("sys_rec_1", 12, "system", [
+    { type: "text", text: "[recovery] Previous reply was empty or filtered. Retry with a concise answer." },
+  ]);
+  const rec2 = makeMsg("sys_rec_2", 13, "system", [
+    { type: "text", text: "[recovery] Output was truncated. Continue the reply from the last sentence; do not restart." },
+  ]);
+
+  const tightFolded = [
+    leadSys,
+    firstU,
+    oldWave1A,
+    oldWave1T,
+    oldAns,
+    sumPin,
+    latestU,
+    oldWave2A,
+    oldWave2T,
+    unseenA,
+    unseenT,
+    rec1,
+    rec2,
+  ];
+  assert.strictEqual(rangeHasUnseenToolResult(tightFolded, { start: 2, end: 4 }), false, "consumed wave 1 is not unseen");
+  assert.strictEqual(rangeHasUnseenToolResult(tightFolded, { start: 7, end: 9 }), false, "consumed wave 2 is not unseen");
+  assert.strictEqual(
+    rangeHasUnseenToolResult(tightFolded, { start: 9, end: 11 }),
+    true,
+    "unseen wave followed only by [recovery] system messages is unseen",
+  );
+
+  const pinnedOnlyTokens = estimateSessionMessagesTokens([leadSys, firstU, sumPin, latestU, unseenA, unseenT, rec1, rec2]);
+  const ultraTightBudget = Math.max(50, Math.floor(pinnedOnlyTokens * 0.25));
+  assert.ok(ultraTightBudget < pinnedOnlyTokens, "budget is strictly tighter than the pinned messages");
+
+  const tightBudgeter = createCjkFoldBudgeter({ getHistoryBudgetTokens: () => ultraTightBudget });
+  const tightOut = tightBudgeter({ id: "s_tight" }, tightFolded);
+  const tightIds = tightOut.map((m) => m.id);
+
+  assert.ok(!tightIds.includes("oa1") && !tightIds.includes("ot1"), "older consumed wave 1 dropped");
+  assert.ok(!tightIds.includes("oans1"), "older consumed assistant answer dropped");
+  assert.ok(!tightIds.includes("oa2") && !tightIds.includes("ot2"), "older consumed wave 2 dropped");
+  assert.ok(tightIds.includes("sys_lead"), "leading system message preserved under ultra-tight budget");
+  assert.ok(tightIds.includes("u_first"), "firstUserIdx preserved under ultra-tight budget");
+  assert.ok(tightIds.includes("sum_pin"), "compact-summary preserved under ultra-tight budget");
+  assert.ok(tightIds.includes("u_cur"), "latestUserIdx preserved under ultra-tight budget");
+  assert.ok(tightIds.includes("ua3") && tightIds.includes("ut3"), "unseen tail tool_call and tool_result preserved intact");
+  assert.ok(
+    tightOut.find((m) => m.id === "ut3").parts[0].content.includes("UNSEEN_BUDGET_SENTINEL"),
+    "unseen tool result content preserved verbatim",
+  );
+  assert.ok(tightIds.includes("sys_rec_1") && tightIds.includes("sys_rec_2"), "trailing [recovery] system ranges preserved");
+
+  // 6c. Empty/reasoning-only assistant + [recovery] still preserves unseen tool result,
+  //     truncated assistant reply before [recovery] is preserved, and trailing compact-summary
+  //     after [recovery] still keeps [recovery] pinned.
+  {
+    const u0 = makeMsg("e_u0", 1, "user", [{ type: "text", text: "分析刚抓到的页面" }]);
+    const oldA = makeMsg("e_oa", 2, "assistant", [
+      { type: "tool_call", toolCallId: "ec_old", name: "search_history", input: { query: "old" } },
+    ]);
+    const oldT = makeMsg("e_ot", 3, "tool", [
+      { type: "tool_result", toolCallId: "ec_old", name: "search_history", ok: true, content: "旧历史结果。".repeat(300) },
+    ]);
+    const unA = makeMsg("e_ua", 4, "assistant", [
+      { type: "tool_call", toolCallId: "ec_unseen", name: "extract_page", input: { tabId: 3 } },
+    ]);
+    const unT = makeMsg("e_ut", 5, "tool", [
+      { type: "tool_result", toolCallId: "ec_unseen", name: "extract_page", ok: true, content: "EMPTY_RETRY_UNSEEN_DATA ".repeat(120) },
+    ]);
+    const emptyAsst = makeMsg("e_empty", 6, "assistant", [{ type: "reasoning", text: "thinking..." }, { type: "text", text: "   " }]);
+    const recNote = makeMsg("e_rec", 7, "system", [{ type: "text", text: "[recovery] Previous reply was empty or filtered. Retry with a concise answer." }]);
+    const tailSum = makeMsg("e_sum", 8, "user", [{ type: "text", text: "[working-memory compact-summary]\nprior" }], { key: "compact-summary" });
+
+    const msgsEmptyRetry = [u0, oldA, oldT, unA, unT, emptyAsst, recNote, tailSum];
+    assert.strictEqual(
+      rangeHasUnseenToolResult(msgsEmptyRetry, { start: 3, end: 5 }),
+      true,
+      "empty/reasoning-only assistant before [recovery] does NOT mark tool result as seen",
+    );
+    const budgeter = createCjkFoldBudgeter({ getHistoryBudgetTokens: () => 120 });
+    const outEmpty = budgeter({ id: "s_empty_retry" }, msgsEmptyRetry);
+    const outIds = outEmpty.map((m) => m.id);
+    assert.ok(!outIds.includes("e_oa") && !outIds.includes("e_ot"), "old consumed wave dropped");
+    assert.ok(outIds.includes("e_ua") && outIds.includes("e_ut"), "unseen wave preserved despite empty assistant before [recovery]");
+    assert.ok(outIds.includes("e_rec"), "trailing [recovery] before compact-summary remains pinned");
+    assert.ok(outIds.includes("e_sum"), "trailing compact-summary remains pinned");
+
+    // Truncated assistant reply right before [recovery] Output was truncated...
+    const truncAsst = makeMsg("t_partial", 4, "assistant", [{ type: "text", text: "TRUNCATED_PARTIAL_REPLY ".repeat(120) }]);
+    const truncRec = makeMsg("t_rec", 5, "system", [{ type: "text", text: "[recovery] Output was truncated. Continue the reply from the last sentence; do not restart." }]);
+    const outTrunc = budgeter({ id: "s_trunc" }, [u0, oldA, oldT, truncAsst, truncRec]);
+    const truncIds = outTrunc.map((m) => m.id);
+    assert.ok(!truncIds.includes("e_oa") && !truncIds.includes("e_ot"), "old wave dropped before truncated reply");
+    assert.ok(truncIds.includes("t_partial") && truncIds.includes("t_rec"), "truncated assistant reply + [recovery] both preserved");
+  }
 }
 console.log("PASS: createCjkFoldBudgeter");
 
@@ -857,6 +992,536 @@ console.log("--- 7. createKernelAutoCompactor ---");
       summaryNode.parts[0].text.includes("art_wave15_must_survive"),
       "wave 15 art_* handle preserved in deterministic summary despite 15+ waves",
     );
+  }
+
+  // 7g. Multi-turn autoCompact (normal 82% threshold AND force: true):
+  //     preserves Turn 1 user A, Turn 2 current user request B, AND unseen tail tool result intact,
+  //     includes Current Request in deterministic summary, and avoids duplicating other-region summaries.
+  {
+    function buildMultiTurnWalSession({ turn1Waves = 1, turn1Pad = 140, turn2ConsumedPad = 120 } = {}) {
+      const { store, surface } = createDefaultMemoryStore({ agent: DEFAULT_EMBED_AGENT });
+      const session = surface.createSession({
+        title: "multi-turn-compact",
+        mode: "chat",
+        agentId: DEFAULT_EMBED_AGENT.id,
+        metadata: { chromeSessionId: "chrome_mt_1" },
+      });
+      // Turn 1: user A + tool wave(s) + answer A
+      store.appendMessage(session.id, "user", [
+        { type: "text", text: "第一轮请求 A：检索历史中所有 coding agent 评测项目" },
+      ]);
+      for (let i = 1; i <= turn1Waves; i += 1) {
+        const cid = `mt_t1_c${i}`;
+        store.appendMessage(session.id, "assistant", [
+          { type: "text", text: `第一轮调用 ${i}` },
+          { type: "tool_call", toolCallId: cid, name: "search_history", input: { query: `turn1_q${i}` } },
+        ]);
+        const payload =
+          i === 1
+            ? formatToolArchivePreview(
+                { handle: "art_mt_turn1_keep", sourceTool: "search_history", totalPages: 2, totalChars: 8400 },
+                makeHistoryJson(`turn1_q${i}`, 8, turn1Pad),
+                700,
+              )
+            : makeHistoryJson(`turn1_q${i}`, 6, turn1Pad);
+        store.appendMessage(session.id, "tool", [
+          { type: "tool_result", toolCallId: cid, name: "search_history", ok: true, content: payload },
+        ]);
+      }
+      store.appendMessage(session.id, "assistant", [
+        { type: "text", text: "第一轮完整回复 A：已列出 coding agent 评测仓库清单。" },
+      ]);
+      // Turn 2: current user request B + consumed tool wave + unseen tail tool wave
+      store.appendMessage(session.id, "user", [
+        { type: "text", text: "当前追问 B：请重点对比前两个仓库的 benchmark 细节" },
+      ]);
+      store.appendMessage(session.id, "assistant", [
+        { type: "text", text: "第二轮先查第一个仓库" },
+        { type: "tool_call", toolCallId: "mt_t2_c1", name: "search_history", input: { query: "turn2_consumed" } },
+      ]);
+      store.appendMessage(session.id, "tool", [
+        {
+          type: "tool_result",
+          toolCallId: "mt_t2_c1",
+          name: "search_history",
+          ok: true,
+          content: makeHistoryJson("turn2_consumed", 8, turn2ConsumedPad),
+        },
+      ]);
+      store.appendMessage(session.id, "assistant", [
+        { type: "text", text: "第二轮读取最新页面" },
+        { type: "tool_call", toolCallId: "mt_t2_unseen", name: "extract_page", input: { tabId: 55 } },
+      ]);
+      store.appendMessage(session.id, "tool", [
+        {
+          type: "tool_result",
+          toolCallId: "mt_t2_unseen",
+          name: "extract_page",
+          ok: true,
+          content: `UNSEEN_MT_TAIL_RESULT ${makeHistoryJson("turn2_unseen", 6, 100)}`,
+        },
+      ]);
+      return { store, session };
+    }
+
+    for (const mode of ["normal82", "force"]) {
+      const { store, session } = buildMultiTurnWalSession();
+      const totalTokens = estimateSessionMessagesTokens(store.foldMessages(session.id));
+      const autoCompact = createKernelAutoCompactor({
+        store,
+        sessionId: session.id,
+        getHistoryBudgetTokens: () => (mode === "normal82" ? Math.round(totalTokens / 0.88) : 50000),
+      });
+
+      const pass1 = await autoCompact({ session }, mode === "force" ? { force: true } : {});
+      assert.strictEqual(pass1.compacted, true, `multi-turn ${mode} pass 1 compacted`);
+
+      const afterPass1 = store.foldMessages(session.id);
+      assert.ok(
+        afterPass1.some((m) => m.role === "user" && m.key !== "compact-summary" && m.parts[0]?.text?.includes("第一轮请求 A")),
+        `multi-turn ${mode} pass 1 preserves Turn 1 user A`,
+      );
+      assert.ok(
+        afterPass1.some((m) => m.role === "user" && m.key !== "compact-summary" && m.parts[0]?.text?.includes("当前追问 B")),
+        `multi-turn ${mode} pass 1 preserves Turn 2 current user request B`,
+      );
+      assert.ok(
+        afterPass1.some((m) => m.parts.some((p) => p.type === "tool_result" && p.content.includes("UNSEEN_MT_TAIL_RESULT"))),
+        `multi-turn ${mode} pass 1 preserves unseen tail tool result`,
+      );
+      assert.ok(
+        afterPass1.some((m) => m.parts.some((p) => p.type === "tool_call" && p.toolCallId === "mt_t2_unseen")),
+        `multi-turn ${mode} pass 1 preserves unseen tail tool_call`,
+      );
+      const summary1 = afterPass1.find((m) => m.key === "compact-summary");
+      assert.ok(summary1, `multi-turn ${mode} pass 1 writes compact-summary`);
+      assert.ok(summary1.parts[0].text.includes("Initial Goal: 第一轮请求 A"), `includes Initial Goal (${mode})`);
+      assert.ok(summary1.parts[0].text.includes("Current Request: 当前追问 B"), `includes Current Request (${mode})`);
+
+      const chromeHist = foldedToChromeHistory(afterPass1);
+      assert.ok(chromeHist.some((m) => m.role === "user" && m.content.includes("第一轮请求 A")), `codec keeps user A (${mode})`);
+      assert.ok(chromeHist.some((m) => m.role === "user" && m.content.includes("当前追问 B")), `codec keeps user B (${mode})`);
+      assert.ok(
+        chromeHist.some((m) => m.role === "tool" && m.content.includes("UNSEEN_MT_TAIL_RESULT")),
+        `codec keeps unseen tail tool result (${mode})`,
+      );
+
+      // Subsequent force passes compact remaining compactable region, then stop without touching user A, user B, or unseen tail
+      const pass2 = await autoCompact({ session }, { force: true });
+      assert.strictEqual(pass2.compacted, true, `multi-turn ${mode} pass 2 compacts remaining region`);
+      const afterPass2 = store.foldMessages(session.id);
+      assert.ok(
+        afterPass2.some((m) => m.role === "user" && m.key !== "compact-summary" && m.parts[0]?.text?.includes("第一轮请求 A")),
+        `multi-turn ${mode} pass 2 preserves Turn 1 user A`,
+      );
+      assert.ok(
+        afterPass2.some((m) => m.role === "user" && m.key !== "compact-summary" && m.parts[0]?.text?.includes("当前追问 B")),
+        `multi-turn ${mode} pass 2 preserves Turn 2 user B`,
+      );
+      assert.ok(
+        afterPass2.some((m) => m.parts.some((p) => p.type === "tool_result" && p.content.includes("UNSEEN_MT_TAIL_RESULT"))),
+        `multi-turn ${mode} pass 2 preserves unseen tail tool result`,
+      );
+
+      const pass3 = await autoCompact({ session }, { force: true });
+      assert.strictEqual(pass3.compacted, false, `multi-turn ${mode} pass 3 refuses to compact unseen tail or user requests`);
+    }
+
+    // Other-region compact-summary must NOT be duplicated or hidden when Region 2 wins
+    {
+      const { store, surface } = createDefaultMemoryStore({ agent: DEFAULT_EMBED_AGENT });
+      const session = surface.createSession({ title: "region-summary-isolation", mode: "chat", agentId: DEFAULT_EMBED_AGENT.id });
+      store.appendMessage(session.id, "user", [{ type: "text", text: "第一轮任务：查文档" }]);
+      store.appendMessage(session.id, "assistant", [
+        { type: "tool_call", toolCallId: "r1_c1", name: "search_history", input: { query: "small" } },
+      ]);
+      store.appendMessage(session.id, "tool", [
+        { type: "tool_result", toolCallId: "r1_c1", name: "search_history", ok: true, content: "tiny turn 1 result" },
+      ]);
+      // Compact Turn 1 first so Region 1 contains a prior compact-summary before Turn 2 starts
+      store.appendMessage(session.id, "assistant", [{ type: "text", text: "Turn 1 answer" }]);
+      store.appendReplacement(session.id, {
+        startSeq: 2,
+        endSeq: 3,
+        role: "user",
+        key: "compact-summary",
+        parts: [{ type: "text", text: "[working-memory compact-summary]\nREGION1_UNIQUE_SUMMARY_TOKEN" }],
+      });
+      // Now Turn 2 arrives with a much larger consumed wave in Region 2
+      store.appendMessage(session.id, "user", [{ type: "text", text: "第二轮任务：大体积分析" }]);
+      store.appendMessage(session.id, "assistant", [
+        { type: "tool_call", toolCallId: "r2_c1", name: "search_history", input: { query: "huge_r2" } },
+      ]);
+      store.appendMessage(session.id, "tool", [
+        { type: "tool_result", toolCallId: "r2_c1", name: "search_history", ok: true, content: makeHistoryJson("huge_r2", 14, 200) },
+      ]);
+      store.appendMessage(session.id, "assistant", [
+        { type: "tool_call", toolCallId: "r2_unseen", name: "extract_page", input: { tabId: 7 } },
+      ]);
+      store.appendMessage(session.id, "tool", [
+        { type: "tool_result", toolCallId: "r2_unseen", name: "extract_page", ok: true, content: "R2_UNSEEN_TAIL_KEEP" },
+      ]);
+
+      const autoCompact = createKernelAutoCompactor({
+        store,
+        sessionId: session.id,
+        getHistoryBudgetTokens: () => 50000,
+      });
+      const res = await autoCompact({ session }, { force: true });
+      assert.strictEqual(res.compacted, true, "Region 2 compacted cleanly");
+      const after = store.foldMessages(session.id);
+      const summaries = after.filter((m) => m.key === "compact-summary");
+      assert.strictEqual(summaries.length, 2, "Region 1 summary survives intact alongside Region 2 summary");
+      const withRegion1Token = summaries.filter((m) => m.parts[0].text.includes("REGION1_UNIQUE_SUMMARY_TOKEN"));
+      assert.strictEqual(
+        withRegion1Token.length,
+        1,
+        "Region 1 surviving compact-summary is NOT duplicated into Region 2 summary",
+      );
+      assert.ok(after.some((m) => m.parts[0]?.text?.includes("第二轮任务：大体积分析")), "current user request preserved");
+      assert.ok(
+        after.some((m) => m.parts.some((p) => p.type === "tool_result" && p.content.includes("R2_UNSEEN_TAIL_KEEP"))),
+        "Region 2 unseen tail preserved",
+      );
+    }
+  }
+
+  // 7h. Trailing [recovery] system message after unseen tool wave NEVER compacts the unseen tool result
+  {
+    // Case 1: Single unseen wave followed by trailing [recovery] system nudge -> must NOT compact!
+    for (const mode of ["normal82", "force"]) {
+      const { store, surface } = createDefaultMemoryStore({ agent: DEFAULT_EMBED_AGENT });
+      const session = surface.createSession({ title: `recovery-single-${mode}`, mode: "chat", agentId: DEFAULT_EMBED_AGENT.id });
+      store.appendMessage(session.id, "user", [{ type: "text", text: "读取当前页面并回答" }]);
+      store.appendMessage(session.id, "assistant", [
+        { type: "tool_call", toolCallId: "rec_only_1", name: "extract_page", input: { tabId: 1 } },
+      ]);
+      store.appendMessage(session.id, "tool", [
+        {
+          type: "tool_result",
+          toolCallId: "rec_only_1",
+          name: "extract_page",
+          ok: true,
+          content: `UNSEEN_BEFORE_RECOVERY_ONLY ${makeHistoryJson("rec_only", 8, 120)}`,
+        },
+      ]);
+      store.appendMessage(session.id, "system", [
+        { type: "text", text: "[recovery] Previous reply was empty or filtered. Retry with a concise answer." },
+      ]);
+
+      const totalTokens = estimateSessionMessagesTokens(store.foldMessages(session.id));
+      const autoCompact = createKernelAutoCompactor({
+        store,
+        sessionId: session.id,
+        getHistoryBudgetTokens: () => (mode === "normal82" ? Math.round(totalTokens / 0.90) : 50000),
+      });
+      const res = await autoCompact({ session }, mode === "force" ? { force: true } : {});
+      assert.strictEqual(res.compacted, false, `single unseen wave + [recovery] must NOT compact (${mode})`);
+      const after = store.foldMessages(session.id);
+      assert.ok(
+        after.some((m) => m.parts.some((p) => p.type === "tool_result" && p.content.includes("UNSEEN_BEFORE_RECOVERY_ONLY"))),
+        `unseen tool result preserved (${mode})`,
+      );
+    }
+
+    // Case 2: Consumed wave 1 + consumed wave 2 + unseen wave 3 + trailing [recovery]
+    // Under normal 82% with keepTailWaves=2, [recovery] must NOT count as a kept tail wave:
+    // wave 2 and unseen wave 3 both stay intact; under force: true, wave 2 compacts while unseen wave 3 stays intact!
+    {
+      const { store, surface } = createDefaultMemoryStore({ agent: DEFAULT_EMBED_AGENT });
+      const session = surface.createSession({ title: "recovery-3waves", mode: "chat", agentId: DEFAULT_EMBED_AGENT.id });
+      store.appendMessage(session.id, "user", [{ type: "text", text: "连续抓取 3 轮页面" }]);
+      for (let w = 1; w <= 3; w += 1) {
+        const cid = `rw_${w}`;
+        store.appendMessage(session.id, "assistant", [
+          { type: "tool_call", toolCallId: cid, name: "search_history", input: { query: `rec_w${w}` } },
+        ]);
+        store.appendMessage(session.id, "tool", [
+          {
+            type: "tool_result",
+            toolCallId: cid,
+            name: "search_history",
+            ok: true,
+            content: `${w === 3 ? "UNSEEN_WAVE3_BEFORE_RECOVERY " : ""}${makeHistoryJson(`rec_w${w}`, 8, 120)}`,
+          },
+        ]);
+      }
+      store.appendMessage(session.id, "system", [
+        { type: "text", text: "[recovery] Output was truncated. Continue the reply from the last sentence; do not restart." },
+      ]);
+
+      const totalTokens = estimateSessionMessagesTokens(store.foldMessages(session.id));
+      const autoCompact = createKernelAutoCompactor({
+        store,
+        sessionId: session.id,
+        getHistoryBudgetTokens: () => Math.round(totalTokens / 0.90),
+        keepTailWaves: 2,
+      });
+
+      const normalRes = await autoCompact({ session }, {});
+      assert.strictEqual(normalRes.compacted, true, "compacts wave 1 under normal 82%");
+      const afterNormal = store.foldMessages(session.id);
+      assert.ok(
+        afterNormal.some((m) => m.parts.some((p) => p.type === "tool_result" && p.content.includes("rec_w2"))),
+        "trailing [recovery] does not count as kept tail wave: wave 2 stays intact",
+      );
+      assert.ok(
+        afterNormal.some((m) => m.parts.some((p) => p.type === "tool_result" && p.content.includes("UNSEEN_WAVE3_BEFORE_RECOVERY"))),
+        "unseen wave 3 stays intact under normal 82%",
+      );
+
+      const forceRes = await autoCompact({ session }, { force: true });
+      assert.strictEqual(forceRes.compacted, true, "force compacts consumed wave 2");
+      const afterForce = store.foldMessages(session.id);
+      assert.ok(
+        afterForce.some((m) => m.parts.some((p) => p.type === "tool_result" && p.content.includes("UNSEEN_WAVE3_BEFORE_RECOVERY"))),
+        "unseen wave 3 stays intact even after force: true",
+      );
+
+      const forceAgain = await autoCompact({ session }, { force: true });
+      assert.strictEqual(forceAgain.compacted, false, "second force: true refuses to compact unseen wave 3 despite trailing [recovery]");
+    }
+
+    // Case 3: Empty/reasoning-only assistant node appended by SDK retry-after-nudge right before [recovery]
+    //         must NOT mark the preceding tool result as seen or count as a kept tail wave!
+    {
+      const { store, surface } = createDefaultMemoryStore({ agent: DEFAULT_EMBED_AGENT });
+      const session = surface.createSession({ title: "recovery-empty-assistant", mode: "chat", agentId: DEFAULT_EMBED_AGENT.id });
+      store.appendMessage(session.id, "user", [{ type: "text", text: "读取页面并回答" }]);
+      store.appendMessage(session.id, "assistant", [
+        { type: "tool_call", toolCallId: "ea_c1", name: "extract_page", input: { tabId: 2 } },
+      ]);
+      store.appendMessage(session.id, "tool", [
+        {
+          type: "tool_result",
+          toolCallId: "ea_c1",
+          name: "extract_page",
+          ok: true,
+          content: `UNSEEN_BEFORE_EMPTY_ASST ${makeHistoryJson("ea1", 8, 120)}`,
+        },
+      ]);
+      store.appendMessage(session.id, "assistant", [{ type: "text", text: "" }]);
+      store.appendMessage(session.id, "system", [
+        { type: "text", text: "[recovery] Previous reply was empty or filtered. Retry with a concise answer." },
+      ]);
+
+      const autoCompact = createKernelAutoCompactor({
+        store,
+        sessionId: session.id,
+        getHistoryBudgetTokens: () => 50000,
+      });
+      const res = await autoCompact({ session }, { force: true });
+      assert.strictEqual(res.compacted, false, "empty assistant + [recovery] after single unseen wave must NOT compact");
+      const after = store.foldMessages(session.id);
+      assert.ok(
+        after.some((m) => m.parts.some((p) => p.type === "tool_result" && p.content.includes("UNSEEN_BEFORE_EMPTY_ASST"))),
+        "unseen tool result preserved when followed only by empty assistant + [recovery]",
+      );
+    }
+  }
+
+  // 7i. Tie-break (Region 1 wins on equal tokens), identical prompt omits Current Request,
+  //     Region 2 Pass 1 -> Region 1 Pass 2 isolation, steer-split non-stall, and no-user session Pass 2.
+  {
+    // Equal-token tie-break + same user prompt omits duplicate Current Request
+    {
+      const { store, surface } = createDefaultMemoryStore({ agent: DEFAULT_EMBED_AGENT });
+      const session = surface.createSession({ title: "tie-break-r1", mode: "chat", agentId: DEFAULT_EMBED_AGENT.id });
+      const samePrompt = "继续检查相同目标";
+      const equalPayload = "EXACT_EQUAL_PAYLOAD_".repeat(60);
+      store.appendMessage(session.id, "user", [{ type: "text", text: samePrompt }]);
+      store.appendMessage(session.id, "assistant", [
+        { type: "tool_call", toolCallId: "tb_c1", name: "search_history", input: { query: "q1" } },
+      ]);
+      store.appendMessage(session.id, "tool", [
+        { type: "tool_result", toolCallId: "tb_c1", name: "search_history", ok: true, content: equalPayload },
+      ]);
+      store.appendMessage(session.id, "user", [{ type: "text", text: samePrompt }]);
+      store.appendMessage(session.id, "assistant", [
+        { type: "tool_call", toolCallId: "tb_c2", name: "search_history", input: { query: "q1" } },
+      ]);
+      store.appendMessage(session.id, "tool", [
+        { type: "tool_result", toolCallId: "tb_c2", name: "search_history", ok: true, content: equalPayload },
+      ]);
+      store.appendMessage(session.id, "assistant", [
+        { type: "tool_call", toolCallId: "tb_c3", name: "extract_page", input: { tabId: 1 } },
+      ]);
+      store.appendMessage(session.id, "tool", [
+        { type: "tool_result", toolCallId: "tb_c3", name: "extract_page", ok: true, content: "TAIL_UNSEEN" },
+      ]);
+
+      const autoCompact = createKernelAutoCompactor({ store, sessionId: session.id, getHistoryBudgetTokens: () => 50000 });
+      const res = await autoCompact({ session }, { force: true });
+      assert.strictEqual(res.compacted, true);
+      assert.deepStrictEqual(res.replaced, { startSeq: 2, endSeq: 3 }, "tie-break selects Region 1 first");
+      const summary = store.foldMessages(session.id).find((m) => m.key === "compact-summary");
+      assert.ok(summary.parts[0].text.includes(`Initial Goal: ${samePrompt}`));
+      assert.ok(!summary.parts[0].text.includes("Current Request:"), "omits Current Request when identical to Initial Goal");
+    }
+
+    // Region 2 wins Pass 1, then Region 1 wins Pass 2 without duplicating or hiding Region 2 summary
+    {
+      const { store, surface } = createDefaultMemoryStore({ agent: DEFAULT_EMBED_AGENT });
+      const session = surface.createSession({ title: "r2-then-r1", mode: "chat", agentId: DEFAULT_EMBED_AGENT.id });
+      store.appendMessage(session.id, "user", [{ type: "text", text: "Turn 1 user A" }]);
+      store.appendMessage(session.id, "assistant", [
+        { type: "tool_call", toolCallId: "o1", name: "search_history", input: { query: "t1_small" } },
+      ]);
+      store.appendMessage(session.id, "tool", [
+        { type: "tool_result", toolCallId: "o1", name: "search_history", ok: true, content: "TURN1_SMALL_FACT https://t1.example/" },
+      ]);
+      store.appendMessage(session.id, "assistant", [{ type: "text", text: "Turn 1 done." }]);
+      store.appendMessage(session.id, "user", [{ type: "text", text: "Turn 2 user B" }]);
+      store.appendMessage(session.id, "assistant", [
+        { type: "tool_call", toolCallId: "o2", name: "search_history", input: { query: "t2_huge" } },
+      ]);
+      store.appendMessage(session.id, "tool", [
+        { type: "tool_result", toolCallId: "o2", name: "search_history", ok: true, content: `TURN2_HUGE_TOKEN ${makeHistoryJson("t2_huge", 12, 180)}` },
+      ]);
+      store.appendMessage(session.id, "assistant", [
+        { type: "tool_call", toolCallId: "o3", name: "extract_page", input: { tabId: 9 } },
+      ]);
+      store.appendMessage(session.id, "tool", [
+        { type: "tool_result", toolCallId: "o3", name: "extract_page", ok: true, content: "T2_UNSEEN_KEEP" },
+      ]);
+
+      const autoCompact = createKernelAutoCompactor({ store, sessionId: session.id, getHistoryBudgetTokens: () => 50000 });
+      const p1 = await autoCompact({ session }, { force: true });
+      assert.strictEqual(p1.compacted, true);
+      assert.deepStrictEqual(p1.replaced, { startSeq: 6, endSeq: 7 }, "Pass 1 picks larger Region 2");
+
+      const p2 = await autoCompact({ session }, { force: true });
+      assert.strictEqual(p2.compacted, true);
+      assert.deepStrictEqual(p2.replaced, { startSeq: 2, endSeq: 4 }, "Pass 2 picks remaining Region 1");
+      const afterP2 = store.foldMessages(session.id);
+      const sums = afterP2.filter((m) => m.key === "compact-summary");
+      assert.strictEqual(sums.length, 2, "both Region 2 and Region 1 summaries survive intact");
+      assert.strictEqual(
+        sums.filter((m) => m.parts[0].text.includes("t2_huge")).length,
+        1,
+        "Region 2 summary is NOT duplicated into Region 1 summary",
+      );
+      assert.ok(afterP2.some((m) => m.parts.some((p) => p.type === "tool_result" && p.content.includes("T2_UNSEEN_KEEP"))));
+    }
+
+    // Store lacking hideRange must NOT call hideByKey when otherRegionSummaries exist
+    {
+      const { store, surface } = createDefaultMemoryStore({ agent: DEFAULT_EMBED_AGENT });
+      const session = surface.createSession({ title: "no-hiderange-guard", mode: "chat", agentId: DEFAULT_EMBED_AGENT.id });
+      store.appendMessage(session.id, "user", [{ type: "text", text: "Goal A" }]);
+      store.appendMessage(session.id, "assistant", [{ type: "text", text: "Ans A" }]);
+      store.appendReplacement(session.id, {
+        startSeq: 2,
+        endSeq: 2,
+        role: "user",
+        key: "compact-summary",
+        parts: [{ type: "text", text: "[working-memory compact-summary]\nOTHER_REGION_SUMMARY_MUST_SURVIVE" }],
+      });
+      store.appendMessage(session.id, "user", [{ type: "text", text: "Goal B" }]);
+      store.appendMessage(session.id, "assistant", [
+        { type: "tool_call", toolCallId: "nh_1", name: "search_history", input: { query: "b1" } },
+      ]);
+      store.appendMessage(session.id, "tool", [
+        { type: "tool_result", toolCallId: "nh_1", name: "search_history", ok: true, content: makeHistoryJson("b1", 10, 160) },
+      ]);
+      store.appendMessage(session.id, "assistant", [
+        { type: "tool_call", toolCallId: "nh_2", name: "extract_page", input: { tabId: 2 } },
+      ]);
+      store.appendMessage(session.id, "tool", [
+        { type: "tool_result", toolCallId: "nh_2", name: "extract_page", ok: true, content: "NH_UNSEEN" },
+      ]);
+      // Add an outside summary inside Region 2 as well
+      store.appendMessage(session.id, "user", [{ type: "text", text: "[working-memory compact-summary]\nSAME_REGION_OLD" }], {
+        key: "compact-summary",
+      });
+
+      let hideByKeyCalled = 0;
+      const storeWithoutHideRange = {
+        getSession: (id) => store.getSession(id),
+        foldMessages: (id) => store.foldMessages(id),
+        appendReplacement: (id, input) => store.appendReplacement(id, input),
+        hideByKey: (id, key) => {
+          hideByKeyCalled += 1;
+          return store.hideByKey(id, key);
+        },
+      };
+      const autoCompact = createKernelAutoCompactor({
+        store: storeWithoutHideRange,
+        sessionId: session.id,
+        getHistoryBudgetTokens: () => 50000,
+      });
+      const res = await autoCompact({ session }, { force: true });
+      assert.strictEqual(res.compacted, true);
+      assert.strictEqual(hideByKeyCalled, 0, "must NOT call hideByKey when otherRegionSummaries exist and hideRange is absent");
+      assert.ok(
+        store.foldMessages(session.id).some((m) => m.parts[0]?.text?.includes("OTHER_REGION_SUMMARY_MUST_SURVIVE")),
+        "other-region summary remains intact",
+      );
+    }
+
+    // Steer-split orphan tool_result at start of Region 2 must NOT permanently stall Region 2 compaction
+    {
+      const { store, surface } = createDefaultMemoryStore({ agent: DEFAULT_EMBED_AGENT });
+      const session = surface.createSession({ title: "steer-split-no-stall", mode: "chat", agentId: DEFAULT_EMBED_AGENT.id });
+      store.appendMessage(session.id, "user", [{ type: "text", text: "Initial task" }]);
+      store.appendMessage(session.id, "assistant", [
+        { type: "tool_call", toolCallId: "steered_call", name: "search_history", input: { query: "old" } },
+      ]);
+      // Steer user message splits tool_call (seq 2) and its skipped tool_result (seq 4)
+      store.appendMessage(session.id, "user", [{ type: "text", text: "Steer: switch to topic X" }]);
+      store.appendMessage(session.id, "tool", [
+        { type: "tool_result", toolCallId: "steered_call", name: "search_history", ok: false, content: "[skipped_due_to_steer]" },
+      ]);
+      // Subsequent closed waves in Region 2
+      store.appendMessage(session.id, "assistant", [
+        { type: "tool_call", toolCallId: "post_steer_1", name: "search_history", input: { query: "topic_x_1" } },
+      ]);
+      store.appendMessage(session.id, "tool", [
+        { type: "tool_result", toolCallId: "post_steer_1", name: "search_history", ok: true, content: makeHistoryJson("topic_x_1", 10, 160) },
+      ]);
+      store.appendMessage(session.id, "assistant", [
+        { type: "tool_call", toolCallId: "post_steer_2", name: "extract_page", input: { tabId: 4 } },
+      ]);
+      store.appendMessage(session.id, "tool", [
+        { type: "tool_result", toolCallId: "post_steer_2", name: "extract_page", ok: true, content: "POST_STEER_UNSEEN" },
+      ]);
+
+      const autoCompact = createKernelAutoCompactor({ store, sessionId: session.id, getHistoryBudgetTokens: () => 50000 });
+      const res = await autoCompact({ session }, { force: true });
+      assert.strictEqual(res.compacted, true, "skips orphan steered tool_result and compacts subsequent closed wave");
+      assert.deepStrictEqual(res.replaced, { startSeq: 5, endSeq: 6 });
+      assert.ok(
+        store.foldMessages(session.id).some((m) => m.parts.some((p) => p.type === "tool_result" && p.content.includes("POST_STEER_UNSEEN"))),
+      );
+    }
+
+    // System-only session (no real user message) must NOT stall on Pass 2 due to compact-summary fallback
+    {
+      const { store, surface } = createDefaultMemoryStore({ agent: DEFAULT_EMBED_AGENT });
+      const session = surface.createSession({ title: "no-user-multipass", mode: "chat", agentId: DEFAULT_EMBED_AGENT.id });
+      store.appendMessage(session.id, "system", [{ type: "text", text: "System prompt only" }]);
+      for (let w = 1; w <= 4; w += 1) {
+        store.appendMessage(session.id, "assistant", [
+          { type: "tool_call", toolCallId: `nu_${w}`, name: "search_history", input: { query: `nu_${w}` } },
+        ]);
+        store.appendMessage(session.id, "tool", [
+          { type: "tool_result", toolCallId: `nu_${w}`, name: "search_history", ok: true, content: makeHistoryJson(`nu_${w}`, 6, 120) },
+        ]);
+      }
+      const totalTokens = estimateSessionMessagesTokens(store.foldMessages(session.id));
+      const autoCompact = createKernelAutoCompactor({
+        store,
+        sessionId: session.id,
+        getHistoryBudgetTokens: () => Math.round(totalTokens / 0.88),
+      });
+      const p1 = await autoCompact({ session }, {});
+      assert.strictEqual(p1.compacted, true, "system-only Pass 1 compacts");
+      const p2 = await autoCompact({ session }, { force: true });
+      assert.strictEqual(p2.compacted, true, "system-only Pass 2 does NOT stall on trailing compact-summary");
+      const after = store.foldMessages(session.id);
+      assert.strictEqual(after.filter((m) => m.key === "compact-summary").length, 1, "single consolidated summary");
+      assert.ok(after.some((m) => m.parts.some((p) => p.type === "tool_result" && p.content.includes("nu_4"))));
+    }
   }
 }
 console.log("PASS: createKernelAutoCompactor");

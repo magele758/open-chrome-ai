@@ -278,6 +278,15 @@ test("Chrome model mapping leaves duplicated content out of the assistant text p
   );
 });
 
+test("Chrome model mapping gives reasoning-only turns an empty text part", () => {
+  const reasoning = "private thought";
+  for (const content of ["", " private thought "]) {
+    const { assistantParts, stopReason } = fromChromeModelResult({ content, reasoning });
+    assert.deepEqual(assistantParts, [textPart("")]);
+    assert.equal(stopReason, "end");
+  }
+});
+
 test("OpenAI wrap-up messages preserve compacted findings and use one last-turn nudge", () => {
   const nudge = "Use the findings to answer directly.";
   const digestLedger = "Found archived notes in art_saved_history.";

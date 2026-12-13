@@ -13,6 +13,9 @@ import {
   HISTORY_LOOKUP_LIMIT,
   HISTORY_LOOKUP_TOOLS,
   MUTATING_TOOLS,
+  PAGINATION_CLICK_TOOLS,
+  PAGINATION_REPEAT_LIMIT,
+  PAGINATION_SCROLL_TOOLS,
   PROGRESS_READ_TOOLS,
   REPEAT_LOOKUP_TOOL_LIMIT,
   REPEAT_TOOL_LIMIT,
@@ -29,6 +32,8 @@ import {
   isDirectoryBrowseCommand,
   isHistoryLookupTool,
   isLookupTool,
+  isPaginationProgressCall,
+  paginationArgValue,
   shellPolicyBlock,
 } from "./shell-policy.js";
 import { debugLog } from "../debug-log.js";
@@ -83,6 +88,8 @@ export function createChromeToolGate() {
     digestLedger: [],
     seenUrls: new Set(),
     readSinceLastWebSearch: true,
+    lastPaginationArgByTool: new Map(),
+    turnHadPaginationProgress: false,
   };
 }
 
@@ -224,8 +231,8 @@ export function noteDuplicateBlock(gate, name) {
   gate.blockedRepeatTotal = (gate.blockedRepeatTotal || 0) + 1;
   if (isLookupTool(name)) gate.blockedLookup = (gate.blockedLookup || 0) + 1;
   const lookupTrip = (gate.blockedLookup || 0) >= BLOCKED_REPEAT_FORCE_LIMIT;
-  const lookupRepeatTrip = isLookupTool(name) && (gate.blockedRepeatTotal || 0) >= BLOCKED_REPEAT_FORCE_LIMIT;
-  if (lookupTrip || lookupRepeatTrip) markForceAnswer(gate, "repeat_tool_limit");
+  const repeatTrip = (gate.blockedRepeatTotal || 0) >= BLOCKED_REPEAT_FORCE_LIMIT;
+  if (lookupTrip || repeatTrip) markForceAnswer(gate, "repeat_tool_limit");
 }
 
 export function checkLookupBudget(gate, name, sig) {
@@ -279,7 +286,12 @@ export function noteSuccessfulChromeTool(gate, { name, sig, args, content }) {
     gate.readSinceLastWebSearch = false;
   }
   if (!isLookupTool(name)) return;
+  if (!(gate.lastPaginationArgByTool instanceof Map)) gate.lastPaginationArgByTool = new Map();
+  const pageVal = paginationArgValue(args);
+  const pageAdvanced = Boolean(pageVal) && pageVal !== gate.lastPaginationArgByTool.get(name);
+  if (pageVal) gate.lastPaginationArgByTool.set(name, pageVal);
   if (isHistoryLookupTool(name) && isEmptyLookupResult(content)) {
+    if (pageAdvanced) gate.turnHadPaginationProgress = true;
     gate.emptyLookup = (gate.emptyLookup || 0) + 1;
     if (gate.emptyLookup >= EMPTY_LOOKUP_STREAK) markForceAnswer(gate, "empty_lookup_streak");
     return;
@@ -289,6 +301,9 @@ export function noteSuccessfulChromeTool(gate, { name, sig, args, content }) {
   if (fresh.length) {
     for (const url of fresh) gate.seenUrls.add(url);
     gate.emptyLookup = 0;
+  }
+  if (pageAdvanced || (name === "web_search" && fresh.length > 0)) {
+    gate.turnHadPaginationProgress = true;
   }
 }
 
@@ -300,15 +315,24 @@ function isBlockedContent(content) {
   return /已拦截/.test(String(content || ""));
 }
 
+function isDuplicateBlocked(content) {
+  return /已拦截重复工具调用/.test(String(content || ""));
+}
+
 export function finalizeChromeToolTurn(gate, { calls, results } = {}) {
   if (!gate || !Array.isArray(calls) || !calls.length) return;
+  const hadPaginationProgress = Boolean(gate.turnHadPaginationProgress);
+  gate.turnHadPaginationProgress = false;
   const rows = Array.isArray(results) ? results : [];
   const blockedFlags = calls.map((_, i) => isBlockedContent(resultContent(rows[i])));
   const allBlocked = blockedFlags.length === calls.length && blockedFlags.every(Boolean);
   const allLookup = calls.every((c) => isLookupTool(c?.name));
-  if (allBlocked && allLookup) {
+  if (allBlocked) {
     gate.consecutiveBlockedTurns = (gate.consecutiveBlockedTurns || 0) + 1;
-    if (gate.consecutiveBlockedTurns >= CONSECUTIVE_BLOCKED_TURNS_LIMIT) {
+    const allDuplicateBlocked = rows.length >= calls.length && calls.every((_, i) => isDuplicateBlocked(resultContent(rows[i])));
+    if ((allLookup || allDuplicateBlocked) && gate.consecutiveBlockedTurns >= CONSECUTIVE_BLOCKED_TURNS_LIMIT) {
+      markForceAnswer(gate, "consecutive_blocked_turns");
+    } else if (gate.consecutiveBlockedTurns >= BLOCKED_SHELL_STREAK) {
       markForceAnswer(gate, "consecutive_blocked_turns");
     }
   } else {
@@ -328,15 +352,25 @@ export function finalizeChromeToolTurn(gate, { calls, results } = {}) {
   const lookupExecuted = executed.filter((name) => isLookupTool(name));
   if (lookupExecuted.length && lookupExecuted.length === executed.length && new Set(lookupExecuted).size === 1) {
     const name = lookupExecuted[0];
-    if (gate.sameLookupToolName && gate.sameLookupToolName !== name) gate.sameLookupToolRounds = 1;
-    else gate.sameLookupToolRounds = (gate.sameLookupToolRounds || 0) + 1;
+    if (!hadPaginationProgress) {
+      if (gate.sameLookupToolName && gate.sameLookupToolName !== name) gate.sameLookupToolRounds = 1;
+      else gate.sameLookupToolRounds = (gate.sameLookupToolRounds || 0) + 1;
+    }
     gate.sameLookupToolName = name;
-    if (gate.sameLookupToolRounds >= SAME_LOOKUP_TOOL_ROUNDS) markForceAnswer(gate, "same_lookup_rounds");
+    if (!hadPaginationProgress && gate.sameLookupToolRounds >= SAME_LOOKUP_TOOL_ROUNDS) {
+      markForceAnswer(gate, "same_lookup_rounds");
+    }
   }
 }
 
-export function repeatLimitForTool(name) {
-  return HISTORY_LOOKUP_TOOLS.has(String(name || "")) ? REPEAT_LOOKUP_TOOL_LIMIT : REPEAT_TOOL_LIMIT;
+export function repeatLimitForTool(name, { history, rawArgs } = {}) {
+  const tool = String(name || "");
+  if (HISTORY_LOOKUP_TOOLS.has(tool)) return REPEAT_LOOKUP_TOOL_LIMIT;
+  if (PAGINATION_SCROLL_TOOLS.has(tool)) return PAGINATION_REPEAT_LIMIT;
+  if (PAGINATION_CLICK_TOOLS.has(tool) && isPaginationProgressCall(history, tool, rawArgs)) {
+    return PAGINATION_REPEAT_LIMIT;
+  }
+  return REPEAT_TOOL_LIMIT;
 }
 
 export async function executeChromeToolCalls({
@@ -416,7 +450,7 @@ export async function executeChromeToolCalls({
             ? countSimilarSearchRuns(history, command)
             : 0;
         const lookupBudget = checkLookupBudget(gate, call.name, sig);
-        if (prior >= repeatLimitForTool(call.name)) {
+        if (prior >= repeatLimitForTool(call.name, { history, rawArgs: chromeCall.arguments })) {
           ok = false;
           content = buildRepeatBlockMessage(gate, { name: call.name, sig, prior, args });
           noteDuplicateBlock(gate, call.name);
@@ -509,7 +543,7 @@ export async function executeChromeToolCalls({
   }
   if (!signal?.aborted) {
     finalizeChromeToolTurn(gate, {
-      calls: (toolCalls || []).map((c) => ({ name: c.name })),
+      calls: (toolCalls || []).map((c) => ({ name: c.name, args: c.input })),
       results,
     });
   }

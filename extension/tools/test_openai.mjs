@@ -339,6 +339,51 @@ for (const optIn of [false, true]) {
   assert.deepEqual(reasoningDeltas, optIn ? ["scratch", "draft", "private", "last"] : []);
 }
 
+const flaggedThought = { type: "text", thought: true, text: "secret thought" };
+for (const content of [flaggedThought, [flaggedThought]]) {
+  const jsonTurn = { choices: [{ message: { content }, finish_reason: "stop" }] };
+  const sseTurn = { choices: [{ delta: { content }, finish_reason: "stop" }] };
+  for (const respond of [
+    () => Response.json(jsonTurn),
+    () => sseResponse([`data: ${JSON.stringify(sseTurn)}\n\n`, "data: [DONE]\n\n"]),
+  ]) {
+    globalThis.fetch = async () => respond();
+    const reasoningDeltas = [];
+    const result = await streamTurn(model, {
+      messages: [],
+      onReasoningDelta: (delta) => reasoningDeltas.push(delta),
+    }, assert.fail);
+    assert.equal(result.content, "");
+    assert.equal(result.reasoning, "secret thought");
+    assert.deepEqual(reasoningDeltas, ["secret thought"]);
+  }
+}
+
+{
+  const reasoning = "private mirrored thought";
+  const json = { choices: [{ message: { content: ` ${reasoning} \n`, reasoning_content: reasoning } }] };
+  assert.equal(messageText(json), reasoning, "connection previews still fall back to reasoning");
+  for (const respond of [
+    () => Response.json(json),
+    () => {
+      const response = Response.json(json);
+      Object.defineProperty(response, "body", { value: null });
+      return response;
+    },
+    () => sseResponse([`data: ${JSON.stringify(json)}\n\n`, "data: [DONE]\n\n"]),
+  ]) {
+    globalThis.fetch = async () => respond();
+    const reasoningDeltas = [];
+    const result = await streamTurn(model, {
+      messages: [],
+      onReasoningDelta: (delta) => reasoningDeltas.push(delta),
+    }, assert.fail);
+    assert.equal(result.content, "");
+    assert.equal(result.reasoning, reasoning);
+    assert.deepEqual(reasoningDeltas, [reasoning]);
+  }
+}
+
 globalThis.fetch = async () => Response.json({
   choices: [{ message: { content: "非流式正文" }, finish_reason: "stop" }],
 });
