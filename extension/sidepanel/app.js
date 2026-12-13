@@ -1276,7 +1276,7 @@ function wire() {
     refreshTab().catch(() => {});
   });
   window.addEventListener("pagehide", () => {
-    if (typeof stopDubPlayback === "function") stopDubPlayback();
+    if (state.dubPlaying && typeof stopDubPlayback === "function") stopDubPlayback();
     for (const session of listOpenSessions()) stopVideoToArticle(session);
     revokeAllArticleObjectUrls();
     flushDebugLog();

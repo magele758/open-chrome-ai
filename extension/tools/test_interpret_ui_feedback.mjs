@@ -43,9 +43,10 @@ async function buildPanelHtml() {
 
 function createHost({ tabs, activeTabId, surfaceTabId = null, windowId = 1, queueListFails = false }) {
   const cmds = [];
-  const calls = { windowsUpdate: [], tabsUpdate: [] };
+  const calls = { windowsUpdate: [], tabsUpdate: [], executeScript: [] };
   const onMessage = new Set();
   const onActivated = new Set();
+  const onUpdated = new Set();
   const storageListeners = new Set();
   const host = {
     cmds, calls, tasks: [], activeTabId, startGate: null, startError: "", failTabsUpdate: false, queueListFails,
@@ -59,6 +60,11 @@ function createHost({ tabs, activeTabId, surfaceTabId = null, windowId = 1, queu
       host.activeTabId = tabId;
       const tab = tabs.find((t) => t.id === tabId);
       for (const listener of [...onActivated]) listener({ tabId, windowId: tab.windowId });
+    },
+    updateTab(tabId, changeInfo) {
+      const tab = tabs.find((t) => t.id === tabId);
+      if (changeInfo?.title && tab) tab.title = changeInfo.title;
+      for (const listener of [...onUpdated]) listener(tabId, changeInfo, { ...tab, active: tabId === host.activeTabId });
     },
   };
   const events = (set) => ({ addListener: (fn) => set.add(fn), removeListener: (fn) => set.delete(fn), hasListener: (fn) => set.has(fn) });
@@ -118,9 +124,15 @@ function createHost({ tabs, activeTabId, surfaceTabId = null, windowId = 1, queu
         return { id };
       },
       onActivated: events(onActivated),
+      onUpdated: events(onUpdated),
     }),
     permissions: { contains: async () => true },
-    scripting: { executeScript: async ({ target }) => [{ result: packFor(byId(target.tabId)) }] },
+    scripting: {
+      executeScript: async ({ target, args }) => {
+        calls.executeScript.push({ tabId: target.tabId, args });
+        return [{ result: packFor(byId(target.tabId)) }];
+      },
+    },
     runtime: {
       id: "fixture",
       onMessage: events(onMessage),
@@ -497,6 +509,64 @@ test("queue add on a video page still works", async () => {
     $("queue-add").click();
     await until(() => host.ops("queueAdd").length === 1, "queueAdd sent");
     assert.equal(host.ops("queueAdd")[0].msg.tab.id, 17);
+  } finally { ctx.close(); }
+});
+
+test("pagehide restores page audio only when local sidepanel dub playback is active", async () => {
+  const ctx = await mount();
+  try {
+    const { host, dom } = ctx;
+    await waitForTab(ctx, 17);
+    const running = taskFor(VIDEO_A, { zh: "离屏同传进行中" });
+    await host.emit({ type: "started", tabId: 17 }, running, [running]);
+    const restoreCalls = () => host.calls.executeScript.filter((c) => c.args?.[0] === "restore");
+    assert.equal(restoreCalls().length, 0);
+    dom.window.dispatchEvent(new dom.window.Event("pagehide"));
+    await delay(20);
+    assert.equal(restoreCalls().length, 0, "closing sidepanel during offscreen live interpret must not unmute original video");
+    dom.window.__pl.state.dubPlaying = true;
+    dom.window.dispatchEvent(new dom.window.Event("pagehide"));
+    await delay(20);
+    assert.equal(restoreCalls().length, 1, "closing sidepanel while local aligned dub is active restores page audio");
+    assert.equal(restoreCalls()[0].tabId, 17);
+  } finally { ctx.close(); }
+});
+
+test("post-idle archive_saved from another tab does not overwrite foreground pack archive", async () => {
+  const ctx = await mount();
+  try {
+    const { host, dom } = ctx;
+    await waitForTab(ctx, 17);
+    const ownArchive = { videoId: "yt:AAAAAAAAAAA", complete: true, lines: [{ zh: "前景译文" }] };
+    dom.window.__pl.state.pack.archive = ownArchive;
+    dom.window.__pl.state.mediaTab = { ...VIDEO_A };
+    dom.window.__pl.state.mediaPack = dom.window.__pl.state.pack;
+    await host.emit({ type: "archive_saved", tabId: 19, archive: { videoId: "yt:BBBBBBBBBBB", complete: true } }, null, []);
+    await delay(30);
+    assert.equal(dom.window.__pl.state.pack.archive.videoId, "yt:AAAAAAAAAAA", "other tab post-idle archive_saved must not overwrite foreground tab");
+  } finally { ctx.close(); }
+});
+
+test("same-tab refresh with keptArchive preserves dub-archive captions", async () => {
+  const ctx = await mount();
+  try {
+    const { host, dom } = ctx;
+    await waitForTab(ctx, 17);
+    const archive = {
+      videoId: "yt:AAAAAAAAAAA",
+      complete: true,
+      hasCompactAudio: true,
+      lines: [{ start: 0, end: 2, zh: "已归档中文字幕" }],
+      cues: [{ start: 0, end: 2, text: "已归档中文字幕" }],
+    };
+    dom.window.__pl.state.pack.archive = archive;
+    dom.window.__pl.state.pack.captionsText = "";
+    const beforeCalls = host.calls.executeScript.length;
+    host.updateTab(17, { title: "Fixture video A (updated)" });
+    await until(() => host.calls.executeScript.length > beforeCalls && dom.window.__pl.state.pack.captionsSource === "dub-archive", "keptArchive restores dub-archive captions");
+    assert.equal(dom.window.__pl.state.pack.archive, archive, "archive instance reused without IDB reload");
+    assert.equal(dom.window.__pl.state.pack.captionsText, "已归档中文字幕");
+    assert.equal(dom.window.__pl.state.pack.captionsComplete, true);
   } finally { ctx.close(); }
 });
 

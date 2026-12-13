@@ -76,7 +76,11 @@ export class RemoteInterpretController {
       const full = await this.loadArchive(videoId).catch(() => null);
       if (this.disposed || this.archiveSerials.get(videoId) !== serial) return;
       if (full) nextEvent = { ...event, archive: full };
-      this.notify(nextEvent, this.getState(nextEvent?.tabId));
+      const currentState = this.getState(nextEvent?.tabId);
+      const notifyState = nextEvent?.tabId && !currentState?.tabId
+        ? { ...currentState, tabId: nextEvent.tabId }
+        : currentState;
+      this.notify(nextEvent, notifyState);
       return;
     }
     if (nextEvent?.type === "idle" && nextEvent.tabId) this.captionHandlers.delete(nextEvent.tabId);

@@ -92,17 +92,18 @@ function trackInterpretFeedback(event, taskState) {
 
 interpretController.subscribe((event, taskState) => {
   trackInterpretFeedback(event, taskState);
-  if (taskState?.tabId && state.mediaTab?.id && taskState.tabId !== state.mediaTab.id) {
+  const eventTabId = taskState?.tabId ?? event?.tabId;
+  if (eventTabId && state.mediaTab?.id && eventTabId !== state.mediaTab.id) {
     scheduleRemoteRender(event);
     return;
   }
-  if (taskState?.tabId && !state.mediaTab) {
-    state.mediaTab = { id: taskState.tabId, url: taskState.url, title: taskState.title };
+  if (eventTabId && !state.mediaTab && taskState?.url) {
+    state.mediaTab = { id: eventTabId, url: taskState.url, title: taskState.title };
     state.mediaPack = state.mediaPack || state.pack;
   }
   state.interpret = taskState;
   if (event?.type === "archive_saved") {
-    const pack = packForMediaWrite(taskState.tabId);
+    const pack = packForMediaWrite(eventTabId);
     if (pack) pack.archive = event.archive;
   }
   if (event?.type === "generation_progress") {
@@ -745,6 +746,7 @@ async function generateFullCompactAudio() {
 }
 
 function stopDubPlayback() {
+  const wasPlaying = Boolean(state.dubPlaying || dubPlayerAudio || dubPlayerTimer);
   dubPlayGeneration += 1;
   dubSyncInFlight = false;
   if (dubPlayerTimer) {
@@ -766,7 +768,7 @@ function stopDubPlayback() {
   }
   state.dubPlaying = false;
   const restoreId = state.mediaTab?.id || state.tab?.id;
-  if (restoreId) {
+  if (wasPlaying && restoreId) {
     injectVideo(restoreId, "restore").catch(() => {});
   }
   renderTranscribeAction();

@@ -268,7 +268,7 @@ const tab = { id: 7, url: 'https://video.test/watch?v=flow', title: 'Flow' };
     },
   });
   const raceEvents = [];
-  raceClient.subscribe((ev, st) => raceEvents.push({ type: ev.type, rev: ev.archive?.rev, status: st?.status }));
+  raceClient.subscribe((ev, st) => raceEvents.push({ type: ev.type, rev: ev.archive?.rev, status: st?.status, tabId: st?.tabId }));
   const runningTask = { tabId: 7, status: 'running', fsmState: 'running' };
   const pArchive1 = raceClient.receive({ event: { type: 'archive_saved', tabId: 7, archive: { videoId: 'v-race', complete: true } }, state: runningTask, tasks: [runningTask] });
   await raceClient.receive({ event: { type: 'stopped', tabId: 7, complete: true }, state: { tabId: 7, status: 'stopped' }, tasks: [] });
@@ -280,6 +280,7 @@ const tab = { id: 7, url: 'https://video.test/watch?v=flow', title: 'Flow' };
   assert.deepEqual(raceEvents.map(e => e.type), ['stopped', 'idle', 'archive_saved'], 'archive_saved is still delivered after stopped/idle');
   assert.equal(raceEvents[2].rev, 1);
   assert.equal(raceEvents[2].status, 'idle', 'archive_saved receives current post-idle state');
+  assert.equal(raceEvents[2].tabId, 7, 'post-idle archive_saved retains event tabId for cross-tab guards');
   const pStale = raceClient.receive({ event: { type: 'archive_saved', tabId: 7, archive: { videoId: 'v-dup', complete: true } }, tasks: [] });
   const pFresh = raceClient.receive({ event: { type: 'archive_saved', tabId: 7, archive: { videoId: 'v-dup', complete: true } }, tasks: [] });
   await pFresh;
