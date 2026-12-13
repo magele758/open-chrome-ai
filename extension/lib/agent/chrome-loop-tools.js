@@ -82,6 +82,9 @@ export function createChromeToolGate() {
     sameLookupToolName: "",
     sameLookupToolRounds: 0,
     emptyLookup: 0,
+    turnHistoryLookupCalls: 0,
+    turnHistoryNonEmpty: 0,
+    turnFreshUrls: 0,
     forceAnswerReason: "",
     resultDigest: new Map(),
     triedQueriesByTool: new Map(),
@@ -239,7 +242,7 @@ export function checkLookupBudget(gate, name, sig) {
   if (!gate || !isLookupTool(name)) return "";
   if (isHistoryLookupTool(name) && (gate.historyLookupCalls || 0) >= HISTORY_LOOKUP_LIMIT) {
     markForceAnswer(gate, "history_lookup_limit");
-    return `已拦截：本轮历史/书签检索已 ${gate.historyLookupCalls} 次。${digestReminder(gate, sig, name)} 请基于已有摘要直接作答。`.replace(/\s+/g, " ").trim();
+    return `已达到单阶段历史/书签检索上限（${gate.historyLookupCalls} 次，期间未打开或阅读具体页面）。${digestReminder(gate, sig, name)} 请先用 extract_page/open_tab 查看候选结果，或直接基于已有线索作答。`.replace(/\s+/g, " ").trim();
   }
   if (name === "web_search" && (gate.webSearchCalls || 0) >= WEB_SEARCH_LIMIT && !gate.readSinceLastWebSearch) {
     markForceAnswer(gate, "web_search_limit");
@@ -278,9 +281,17 @@ export function noteSuccessfulChromeTool(gate, { name, sig, args, content }) {
     gate.sameLookupToolRounds = 0;
     gate.sameLookupToolName = "";
     gate.emptyLookup = 0;
+    gate.historyLookupCalls = 0;
+    gate.webSearchCalls = 0;
     gate.readSinceLastWebSearch = true;
   }
-  if (isHistoryLookupTool(name)) gate.historyLookupCalls = (gate.historyLookupCalls || 0) + 1;
+  if (isHistoryLookupTool(name)) {
+    gate.historyLookupCalls = (gate.historyLookupCalls || 0) + 1;
+    gate.turnHistoryLookupCalls = (gate.turnHistoryLookupCalls || 0) + 1;
+    if (!isEmptyLookupResult(content)) {
+      gate.turnHistoryNonEmpty = (gate.turnHistoryNonEmpty || 0) + 1;
+    }
+  }
   if (name === "web_search") {
     gate.webSearchCalls = (gate.webSearchCalls || 0) + 1;
     gate.readSinceLastWebSearch = false;
@@ -290,19 +301,14 @@ export function noteSuccessfulChromeTool(gate, { name, sig, args, content }) {
   const pageVal = paginationArgValue(args);
   const pageAdvanced = Boolean(pageVal) && pageVal !== gate.lastPaginationArgByTool.get(name);
   if (pageVal) gate.lastPaginationArgByTool.set(name, pageVal);
-  if (isHistoryLookupTool(name) && isEmptyLookupResult(content)) {
-    if (pageAdvanced) gate.turnHadPaginationProgress = true;
-    gate.emptyLookup = (gate.emptyLookup || 0) + 1;
-    if (gate.emptyLookup >= EMPTY_LOOKUP_STREAK) markForceAnswer(gate, "empty_lookup_streak");
-    return;
-  }
   if (!(gate.seenUrls instanceof Set)) gate.seenUrls = new Set();
   const fresh = (digest.urls || []).filter((url) => !gate.seenUrls.has(url));
   if (fresh.length) {
     for (const url of fresh) gate.seenUrls.add(url);
     gate.emptyLookup = 0;
   }
-  if (pageAdvanced || (name === "web_search" && fresh.length > 0)) {
+  gate.turnFreshUrls = (gate.turnFreshUrls || 0) + fresh.length;
+  if (pageAdvanced || fresh.length > 0) {
     gate.turnHadPaginationProgress = true;
   }
 }
@@ -312,7 +318,7 @@ function resultContent(row) {
 }
 
 function isBlockedContent(content) {
-  return /已拦截/.test(String(content || ""));
+  return /已拦截|已达到单阶段历史\/书签检索上限/.test(String(content || ""));
 }
 
 function isDuplicateBlocked(content) {
@@ -320,7 +326,14 @@ function isDuplicateBlocked(content) {
 }
 
 export function finalizeChromeToolTurn(gate, { calls, results } = {}) {
-  if (!gate || !Array.isArray(calls) || !calls.length) return;
+  if (!gate) return;
+  const turnHistoryLookupCalls = gate.turnHistoryLookupCalls || 0;
+  const turnHistoryNonEmpty = gate.turnHistoryNonEmpty || 0;
+  const turnFreshUrls = gate.turnFreshUrls || 0;
+  gate.turnHistoryLookupCalls = 0;
+  gate.turnHistoryNonEmpty = 0;
+  gate.turnFreshUrls = 0;
+  if (!Array.isArray(calls) || !calls.length) return;
   const hadPaginationProgress = Boolean(gate.turnHadPaginationProgress);
   gate.turnHadPaginationProgress = false;
   const rows = Array.isArray(results) ? results : [];
@@ -347,17 +360,29 @@ export function finalizeChromeToolTurn(gate, { calls, results } = {}) {
   if (executed.some((name) => isProgressTool(name))) {
     gate.sameLookupToolRounds = 0;
     gate.sameLookupToolName = "";
+    gate.emptyLookup = 0;
+    gate.historyLookupCalls = 0;
+    gate.webSearchCalls = 0;
     return;
+  }
+  if (turnHistoryLookupCalls > 0) {
+    if (turnHistoryNonEmpty === 0 && turnFreshUrls === 0) {
+      gate.emptyLookup = (gate.emptyLookup || 0) + 1;
+      if (gate.emptyLookup >= EMPTY_LOOKUP_STREAK) markForceAnswer(gate, "empty_lookup_streak");
+    } else {
+      gate.emptyLookup = 0;
+    }
   }
   const lookupExecuted = executed.filter((name) => isLookupTool(name));
   if (lookupExecuted.length && lookupExecuted.length === executed.length && new Set(lookupExecuted).size === 1) {
     const name = lookupExecuted[0];
-    if (!hadPaginationProgress) {
+    const progressed = hadPaginationProgress || turnFreshUrls > 0;
+    if (!progressed) {
       if (gate.sameLookupToolName && gate.sameLookupToolName !== name) gate.sameLookupToolRounds = 1;
       else gate.sameLookupToolRounds = (gate.sameLookupToolRounds || 0) + 1;
     }
     gate.sameLookupToolName = name;
-    if (!hadPaginationProgress && gate.sameLookupToolRounds >= SAME_LOOKUP_TOOL_ROUNDS) {
+    if (!progressed && gate.sameLookupToolRounds >= SAME_LOOKUP_TOOL_ROUNDS) {
       markForceAnswer(gate, "same_lookup_rounds");
     }
   }
