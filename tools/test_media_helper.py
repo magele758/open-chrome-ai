@@ -14,6 +14,11 @@ import threading
 import time
 import unittest
 from unittest.mock import patch
+
+# Resolve the same helper module when unittest loads this file from the repo root.
+if __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
 import media_helper as helper
 
 HAS_MEDIA_TOOLS = all(helper.find_executable(name) for name in ('yt-dlp', 'ffmpeg', 'ffprobe'))
@@ -1645,6 +1650,11 @@ _THREAD_ENV_KEYS = (
 
 
 class CpuCapTest(unittest.TestCase):
+    def setUp(self):
+        lookup = patch.object(helper, 'find_executable', return_value=None)
+        lookup.start()
+        self.addCleanup(lookup.stop)
+
     def test_analyze_job_passes_thread_cap_env(self):
         saved = {key: os.environ.get(key) for key in _THREAD_ENV_KEYS}
         saved_cap = os.environ.get('PAGELENS_ANALYSIS_THREADS')
@@ -1713,6 +1723,7 @@ class CpuCapTest(unittest.TestCase):
                     patch.object(helper, 'fetch_subtitles', return_value=None), \
                     patch.object(helper, 'download_source_file', side_effect=fake_download), \
                     patch.object(helper, 'has_audio_stream', return_value=True), \
+                    patch.object(helper, 'executable', side_effect=lambda name: name), \
                     patch.object(helper, 'run', side_effect=fake_run):
                 helper.extract(job, 'https://fixture.test/cpu-cap', None)
             self.assertEqual(job['status'], 'ready', job.get('error'))
@@ -1733,7 +1744,8 @@ class CpuCapTest(unittest.TestCase):
     def test_cache_hit_skips_subtitle_probe_after_negative_check(self):
         with tempfile.TemporaryDirectory() as cache, tempfile.TemporaryDirectory() as root, \
                 tempfile.TemporaryDirectory() as root2, tempfile.TemporaryDirectory() as root3:
-            with patch.object(helper, 'CACHE_DIR', Path(cache)):
+            with patch.object(helper, 'CACHE_DIR', Path(cache)), \
+                    patch.object(helper, 'downloader_args', return_value=['yt-dlp']) as downloader_args:
                 target = 'https://fixture.test/no-subs'
                 entry = helper.cache_entry_dir(target)
                 entry.mkdir(parents=True)
@@ -1750,6 +1762,7 @@ class CpuCapTest(unittest.TestCase):
                 with patch.object(helper, 'run', side_effect=AssertionError('yt-dlp')), \
                         patch.object(helper, 'fetch_subtitles', side_effect=AssertionError('fetch')):
                     self.assertTrue(helper.apply_extract_cache(job, target, Path(root)))
+                downloader_args.assert_not_called()
                 self.assertEqual(job['status'], 'ready')
                 self.assertFalse(job.get('subtitles'))
 
@@ -1775,6 +1788,7 @@ class CpuCapTest(unittest.TestCase):
                 with patch.object(helper, 'run', side_effect=AssertionError('yt-dlp')), \
                         patch.object(helper, 'fetch_subtitles', side_effect=AssertionError('fetch')):
                     self.assertTrue(helper.apply_extract_cache(job3, target, Path(root3)))
+                downloader_args.assert_called_once_with()
 
     def test_image_preview_ffmpeg_is_one_thread_and_one_frame(self):
         with tempfile.TemporaryDirectory() as root:
