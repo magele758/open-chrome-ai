@@ -2,6 +2,12 @@
  * Hard stops for run_shell: GUI folder launchers, unbounded walks, and browse loops.
  */
 
+import {
+  canonicalToolSignature as guardCanonicalToolSignature,
+  isTransientOrFailedToolOutput,
+  safeJsonStringify,
+} from "./tool-repeat-guard.js";
+
 export const REPEAT_TOOL_LIMIT = 2;
 export const REPEAT_LOOKUP_TOOL_LIMIT = 1;
 export const PAGINATION_REPEAT_LIMIT = 12;
@@ -77,7 +83,7 @@ export function paginationArgValue(args) {
     if (!isNonEmptyPaginationValue(value)) continue;
     collected[key] = value;
   }
-  return Object.keys(collected).length ? JSON.stringify(collected) : "";
+  return Object.keys(collected).length ? safeJsonStringify(collected) : "";
 }
 
 export function hasPaginationArg(args) {
@@ -123,7 +129,7 @@ export function isPaginationProgressCall(history, name, rawArgs) {
   const tool = String(name || "");
   if (PAGINATION_SCROLL_TOOLS.has(tool)) return true;
   if (!PAGINATION_CLICK_TOOLS.has(tool)) return false;
-  const argText = typeof rawArgs === "string" ? rawArgs : JSON.stringify(rawArgs || {});
+  const argText = typeof rawArgs === "string" ? rawArgs : safeJsonStringify(rawArgs || {});
   if (PAGINATION_TARGET_RE.test(argText)) return true;
 
   const sig = canonicalToolSignature(tool, rawArgs);
@@ -409,56 +415,24 @@ export function isShellCommandWhitelisted(cmd, { cwd } = {}) {
 
 export function toolCallSignature(name, rawArgs) {
   const tool = String(name || "");
-  let args = String(rawArgs || "{}");
+  let args = "{}";
   try {
+    args = String(rawArgs || "{}");
     args = JSON.stringify(JSON.parse(args));
   } catch {
-    /* keep raw */
+    if (args === "{}" && rawArgs != null && typeof rawArgs !== "string") {
+      args = safeJsonStringify(rawArgs) || "{}";
+    }
   }
   return `${tool}:${args}`;
 }
 
-function sortKeysDeep(value) {
-  if (Array.isArray(value)) return value.map(sortKeysDeep);
-  if (value && typeof value === "object") {
-    const out = {};
-    for (const key of Object.keys(value).sort()) out[key] = sortKeysDeep(value[key]);
-    return out;
-  }
-  return value;
-}
-
-function parseCanonicalArgs(rawArgs) {
-  if (rawArgs && typeof rawArgs === "object") return rawArgs;
-  const text = String(rawArgs ?? "{}");
-  try {
-    return JSON.parse(text || "{}");
-  } catch {
-    return text;
-  }
-}
-
-function dropDefault(args, key, expected) {
-  if (!Object.prototype.hasOwnProperty.call(args, key)) return;
-  const value = args[key];
-  if (value === expected || value === String(expected)) delete args[key];
-}
-
-/** Stable signature: sorted keys, plus lookup-tool default elision. */
+/** Stable signature: delegates semantic normalization to tool-repeat-guard. */
 export function canonicalToolSignature(name, rawArgs) {
-  const tool = String(name || "");
-  const parsed = parseCanonicalArgs(rawArgs);
-  if (!parsed || typeof parsed !== "object") return `${tool}:${String(parsed ?? "")}`;
-  const args = Array.isArray(parsed) ? parsed.slice() : { ...parsed };
-  if (!Array.isArray(args)) {
-    if (tool === "search_history") {
-      dropDefault(args, "maxResults", 20);
-      dropDefault(args, "days", String(args.hostPrefix || "").trim() ? 30 : 7);
-    }
-    if (tool === "web_search") dropDefault(args, "newTab", true);
-  }
-  return `${tool}:${JSON.stringify(sortKeysDeep(args))}`;
+  return guardCanonicalToolSignature(name, rawArgs);
 }
+
+const BLOCKED_TOOL_MESSAGE_RE = /^(?:已拦截|\[安全拦截\]|已达到单阶段|【已修补】)/;
 
 export function countCompletedToolRunsBy(history, match) {
   const ids = new Set();
@@ -472,7 +446,11 @@ export function countCompletedToolRunsBy(history, match) {
   }
   let n = 0;
   for (const m of history || []) {
-    if (m.role === "tool" && ids.has(String(m.tool_call_id || ""))) n += 1;
+    if (m.role !== "tool" || !ids.has(String(m.tool_call_id || ""))) continue;
+    const content = String(m.content || "");
+    if (m.blocked || BLOCKED_TOOL_MESSAGE_RE.test(content.trimStart())) continue;
+    if (isTransientOrFailedToolOutput(content, { ok: false })) continue;
+    n += 1;
   }
   return n;
 }
