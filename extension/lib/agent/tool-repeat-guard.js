@@ -54,6 +54,7 @@ const ARCHIVE_HEADER = "【工具结果 · 已归档为分页本地文档】";
 const ARTIFACT_HANDLE = /\bart_[a-zA-Z0-9_-]+/;
 const ACTION_HISTORY_LIMIT = 64;
 const ERROR_LIMIT = 3;
+const HISTORY_BROADENED_DAYS = 90;
 
 function parseJson(value) {
   if (typeof value !== "string") return value;
@@ -69,6 +70,8 @@ function isObject(value) {
 }
 
 function stableValue(value, omitNullKeys = false, ancestors = new Set()) {
+  if (typeof value === "bigint") return String(value);
+  if (typeof value === "function") return undefined;
   if (value === null || typeof value !== "object") return value;
   if (ancestors.has(value)) return null;
   ancestors.add(value);
@@ -81,8 +84,20 @@ function stableValue(value, omitNullKeys = false, ancestors = new Set()) {
   return sorted;
 }
 
+export function safeJsonStringify(value) {
+  return JSON.stringify(stableValue(value)) ?? "";
+}
+
+function safeString(value) {
+  if (value == null) return "";
+  if (typeof value === "string") return value;
+  if (["number", "boolean", "bigint"].includes(typeof value)) return String(value);
+  if (typeof value === "object") return safeJsonStringify(value);
+  return "";
+}
+
 function compactSpace(value) {
-  return String(value ?? "").trim().replace(/\s+/g, " ");
+  return safeString(value).trim().replace(/\s+/g, " ");
 }
 
 function searchText(value) {
@@ -101,31 +116,45 @@ function dropBlankArgs(args) {
   }
 }
 
-function boundedInt(value, fallback, max) {
-  if (value == null || value === "") return fallback;
-  const number = Number(value);
-  return Number.isFinite(number) ? Math.min(max, Math.max(1, Math.trunc(number))) : fallback;
+function finiteNumberArg(value) {
+  if (value == null || value === "") return null;
+  try {
+    const number = Number(value);
+    return Number.isFinite(number) ? number : null;
+  } catch {
+    return null;
+  }
+}
+
+function boundedInt(number, fallback, max) {
+  return number === null ? fallback : Math.min(max, Math.max(1, Math.trunc(number)));
+}
+
+function positiveTabId(value) {
+  const number = typeof value === "number" || typeof value === "string" ? Number(value) : NaN;
+  return Number.isInteger(number) && number > 0 ? number : null;
 }
 
 function paginationKeyOf(args) {
   const entries = PAGINATION_KEYS
     .filter((key) => Object.hasOwn(args, key) && (typeof args[key] !== "string" || args[key].trim()))
     .map((key) => [key, args[key]]);
-  return entries.length ? JSON.stringify(Object.fromEntries(entries)) : "";
+  return entries.length ? safeJsonStringify(Object.fromEntries(entries)) : "";
 }
 
 export function normalizeToolCall(name, rawArgs, { isReadOnlyShell } = {}) {
-  const tool = String(name || "");
+  const tool = safeString(name);
   const parsed = parseJson(rawArgs);
   const args = isObject(parsed) ? stableValue(parsed, true) : {};
   const paginationKey = paginationKeyOf(args);
   let searchSpec = null;
 
   if (tool === "search_history") {
-    const hostPrefix = String(args.hostPrefix ?? "").trim().toLowerCase().replace(/^www\./, "");
+    const hostPrefix = safeString(args.hostPrefix).trim().toLowerCase().replace(/^www\./, "");
     const defaultDays = hostPrefix ? 30 : 7;
-    const days = boundedInt(args.days, defaultDays, 365);
-    const maxResults = boundedInt(args.maxResults, 20, 100);
+    const givenDays = Object.hasOwn(parsed ?? {}, "days") ? finiteNumberArg(parsed.days) : null;
+    const days = boundedInt(givenDays, defaultDays, 365);
+    const maxResults = boundedInt(finiteNumberArg(args.maxResults), 20, 100);
     const tokens = searchTokens(args.query);
     dropBlankArgs(args);
     args.query = tokens.queryTokens;
@@ -135,31 +164,36 @@ export function normalizeToolCall(name, rawArgs, { isReadOnlyShell } = {}) {
     else args.days = days;
     if (maxResults === 20) delete args.maxResults;
     else args.maxResults = maxResults;
-    searchSpec = { kind: "history", ...tokens, hostPrefix, days, maxResults, hasPagination: Boolean(paginationKey) };
+    searchSpec = {
+      kind: "history", ...tokens, hostPrefix, days, explicitDays: givenDays !== null, maxResults,
+      hasPagination: Boolean(paginationKey),
+    };
   } else if (tool === "search_bookmarks") {
     const tokens = searchTokens(args.query);
     args.query = tokens.queryTokens;
     dropBlankArgs(args);
     searchSpec = { kind: "bookmarks", ...tokens };
   } else if (tool === "web_search") {
-    args.query = searchText(args.text ?? args.query ?? args.q);
-    delete args.text;
-    delete args.q;
+    for (const key of ["text", "query", "q"]) {
+      if (Object.hasOwn(args, key)) args[key] = searchText(args[key]);
+    }
     if (args.newTab === true || args.newTab === "true") delete args.newTab;
   } else if (tool === "search_tool_artifact") {
     args.query = searchText(args.query);
     args.list = Boolean(args.list || !args.query);
-    const handle = String(args.handle ?? "").trim();
+    const handle = safeString(args.handle).trim();
     if (handle) args.handle = handle;
     else delete args.handle;
   } else if (tool === "run_shell") {
     for (const key of ["command", "cwd"]) {
-      if (Object.hasOwn(args, key)) args[key] = String(args[key]).trim();
+      if (Object.hasOwn(args, key)) args[key] = safeString(args[key]).trim();
     }
   }
 
-  const tabNumber = typeof args.tabId === "number" || typeof args.tabId === "string" ? Number(args.tabId) : NaN;
-  const tabId = Number.isInteger(tabNumber) && tabNumber > 0 ? tabNumber : null;
+  const tabId = positiveTabId(args.tabId);
+  const tabIds = Array.isArray(args.tabIds)
+    ? [...new Set(args.tabIds.map(positiveTabId).filter((id) => id !== null))].sort((a, b) => a - b)
+    : null;
   const shellRead = tool === "run_shell" && (typeof isReadOnlyShell === "function"
     ? isReadOnlyShell(args.command ?? "", { cwd: args.cwd }) === true
     : isReadOnlyShell === true);
@@ -174,9 +208,10 @@ export function normalizeToolCall(name, rawArgs, { isReadOnlyShell } = {}) {
   return {
     tool,
     args,
-    canonicalSig: `${tool}:${JSON.stringify(stableValue(args))}`,
+    canonicalSig: `${tool}:${safeJsonStringify(args)}`,
     domain: readDomain ?? mutations[0] ?? "other",
     tabId,
+    tabIds,
     searchSpec,
     isLookup: HISTORY_LOOKUPS.has(tool) || tool === "web_search",
     isReadOnly: Boolean(readDomain),
@@ -192,20 +227,29 @@ export function canonicalToolSignature(name, rawArgs) {
 
 export function createToolRepeatLedger() {
   return {
-    epochs: { dom: 0, domTabs: new Map(), tabs: 0, history: 0, bookmarks: 0, fs: 0, artifacts: 0, memory: 0, settings: 0, web: 0 },
+    epochs: { dom: 0, domAny: 0, domTabs: new Map(), tabs: 0, history: 0, bookmarks: 0, fs: 0, artifacts: 0, memory: 0, settings: 0, web: 0 },
     completedByEpochSig: new Map(),
     historyOutcomes: [],
     actionHistory: [],
+    activeStuckCycle: null,
+    lastOutcomeChanged: false,
     consecutiveSameError: new Map(),
     replayedResults: new Map(),
   };
 }
 
 function epochOf(ledger, call) {
-  const { tool, domain, tabId, args } = call;
+  const { tool, domain, tabId, tabIds, args } = call;
   const { epochs } = ledger;
-  if (domain === "dom") return `${epochs.dom}:${tabId == null ? "*" : (epochs.domTabs.get(tabId) ?? 0)}`;
-  if (tool === "read_tool_page" || (tool === "search_tool_artifact" && args.handle)) return "immutable";
+  if (domain === "dom") {
+    if (tabIds?.length) {
+      const tabs = tabIds.map((id) => `${id}=${epochs.domTabs.get(id) ?? 0}`).join(",");
+      return `${epochs.dom}:tabs=[${tabs}]`;
+    }
+    if (tabId != null) return `${epochs.dom}:tab=${epochs.domTabs.get(tabId) ?? 0}`;
+    return `${epochs.dom}:any=${epochs.domAny}`;
+  }
+  if (tool === "read_tool_page" || (tool === "search_tool_artifact" && args.handle && !args.list)) return "immutable";
   return epochs[domain] ?? 0;
 }
 
@@ -218,12 +262,18 @@ export function noteArtifactArchived(ledger) {
 }
 
 function advanceEpochs(ledger, call) {
-  if (!call.isStatefulAction) return;
+  const webSearch = call.tool === "web_search";
+  if (!call.isStatefulAction && !webSearch) return;
   const { epochs } = ledger;
-  for (const domain of MUTATION_DOMAINS.get(call.tool)) {
-    if (domain === "dom" && call.tabId != null) {
-      epochs.domTabs.set(call.tabId, (epochs.domTabs.get(call.tabId) ?? 0) + 1);
-      if (call.tool !== "switch_tab" && call.tool !== "open_tab") continue;
+  const replacesCurrentTab = call.args.newTab === false || call.args.newTab === "false";
+  const domains = webSearch ? [replacesCurrentTab ? "dom" : "tabs", "history"] : MUTATION_DOMAINS.get(call.tool);
+  for (const domain of domains) {
+    if (domain === "dom") {
+      epochs.domAny += 1;
+      if (!webSearch && call.tabId != null) {
+        epochs.domTabs.set(call.tabId, (epochs.domTabs.get(call.tabId) ?? 0) + 1);
+        if (call.tool !== "switch_tab" && call.tool !== "open_tab") continue;
+      }
     }
     epochs[domain] += 1;
     if (domain === "history") ledger.historyOutcomes.length = 0;
@@ -231,8 +281,7 @@ function advanceEpochs(ledger, call) {
 }
 
 function contentText(content) {
-  if (content == null) return "";
-  return typeof content === "string" ? content : JSON.stringify(stableValue(content)) ?? "";
+  return safeString(content);
 }
 
 function archivePreview(text) {
@@ -278,7 +327,7 @@ export function outcomeFingerprint(content) {
   const text = archivePreview(contentText(content)).trim();
   if (!text) return "";
   const parsed = parseJson(text);
-  const normalized = parsed === undefined ? compactSpace(text) : JSON.stringify(stableValue(parsed));
+  const normalized = parsed === undefined ? compactSpace(text) : safeJsonStringify(parsed);
   let hash = 0x811c9dc5;
   for (let i = 0; i < normalized.length; i += 1) {
     hash = Math.imul(hash ^ normalized.charCodeAt(i), 0x01000193);
@@ -292,7 +341,7 @@ function actionOutcomeFlags(text) {
   if (isObject(parsed)) {
     return {
       boundary: parsed.ok === false || parsed.atBottom === true || parsed.atEnd === true
-        || parsed.moved === false || parsed.notFound === true || /没有匹配元素/.test(parsed.error || ""),
+        || parsed.moved === false || parsed.notFound === true || /没有匹配元素/.test(safeString(parsed.error)),
       blindAck: parsed.ok === true && Object.keys(parsed).every((key) => PAGINATION_ACK_FIELDS.has(key)),
     };
   }
@@ -310,29 +359,30 @@ function clip(text, limit) {
 }
 
 function resultReplayKey(id, call, text, handle) {
-  return JSON.stringify([String(id), call.canonicalSig, handle || outcomeFingerprint(text)]);
+  return safeJsonStringify([safeString(id), call.canonicalSig, handle || outcomeFingerprint(text)]);
 }
 
 /** Pass the original output and its handle when the result was archived. */
 export function recordToolOutcome(ledger, {
   name, rawArgs, ok, blocked, content, error, archived, handle, isReadOnlyShell, toolCallId, callId,
 }) {
+  ledger.lastOutcomeChanged = false;
   if (blocked) return;
   const call = normalizeToolCall(name, rawArgs, { isReadOnlyShell });
-  if (!ok) {
-    const normalizedError = compactSpace(error?.message ?? error ?? content);
-    const previous = ledger.consecutiveSameError.get(call.canonicalSig);
-    const count = previous?.error === normalizedError ? previous.count + 1 : 1;
-    ledger.consecutiveSameError.set(call.canonicalSig, { error: normalizedError, count });
-    return;
-  }
-  ledger.consecutiveSameError.delete(call.canonicalSig);
-
-  const text = contentText(content);
-  const archiveHandle = handle || ARTIFACT_HANDLE.exec(text)?.[0] || "";
-  const didArchive = archived ?? text.trimStart().startsWith(ARCHIVE_HEADER);
   const epoch = epochOf(ledger, call);
   const key = completionKey(call, epoch);
+  const text = contentText(content);
+  if (!ok || isTransientOrFailedToolOutput(text, { ok })) {
+    const normalizedError = compactSpace(error?.message ?? error ?? content);
+    const previous = ledger.consecutiveSameError.get(key);
+    const count = previous?.error === normalizedError ? previous.count + 1 : 1;
+    ledger.consecutiveSameError.set(key, { error: normalizedError, count });
+    return;
+  }
+  ledger.consecutiveSameError.delete(key);
+
+  const archiveHandle = handle || ARTIFACT_HANDLE.exec(text)?.[0] || "";
+  const didArchive = archived ?? text.trimStart().startsWith(ARCHIVE_HEADER);
   const entry = {
     canonicalSig: call.canonicalSig,
     name: call.tool,
@@ -347,10 +397,16 @@ export function recordToolOutcome(ledger, {
   };
   ledger.completedByEpochSig.set(key, entry);
   if (entry.historyOutcome?.hasHeader && !entry.historyOutcome.hasPagination) ledger.historyOutcomes.push(entry);
-  const previous = ledger.actionHistory.at(-1);
+  const history = ledger.actionHistory;
+  const previousMatching = history.findLast((step) => step.canonicalSig === call.canonicalSig);
+  ledger.lastOutcomeChanged = previousMatching?.outcomeHash !== entry.outcomeHash;
+  if (ledger.activeStuckCycle && !ledger.activeStuckCycle.signatures.has(call.canonicalSig)) {
+    ledger.activeStuckCycle = null;
+  }
+  const previous = history.at(-1);
   const consecutiveOutcomes = previous && sameOutcome(previous, entry) ? previous.consecutiveOutcomes + 1 : 1;
-  ledger.actionHistory.push({ ...entry, ...actionOutcomeFlags(text), consecutiveOutcomes });
-  if (ledger.actionHistory.length > ACTION_HISTORY_LIMIT) ledger.actionHistory.shift();
+  history.push({ ...entry, ...actionOutcomeFlags(text), consecutiveOutcomes });
+  if (history.length > ACTION_HISTORY_LIMIT) history.shift();
   if (didArchive) noteArtifactArchived(ledger);
   advanceEpochs(ledger, call);
 
@@ -361,11 +417,26 @@ export function recordToolOutcome(ledger, {
   }
 }
 
+export function didLastOutcomeChange(ledger) {
+  return ledger?.lastOutcomeChanged === true;
+}
+
+export function isTransientOrFailedToolOutput(content, { ok } = {}) {
+  const output = contentText(content).trim();
+  const text = archivePreview(output).trimStart();
+  // Native host separates the timeout marker from the rest of the header with whitespace and ·.
+  if (/^exit\s+\S+\s*·\s*超时(?=\s|·|$)/.test(text)) return true;
+  if (/^(?:搜索词不能为空。|本机命令失败。|未授予权限。|当前未授权 \w+。|设置里关闭了本机命令。)/.test(text)) return true;
+  if (ok === true) return false;
+  if (/^(?:aborted$|unknown tool\b|(?:error|[a-z]+error):|执行失败|工具(?:执行)?失败|并行任务全部失败)/i.test(text)) return true;
+  return output.length <= 400
+    && /\b(?:connection\s+timeout|timed?\s*out|ETIMEDOUT|ECONNRESET|ECONNREFUSED|ENOTFOUND|network\s+error)\b/i.test(text);
+}
+
 function replayFailed(result, text) {
   if (result.blocked || result.ok === false || result.isError || result.error) return true;
   return /^(?:已拦截|\[安全拦截\]|已达到单阶段历史\/书签检索上限|【已修补】)/.test(text)
-    || /^(?:未授予权限。|当前未授权 \w+。|设置里关闭了本机命令。)/.test(text)
-    || (result.ok !== true && /^(?:aborted$|unknown tool\b|(?:error|[a-z]+error):|执行失败|工具(?:执行)?失败|并行任务全部失败)/i.test(text));
+    || isTransientOrFailedToolOutput(text, { ok: result.ok });
 }
 
 /** Seed completed Chrome history rows, or folded rows that still carry the result status. */
@@ -411,12 +482,18 @@ function historyCoverage(ledger, spec, epoch) {
     const coveredBy = ledger.historyOutcomes[i];
     const prior = coveredBy.historyOutcome;
     if (coveredBy.epoch !== epoch || spec.days > prior.effectiveDays) continue;
+    if (!spec.explicitDays && prior.effectiveDays < HISTORY_BROADENED_DAYS && !(prior.hitCount > 0)) continue;
 
     const sameQuery = spec.queryTokens === prior.queryTokens;
     const prefixCovered = !prior.hostPrefix || spec.hostPrefix.startsWith(prior.hostPrefix);
     const listed = prior.queryTokens === "" && !prior.truncated && prefixCovered;
     const empty = prior.hitCount === 0 && !prior.truncated && prefixCovered && (!prior.queryTokens || sameQuery);
-    const sameScope = sameQuery && spec.hostPrefix === prior.hostPrefix && (!prior.truncated || spec.maxResults <= prior.maxResults);
+    const sameDays = spec.days === prior.effectiveDays;
+    // A narrower time window can reduce exact hits enough to trigger per-term fallback.
+    const multiTermFallback = spec.tokenList.length >= 2 && !spec.hostPrefix;
+    const completeScope = !prior.truncated && (!multiTermFallback || sameDays || prior.hitCount === 0);
+    const cappedScope = sameDays && spec.tokenList.length <= 1 && spec.maxResults <= prior.maxResults;
+    const sameScope = sameQuery && spec.hostPrefix === prior.hostPrefix && (completeScope || cappedScope);
     if (empty) return { reason: "history_empty_superset", coveredBy };
     if (sameScope) return { reason: "history_scope_covered", coveredBy };
     if (listed) return { reason: "history_listing_covered", coveredBy };
@@ -431,11 +508,12 @@ function sameOutcome(first, second) {
 function actionCycle(history, signature) {
   for (const period of [2, 3]) {
     const start = history.length - 2 * period;
-    if (start < 0 || history[start].canonicalSig !== signature) continue;
+    if (start < 0) continue;
     const previousCycle = history.slice(start, start + period);
+    if (!previousCycle.some((step) => step.canonicalSig === signature)) continue;
     if (previousCycle.every((step) => step.canonicalSig === signature)) continue;
     if (previousCycle.every((step, index) => sameOutcome(step, history[start + period + index]))) {
-      return { period, coveredBy: history[start + period] };
+      return { period, steps: history.slice(start + period) };
     }
   }
   return null;
@@ -446,18 +524,33 @@ export function assessToolCall(ledger, {
 }) {
   const call = normalizeToolCall(name, rawArgs, { isReadOnlyShell });
   const epoch = epochOf(ledger, call);
-  const completed = ledger.completedByEpochSig.get(completionKey(call, epoch));
+  const key = completionKey(call, epoch);
+  const completed = ledger.completedByEpochSig.get(key);
   const assessment = { ...call, epoch, prior: completed?.count ?? 0 };
-  const repeatedError = ledger.consecutiveSameError.get(call.canonicalSig);
+  const repeatedError = ledger.consecutiveSameError.get(key);
   if (repeatedError?.count >= ERROR_LIMIT) {
     return { ...assessment, decision: "repeated_error", reason: "identical_runtime_error", ...repeatedError };
   }
 
-  if (call.isStatefulAction) {
-    const history = ledger.actionHistory;
+  const history = ledger.actionHistory;
+  if (!ledger.activeStuckCycle) {
     const cycle = actionCycle(history, call.canonicalSig);
-    if (cycle) return { ...assessment, decision: "cycle_stuck", reason: "unchanged_cycle", ...cycle };
+    if (cycle) {
+      const stepsBySig = new Map(cycle.steps.map((step) => [step.canonicalSig, step]));
+      ledger.activeStuckCycle = {
+        period: cycle.period, signatures: new Set(stepsBySig.keys()), stepsBySig, startActionLen: history.length,
+      };
+    }
+  }
+  const stuckCycle = ledger.activeStuckCycle;
+  if (stuckCycle?.signatures.has(call.canonicalSig)) {
+    return {
+      ...assessment, decision: "cycle_stuck", reason: "unchanged_cycle", period: stuckCycle.period,
+      coveredBy: stuckCycle.stepsBySig.get(call.canonicalSig),
+    };
+  }
 
+  if (call.isStatefulAction) {
     const latest = history.at(-1);
     if (latest?.canonicalSig === call.canonicalSig && latest.outcomeHash) {
       const limit = call.isPaginationNav && latest.blindAck && !latest.boundary ? Math.max(2, blindPaginationCap) : 2;
@@ -469,6 +562,11 @@ export function assessToolCall(ledger, {
       }
     }
   } else {
+    const priorHistory = completed?.historyOutcome;
+    if (call.searchSpec?.explicitDays === false && priorHistory?.hasHeader && priorHistory.explicitDays
+      && priorHistory.hitCount === 0 && priorHistory.effectiveDays < HISTORY_BROADENED_DAYS) {
+      return { ...assessment, decision: "allow" };
+    }
     const limit = HISTORY_LOOKUPS.has(call.tool) ? lookupRepeatLimit : repeatLimit;
     if (completed && completed.count >= limit) {
       return { ...assessment, decision: "duplicate", reason: "same_epoch_signature", coveredBy: completed };
@@ -482,12 +580,13 @@ export function assessToolCall(ledger, {
 }
 
 export function buildRedundancyBlockMessage(assessment, gate, { name, sig, args } = {}) {
-  const tool = name ?? assessment.tool;
+  const tool = safeString(name ?? assessment.tool);
   const covered = assessment.coveredBy;
   const cached = covered ?? gate?.resultDigest?.get(assessment.canonicalSig ?? sig);
-  const query = args?.query ?? args?.text ?? args?.q ?? assessment.args?.query;
-  const subject = query ? `${tool} query=${JSON.stringify(query)}` : tool;
-  const source = covered ? `${covered.name} ${clip(JSON.stringify(covered.args), 160)}` : "";
+  const input = args ?? assessment.args;
+  const query = input?.query ?? input?.text ?? input?.q;
+  const subject = query ? `${tool} query=${safeJsonStringify(query)}` : tool;
+  const source = covered ? `${safeString(covered.name)} ${clip(safeJsonStringify(covered.args), 160)}` : "";
   let explanation;
   switch (assessment.decision) {
     case "subsumed": {
@@ -516,7 +615,7 @@ export function buildRedundancyBlockMessage(assessment, gate, { name, sig, args 
   }
   return [
     `已拦截重复工具调用：${explanation}`,
-    cached?.summary && `上次结果摘要：${cached.summary}`,
-    cached?.handle && `完整结果 Handle=${cached.handle}。可用 read_tool_page / search_tool_artifact 阅读。`,
+    cached?.summary && `上次结果摘要：${safeString(cached.summary)}`,
+    cached?.handle && `完整结果 Handle=${safeString(cached.handle)}。可用 read_tool_page / search_tool_artifact 阅读。`,
   ].filter(Boolean).join(" ");
 }

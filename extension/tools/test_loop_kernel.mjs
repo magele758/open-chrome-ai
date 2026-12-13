@@ -5,8 +5,10 @@ import {
   createKernelAgentLoop,
   LOOP_ENGINE_ID,
   MAX_TURNS,
+  modelOutputSample,
   resolveMaxTurns,
 } from "../lib/agent/loop-kernel.js";
+import { createChromeToolGate, executeChromeToolCalls, repeatLimitForTool } from "../lib/agent/chrome-loop-tools.js";
 import { createAgentLoop } from "../lib/agent/loop.js";
 import { canonicalToolSignature } from "../lib/agent/shell-policy.js";
 import { estimateTokens } from "../lib/openai.js";
@@ -1565,4 +1567,1126 @@ function toolResultsOf(history) {
   assert.match(blocked[0], /将重复已执行两轮的 2 步操作/);
   assert.ok(stuckCycle.traceSteps.some((step) => step.forceAnswerReason));
   console.log("PASS kernel identical PAGE_LAST pagination cycle is blocked as cycle_stuck and tools close");
+}
+
+// Probe 1a: 90d multi-term search with exact hits does not block narrower 7d multi-term search.
+{
+  let histExec = 0;
+  let turns = 0;
+  const result = await createKernelAgentLoop({
+    maxTurns: 0,
+    systemPrompt: "test",
+    tools: [{
+      name: "search_history",
+      execute: async (args) => {
+        histExec += 1;
+        const days = args.days ?? 7;
+        return historyHeader({
+          query: args.query,
+          days,
+          hitCount: days === 90 ? 3 : 2,
+          cap: 20,
+          truncated: false,
+          digest: days === 90 ? "EXACT_90D_HITS" : "FALLBACK_7D_HITS",
+        });
+      },
+    }],
+    model: {
+      async runTurn({ tools }) {
+        turns += 1;
+        if (!tools.length) return { content: "done" };
+        if (turns === 1) return { toolCalls: [modelCall("p1a-1", "search_history", { query: "claude plan", days: 90 })] };
+        if (turns === 2) return { toolCalls: [modelCall("p1a-2", "search_history", { query: "claude plan", days: 7 })] };
+        return { content: "probe 1a ok" };
+      },
+    },
+  }).run("probe 1a");
+  assert.equal(histExec, 2, "90d multi-term search with 3 exact hits must not block 7d multi-term search");
+  const results = toolResultsOf(result.history);
+  assert.equal(results.filter((text) => /已拦截重复工具调用/.test(text)).length, 0);
+  assert.match(results[1], /FALLBACK_7D_HITS/);
+  console.log("PASS Probe 1a 90d multi-term search with exact hits does not block 7d multi-term search");
+}
+
+// Probe 1b: Truncated cap-3 multi-term search does not block narrower cap-2 multi-term search.
+{
+  let histExec = 0;
+  let turns = 0;
+  const result = await createKernelAgentLoop({
+    maxTurns: 0,
+    systemPrompt: "test",
+    tools: [{
+      name: "search_history",
+      execute: async (args) => {
+        histExec += 1;
+        const cap = args.maxResults ?? 20;
+        return historyHeader({
+          query: args.query,
+          days: args.days ?? 90,
+          hitCount: cap,
+          cap,
+          truncated: true,
+          digest: `CAP_${cap}_HITS`,
+        });
+      },
+    }],
+    model: {
+      async runTurn({ tools }) {
+        turns += 1;
+        if (!tools.length) return { content: "done" };
+        if (turns === 1) {
+          return { toolCalls: [modelCall("p1b-1", "search_history", { query: "claude plan", days: 90, maxResults: 3 })] };
+        }
+        if (turns === 2) {
+          return { toolCalls: [modelCall("p1b-2", "search_history", { query: "claude plan", days: 90, maxResults: 2 })] };
+        }
+        return { content: "probe 1b ok" };
+      },
+    },
+  }).run("probe 1b");
+  assert.equal(histExec, 2, "truncated cap-3 multi-term search must not block narrower cap-2 search");
+  const results = toolResultsOf(result.history);
+  assert.equal(results.filter((text) => /已拦截重复工具调用/.test(text)).length, 0);
+  assert.match(results[1], /CAP_2_HITS/);
+  console.log("PASS Probe 1b truncated cap-3 multi-term search does not block narrower cap-2 search");
+}
+
+// Probe 1c: Explicit days=7 returning 0 hits does not block omitted-days search that broadens to 90d.
+{
+  let histExec = 0;
+  let turns = 0;
+  const result = await createKernelAgentLoop({
+    maxTurns: 0,
+    systemPrompt: "test",
+    tools: [{
+      name: "search_history",
+      execute: async (args) => {
+        histExec += 1;
+        if (Object.hasOwn(args, "days")) {
+          return historyHeader({
+            query: args.query,
+            days: args.days,
+            hitCount: 0,
+            cap: 20,
+            truncated: false,
+            broadened: false,
+            digest: "EMPTY_EXPLICIT_7D",
+          });
+        }
+        return historyHeader({
+          query: args.query,
+          days: 90,
+          hitCount: 1,
+          cap: 20,
+          truncated: false,
+          broadened: true,
+          digest: "BROADENED_90D_HIT https://claude.ai/chat",
+        });
+      },
+    }],
+    model: {
+      async runTurn({ tools }) {
+        turns += 1;
+        if (!tools.length) return { content: "done" };
+        if (turns === 1) return { toolCalls: [modelCall("p1c-1", "search_history", { query: "claude", days: 7 })] };
+        if (turns === 2) return { toolCalls: [modelCall("p1c-2", "search_history", { query: "claude" })] };
+        return { content: "probe 1c ok" };
+      },
+    },
+  }).run("probe 1c");
+  assert.equal(histExec, 2, "explicit days=7 empty result must not block omitted-days broadening retry");
+  const results = toolResultsOf(result.history);
+  assert.equal(results.filter((text) => /已拦截重复工具调用/.test(text)).length, 0);
+  assert.match(results[1], /days=90\b/);
+  assert.match(results[1], /returned=1\b/);
+  assert.match(results[1], /broadened=true\b/);
+  assert.match(results[1], /BROADENED_90D_HIT/);
+  console.log("PASS Probe 1c explicit 7d empty search does not block omitted-days 90d broadening");
+}
+
+// Probe 2: web_search empty-query failure with { q } does not consume completion budget or block { text }.
+{
+  let webExec = 0;
+  let turns = 0;
+  const result = await createKernelAgentLoop({
+    maxTurns: 0,
+    systemPrompt: "test",
+    tools: [{
+      name: "web_search",
+      execute: async (args) => {
+        webExec += 1;
+        if (!args.text) return "搜索词不能为空。";
+        return `WEB_SEARCH_OK:${args.text} https://example.com/test`;
+      },
+    }],
+    model: {
+      async runTurn({ tools }) {
+        turns += 1;
+        if (!tools.length) return { content: "done" };
+        if (turns <= 4) {
+          return { content: `try q ${turns}`, toolCalls: [modelCall(`p2-${turns}`, "web_search", { q: "test" })] };
+        }
+        if (turns === 5) return { content: "try text", toolCalls: [modelCall("p2-5", "web_search", { text: "test" })] };
+        return { content: "probe 2 ok" };
+      },
+    },
+  }).run("probe 2");
+  assert.equal(result.reason, "stop");
+  assert.equal(webExec, 4, "3 failing { q } calls (past repeatLimit=2) + 4th blocked as repeated_error + 1 { text } call");
+  const results = toolResultsOf(result.history);
+  assert.equal(results[0], "搜索词不能为空。");
+  assert.equal(results[1], "搜索词不能为空。");
+  assert.equal(results[2], "搜索词不能为空。");
+  assert.match(results[3], /已拦截重复工具调用/);
+  assert.match(results[3], /连续 3 次返回相同错误/);
+  assert.match(results[4], /WEB_SEARCH_OK:test/);
+  assert.equal(results.filter((text) => /已拦截/.test(text)).length, 1);
+  console.log("PASS Probe 2 web_search empty-query failures do not consume repeat budget or block { text } arg key");
+}
+
+// Probe 3: shadowed toString and cyclic tool inputs do not crash kernel loop or direct executeChromeToolCalls.
+{
+  let histExec = 0;
+  let shellExec = 0;
+  let turns = 0;
+  const shadowed = await createKernelAgentLoop({
+    maxTurns: 0,
+    systemPrompt: "test",
+    tools: [
+      {
+        name: "search_history",
+        execute: async (args) => {
+          histExec += 1;
+          return `HIST_SHADOWED:${typeof args.query}`;
+        },
+      },
+      {
+        name: "run_shell",
+        execute: async (args) => {
+          shellExec += 1;
+          return `SHELL_SHADOWED:${typeof args.command}`;
+        },
+      },
+    ],
+    model: {
+      async runTurn({ tools }) {
+        turns += 1;
+        if (!tools.length || turns > 3) return { content: "shadowed handled" };
+        if (turns === 1) {
+          return {
+            toolCalls: [
+              { id: "p3-sh", name: "search_history", arguments: '{"query":{"toString":5}}' },
+              { id: "p3-rs", name: "run_shell", arguments: '{"command":{"toString":5}}' },
+            ],
+          };
+        }
+        if (turns === 2) {
+          return { toolCalls: [modelCall("p3-rs-ls", "run_shell", { command: "ls" })] };
+        }
+        return { toolCalls: [modelCall("p3-rs-rg", "run_shell", { command: "rg foo" })] };
+      },
+    },
+  }).run("probe 3 shadowed toString");
+  assert.equal(shadowed.reason, "stop");
+  assert.equal(histExec, 1);
+  assert.equal(shellExec, 3);
+  const shadowedResults = toolResultsOf(shadowed.history);
+  assert.deepEqual(shadowedResults, [
+    "HIST_SHADOWED:object",
+    "SHELL_SHADOWED:object",
+    "SHELL_SHADOWED:string",
+    "SHELL_SHADOWED:string",
+  ]);
+
+  let cyclicExec = 0;
+  let cyclicTurns = 0;
+  const cyclicArgs = { query: "cycle" };
+  cyclicArgs.self = cyclicArgs;
+  const cyclicRun = await createKernelAgentLoop({
+    maxTurns: 0,
+    systemPrompt: "test",
+    tools: [{
+      name: "search_history",
+      execute: async (args) => {
+        cyclicExec += 1;
+        return `CYCLIC_OK:${args.query}:${args.self}`;
+      },
+    }],
+    model: {
+      async runTurn({ tools }) {
+        cyclicTurns += 1;
+        if (!tools.length || cyclicTurns > 1) return { content: "cyclic handled" };
+        return {
+          toolCalls: [{ id: "p3-cyc", name: "search_history", arguments: cyclicArgs }],
+        };
+      },
+    },
+  }).run("probe 3 cyclic arguments");
+  assert.equal(cyclicRun.reason, "stop");
+  assert.equal(cyclicExec, 1);
+  assert.match(toolResultsOf(cyclicRun.history)[0], /^CYCLIC_OK:cycle:null$/);
+
+  let directExec = 0;
+  const directCyclic = { query: "direct-cycle" };
+  directCyclic.self = directCyclic;
+  const directResults = await executeChromeToolCalls({
+    host: {
+      tools: [
+        {
+          name: "search_history",
+          execute: async (args) => {
+            directExec += 1;
+            return `DIRECT_OK_${directExec}:${typeof args.query}`;
+          },
+        },
+        {
+          name: "run_shell",
+          execute: async (args) => {
+            directExec += 1;
+            return `DIRECT_SHELL_${directExec}:${typeof args.command}`;
+          },
+        },
+      ],
+    },
+    toolCalls: [
+      { toolCallId: "p3-dir-1", name: "search_history", input: directCyclic },
+      { toolCallId: "p3-dir-2", name: "search_history", input: { query: { toString: 5 } } },
+      { toolCallId: "p3-dir-3", name: "run_shell", input: { command: { toString: 5 } } },
+    ],
+    foldMessages: [],
+    gate: createChromeToolGate(),
+    sessionId: "probe-3-direct",
+    onEvent: () => {},
+    traceSteps: [],
+    turn: 1,
+  });
+  assert.equal(directExec, 3);
+  assert.equal(directResults.length, 3);
+  assert.equal(directResults[0].ok, true);
+  assert.equal(directResults[0].content, "DIRECT_OK_1:string");
+  assert.equal(directResults[1].ok, true);
+  assert.equal(directResults[1].content, "DIRECT_OK_2:object");
+  assert.equal(directResults[2].ok, true);
+  assert.equal(directResults[2].content, "DIRECT_SHELL_3:object");
+
+  // Adversarial Finding 3 checks: modelOutputSample with cyclic inputs, repeatLimitForTool, non-string intercept reason, Object.create(null) error, duplicate block message.
+  assert.doesNotThrow(() => modelOutputSample({ content: directCyclic, toolCalls: [{ name: "search_history", arguments: directCyclic }] }, 5));
+  assert.doesNotThrow(() => repeatLimitForTool("click", { history: [], rawArgs: directCyclic }));
+  let advTurns = 0;
+  const advKernel = await createKernelAgentLoop({
+    maxTurns: 0,
+    systemPrompt: "test",
+    interceptToolCall: async ({ tool }) => (
+      tool.name === "blocked_tool" ? { allow: false, reason: { toString: 5 } } : { allow: true }
+    ),
+    tools: [
+      { name: "blocked_tool", execute: async () => "never" },
+      { name: "search_history", execute: async () => "KERNEL_SHADOW_DUP_OK" },
+      { name: "null_proto_err", execute: async () => { throw Object.create(null); } },
+    ],
+    model: {
+      async runTurn({ tools }) {
+        advTurns += 1;
+        if (!tools.length || advTurns > 4) return { content: "adversarial kernel probe 3 ok" };
+        if (advTurns === 1) return { content: "s1", toolCalls: [{ id: "kadv-1", name: "blocked_tool", arguments: "{}" }] };
+        if (advTurns === 2) return { content: "s2", toolCalls: [{ id: "kadv-2", name: "search_history", arguments: '{"query":{"toString":5}}' }] };
+        if (advTurns === 3) return { content: "s3", toolCalls: [{ id: "kadv-3", name: "search_history", arguments: '{"query":{"toString":5}}' }] };
+        return { content: "s4", toolCalls: [{ id: "kadv-4", name: "null_proto_err", arguments: "{}" }] };
+      },
+    },
+  }).run("probe 3 kernel adversarial");
+  assert.equal(advKernel.reason, "stop");
+  const advKernelResults = toolResultsOf(advKernel.history);
+  assert.equal(advKernelResults.length, 4);
+  assert.match(advKernelResults[0], /"toString":5/);
+  assert.equal(advKernelResults[1], "KERNEL_SHADOW_DUP_OK");
+  assert.match(advKernelResults[2], /已拦截重复工具调用/);
+  assert.equal(advKernelResults[3], "{}");
+  console.log("PASS Probe 3 shadowed toString, null-prototype, intercept reason, and cyclic inputs do not crash kernel loop or executeChromeToolCalls");
+}
+
+// Probe 4a: implicit active-tab extract_page({}) x2 -> click(tabId=5) -> extract_page({}) executes 3 times with 0 blocks.
+{
+  let extractExec = 0;
+  let clickExec = 0;
+  let turns = 0;
+  const result = await createKernelAgentLoop({
+    maxTurns: 0,
+    systemPrompt: "test",
+    tools: [
+      { name: "extract_page", execute: async () => { extractExec += 1; return `ACTIVE_PAGE_${extractExec}`; } },
+      { name: "click", execute: async () => { clickExec += 1; return "clicked"; } },
+    ],
+    model: {
+      async runTurn({ tools }) {
+        turns += 1;
+        if (!tools.length) return { content: "done" };
+        const plan = [
+          ["extract_page", {}],
+          ["extract_page", {}],
+          ["click", { tabId: 5, selector: "#btn" }],
+          ["extract_page", {}],
+        ];
+        if (turns <= plan.length) {
+          const [name, args] = plan[turns - 1];
+          return { content: `p4a step ${turns}`, toolCalls: [modelCall(`p4a-${turns}`, name, args)] };
+        }
+        return { content: "probe 4a ok" };
+      },
+    },
+  }).run("probe 4a");
+  assert.equal(extractExec, 3, "implicit active-tab extract_page must refresh after click on tab 5");
+  assert.equal(clickExec, 1);
+  assert.equal(toolResultsOf(result.history).filter((text) => /已拦截重复工具调用/.test(text)).length, 0);
+  console.log("PASS Probe 4a implicit active-tab extract_page re-executes after click on tab 5");
+}
+
+// Probe 4b: extract_pages({ tabIds: [5, 9] }) x2 -> click(tabId=9) -> extract_pages({ tabIds: [5, 9] }) executes 3 times with 0 blocks.
+{
+  let pagesExec = 0;
+  let clickExec = 0;
+  let turns = 0;
+  const result = await createKernelAgentLoop({
+    maxTurns: 0,
+    systemPrompt: "test",
+    tools: [
+      { name: "extract_pages", execute: async () => { pagesExec += 1; return `MULTI_PAGES_${pagesExec}`; } },
+      { name: "click", execute: async () => { clickExec += 1; return "clicked"; } },
+    ],
+    model: {
+      async runTurn({ tools }) {
+        turns += 1;
+        if (!tools.length) return { content: "done" };
+        const plan = [
+          ["extract_pages", { tabIds: [5, 9] }],
+          ["extract_pages", { tabIds: [5, 9] }],
+          ["click", { tabId: 9, selector: "#btn" }],
+          ["extract_pages", { tabIds: [5, 9] }],
+        ];
+        if (turns <= plan.length) {
+          const [name, args] = plan[turns - 1];
+          return { content: `p4b step ${turns}`, toolCalls: [modelCall(`p4b-${turns}`, name, args)] };
+        }
+        return { content: "probe 4b ok" };
+      },
+    },
+  }).run("probe 4b");
+  assert.equal(pagesExec, 3, "extract_pages([5, 9]) must refresh after click on tab 9");
+  assert.equal(clickExec, 1);
+  assert.equal(toolResultsOf(result.history).filter((text) => /已拦截重复工具调用/.test(text)).length, 0);
+  console.log("PASS Probe 4b multi-tab extract_pages re-executes after click on member tab 9");
+}
+
+// Probe 5a: list_tabs({}) x2 -> web_search({ text: "hello" }) -> list_tabs({}) executes 3 times with 0 blocks.
+{
+  let listExec = 0;
+  let webExec = 0;
+  let turns = 0;
+  const result = await createKernelAgentLoop({
+    maxTurns: 0,
+    systemPrompt: "test",
+    tools: [
+      { name: "list_tabs", execute: async () => { listExec += 1; return `TABS_STATE_${listExec}`; } },
+      { name: "web_search", execute: async () => { webExec += 1; return "opened search tab https://example.com/?q=hello"; } },
+    ],
+    model: {
+      async runTurn({ tools }) {
+        turns += 1;
+        if (!tools.length) return { content: "done" };
+        const plan = [
+          ["list_tabs", {}],
+          ["list_tabs", {}],
+          ["web_search", { text: "hello" }],
+          ["list_tabs", {}],
+        ];
+        if (turns <= plan.length) {
+          const [name, args] = plan[turns - 1];
+          return { content: `p5a step ${turns}`, toolCalls: [modelCall(`p5a-${turns}`, name, args)] };
+        }
+        return { content: "probe 5a ok" };
+      },
+    },
+  }).run("probe 5a");
+  assert.equal(listExec, 3, "list_tabs must refresh after web_search opens a new tab");
+  assert.equal(webExec, 1);
+  assert.equal(toolResultsOf(result.history).filter((text) => /已拦截重复工具调用/.test(text)).length, 0);
+  console.log("PASS Probe 5a web_search advances tabs epoch so list_tabs executes a 3rd time");
+}
+
+// Probe 5b: search_tool_artifact({ list: true, handle: "art_old" }) x2 -> archived extract_page (>6500 chars) -> 3rd call executes with 0 blocks.
+{
+  let artExec = 0;
+  let extractExec = 0;
+  let turns = 0;
+  let archivedEvents = 0;
+  const largePage = "LARGE_PAGE_BODY ".repeat(450); // 7200 chars > 6500
+  assert.ok(largePage.length > 6500);
+  const result = await createKernelAgentLoop({
+    maxTurns: 0,
+    systemPrompt: "test",
+    tools: [
+      { name: "search_tool_artifact", execute: async () => { artExec += 1; return `ARTIFACT_LIST_${artExec}`; } },
+      { name: "extract_page", execute: async () => { extractExec += 1; return largePage; } },
+    ],
+    model: {
+      async runTurn({ tools }) {
+        turns += 1;
+        if (!tools.length) return { content: "done" };
+        const plan = [
+          ["search_tool_artifact", { list: true, handle: "art_old" }],
+          ["search_tool_artifact", { list: true, handle: "art_old" }],
+          ["extract_page", {}],
+          ["search_tool_artifact", { list: true, handle: "art_old" }],
+        ];
+        if (turns <= plan.length) {
+          const [name, args] = plan[turns - 1];
+          return { content: `p5b step ${turns}`, toolCalls: [modelCall(`p5b-${turns}`, name, args)] };
+        }
+        return { content: "probe 5b ok" };
+      },
+    },
+  }).run("probe 5b", {
+    sessionId: "probe-5b-session",
+    onEvent: (ev) => {
+      if (ev.type === "tool_archived") archivedEvents += 1;
+    },
+  });
+  assert.equal(archivedEvents, 1, "extract_page >6500 chars must be archived by interceptToolOutput");
+  assert.equal(extractExec, 1);
+  assert.equal(artExec, 3, "archiving a new artifact must advance artifacts epoch for list-mode search_tool_artifact");
+  assert.equal(toolResultsOf(result.history).filter((text) => /已拦截重复工具调用/.test(text)).length, 0);
+  console.log("PASS Probe 5b archived tool output advances artifacts epoch for list-mode search_tool_artifact");
+}
+
+// Probe 6a: two native shell timeouts do not block attempt 3; long web page mentioning "connection timeout" still consumes budget.
+{
+  let shellExec = 0;
+  let turns = 0;
+  const shellRun = await createKernelAgentLoop({
+    maxTurns: 0,
+    systemPrompt: "test",
+    tools: [{
+      name: "run_shell",
+      execute: async () => {
+        shellExec += 1;
+        if (shellExec <= 2) return "exit null · 超时 · 30000ms\n\n(无输出)";
+        return "On branch main\nnothing to commit";
+      },
+    }],
+    model: {
+      async runTurn({ tools }) {
+        turns += 1;
+        if (!tools.length) return { content: "done" };
+        if (turns <= 3) {
+          return {
+            content: `shell attempt ${turns}`,
+            toolCalls: [modelCall(`p6a-sh-${turns}`, "run_shell", { command: "git status" })],
+          };
+        }
+        return { content: "probe 6a shell ok" };
+      },
+    },
+  }).run("probe 6a shell timeout");
+  assert.equal(shellRun.reason, "stop");
+  assert.equal(shellExec, 3, "two native shell timeouts must not block attempt 3");
+  const shellResults = toolResultsOf(shellRun.history);
+  assert.equal(shellResults.filter((text) => /已拦截/.test(text)).length, 0);
+  assert.match(shellResults[2], /On branch main/);
+
+  // 3 consecutive shell timeouts block attempt 4 as repeated_error.
+  let repeatedTimeoutExec = 0;
+  let repeatedTimeoutTurns = 0;
+  const repeatedTimeoutRun = await createKernelAgentLoop({
+    maxTurns: 0,
+    systemPrompt: "test",
+    tools: [{ name: "run_shell", execute: async () => { repeatedTimeoutExec += 1; return "exit null · 超时 · 30000ms\n\n(无输出)"; } }],
+    model: {
+      async runTurn({ tools }) {
+        repeatedTimeoutTurns += 1;
+        if (!tools.length || repeatedTimeoutTurns > 4) return { content: "done" };
+        return {
+          content: `timeout retry ${repeatedTimeoutTurns}`,
+          toolCalls: [modelCall(`p6a-rt-${repeatedTimeoutTurns}`, "run_shell", { command: "git status" })],
+        };
+      },
+    },
+  }).run("probe 6a repeated shell timeout");
+  assert.equal(repeatedTimeoutExec, 3);
+  assert.match(toolResultsOf(repeatedTimeoutRun.history)[3], /连续 3 次返回相同错误/);
+
+  const shortTimeoutPage = "Troubleshooting guide: how to debug a connection timeout in HTTP clients.";
+  const longTimeoutPage = `Troubleshooting guide: how to debug a connection timeout in production services. ${"Details ".repeat(80)}`;
+  assert.ok(shortTimeoutPage.length <= 400);
+  assert.ok(longTimeoutPage.length > 400);
+  for (const [label, body] of [["short", shortTimeoutPage], ["long", longTimeoutPage]]) {
+    let extractExec = 0;
+    let pageTurns = 0;
+    const pageRun = await createKernelAgentLoop({
+      maxTurns: 0,
+      systemPrompt: "test",
+      tools: [{
+        name: "extract_page",
+        execute: async () => {
+          extractExec += 1;
+          return body;
+        },
+      }],
+      model: {
+        async runTurn({ tools }) {
+          pageTurns += 1;
+          if (!tools.length) return { content: "done" };
+          if (pageTurns <= 3) {
+            return {
+              content: `extract ${label} attempt ${pageTurns}`,
+              toolCalls: [modelCall(`p6a-pg-${label}-${pageTurns}`, "extract_page")],
+            };
+          }
+          return { content: "probe 6a page ok" };
+        },
+      },
+    }).run(`probe 6a ${label} page mentioning connection timeout`);
+    assert.equal(extractExec, 2, `a legitimate ${label} page mentioning 'connection timeout' must still consume completion budget`);
+    const pageBlocks = toolResultsOf(pageRun.history).filter((text) => /已拦截重复工具调用/.test(text));
+    assert.equal(pageBlocks.length, 1);
+  }
+  console.log("PASS Probe 6a native shell timeouts allow retry 3, block 4th as repeated_error, and short/long ok pages block call 3");
+}
+
+// Probe 6b: resumed run with 2 prior read_file / run_shell timeout results in history does not block retries.
+{
+  let readExec = 0;
+  let shellExec = 0;
+  let turns = 0;
+  const priorHistory = [
+    { role: "user", content: "Read a.js" },
+    {
+      role: "assistant",
+      content: "Reading a.js (attempt 1)",
+      tool_calls: [{ id: "prev-rf-1", type: "function", function: { name: "read_file", arguments: JSON.stringify({ path: "a.js" }) } }],
+    },
+    { role: "tool", tool_call_id: "prev-rf-1", content: "temporary connection timeout" },
+    {
+      role: "assistant",
+      content: "Reading a.js (attempt 2)",
+      tool_calls: [{ id: "prev-rf-2", type: "function", function: { name: "read_file", arguments: JSON.stringify({ path: "a.js" }) } }],
+    },
+    { role: "tool", tool_call_id: "prev-rf-2", content: "temporary connection timeout" },
+    {
+      role: "assistant",
+      content: "Shell attempt 1",
+      tool_calls: [{ id: "prev-sh-1", type: "function", function: { name: "run_shell", arguments: JSON.stringify({ command: "git status" }) } }],
+    },
+    { role: "tool", tool_call_id: "prev-sh-1", content: "exit null · 超时 · 30000ms\n\n(无输出)" },
+    {
+      role: "assistant",
+      content: "Shell attempt 2",
+      tool_calls: [{ id: "prev-sh-2", type: "function", function: { name: "run_shell", arguments: JSON.stringify({ command: "git status" }) } }],
+    },
+    { role: "tool", tool_call_id: "prev-sh-2", content: "exit null · 超时 · 30000ms\n\n(无输出)" },
+  ];
+  const resumed = await createKernelAgentLoop({
+    maxTurns: 0,
+    systemPrompt: "test",
+    tools: [
+      { name: "read_file", execute: async () => { readExec += 1; return "RESUMED_FILE_BODY"; } },
+      { name: "run_shell", execute: async () => { shellExec += 1; return "RESUMED_SHELL_BODY"; } },
+    ],
+    model: {
+      async runTurn({ tools }) {
+        turns += 1;
+        if (!tools.length || turns > 1) return { content: "probe 6b ok" };
+        return {
+          content: "Retrying read_file and run_shell after resume",
+          toolCalls: [
+            modelCall("p6b-rf", "read_file", { path: "a.js" }),
+            modelCall("p6b-sh", "run_shell", { command: "git status" }),
+          ],
+        };
+      },
+    },
+  }).run("", { resume: true, history: priorHistory });
+  assert.equal(resumed.reason, "stop");
+  assert.equal(readExec, 1, "resumed run must ignore prior timeout results when seeding repeat budget");
+  assert.equal(shellExec, 1, "resumed run must ignore prior native shell timeout results when seeding repeat budget");
+  const results = toolResultsOf(resumed.history);
+  assert.equal(results.filter((text) => /已拦截重复工具调用/.test(text)).length, 0);
+  assert.equal(results.at(-2), "RESUMED_FILE_BODY");
+  assert.equal(results.at(-1), "RESUMED_SHELL_BODY");
+  console.log("PASS Probe 6b resumed run with prior read_file and run_shell timeouts allows retries");
+}
+
+// Probe 6c: 3 ENOENT read_file errors block 4th as repeated_error, then write_file immediately unblocks the next read_file.
+{
+  let readExec = 0;
+  let writeExec = 0;
+  let fileExists = false;
+  let turns = 0;
+  const result = await createKernelAgentLoop({
+    maxTurns: 0,
+    systemPrompt: "test",
+    tools: [
+      {
+        name: "read_file",
+        execute: async (args) => {
+          readExec += 1;
+          if (!fileExists) throw new Error(`ENOENT: ${args.path}`);
+          return "ok";
+        },
+      },
+      {
+        name: "write_file",
+        execute: async (args) => {
+          writeExec += 1;
+          fileExists = true;
+          return `wrote ${args.path}`;
+        },
+      },
+    ],
+    model: {
+      async runTurn({ tools }) {
+        turns += 1;
+        if (!tools.length) return { content: "done" };
+        const plan = [
+          ["read_file", { path: "missing.txt" }],
+          ["read_file", { path: "missing.txt" }],
+          ["read_file", { path: "missing.txt" }],
+          ["read_file", { path: "missing.txt" }],
+          ["write_file", { path: "missing.txt", content: "ok" }],
+          ["read_file", { path: "missing.txt" }],
+        ];
+        if (turns <= plan.length) {
+          const [name, args] = plan[turns - 1];
+          return { content: `p6c step ${turns}`, toolCalls: [modelCall(`p6c-${turns}`, name, args)] };
+        }
+        return { content: "probe 6c ok" };
+      },
+    },
+  }).run("probe 6c");
+  assert.equal(result.reason, "stop");
+  assert.equal(readExec, 4, "3 failing reads + 4th blocked + 1 succeeding read after write_file");
+  assert.equal(writeExec, 1);
+  const results = toolResultsOf(result.history);
+  const blocked = results.filter((text) => /已拦截重复工具调用/.test(text));
+  assert.equal(blocked.length, 1, "only the 4th read_file before write_file must be blocked");
+  assert.match(blocked[0], /连续 3 次返回相同错误/);
+  assert.match(blocked[0], /ENOENT: missing\.txt/);
+  assert.equal(results.at(-1), "ok", "read_file after write_file must execute and return file contents");
+  console.log("PASS Probe 6c three ENOENT read_file errors block call 4 as repeated_error and write_file unblocks next read");
+}
+
+// Probe 7a-7d: exact full-cycle cap for 2-step & 3-step cycles, both batched and separate turns.
+for (const scenario of [
+  {
+    label: "7a 2-step batched",
+    batched: true,
+    steps: [
+      ["click", { selector: ".next-page" }, "ok"],
+      ["extract_page", {}, "PAGE_LAST"],
+    ],
+    expectedActions: 4,
+    expectedPeriod: 2,
+  },
+  {
+    label: "7b 2-step separate turns",
+    batched: false,
+    steps: [
+      ["click", { selector: ".next-page" }, "ok"],
+      ["extract_page", {}, "PAGE_LAST"],
+    ],
+    expectedActions: 4,
+    expectedPeriod: 2,
+  },
+  {
+    label: "7c 3-step batched",
+    batched: true,
+    steps: [
+      ["click", { selector: ".next-page" }, "ok"],
+      ["get_page_info", {}, "INFO_LAST"],
+      ["extract_page", {}, "PAGE_LAST"],
+    ],
+    expectedActions: 6,
+    expectedPeriod: 3,
+  },
+  {
+    label: "7d 3-step separate turns",
+    batched: false,
+    steps: [
+      ["click", { selector: ".next-page" }, "ok"],
+      ["get_page_info", {}, "INFO_LAST"],
+      ["extract_page", {}, "PAGE_LAST"],
+    ],
+    expectedActions: 6,
+    expectedPeriod: 3,
+  },
+]) {
+  const counts = Object.fromEntries(scenario.steps.map(([name]) => [name, 0]));
+  let turns = 0;
+  let sawClose = false;
+  const run = await createKernelAgentLoop({
+    maxTurns: 0,
+    systemPrompt: "test",
+    tools: scenario.steps.map(([name, , output]) => ({
+      name,
+      execute: async () => {
+        counts[name] += 1;
+        return output;
+      },
+    })),
+    model: {
+      async runTurn({ tools }) {
+        turns += 1;
+        assert.ok(turns <= 12, `${scenario.label}: stuck cycle must close tools promptly`);
+        if (!tools.length) {
+          sawClose = true;
+          return { content: `closed ${scenario.label}` };
+        }
+        const toolCalls = scenario.batched
+          ? scenario.steps.map(([name, args], idx) => modelCall(`p7-${turns}-${idx}`, name, args))
+          : (() => {
+              const [name, args] = scenario.steps[(turns - 1) % scenario.steps.length];
+              return [modelCall(`p7-${turns}`, name, args)];
+            })();
+        return {
+          // Vary prose each turn so closing tools is driven strictly by cycle_stuck + blocked-turn gating.
+          content: `${scenario.label} distinct prose turn ${turns}`,
+          toolCalls,
+        };
+      },
+    },
+  }).run(`probe ${scenario.label}`);
+  const totalActions = Object.values(counts).reduce((sum, n) => sum + n, 0);
+  assert.equal(sawClose, true, `${scenario.label}: tools must close`);
+  assert.equal(totalActions, scenario.expectedActions, `${scenario.label}: exact total action count`);
+  for (const [name] of scenario.steps) {
+    assert.equal(counts[name], 2, `${scenario.label}: ${name} must execute exactly twice`);
+  }
+  const blocks = toolResultsOf(run.history).filter((text) => /已拦截重复工具调用/.test(text));
+  const minBlocks = scenario.batched ? scenario.expectedPeriod : 2;
+  assert.ok(blocks.length >= minBlocks, `${scenario.label}: expected at least ${minBlocks} cycle_stuck blocks, got ${blocks.length}`);
+  for (const block of blocks) {
+    assert.match(block, new RegExp(`将重复已执行两轮的 ${scenario.expectedPeriod} 步操作`));
+  }
+  assert.ok(run.traceSteps.some((step) => step.forceAnswerReason && step.forceAnswerReason !== "verbatim_repetition"));
+  console.log(`PASS Probe ${scenario.label} executes exactly ${scenario.expectedActions} actions and closes tools`);
+}
+
+// Probe 7e: Cycle 3 in reversed order ([extract_page, click]) still blocks all cycle members at 4 actions.
+{
+  let clickExec = 0;
+  let extractExec = 0;
+  let turns = 0;
+  let sawClose = false;
+  const run = await createKernelAgentLoop({
+    maxTurns: 0,
+    systemPrompt: "test",
+    tools: [
+      { name: "click", execute: async () => { clickExec += 1; return "ok"; } },
+      { name: "extract_page", execute: async () => { extractExec += 1; return "PAGE_LAST"; } },
+    ],
+    model: {
+      async runTurn({ tools }) {
+        turns += 1;
+        assert.ok(turns <= 8, "probe 7e must close tools");
+        if (!tools.length) {
+          sawClose = true;
+          return { content: "closed 7e" };
+        }
+        const toolCalls = turns <= 2
+          ? [modelCall(`p7e-clk-${turns}`, "click", { selector: ".next-page" }), modelCall(`p7e-ext-${turns}`, "extract_page")]
+          : [modelCall(`p7e-ext-${turns}`, "extract_page"), modelCall(`p7e-clk-${turns}`, "click", { selector: ".next-page" })];
+        return { content: `7e distinct prose turn ${turns}`, toolCalls };
+      },
+    },
+  }).run("probe 7e");
+  assert.equal(sawClose, true);
+  assert.equal(clickExec, 2);
+  assert.equal(extractExec, 2);
+  assert.equal(clickExec + extractExec, 4);
+  const blocks = toolResultsOf(run.history).filter((text) => /已拦截重复工具调用/.test(text));
+  assert.ok(blocks.length >= 2);
+  for (const block of blocks) assert.match(block, /将重复已执行两轮的 2 步操作/);
+  console.log("PASS Probe 7e reversed Cycle 3 order still executes exactly 4 actions and blocks every member");
+}
+
+// Probe 8a: 15 advancing native [click('.next-page'), extract_page()] pages with identical planning prose.
+{
+  let clickExec = 0;
+  let extractExec = 0;
+  let turns = 0;
+  const run = await createKernelAgentLoop({
+    maxTurns: 0,
+    systemPrompt: "test",
+    tools: [
+      { name: "click", execute: async () => { clickExec += 1; return "ok"; } },
+      { name: "extract_page", execute: async () => { extractExec += 1; return `PAGE ${extractExec}`; } },
+    ],
+    model: {
+      async runTurn({ tools }) {
+        turns += 1;
+        assert.ok(tools.length > 0, "advancing native pagination must keep tools open for all 15 pages");
+        if (turns <= 15) {
+          return {
+            content: "Moving to the next page.",
+            toolCalls: [
+              modelCall(`p8a-clk-${turns}`, "click", { selector: ".next-page" }),
+              modelCall(`p8a-ext-${turns}`, "extract_page"),
+            ],
+          };
+        }
+        return { content: "Finished 15 native pages." };
+      },
+    },
+  }).run("probe 8a");
+  assert.equal(run.reason, "stop");
+  assert.equal(clickExec, 15);
+  assert.equal(extractExec, 15);
+  assert.equal(run.traceSteps.some((step) => step.forceAnswerReason), false);
+  console.log("PASS Probe 8a 15 advancing native click+extract pages with identical prose succeed without forceAnswer");
+}
+
+// Probe 8b: 12 advancing native scroll_page calls with identical prose and advancing scrollY output.
+{
+  let scrollExec = 0;
+  let turns = 0;
+  const run = await createKernelAgentLoop({
+    maxTurns: 0,
+    systemPrompt: "test",
+    tools: [
+      {
+        name: "scroll_page",
+        execute: async () => {
+          scrollExec += 1;
+          return `scrollY=${scrollExec * 800}`;
+        },
+      },
+    ],
+    model: {
+      async runTurn({ tools }) {
+        turns += 1;
+        assert.ok(tools.length > 0, "advancing scroll_page must keep tools open for all 12 pages");
+        if (turns <= 12) {
+          return {
+            content: "Scrolling to the next page.",
+            toolCalls: [modelCall(`p8b-scr-${turns}`, "scroll_page", { direction: "down" })],
+          };
+        }
+        return { content: "Finished 12 scroll pages." };
+      },
+    },
+  }).run("probe 8b");
+  assert.equal(run.reason, "stop");
+  assert.equal(scrollExec, 12);
+  assert.equal(run.traceSteps.some((step) => step.forceAnswerReason), false);
+  console.log("PASS Probe 8b 12 advancing scroll_page turns with identical prose succeed without forceAnswer");
+}
+
+// Probe 8c: 12 advancing pages via salvaged Qwen XML calls with identical planning prose.
+{
+  let clickExec = 0;
+  let extractExec = 0;
+  let turns = 0;
+  const xmlTurn =
+    "Moving to the next page.\n" +
+    "<tool_call>\n<function=click>\n<parameter=selector>.next-page</parameter>\n</function>\n</tool_call>\n" +
+    "<tool_call>\n<function=extract_page>\n</function>\n</tool_call>";
+  const run = await createKernelAgentLoop({
+    maxTurns: 0,
+    systemPrompt: "test",
+    tools: [
+      { name: "click", execute: async () => { clickExec += 1; return "ok"; } },
+      { name: "extract_page", execute: async () => { extractExec += 1; return `PAGE ${extractExec}`; } },
+    ],
+    model: {
+      async runTurn({ tools }) {
+        turns += 1;
+        assert.ok(tools.length > 0, "advancing salvaged XML pagination must keep tools open for all 12 pages");
+        if (turns <= 12) {
+          return { content: xmlTurn, toolCalls: [] };
+        }
+        return { content: "Finished 12 salvaged XML pages.", toolCalls: [] };
+      },
+    },
+  }).run("probe 8c");
+  assert.equal(run.reason, "stop");
+  assert.equal(clickExec, 12);
+  assert.equal(extractExec, 12);
+  assert.equal(run.traceSteps.some((step) => step.forceAnswerReason), false);
+  console.log("PASS Probe 8c 12 advancing salvaged Qwen XML pages with identical prose succeed without forceAnswer");
+}
+
+// Probe 8d: stuck pagination with identical planning prose still stops at exactly 4 actions and closes tools.
+{
+  let clickExec = 0;
+  let extractExec = 0;
+  let turns = 0;
+  let sawClose = false;
+  const run = await createKernelAgentLoop({
+    maxTurns: 0,
+    systemPrompt: "test",
+    tools: [
+      { name: "click", execute: async () => { clickExec += 1; return "ok"; } },
+      { name: "extract_page", execute: async () => { extractExec += 1; return "PAGE_LAST"; } },
+    ],
+    model: {
+      async runTurn({ tools }) {
+        turns += 1;
+        assert.ok(turns <= 8, "stuck pagination with identical prose must close tools");
+        if (!tools.length) {
+          sawClose = true;
+          return { content: "Stopped stuck identical-prose pagination." };
+        }
+        return {
+          content: "Moving to the next page.",
+          toolCalls: [
+            modelCall(`p8d-clk-${turns}`, "click", { selector: ".next-page" }),
+            modelCall(`p8d-ext-${turns}`, "extract_page"),
+          ],
+        };
+      },
+    },
+  }).run("probe 8d");
+  assert.equal(sawClose, true);
+  assert.equal(clickExec, 2);
+  assert.equal(extractExec, 2);
+  assert.equal(clickExec + extractExec, 4);
+  const blocks8d = toolResultsOf(run.history).filter((text) => /已拦截重复工具调用/.test(text));
+  assert.ok(blocks8d.length >= 2, "both calls in stuck Cycle 3 must be blocked");
+  for (const block of blocks8d) assert.match(block, /将重复已执行两轮的 2 步操作/);
+  assert.ok(run.traceSteps.some((step) => step.forceAnswerReason && step.forceAnswerReason !== "verbatim_repetition"));
+  console.log("PASS Probe 8d stuck pagination with identical planning prose still stops at 4 actions and closes tools");
+}
+
+// Probe 8e: single-call blind-ack pagination runs up to blindPaginationCap (12) without premature verbatim_repetition, then stops via noop_stuck.
+{
+  let pressExec = 0;
+  let turns = 0;
+  let sawClose = false;
+  const run = await createKernelAgentLoop({
+    maxTurns: 0,
+    systemPrompt: "test",
+    tools: [
+      {
+        name: "press_key",
+        execute: async () => {
+          pressExec += 1;
+          return JSON.stringify({ ok: true, action: "press_key", key: "PageDown", focusSource: "body" });
+        },
+      },
+    ],
+    model: {
+      async runTurn({ tools }) {
+        turns += 1;
+        assert.ok(turns <= 20, "blind-ack pagination must stop after blindPaginationCap");
+        if (!tools.length) {
+          sawClose = true;
+          return { content: "Stopped blind-ack pagination at cap." };
+        }
+        return {
+          content: "Paging down.",
+          toolCalls: [modelCall(`p8e-key-${turns}`, "press_key", { key: "PageDown" })],
+        };
+      },
+    },
+  }).run("probe 8e");
+  assert.equal(sawClose, true);
+  assert.equal(pressExec, 12, "blind-ack press_key pagination must run all 12 calls before noop_stuck stops it");
+  assert.ok(toolResultsOf(run.history).some((text) => /已拦截重复工具调用/.test(text) && /连续 12 次返回相同结果/.test(text)));
+  console.log("PASS Probe 8e blind-ack press_key pagination reaches cap 12 and stops cleanly via noop_stuck");
+}
+
+// Probe 8f: 12 advancing pages with a non-matching click selector (button.chevron) + extract_page and identical prose.
+{
+  let clickExec = 0;
+  let extractExec = 0;
+  let turns = 0;
+  const run = await createKernelAgentLoop({
+    maxTurns: 0,
+    systemPrompt: "test",
+    tools: [
+      { name: "click", execute: async () => { clickExec += 1; return "ok"; } },
+      { name: "extract_page", execute: async () => { extractExec += 1; return `CHEVRON PAGE ${extractExec}`; } },
+    ],
+    model: {
+      async runTurn({ tools }) {
+        turns += 1;
+        assert.ok(tools.length > 0, "advancing chevron pagination must keep tools open for all 12 pages");
+        if (turns <= 12) {
+          return {
+            content: "Moving to the next page.",
+            toolCalls: [
+              modelCall(`p8f-clk-${turns}`, "click", { selector: "button.chevron" }),
+              modelCall(`p8f-ext-${turns}`, "extract_page"),
+            ],
+          };
+        }
+        return { content: "Finished 12 chevron pages." };
+      },
+    },
+  }).run("probe 8f");
+  assert.equal(run.reason, "stop");
+  assert.equal(clickExec, 12);
+  assert.equal(extractExec, 12);
+  assert.equal(run.traceSteps.some((step) => step.forceAnswerReason), false);
+  console.log("PASS Probe 8f 12 advancing non-matching-selector click+extract pages with identical prose succeed");
+}
+
+// Probe 8g: 10 advancing pages in separate turns (click then extract_page) with identical per-step prose.
+{
+  let clickExec = 0;
+  let extractExec = 0;
+  let turns = 0;
+  const run = await createKernelAgentLoop({
+    maxTurns: 0,
+    systemPrompt: "test",
+    tools: [
+      { name: "click", execute: async () => { clickExec += 1; return "ok"; } },
+      { name: "extract_page", execute: async () => { extractExec += 1; return `SEP PAGE ${extractExec}`; } },
+    ],
+    model: {
+      async runTurn({ tools }) {
+        turns += 1;
+        assert.ok(tools.length > 0, "separate-turn advancing pagination must keep tools open");
+        if (turns > 20) return { content: "Finished 10 separate-turn pages." };
+        if (turns % 2 === 1) {
+          return { content: "Next page.", toolCalls: [modelCall(`p8g-clk-${turns}`, "click", { selector: ".next-page" })] };
+        }
+        return { content: "Reading page.", toolCalls: [modelCall(`p8g-ext-${turns}`, "extract_page")] };
+      },
+    },
+  }).run("probe 8g");
+  assert.equal(run.reason, "stop");
+  assert.equal(clickExec, 10);
+  assert.equal(extractExec, 10);
+  assert.equal(run.traceSteps.some((step) => step.forceAnswerReason), false);
+  console.log("PASS Probe 8g 10 advancing separate-turn click/extract pages with identical per-step prose succeed");
+}
+
+// Probe 8h: mixed pagination + lookup ([scroll_page, search_history]) with identical prose still trips verbatim_repetition at 3.
+{
+  const seenTools = [];
+  const run = await createKernelAgentLoop({
+    maxTurns: 10,
+    systemPrompt: "test",
+    tools: [
+      { name: "scroll_page", execute: async () => `scrollY=${seenTools.length * 400}` },
+      { name: "search_history", execute: async () => "HISTORY_HIT" },
+    ],
+    model: {
+      async runTurn({ tools }) {
+        const turn = seenTools.length;
+        seenTools.push(exposedNames(tools));
+        if (!tools.length || turn >= 5) return { content: "Stopped mixed pagination+lookup repetition." };
+        return {
+          content: "Scrolling and searching again.",
+          toolCalls: [
+            modelCall(`p8h-scr-${turn}`, "scroll_page", { direction: "down" }),
+            modelCall(`p8h-hist-${turn}`, "search_history", { query: "foo" }),
+          ],
+        };
+      },
+    },
+  }).run("probe 8h");
+  assert.deepEqual(seenTools.map((names) => names.length), [2, 2, 2, 0]);
+  assert.ok(run.traceSteps.some((step) => step.forceAnswerReason === "verbatim_repetition"));
+  console.log("PASS Probe 8h mixed pagination + lookup repeated turns still trip verbatim_repetition at 3");
 }

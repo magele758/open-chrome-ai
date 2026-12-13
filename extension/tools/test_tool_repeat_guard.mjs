@@ -5,11 +5,14 @@ import {
   buildRedundancyBlockMessage,
   canonicalToolSignature,
   createToolRepeatLedger,
+  didLastOutcomeChange,
+  isTransientOrFailedToolOutput,
   normalizeToolCall,
   noteArtifactArchived,
   outcomeFingerprint,
   parseHistoryOutcome,
   recordToolOutcome,
+  safeJsonStringify,
   seedToolRepeatLedger,
 } from "../lib/agent/tool-repeat-guard.js";
 
@@ -62,6 +65,31 @@ test("canonical signatures sort nested object keys, drop nullish keys, and keep 
   assert.doesNotThrow(() => normalizeToolCall(name, "{broken json"));
 });
 
+test("argument normalization, fingerprints and block messages handle cyclic objects and shadowed toString", () => {
+  const query = { toString: 5 };
+  const cyclic = { query };
+  cyclic.self = cyclic;
+  assert.equal(safeJsonStringify(cyclic), '{"query":{"toString":5},"self":null}');
+  assert.equal(outcomeFingerprint(cyclic), outcomeFingerprint(safeJsonStringify(cyclic)));
+  assert.equal(normalizeToolCall("search_history", '{"query":{"toString":5}}').searchSpec.queryTokens, '{"tostring":5}');
+  assert.equal(normalizeToolCall("search_history", { hostPrefix: query }).searchSpec.hostPrefix, '{"tostring":5}');
+  assert.equal(normalizeToolCall("search_tool_artifact", { handle: cyclic }).args.handle, safeJsonStringify(cyclic));
+  assert.deepEqual(normalizeToolCall("run_shell", { command: query, cwd: query }).args, {
+    command: '{"toString":5}', cwd: '{"toString":5}',
+  });
+  assert.equal(normalizeToolCall(query, {}).tool, '{"toString":5}');
+  for (const value of [false, 0, 10n]) {
+    assert.equal(normalizeToolCall("web_search", { text: value }).args.text, String(value));
+  }
+
+  const message = buildRedundancyBlockMessage({
+    decision: "subsumed", prior: 1, tool: "search_history",
+    coveredBy: { name: "search_history", args: cyclic, summary: "cached" },
+  }, null, { args: { query: cyclic } });
+  assert.match(message, /query=.*"self":null/);
+  assert.match(message, /cached/);
+});
+
 test("history signatures normalize query terms and hosts and retain existing default identities", () => {
   const name = "search_history";
   assert.equal(canonicalToolSignature(name, '{"query":"w"}'), canonicalToolSignature(name, '{"query":"w","maxResults":20,"days":7}'));
@@ -75,7 +103,7 @@ test("history signatures normalize query terms and hosts and retain existing def
   assert.notEqual(first.canonicalSig, canonicalToolSignature(name, { query: "agent coding", hostPrefix: "example" }));
   assert.deepEqual(first.searchSpec, {
     kind: "history", queryTokens: "agent coding", tokenList: ["agent", "coding"],
-    hostPrefix: "example", days: 30, maxResults: 20, hasPagination: true,
+    hostPrefix: "example", days: 30, explicitDays: false, maxResults: 20, hasPagination: true,
   });
   const bounded = normalizeToolCall(name, { days: 999.7, maxResults: -4, cursor: " " }).searchSpec;
   assert.equal(bounded.days, 365);
@@ -85,6 +113,10 @@ test("history signatures normalize query terms and hosts and retain existing def
   assert.equal(normalizeToolCall(name, { days: 8.9, maxResults: 1000 }).searchSpec.maxResults, 100);
   assert.equal(normalizeToolCall(name, { days: "", maxResults: "bad" }).searchSpec.days, 7);
   assert.equal(normalizeToolCall(name, { days: "", maxResults: "bad" }).searchSpec.maxResults, 20);
+  assert.equal(bounded.explicitDays, true);
+  for (const days of [null, "", "bad", Infinity]) {
+    assert.equal(normalizeToolCall(name, { days }).searchSpec.explicitDays, false, String(days));
+  }
 });
 
 test("bookmarks, web, artifacts and shell use their own argument semantics", () => {
@@ -93,10 +125,18 @@ test("bookmarks, web, artifacts and shell use their own argument semantics", () 
   assert.deepEqual(bookmark.searchSpec, { kind: "bookmarks", queryTokens: "agent coding", tokenList: ["agent", "coding"] });
 
   const web = canonicalToolSignature("web_search", { text: " Cats\nDogs  ", newTab: true });
-  assert.equal(web, canonicalToolSignature("web_search", { q: "cats dogs" }));
-  assert.equal(web, canonicalToolSignature("web_search", { query: "Cats dogs" }));
-  assert.notEqual(web, canonicalToolSignature("web_search", { query: "dogs cats" }));
-  assert.notEqual(web, canonicalToolSignature("web_search", { query: "cats dogs", newTab: false }));
+  assert.equal(web, canonicalToolSignature("web_search", { text: "cats dogs" }));
+  assert.notEqual(web, canonicalToolSignature("web_search", { q: "cats dogs" }));
+  assert.notEqual(web, canonicalToolSignature("web_search", { query: "Cats dogs" }));
+  assert.notEqual(web, canonicalToolSignature("web_search", { text: "dogs cats" }));
+  assert.notEqual(web, canonicalToolSignature("web_search", { text: "cats dogs", newTab: false }));
+  assert.deepEqual(normalizeToolCall("web_search", { text: " Cats  Dogs ", query: " Birds ", q: " Fish ", newTab: "true" }).args, {
+    text: "cats dogs", query: "birds", q: "fish",
+  });
+  const ledger = createToolRepeatLedger();
+  exhaustRead(ledger, "web_search", { text: "cats dogs" }, { repeatLimit: 1, limit: 1 });
+  expectDecision(ledger, "allow", "web_search", { q: "cats dogs" }, { repeatLimit: 1 });
+  expectDecision(ledger, "allow", "web_search", { query: "cats dogs" }, { repeatLimit: 1 });
   for (const key of ["page", "offset", "cursor", "pageToken", "page_token", "nextToken", "after", "start", "skip", "before"]) {
     const paged = normalizeToolCall("web_search", { text: "cats dogs", [key]: 0 });
     assert.notEqual(web, paged.canonicalSig, key);
@@ -118,6 +158,8 @@ test("tab IDs are positive finite integers and pagination classification disting
   for (const tabId of [undefined, null, 0, -2, 1.5, Infinity, NaN, "nonnumeric"]) {
     assert.equal(normalizeToolCall("extract_page", { tabId }).tabId, null);
   }
+  assert.deepEqual(normalizeToolCall("extract_pages", { tabIds: [9, 5, 9, 0, -2, 1.5, Infinity, NaN, "bad"] }).tabIds, [5, 9]);
+  assert.equal(normalizeToolCall("extract_pages", { tabIds: "5,9" }).tabIds, null);
   const targets = [
     ["click", { selector: "#next" }],
     ["trusted_click", { text: "加载更多" }],
@@ -175,6 +217,7 @@ test("each read and mutation belongs to the specified state domains", () => {
 test("mutations refresh only affected read domains while history and tabs can change together", () => {
   const ledger = createToolRepeatLedger();
   const reads = [
+    ["web_search", { text: "agent" }],
     ["get_page_info", { tabId: 5 }],
     ["list_tabs", {}],
     ["search_history", { query: "agent" }, 1],
@@ -182,7 +225,6 @@ test("mutations refresh only affected read domains while history and tabs can ch
     ["read_file", { path: "note.md" }],
     ["recall", { key: "agent" }],
     ["list_settings", {}],
-    ["web_search", { text: "agent" }],
   ];
   for (const [name, args, limit] of reads) exhaustRead(ledger, name, args, { limit });
   record(ledger, "navigate_tab", { tabId: 5, url: "https://example.test" });
@@ -199,23 +241,70 @@ test("DOM epochs isolate explicit tabs and react globally to active-tab mutation
   for (const globalName of ["click", "switch_tab", "open_tab"]) {
     const ledger = createToolRepeatLedger();
     const name = "extract_page";
-    const first = { tabId: 3 };
-    const second = { tabId: 8 };
+    const first = { tabId: 5 };
+    const second = { tabId: 9 };
     exhaustRead(ledger, name, first);
     exhaustRead(ledger, name, second);
     exhaustRead(ledger, name);
-    record(ledger, "fill", { tabId: 3, value: "new" });
+    record(ledger, "click", { tabId: 5, selector: "#submit" });
     assert.equal(ledger.epochs.dom, 0);
-    assert.equal(ledger.epochs.domTabs.get(3), 1);
-    assert.equal(ledger.epochs.domTabs.has(8), false);
+    assert.equal(ledger.epochs.domAny, 1);
+    assert.equal(ledger.epochs.domTabs.get(5), 1);
+    assert.equal(ledger.epochs.domTabs.has(9), false);
     expectDecision(ledger, "allow", name, first);
     expectDecision(ledger, "duplicate", name, second);
-    expectDecision(ledger, "duplicate", name);
-    record(ledger, globalName, globalName === "click" ? {} : { tabId: 3 });
+    expectDecision(ledger, "allow", name);
+    record(ledger, globalName, globalName === "click" ? {} : first);
     assert.equal(ledger.epochs.dom, 1);
+    assert.equal(ledger.epochs.domAny, 2);
     expectDecision(ledger, "allow", name, first);
     expectDecision(ledger, "allow", name, second);
     expectDecision(ledger, "allow", name);
+  }
+});
+
+test("multi-tab reads refresh for member tabs and global mutations", () => {
+  const ledger = createToolRepeatLedger();
+  const name = "extract_pages";
+  const tabs = { tabIds: [5, 9] };
+  const otherTabs = { tabIds: [5, 7] };
+  const firstTab = { tabId: 5 };
+  exhaustRead(ledger, name, tabs);
+  exhaustRead(ledger, name, otherTabs);
+  exhaustRead(ledger, "extract_page", firstTab);
+  record(ledger, "click", { tabId: 9, selector: "#submit" });
+  expectDecision(ledger, "allow", name, tabs);
+  expectDecision(ledger, "duplicate", name, otherTabs);
+  expectDecision(ledger, "duplicate", "extract_page", firstTab);
+
+  exhaustRead(ledger, name, tabs);
+  record(ledger, "click", { tabId: 5, selector: "#submit" });
+  expectDecision(ledger, "allow", name, tabs);
+  expectDecision(ledger, "allow", name, otherTabs);
+
+  exhaustRead(ledger, name, tabs);
+  record(ledger, "switch_tab", { tabId: 7 });
+  expectDecision(ledger, "allow", name, tabs);
+});
+
+test("web search refreshes history and the collection it actually changes", () => {
+  for (const newTab of [undefined, true, "true", false, "false"]) {
+    const ledger = createToolRepeatLedger();
+    const opensTab = newTab !== false && newTab !== "false";
+    const historyArgs = { query: "agent", days: 90 };
+    const narrow = { query: "agent", days: 7 };
+    exhaustRead(ledger, "list_tabs");
+    exhaustRead(ledger, "extract_page");
+    record(ledger, "search_history", historyArgs, historyContent({ query: "agent" }));
+    expectDecision(ledger, "subsumed", "search_history", narrow);
+
+    record(ledger, "web_search", { text: "agent", newTab }, "search executed");
+    expectDecision(ledger, opensTab ? "allow" : "duplicate", "list_tabs");
+    expectDecision(ledger, opensTab ? "duplicate" : "allow", "extract_page");
+    expectDecision(ledger, "allow", "search_history", historyArgs);
+    expectDecision(ledger, "allow", "search_history", narrow);
+    assert.equal(ledger.historyOutcomes.length, 0);
+    assert.equal(ledger.epochs.domAny, opensTab ? 0 : 1);
   }
 });
 
@@ -235,26 +324,31 @@ test("shell callback distinguishes read-only completions from filesystem mutatio
 
 test("only mutable artifact lookups refresh when new results are archived", () => {
   const ledger = createToolRepeatLedger();
+  const listWithHandle = { list: true, query: "build", handle: "art_cached" };
   const reads = [
     ["list_tool_artifacts", {}],
     ["search_tool_artifact", { query: "build" }],
     ["search_tool_artifact", { query: "build", handle: "art_cached" }],
     ["read_tool_page", { handle: "art_cached", page: 1 }],
+    ["search_tool_artifact", listWithHandle],
   ];
   for (const [name, args] of reads) exhaustRead(ledger, name, args);
   noteArtifactArchived(ledger);
   assert.equal(ledger.epochs.artifacts, 1);
-  for (const [name, args] of reads) expectDecision(ledger, args.handle ? "duplicate" : "allow", name, args);
+  for (const [name, args] of reads) expectDecision(ledger, args.handle && !args.list ? "duplicate" : "allow", name, args);
 
+  exhaustRead(ledger, "search_tool_artifact", listWithHandle);
   record(ledger, "extract_page", {}, "完整结果 Handle=art_new", { archived: true });
   assert.equal(ledger.epochs.artifacts, 2);
   expectDecision(ledger, "duplicate", "read_tool_page", reads[3][1]);
+  expectDecision(ledger, "allow", "search_tool_artifact", listWithHandle);
 });
 
 test("history headers report effective days and mock output cannot prove completeness", () => {
   const spec = normalizeToolCall("search_history", { query: "agent" }).searchSpec;
   const outcome = parseHistoryOutcome(spec, historyContent({ days: 90, hitCount: 0, broadened: true }));
   assert.equal(outcome.effectiveDays, 90);
+  assert.equal(outcome.explicitDays, false);
   assert.equal(outcome.hitCount, 0);
   assert.equal(outcome.truncated, false);
   assert.equal(outcome.broadened, true);
@@ -275,7 +369,7 @@ test("history headers report effective days and mock output cannot prove complet
   }
 });
 
-test("history S1 covers a narrower same-query window and respects cap when truncated", () => {
+test("history S1 covers a narrower host-scoped window with a complete result", () => {
   for (const truncated of [false, true]) {
     const ledger = createToolRepeatLedger();
     const prior = { query: "coding agent", hostPrefix: "example", days: 60, maxResults: 10 };
@@ -283,14 +377,67 @@ test("history S1 covers a narrower same-query window and respects cap when trunc
       hostPrefix: "example", days: 60, cap: 10, hitCount: truncated ? 10 : 3, truncated,
     }));
     const narrow = { query: "AGENT Coding coding", hostPrefix: "WWW.EXAMPLE", days: 30, maxResults: 5 };
-    const covered = expectDecision(ledger, "subsumed", "search_history", narrow);
-    assert.equal(covered.reason, "history_scope_covered");
-    assert.equal(covered.coveredBy.canonicalSig, canonicalToolSignature("search_history", prior));
+    const covered = expectDecision(ledger, truncated ? "allow" : "subsumed", "search_history", narrow);
+    if (!truncated) {
+      assert.equal(covered.reason, "history_scope_covered");
+      assert.equal(covered.coveredBy.canonicalSig, canonicalToolSignature("search_history", prior));
+    }
     expectDecision(ledger, truncated ? "allow" : "subsumed", "search_history", { ...narrow, maxResults: 25 });
     expectDecision(ledger, "allow", "search_history", { ...narrow, days: 61 });
     expectDecision(ledger, "allow", "search_history", { ...narrow, hostPrefix: "elsewhere" });
     expectDecision(ledger, "allow", "search_history", { ...narrow, cursor: "next" });
   }
+});
+
+test("a complete wide multi-term history result cannot cover a window that may use per-term fallback", () => {
+  const ledger = createToolRepeatLedger();
+  const name = "search_history";
+  const prior = { query: "coding agent", days: 90 };
+  record(ledger, name, prior, historyContent({ days: 90, hitCount: 3 }));
+  expectDecision(ledger, "allow", name, { ...prior, days: 7 });
+  expectDecision(ledger, "subsumed", name, { ...prior, maxResults: 25 });
+
+  const empty = createToolRepeatLedger();
+  record(empty, name, prior, historyContent({ days: 90, hitCount: 0 }));
+  expectDecision(empty, "subsumed", name, { ...prior, days: 7 });
+});
+
+test("truncated multi-term history results cannot cover a smaller time window or result cap", () => {
+  const ledger = createToolRepeatLedger();
+  const name = "search_history";
+  const prior = { query: "coding agent", days: 90, maxResults: 3 };
+  record(ledger, name, prior, historyContent({ days: 90, hitCount: 3, cap: 3, truncated: true }));
+  expectDecision(ledger, "allow", name, { ...prior, maxResults: 2 });
+  expectDecision(ledger, "allow", name, { ...prior, days: 7 });
+
+  const singleTerm = { ...prior, query: "agent" };
+  record(ledger, name, singleTerm, historyContent({ query: "agent", days: 90, hitCount: 3, cap: 3, truncated: true }));
+  expectDecision(ledger, "subsumed", name, { ...singleTerm, maxResults: 2 });
+  expectDecision(ledger, "allow", name, { ...singleTerm, maxResults: 4 });
+  expectDecision(ledger, "allow", name, { ...singleTerm, days: 7 });
+});
+
+test("an omitted history window can broaden after an explicit seven-day search had zero hits", () => {
+  const ledger = createToolRepeatLedger();
+  const name = "search_history";
+  const explicit = { query: "agent", days: 7 };
+  const omitted = { query: "agent" };
+  const zero = historyContent({ query: "agent", days: 7, hitCount: 0 });
+  assert.equal(canonicalToolSignature(name, explicit), canonicalToolSignature(name, omitted));
+  assert.equal(parseHistoryOutcome(explicit, zero).explicitDays, true);
+  record(ledger, name, explicit, zero);
+  expectDecision(ledger, "duplicate", name, explicit);
+  expectDecision(ledger, "allow", name, omitted);
+  expectDecision(ledger, "allow", name, { ...omitted, maxResults: 10 });
+
+  record(ledger, name, omitted, historyContent({ query: "agent", days: 90, hitCount: 0, broadened: true }));
+  expectDecision(ledger, "duplicate", name, omitted);
+  expectDecision(ledger, "subsumed", name, { ...omitted, maxResults: 10 });
+
+  const withHits = createToolRepeatLedger();
+  record(withHits, name, explicit, historyContent({ query: "agent", days: 7, hitCount: 1 }));
+  expectDecision(withHits, "duplicate", name, omitted);
+  expectDecision(withHits, "subsumed", name, { ...omitted, maxResults: 10 });
 });
 
 test("history S2 covers narrower hosts and queries only after a complete listing", () => {
@@ -342,7 +489,8 @@ test("paginated and mock results cannot prove a complete history listing", () =>
 test("history and bookmarks default to one run while web and custom tools default to two", () => {
   const ledger = createToolRepeatLedger();
   for (const name of ["search_history", "search_bookmarks"]) exhaustRead(ledger, name, { query: "agent" }, { limit: 1 });
-  for (const name of ["web_search", "collect_evidence"]) exhaustRead(ledger, name, { query: "agent" });
+  exhaustRead(ledger, "web_search", { text: "agent" });
+  exhaustRead(ledger, "collect_evidence", { query: "agent" });
   exhaustRead(ledger, "search_history", { query: "dogs" }, { limit: 2, lookupRepeatLimit: 2 });
   exhaustRead(ledger, "web_search", { text: "dogs" }, { limit: 1, repeatLimit: 1 });
 });
@@ -380,6 +528,70 @@ test("repeated deterministic errors block only after three matching failures for
   assert.equal(ledger.completedByEpochSig.size, 0);
   record(ledger, name, args, "found");
   expectDecision(ledger, "allow", name, args);
+});
+
+test("writing a missing file opens a fresh retry budget after three ENOENT failures", () => {
+  const ledger = createToolRepeatLedger();
+  const name = "read_file";
+  const args = { path: "note.md" };
+  for (let i = 0; i < 3; i += 1) {
+    expectDecision(ledger, "allow", name, args);
+    record(ledger, name, args, "ENOENT: note.md", { ok: false });
+  }
+  expectDecision(ledger, "repeated_error", name, args);
+  record(ledger, "write_file", args, "written");
+  expectDecision(ledger, "allow", name, args, { repeatLimit: 1 });
+  record(ledger, name, args, "contents");
+  expectDecision(ledger, "duplicate", name, args, { repeatLimit: 1 });
+});
+
+test("shell timeouts and invalid web searches spend no completion budget or mutation epochs", () => {
+  const ledger = createToolRepeatLedger();
+  const shellArgs = { command: "example-command" };
+  const timeout = "exit ? · 超时 · 800ms\n\n(无输出)";
+  const webArgs = { q: "agent" };
+  const emptySearch = "搜索词不能为空。";
+  assert.equal(isTransientOrFailedToolOutput(timeout, { ok: true }), true);
+  assert.equal(isTransientOrFailedToolOutput(emptySearch, { ok: true }), true);
+  record(ledger, "run_shell", shellArgs, timeout);
+  record(ledger, "web_search", webArgs, emptySearch);
+  assert.equal(ledger.completedByEpochSig.size, 0);
+  assert.equal(ledger.actionHistory.length, 0);
+  assert.equal(ledger.epochs.fs, 0);
+  assert.equal(ledger.epochs.history, 0);
+  assert.equal(ledger.epochs.tabs, 0);
+  expectDecision(ledger, "allow", "web_search", { text: "agent" }, { repeatLimit: 1 });
+});
+
+test("replaying untyped validation and timeout results preserves retry budgets", () => {
+  const ledger = createToolRepeatLedger();
+  const shellArgs = { command: "example-command" };
+  const queryArgs = { q: "agent" };
+  const readArgs = { path: "note.md" };
+  const shortTimeout = "temporary connection timeout";
+  const article = "An article about connection timeout and how a client responds. ".repeat(10);
+  const archivedTimeout = "【工具结果 · 已归档为分页本地文档】\nHandle=art_timeout\n\n前瞻预览：\nexit ? · 超时 · 800ms\n\n…";
+  assert.equal(isTransientOrFailedToolOutput(shortTimeout), true);
+  assert.equal(isTransientOrFailedToolOutput(shortTimeout, { ok: true }), false);
+  assert.equal(isTransientOrFailedToolOutput(article), false);
+
+  seedToolRepeatLedger(ledger, [
+    ...historyPair("shell-timeout", "run_shell", shellArgs, "exit ? · 超时 · 800ms\n\n(无输出)"),
+    ...historyPair("archived-shell-timeout", "run_shell", shellArgs, archivedTimeout, { ok: true }),
+    ...historyPair("web-validation", "web_search", queryArgs, "搜索词不能为空。"),
+    ...historyPair("connection-timeout", "read_file", readArgs, shortTimeout),
+    ...historyPair("long-article", "extract_page", {}, article),
+    ...historyPair("confirmed-content", "extract_page", { tabId: 5 }, shortTimeout, { ok: true }),
+    ...historyPair("confirmed-prefix", "read_file", { path: "report.md" }, "Error: recorded example", { ok: true }),
+  ]);
+  assert.equal(ledger.epochs.fs, 0);
+  assert.equal(ledger.epochs.tabs, 0);
+  assert.equal(ledger.epochs.artifacts, 0);
+  expectDecision(ledger, "allow", "web_search", queryArgs, { repeatLimit: 1 });
+  expectDecision(ledger, "allow", "read_file", readArgs, { repeatLimit: 1 });
+  expectDecision(ledger, "duplicate", "read_file", { path: "report.md" }, { repeatLimit: 1 });
+  expectDecision(ledger, "duplicate", "extract_page", {}, { repeatLimit: 1 });
+  expectDecision(ledger, "duplicate", "extract_page", { tabId: 5 }, { repeatLimit: 1 });
 });
 
 test("history seeding is idempotent, respects result order and survives a compacted history", () => {
@@ -513,7 +725,67 @@ test("changing action or observation outcomes support more than 20 pages", () =>
   }
 });
 
-test("identical two- and three-step cycles stop at the first repeated step", () => {
+test("identical two- and three-step cycles block every member after exactly two rounds", () => {
+  const click = ["click", { selector: ".next-page" }, "clicked"];
+  const extract = ["extract_page", {}, "PAGE_LAST"];
+  const info = ["get_page_info", {}, "last page title"];
+  const outside = ["collect_evidence", { query: "pagination" }];
+  for (const steps of [[click, extract], [click, info, extract]]) {
+    const ledger = createToolRepeatLedger();
+    for (let i = 0; i < 2; i += 1) {
+      for (const [name, args, output] of steps) {
+        expectDecision(ledger, "allow", name, args);
+        record(ledger, name, args, output);
+      }
+    }
+    assert.equal(ledger.actionHistory.length, steps.length * 2);
+
+    // Check an observation first, then assess the remaining calls without recording any result.
+    for (const [name, args, output] of [extract, ...steps.slice(0, -1)]) {
+      const blocked = expectDecision(ledger, "cycle_stuck", name, args);
+      assert.equal(blocked.reason, "unchanged_cycle");
+      assert.equal(blocked.period, steps.length);
+      assert.equal(blocked.coveredBy.outcomeHash, outcomeFingerprint(output));
+    }
+    expectDecision(ledger, "allow", ...outside);
+    record(ledger, ...outside, "failed", { ok: false });
+    record(ledger, ...outside, "blocked", { blocked: true });
+    for (const [name, args] of steps) {
+      expectDecision(ledger, "cycle_stuck", name, args);
+      record(ledger, name, args, "blocked", { blocked: true });
+    }
+    assert.equal(ledger.actionHistory.length, steps.length * 2);
+
+    record(ledger, ...outside, "new evidence");
+    expectDecision(ledger, "allow", ...click.slice(0, 2));
+  }
+});
+
+test("last outcome progress compares each signature with its own most recent successful result", () => {
+  const ledger = createToolRepeatLedger();
+  const name = "extract_page";
+  const first = { tabId: 5 };
+  const second = { tabId: 9 };
+  assert.equal(didLastOutcomeChange(ledger), false);
+  record(ledger, name, first, "PAGE 1");
+  assert.equal(didLastOutcomeChange(ledger), true);
+  record(ledger, name, second, "PAGE 1");
+  assert.equal(didLastOutcomeChange(ledger), true);
+  record(ledger, name, first, "  PAGE   1  ");
+  assert.equal(didLastOutcomeChange(ledger), false);
+  record(ledger, name, first, "PAGE 2");
+  assert.equal(didLastOutcomeChange(ledger), true);
+  record(ledger, name, second, "failed", { ok: false });
+  assert.equal(didLastOutcomeChange(ledger), false);
+  record(ledger, name, second, "PAGE 1");
+  assert.equal(didLastOutcomeChange(ledger), false);
+  record(ledger, name, second, "PAGE 2");
+  assert.equal(didLastOutcomeChange(ledger), true);
+  record(ledger, name, first, "blocked", { blocked: true });
+  assert.equal(didLastOutcomeChange(ledger), false);
+});
+
+test("two- and three-step cycle detection distinguishes identical and changing outcomes", () => {
   const name = "click";
   const args = { selector: ".next-page" };
   for (const length of [2, 3]) {

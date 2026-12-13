@@ -35,7 +35,9 @@ import {
 import {
   canonicalToolSignature,
   isPaginationActionTool,
+  isPaginationProgressCall,
 } from "./shell-policy.js";
+import { safeJsonStringify } from "./tool-repeat-guard.js";
 import {
   createCjkFoldBudgeter,
   createKernelAutoCompactor,
@@ -56,18 +58,54 @@ const COMPACTION_SUMMARY_CHARS = 2800;
 const VERBATIM_REPEAT_LIMIT = 3;
 const EMPTY_MODEL_REPLY = { content: "", reasoning: "", toolCalls: [], finishReason: "stop" };
 
+function serializeToolArgs(raw) {
+  if (typeof raw === "string") return raw;
+  try {
+    return safeJsonStringify(raw ?? {});
+  } catch {
+    return "{}";
+  }
+}
+
+function safeText(value) {
+  if (value == null) return "";
+  if (typeof value === "string") return value;
+  try {
+    return String(value);
+  } catch {
+    return safeJsonStringify(value);
+  }
+}
+
+function normalizeResultToolCalls(result) {
+  if (!Array.isArray(result?.toolCalls) || !result.toolCalls.length) return result;
+  if (result.toolCalls.every((c) => !c || typeof c.arguments === "string" || c.arguments == null)) return result;
+  return {
+    ...result,
+    toolCalls: result.toolCalls.map((c) => (
+      c && c.arguments != null && typeof c.arguments !== "string"
+        ? { ...c, arguments: serializeToolArgs(c.arguments) }
+        : c
+    )),
+  };
+}
+
 function mapEndReason(reason) {
   if (reason === "end") return "stop";
-  return String(reason || "stop");
+  return safeText(reason || "stop");
 }
 
 export function modelOutputSample(result, durationMs) {
   const reported = Number(result?.usage?.completionTokens);
   const estimated = result?.outputTokensEstimated === true || !Number.isFinite(reported) || reported <= 0;
-  const reasoning = result?.reasoning;
-  const content = result?.content === reasoning ? "" : result?.content;
+  const reasoning = safeText(result?.reasoning);
+  const rawContent = safeText(result?.content);
+  const content = rawContent === reasoning ? "" : rawContent;
+  const safeCalls = (Array.isArray(result?.toolCalls) ? result.toolCalls : [])
+    .filter(Boolean)
+    .map((c) => ({ ...c, name: safeText(c.name), arguments: serializeToolArgs(c.arguments) }));
   const tokens = estimated
-    ? estimateTokens(content) + estimateTokens(reasoning) + estimateToolCallTokens(result?.toolCalls || [])
+    ? estimateTokens(content) + estimateTokens(reasoning) + estimateToolCallTokens(safeCalls)
     : reported;
   return { tokens, durationMs, estimated };
 }
@@ -165,6 +203,7 @@ async function runKernelLoop(host, userText, options) {
   const repaired = repairMessages(history, { completePending: false });
   history.length = 0;
   history.push(...repaired.messages);
+  ensureRepeatLedger(gate, history);
 
   const agent = {
     ...DEFAULT_EMBED_AGENT,
@@ -206,7 +245,7 @@ async function runKernelLoop(host, userText, options) {
     inputTokens: totalInputTokens,
     outputTokens: totalOutputTokens,
     totalTokens: totalInputTokens + totalOutputTokens,
-    finishReason: String(finishReason || "stop"),
+    finishReason: safeText(finishReason || "stop"),
     endedAt: Date.now(),
   });
 
@@ -229,7 +268,7 @@ async function runKernelLoop(host, userText, options) {
       name: p.name,
       input: (() => {
         try {
-          return JSON.parse(p.arguments || "{}");
+          return JSON.parse(serializeToolArgs(p.arguments) || "{}");
         } catch {
           return {};
         }
@@ -301,45 +340,70 @@ async function runKernelLoop(host, userText, options) {
     traceSteps.push({ type: "turn_start", turn, timestamp: Date.now() });
   };
 
-  const isPaginationTurnAdvancing = (calls) => {
-    const pairedRead = calls.length === 2 && calls[1].name === "extract_page";
-    // A page read immediately after a pagination action observes the new page.
-    const actions = pairedRead ? calls.slice(0, 1) : calls;
-    if (!actions.every((call) => isPaginationActionTool(call.name))) return false;
+  const isPaginationBatch = (calls) => {
+    if (!Array.isArray(calls) || !calls.length) return false;
+    if (gate.lastTurnActionStuck) return false;
+    if (calls.some((call) => !call?.name)) return false;
+    if (!calls.some((call) => isPaginationActionTool(call.name))) return false;
     const rawFolded = foldMessages();
-    const assessments = actions.map((call) =>
-      assessChromeToolRepeat(gate, { name: call.name, rawArgs: call.arguments, history: rawFolded }),
-    );
-    if (assessments.some((assessment) => assessment.decision !== "allow")) return false;
     const ledger = ensureRepeatLedger(gate, rawFolded);
-    const historyEntries = ledger.actionHistory || [];
-    if (pairedRead) {
-      const readSig = canonicalToolSignature(calls[1].name, calls[1].arguments);
-      const matching = historyEntries.filter((entry) => entry.canonicalSig === readSig);
-      if (matching.length < 2) return false;
-      const last = matching[matching.length - 1];
-      const prev = matching[matching.length - 2];
-      return Boolean(last.outcomeHash && prev.outcomeHash && last.outcomeHash !== prev.outcomeHash);
+    const hadStuckCycle = ledger.activeStuckCycle !== null;
+    try {
+      if (gate.lastTurnOutcomeChanged === false) {
+        if (calls.length !== 1 || !isPaginationActionTool(calls[0].name)) return false;
+        const rawArgs = serializeToolArgs(calls[0].arguments);
+        const assessment = assessChromeToolRepeat(gate, {
+          name: calls[0].name,
+          rawArgs,
+          history: rawFolded,
+        });
+        if (assessment.decision !== "allow" || !assessment.isPaginationNav) return false;
+        const latest = ledger.actionHistory?.at(-1);
+        return latest?.canonicalSig === assessment.canonicalSig && Boolean(latest.blindAck) && !latest.boundary;
+      }
+      const chromeHistory = foldedToChromeHistory(rawFolded);
+      let hasPaginationAction = false;
+      for (const call of calls) {
+        const rawArgs = serializeToolArgs(call.arguments);
+        const assessment = assessChromeToolRepeat(gate, {
+          name: call.name,
+          rawArgs,
+          history: rawFolded,
+        });
+        if (assessment.decision === "cycle_stuck" || assessment.decision === "noop_stuck") {
+          return false;
+        }
+        if (isPaginationActionTool(call.name)) {
+          if (assessment.decision !== "allow") return false;
+          const isNonClickAct = call.name === "act_element" && assessment.args?.action && assessment.args.action !== "click";
+          if (!isNonClickAct && (assessment.isPaginationNav || isPaginationProgressCall(chromeHistory, call.name, rawArgs))) {
+            hasPaginationAction = true;
+            continue;
+          }
+          return false;
+        }
+        if (assessment.isReadOnly && !assessment.isLookup) {
+          if (assessment.decision !== "allow" && !(hasPaginationAction && assessment.domain === "dom")) return false;
+          continue;
+        }
+        return false;
+      }
+      return hasPaginationAction;
+    } finally {
+      if (!hadStuckCycle) ledger.activeStuckCycle = null;
     }
-    return assessments.every((assessment) => {
-      const matching = historyEntries.filter((entry) => entry.canonicalSig === assessment.canonicalSig);
-      if (matching.length < 2) return false;
-      const last = matching[matching.length - 1];
-      const prev = matching[matching.length - 2];
-      if (last.outcomeHash && prev.outcomeHash && last.outcomeHash !== prev.outcomeHash) return true;
-      return calls.length === 1 && assessment.isPaginationNav && Boolean(last.blindAck) && !last.boundary;
-    });
   };
 
   const noteTurnFingerprint = (rawContent, calls) => {
-    const text = String(rawContent || "").replace(/\s+/g, " ").trim();
-    if (!text && calls?.length && isPaginationTurnAdvancing(calls)) {
+    const text = safeText(rawContent).replace(/\s+/g, " ").trim();
+    const validCalls = (calls || []).filter((call) => call && call.name);
+    if (validCalls.length && isPaginationBatch(validCalls)) {
       consecutiveFingerprints = 0;
       previousFingerprint = "";
       return;
     }
-    const signatures = (calls || []).map((call) => canonicalToolSignature(call.name, call.arguments)).sort();
-    const fingerprint = text || signatures.length ? JSON.stringify([text, signatures]) : "";
+    const signatures = validCalls.map((call) => canonicalToolSignature(call.name, serializeToolArgs(call.arguments))).sort();
+    const fingerprint = text || signatures.length ? safeJsonStringify([text, signatures]) : "";
     consecutiveFingerprints = fingerprint && fingerprint === previousFingerprint ? consecutiveFingerprints + 1 : 1;
     previousFingerprint = fingerprint;
     if (fingerprint && consecutiveFingerprints >= VERBATIM_REPEAT_LIMIT && !gate.forceAnswer) {
@@ -351,7 +415,7 @@ async function runKernelLoop(host, userText, options) {
   const recordModelTurn = ({ messages, tools, result, rawResult = result, durationMs, wrapUp = false }) => {
     const mapped = fromChromeModelResult(result);
     const content = mapped.assistantParts.find((part) => part.type === "text")?.text || "";
-    const reasoning = String(result?.reasoning || "");
+    const reasoning = safeText(result?.reasoning);
     if (reasoning) lastRawReasoning = reasoning;
     if (!wrapUp) {
       lastTurnReasoning = reasoning;
@@ -370,7 +434,7 @@ async function runKernelLoop(host, userText, options) {
       tools: tools.map((t) => ({ name: t.name, description: t.description })),
       content,
       reasoning,
-      toolCalls: (result?.toolCalls || []).map((c) => ({ id: c.id, name: c.name, arguments: c.arguments })),
+      toolCalls: (result?.toolCalls || []).filter(Boolean).map((c) => ({ id: c.id, name: c.name, arguments: serializeToolArgs(c.arguments) })),
       finishReason: mapped.finishReason,
       usage: result?.usage || { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
       ...(gate.forceAnswerReason ? { forceAnswerReason: gate.forceAnswerReason } : {}),
@@ -398,9 +462,17 @@ async function runKernelLoop(host, userText, options) {
         return { ...result, content, reasoning };
       }
       const rawFolded = foldMessages();
-      if (toolCalls.every((call) =>
-        assessChromeToolRepeat(gate, { name: call.name, rawArgs: call.arguments, history: rawFolded }).decision !== "allow"
-      )) {
+      const ledger = ensureRepeatLedger(gate, rawFolded);
+      const hadStuckCycle = ledger.activeStuckCycle !== null;
+      let allBlocked = false;
+      try {
+        allBlocked = toolCalls.every((call) =>
+          assessChromeToolRepeat(gate, { name: call.name, rawArgs: call.arguments, history: rawFolded }).decision !== "allow"
+        );
+      } finally {
+        if (!hadStuckCycle) ledger.activeStuckCycle = null;
+      }
+      if (allBlocked) {
         gate.forceAnswer = true;
         gate.forceAnswerReason = "leaked_repeat_tool";
         // Retry with the closed tool gate even if the leaked call included planning prose.
@@ -462,11 +534,12 @@ async function runKernelLoop(host, userText, options) {
             });
           } catch (error) {
             if (!isContextWindowError(error)) throw error;
-            const message = error?.message || String(error);
+            const message = safeText(error?.message ?? error);
             if (error instanceof Error && /context_length_exceeded/i.test(message)) throw error;
             throw new Error(`context_length_exceeded: ${message}`, { cause: error });
           }
           const durationMs = Date.now() - modelStart;
+          rawResult = normalizeResultToolCalls(rawResult);
           const result = cleanModelResult(rawResult, tools);
           return recordModelTurn({ messages, tools, result, rawResult, durationMs });
         },
@@ -572,7 +645,7 @@ async function runKernelLoop(host, userText, options) {
       wrapUp = false;
       lastTurnReasoning = "";
       try {
-        const result = await host.model.runTurn({ messages, tools: [], signal: abortController.signal });
+        const result = normalizeResultToolCalls(await host.model.runTurn({ messages, tools: [], signal: abortController.signal }));
         signal?.throwIfAborted();
         const mapped = recordModelTurn({
           messages, tools: [], result, durationMs: Date.now() - modelStart, wrapUp: true,
@@ -588,7 +661,7 @@ async function runKernelLoop(host, userText, options) {
         traceSteps.push({
           type: "wrap_up_error",
           turn: turnsUsed,
-          message: error?.message || String(error),
+          message: safeText(error?.message ?? error),
           timestamp: Date.now(),
         });
       }

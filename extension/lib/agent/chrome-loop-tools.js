@@ -7,7 +7,11 @@ import {
   assessToolCall,
   buildRedundancyBlockMessage,
   createToolRepeatLedger,
+  didLastOutcomeChange,
+  isTransientOrFailedToolOutput,
+  noteArtifactArchived,
   recordToolOutcome,
+  safeJsonStringify,
   seedToolRepeatLedger,
 } from "./tool-repeat-guard.js";
 import {
@@ -64,15 +68,34 @@ function findTool(host, name) {
   return listHostTools(host).find((t) => t.name === name) || listAllTools(host).find((t) => t.name === name);
 }
 
+function safeArgText(value) {
+  if (value == null) return "";
+  if (typeof value === "string") return value;
+  if (typeof value === "number" || typeof value === "boolean" || typeof value === "bigint") return String(value);
+  if (typeof value === "object") return safeJsonStringify(value);
+  return "";
+}
+
+function safeText(value) {
+  if (value == null) return "";
+  if (typeof value === "string") return value;
+  try {
+    return String(value);
+  } catch {
+    return safeJsonStringify(value);
+  }
+}
+
 function emitToolsDone(onEvent, payload) {
+  const text = safeText(payload.content);
   onEvent({
     type: "tools_done",
     name: payload.name,
     ok: payload.ok,
     args: payload.args || {},
-    content: String(payload.content ?? "").slice(0, 4000),
+    content: text.slice(0, 4000),
     durationMs: payload.durationMs || 0,
-    archived: /已归档为分页本地文档/.test(String(payload.content || "")),
+    archived: /已归档为分页本地文档/.test(text),
   });
 }
 
@@ -100,6 +123,8 @@ export function createChromeToolGate() {
     readSinceLastWebSearch: true,
     lastPaginationArgByTool: new Map(),
     turnHadPaginationProgress: false,
+    lastTurnOutcomeChanged: null,
+    lastTurnActionStuck: false,
     repeatLedger: createToolRepeatLedger(),
     repeatLedgerSeeded: false,
   };
@@ -137,13 +162,13 @@ export function assessChromeToolRepeat(gate, { name, rawArgs, history, repeatLim
 }
 
 function clip(text, max) {
-  const s = String(text || "").replace(/\s+/g, " ").trim();
+  const s = safeText(text).replace(/\s+/g, " ").trim();
   if (s.length <= max) return s;
   return `${s.slice(0, Math.max(0, max - 1))}…`;
 }
 
 export function extractToolDigest(content) {
-  const text = String(content ?? "");
+  const text = safeText(content);
   const handleMatch = HANDLE_RE.exec(text);
   const urls = [];
   const seen = new Set();
@@ -163,7 +188,7 @@ export function extractToolDigest(content) {
 
 function argsPreview(args) {
   try {
-    return clip(JSON.stringify(args ?? {}), 160);
+    return clip(safeJsonStringify(args ?? {}), 160);
   } catch {
     return "";
   }
@@ -172,7 +197,7 @@ function argsPreview(args) {
 function queryOf(args) {
   if (!args || typeof args !== "object") return "";
   const q = args.query ?? args.text ?? args.q;
-  return q == null ? "" : String(q).trim();
+  return safeArgText(q).trim();
 }
 
 function rememberTriedQuery(gate, name, args) {
@@ -254,7 +279,7 @@ function nextLookupAction(name) {
 export function buildRepeatBlockMessage(gate, { name, sig, prior, args }) {
   const reminder = digestReminder(gate, sig, name);
   const query = queryOf(args);
-  const queryBit = query ? ` query=${JSON.stringify(query)}` : "";
+  const queryBit = query ? ` query=${safeJsonStringify(query)}` : "";
   return [
     `已拦截重复工具调用：${name}${queryBit} 同样参数已执行 ${prior} 次。`,
     reminder,
@@ -296,7 +321,7 @@ function isProgressTool(name) {
 }
 
 function isEmptyLookupResult(content) {
-  const text = String(content ?? "").trim();
+  const text = safeText(content).trim();
   if (!text || text === "[]" || text === "{}") return true;
   if (/\breturned\s*[=:]\s*0\b/i.test(text) || /\b0 hits\b/i.test(text)) return true;
   try {
@@ -338,7 +363,12 @@ export function noteSuccessfulChromeTool(gate, { name, sig, args, content }) {
   }
   if (!isLookupTool(name)) return;
   if (!(gate.lastPaginationArgByTool instanceof Map)) gate.lastPaginationArgByTool = new Map();
-  const pageVal = paginationArgValue(args);
+  let pageVal = "";
+  try {
+    pageVal = paginationArgValue(args);
+  } catch {
+    pageVal = "";
+  }
   const pageAdvanced = Boolean(pageVal) && pageVal !== gate.lastPaginationArgByTool.get(name);
   if (pageVal) gate.lastPaginationArgByTool.set(name, pageVal);
   if (!(gate.seenUrls instanceof Set)) gate.seenUrls = new Set();
@@ -354,28 +384,44 @@ export function noteSuccessfulChromeTool(gate, { name, sig, args, content }) {
 }
 
 function resultContent(row) {
-  return String(row?.content ?? "");
+  return safeText(row?.content);
 }
 
+const ARCHIVE_HEADER = "【工具结果 · 已归档为分页本地文档】";
 const SOFT_BLOCKED_OUTPUT_RE = /^(?:已拦截|\[安全拦截\]|已达到单阶段历史\/书签检索上限)/;
-const SOFT_DENIED_OUTPUT_RE = /^(?:未授予权限。|当前未授权 \w+。|设置里关闭了本机命令。)/;
+
+function firstOutcomeLine(text) {
+  const trimmed = safeText(text).trimStart();
+  let body = trimmed;
+  if (trimmed.startsWith(ARCHIVE_HEADER)) {
+    const match = /(?:^|\n)前瞻预览：\r?\n/.exec(trimmed);
+    if (match) body = trimmed.slice(match.index + match[0].length).trimStart();
+  }
+  return body.split(/\r?\n/, 1)[0].trim();
+}
 
 export function isBlockedContent(content) {
-  return SOFT_BLOCKED_OUTPUT_RE.test(String(content || "").trimStart());
+  return SOFT_BLOCKED_OUTPUT_RE.test(safeText(content).trimStart());
 }
 
 export function classifyToolOutcomeForLedger({ ok, gateBlocked, content, rawContent }) {
-  const text = String(rawContent ?? content ?? "");
+  const primary = rawContent !== undefined && rawContent !== "" ? rawContent : content;
+  const text = safeText(primary);
   const trimmed = text.trimStart();
   if (gateBlocked) return { ok: false, blocked: true, error: "" };
-  if (!ok) return { ok: false, blocked: false, error: String(content ?? "") };
-  if (SOFT_BLOCKED_OUTPUT_RE.test(trimmed)) return { ok: false, blocked: true, error: "" };
-  if (SOFT_DENIED_OUTPUT_RE.test(trimmed)) return { ok: false, blocked: false, error: text };
+  if (!ok) return { ok: false, blocked: false, error: safeText(content) };
+  const firstLine = firstOutcomeLine(text);
+  if (SOFT_BLOCKED_OUTPUT_RE.test(trimmed) || SOFT_BLOCKED_OUTPUT_RE.test(firstLine)) {
+    return { ok: false, blocked: true, error: "" };
+  }
+  if (isTransientOrFailedToolOutput(text, { ok: true })) {
+    return { ok: false, blocked: false, error: firstLine || trimmed };
+  }
   return { ok: true, blocked: false, error: "" };
 }
 
 function isDuplicateBlocked(content) {
-  return /^已拦截重复工具调用/.test(String(content || "").trimStart());
+  return /^已拦截重复工具调用/.test(safeText(content).trimStart());
 }
 
 export function finalizeChromeToolTurn(gate, { calls, results } = {}) {
@@ -392,7 +438,7 @@ export function finalizeChromeToolTurn(gate, { calls, results } = {}) {
   const rows = Array.isArray(results) ? results : [];
   const blockedFlags = calls.map((_, i) => isBlockedContent(resultContent(rows[i])));
   const allBlocked = blockedFlags.length === calls.length && blockedFlags.every(Boolean);
-  const allLookup = calls.every((c) => isLookupTool(c?.name));
+  const allLookup = calls.every((c) => isLookupTool(safeArgText(c?.name)));
   if (allBlocked) {
     gate.consecutiveBlockedTurns = (gate.consecutiveBlockedTurns || 0) + 1;
     const allDuplicateBlocked = rows.length >= calls.length && calls.every((_, i) => isDuplicateBlocked(resultContent(rows[i])));
@@ -408,7 +454,7 @@ export function finalizeChromeToolTurn(gate, { calls, results } = {}) {
   const executed = [];
   for (let i = 0; i < calls.length; i += 1) {
     if (!rows[i] || blockedFlags[i]) continue;
-    executed.push(String(calls[i]?.name || ""));
+    executed.push(safeArgText(calls[i]?.name));
   }
   if (executed.some((name) => isProgressTool(name))) {
     gate.sameLookupToolRounds = 0;
@@ -441,11 +487,56 @@ export function finalizeChromeToolTurn(gate, { calls, results } = {}) {
   }
 }
 
+export function safeShellHistory(history) {
+  let changed = false;
+  const out = (history || []).map((m) => {
+    if (m?.role !== "assistant" || !Array.isArray(m.tool_calls)) return m;
+    let msgChanged = false;
+    const toolCalls = m.tool_calls.map((c) => {
+      const name = c?.function?.name || c?.name || "";
+      if (name !== "run_shell") return c;
+      const raw = c?.function?.arguments || c?.arguments || "{}";
+      let parsed = null;
+      let forceRewrite = false;
+      if (typeof raw !== "string") {
+        forceRewrite = true;
+        parsed = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+      } else {
+        try {
+          parsed = JSON.parse(raw || "{}");
+        } catch {
+          parsed = null;
+        }
+      }
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && "command" in parsed && parsed.command != null && typeof parsed.command !== "string") {
+        msgChanged = true;
+        const serialized = safeJsonStringify({ ...parsed, command: safeArgText(parsed.command) });
+        return c.function
+          ? { ...c, function: { ...c.function, arguments: serialized } }
+          : { ...c, arguments: serialized };
+      }
+      if (forceRewrite) {
+        msgChanged = true;
+        const serialized = safeJsonStringify(parsed ?? {});
+        return c.function
+          ? { ...c, function: { ...c.function, arguments: serialized } }
+          : { ...c, arguments: serialized };
+      }
+      return c;
+    });
+    if (!msgChanged) return m;
+    changed = true;
+    return { ...m, tool_calls: toolCalls };
+  });
+  return changed ? out : history;
+}
+
 export function repeatLimitForTool(name, { history, rawArgs } = {}) {
-  const tool = String(name || "");
+  const tool = safeArgText(name);
   if (HISTORY_LOOKUP_TOOLS.has(tool)) return REPEAT_LOOKUP_TOOL_LIMIT;
   if (PAGINATION_SCROLL_TOOLS.has(tool)) return PAGINATION_REPEAT_LIMIT;
-  if (PAGINATION_CLICK_TOOLS.has(tool) && isPaginationProgressCall(history, tool, rawArgs)) {
+  const safeRawArgs = typeof rawArgs === "string" ? rawArgs : safeJsonStringify(rawArgs ?? {});
+  if (PAGINATION_CLICK_TOOLS.has(tool) && isPaginationProgressCall(history, tool, safeRawArgs)) {
     return PAGINATION_REPEAT_LIMIT;
   }
   return REPEAT_TOOL_LIMIT;
@@ -466,6 +557,7 @@ export async function executeChromeToolCalls({
   const seedHistory = Array.isArray(foldMessages) && foldMessages.length ? foldMessages : history;
   const results = [];
   let turnActionStuck = false;
+  let turnOutcomeChanged = false;
   for (const call of toolCalls || []) {
     if (signal?.aborted) {
       results.push({
@@ -476,10 +568,16 @@ export async function executeChromeToolCalls({
       });
       continue;
     }
+    let serializedArgs = "{}";
+    try {
+      serializedArgs = safeJsonStringify(call.input ?? {});
+    } catch {
+      serializedArgs = "{}";
+    }
     const chromeCall = {
       id: call.toolCallId,
       name: call.name,
-      arguments: JSON.stringify(call.input ?? {}),
+      arguments: serializedArgs,
     };
     const tool = findTool(host, call.name);
     let ok = true;
@@ -502,7 +600,7 @@ export async function executeChromeToolCalls({
           const check = await host.interceptToolCall({ tool, args, call: chromeCall, signal });
           if (check && check.allow === false) {
             ok = false;
-            content = check.reason || `[安全拦截] 用户拒绝或未授权执行工具: ${call.name}`;
+            content = safeText(check.reason) || `[安全拦截] 用户拒绝或未授权执行工具: ${safeArgText(call.name)}`;
             onEvent({ type: "tools_intercepted", name: call.name, args, reason: content });
             emitToolsDone(onEvent, { name: call.name, ok, args, content, durationMs: Date.now() - t0 });
             if (gate && call.name === "run_shell") {
@@ -537,15 +635,16 @@ export async function executeChromeToolCalls({
             repeatLimit: 1,
           });
         }
-        const command = String(args?.command || "");
+        const command = safeArgText(args?.command);
         const policy = call.name === "run_shell" ? shellPolicyBlock(command) : "";
+        const shellHistory = call.name === "run_shell" ? safeShellHistory(history) : history;
         const dirUsed =
-          call.name === "run_shell" && isDirectoryBrowseCommand(command) ? countDirectoryBrowseRuns(history) : 0;
+          call.name === "run_shell" && isDirectoryBrowseCommand(command) ? countDirectoryBrowseRuns(shellHistory) : 0;
         const searchUsed =
-          call.name === "run_shell" && isCodeSearchCommand(command) ? countCodeSearchRuns(history) : 0;
+          call.name === "run_shell" && isCodeSearchCommand(command) ? countCodeSearchRuns(shellHistory) : 0;
         const similarSearch =
           call.name === "run_shell" && isCodeSearchCommand(command)
-            ? countSimilarSearchRuns(history, command)
+            ? countSimilarSearchRuns(shellHistory, command)
             : 0;
         const lookupBudget = checkLookupBudget(gate, call.name, sig);
         if (repeatCheck.decision !== "allow") {
@@ -587,15 +686,15 @@ export async function executeChromeToolCalls({
           content = await tool.execute(args, { signal, callId: call.toolCallId });
         }
         if (gate && call.name === "run_shell") {
-          if (!ok || (typeof content === "string" && content.startsWith("已拦截"))) {
+          if (!ok || isBlockedContent(content)) {
             gate.blockedShell += 1;
             if (gate.blockedShell >= BLOCKED_SHELL_STREAK) gate.forceAnswer = true;
           } else {
             gate.blockedShell = 0;
           }
         }
-        if (content != null && typeof content !== "string") content = JSON.stringify(content);
-        rawContent = String(content ?? "");
+        if (content != null && typeof content !== "string") content = safeJsonStringify(content);
+        rawContent = safeText(content);
         if (ok && content) {
           const guarded = await interceptToolOutput({
             sessionId,
@@ -613,19 +712,22 @@ export async function executeChromeToolCalls({
               originalLength: guarded.originalLength,
             });
             content = guarded.content;
-            if (gate && call.name === "run_shell" && isCodeSearchCommand(command)) {
-              gate.archivedSearch = (gate.archivedSearch || 0) + 1;
-            }
           }
         }
-        if (ok) noteSuccessfulChromeTool(gate, { name: call.name, sig, args, content });
-        if (gate && (call.name === "read_tool_page" || call.name === "search_tool_artifact") && ok) {
+        const gateOutcome = classifyToolOutcomeForLedger({ ok, gateBlocked, content, rawContent });
+        if (gateOutcome.ok) {
+          if (wasArchived && gate && call.name === "run_shell" && isCodeSearchCommand(command)) {
+            gate.archivedSearch = (gate.archivedSearch || 0) + 1;
+          }
+          noteSuccessfulChromeTool(gate, { name: call.name, sig, args, content });
+        }
+        if (gate && (call.name === "read_tool_page" || call.name === "search_tool_artifact") && gateOutcome.ok) {
           gate.archivedSearch = 0;
         }
       }
     } catch (err) {
       ok = false;
-      content = err?.message || String(err);
+      content = safeText(err?.message ?? err);
       rawContent = content;
     }
     if (tool && assessed && gate?.repeatLedger) {
@@ -642,9 +744,15 @@ export async function executeChromeToolCalls({
         isReadOnlyShell: isShellCommandWhitelisted,
         toolCallId: call.toolCallId,
       });
+      if (wasArchived && !outcome.ok) {
+        noteArtifactArchived(gate.repeatLedger);
+      }
+      if (outcome.ok && !outcome.blocked && didLastOutcomeChange(gate.repeatLedger)) {
+        turnOutcomeChanged = true;
+      }
     }
     const durationMs = Date.now() - t0;
-    content = String(content ?? "").slice(0, TOOL_RESULT_CHARS);
+    content = safeText(content).slice(0, TOOL_RESULT_CHARS);
     traceSteps.push({
       type: "tool_exec",
       turn,
@@ -652,8 +760,8 @@ export async function executeChromeToolCalls({
       args,
       ok,
       durationMs,
-      result: String(content ?? ""),
-      resultPreview: String(content ?? "").slice(0, 4000),
+      result: content,
+      resultPreview: content.slice(0, 4000),
       timestamp: Date.now(),
     });
     emitToolsDone(onEvent, { name: call.name, ok, args, content, durationMs });
@@ -662,13 +770,17 @@ export async function executeChromeToolCalls({
       ok,
       durationMs,
       args,
-      preview: String(content).slice(0, 300),
-      blocked: !ok && /拦截/.test(String(content || "")),
+      preview: content.slice(0, 300),
+      blocked: !ok && /拦截/.test(content),
     });
     results.push({ toolCallId: call.toolCallId, name: call.name, ok, content });
     history.push({ role: "tool", tool_call_id: call.toolCallId, content });
   }
   if (!signal?.aborted) {
+    if (gate && (toolCalls || []).length) {
+      gate.lastTurnOutcomeChanged = turnOutcomeChanged;
+      gate.lastTurnActionStuck = turnActionStuck;
+    }
     finalizeChromeToolTurn(gate, {
       calls: (toolCalls || []).map((c) => ({ name: c.name, args: c.input })),
       results,
