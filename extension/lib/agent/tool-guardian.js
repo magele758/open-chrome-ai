@@ -18,8 +18,14 @@ export const SKIP_GUARDIAN_TOOLS = new Set([
   "retrieve_tool_result",
 ]);
 
+function balanceUntrustedPreview(original, preview) {
+  if (!/^\s*<untrusted_page\b/i.test(String(original ?? ""))) return preview;
+  if (/<\/untrusted_page>\s*$/i.test(preview)) return preview;
+  return `${preview}\n</untrusted_page>`;
+}
+
 export function formatToolArchivePreview(manifest, fullText, previewChars = PREVIEW_CHARS) {
-  const preview = fullText.slice(0, previewChars).trim();
+  const preview = balanceUntrustedPreview(fullText, fullText.slice(0, previewChars).trim());
   const truncated = fullText.length > previewChars ? "\n…" : "";
   return (
     `【工具结果 · 已归档为分页本地文档】\n` +

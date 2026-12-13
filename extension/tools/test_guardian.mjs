@@ -118,6 +118,32 @@ assert(intercepted.content.includes(intercepted.handle), "preview includes handl
 const parsedHandle = parseHandleFromText(intercepted.content);
 assert(parsedHandle === intercepted.handle, "parseHandleFromText extracted: " + parsedHandle);
 
+const wrappedLong = `<untrusted_page source="search_history">\n${"历史行 ".repeat(400)}\n</untrusted_page>`;
+const sliced = await interceptToolOutput({
+  sessionId: "sess_test",
+  toolName: "search_history",
+  content: wrappedLong,
+  threshold: 80,
+  previewChars: 120,
+});
+assert(sliced.intercepted === true, "wrapped history preview is archived");
+const closeAt = sliced.content.lastIndexOf("</untrusted_page>");
+const ellipsisAt = sliced.content.lastIndexOf("…");
+assert(closeAt > 0, "sliced untrusted preview closes the tag");
+assert(ellipsisAt < 0 || closeAt < ellipsisAt, "closing tag stays inside the sliced preview");
+assert((sliced.content.match(/<untrusted_page\b/g) || []).length === (sliced.content.match(/<\/untrusted_page>/g) || []).length, "untrusted tags stay balanced");
+
+const wrappedShort = `<untrusted_page source="search_history">\n${"y".repeat(80)}\n</untrusted_page>`;
+const alreadyClosed = await interceptToolOutput({
+  sessionId: "sess_test",
+  toolName: "search_history",
+  content: wrappedShort,
+  threshold: 40,
+  previewChars: 900,
+});
+assert(alreadyClosed.intercepted === true, "short-but-over-threshold wrapper is archived");
+assert((alreadyClosed.content.match(/<\/untrusted_page>/g) || []).length === 1, "does not double-close a complete wrapper");
+
 console.log("PASS: ToolOutputGuardian");
 
 console.log("--- 3. Testing Context Micro-Compact & Safe Session Cut ---");

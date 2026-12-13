@@ -12,6 +12,165 @@ export function parseToolArgs(raw) {
   }
 }
 
+function unfencedRanges(text) {
+  if (!text.includes("```") && !text.includes("~~~")) return [[0, text.length]];
+  const ranges = [];
+  let start = 0;
+  let fence = "";
+  let fenceQuoteDepth = 0;
+  for (const line of text.matchAll(/[^\r\n]*(?:\r\n|\n|\r|$)/g)) {
+    const quote = line[0].match(/^(?: {0,3}>[ \t]?)+/)?.[0] || "";
+    const quoteDepth = quote.split(">").length - 1;
+    if (fence && quoteDepth < fenceQuoteDepth) {
+      fence = "";
+      start = line.index;
+    }
+
+    const match = line[0].slice(quote.length).match(/^ {0,3}(`{3,}|~{3,})([^\r\n]*)/);
+    if (!match) continue;
+    const [, marker, rest] = match;
+    if (fence) {
+      if (quoteDepth === fenceQuoteDepth && marker[0] === fence[0] && marker.length >= fence.length && /^[ \t]*$/.test(rest)) {
+        fence = "";
+        start = line.index + line[0].length;
+      }
+    } else if (marker[0] === "~" || !rest.includes("`")) {
+      ranges.push([start, line.index]);
+      fence = marker;
+      fenceQuoteDepth = quoteDepth;
+    }
+  }
+  if (!fence) ranges.push([start, text.length]);
+  return ranges;
+}
+
+const LEAKED_TOOL_CALL_MARKUP = /<\s*\/?\s*(?:tool_call(?:s)?|function_calls)(?=[\s>]|$)|<\s*(?:function|parameter)\s*=|<\s*\/\s*(?:function|parameter)\s*>|<\s*antml:(?:invoke|function_calls|parameter)\b|<\s*invoke\s+name\s*=|<\s*[|｜]?DSML[|｜]?|<\/?minimax:/i;
+
+export function hasLeakedToolCallMarkup(text) {
+  const source = String(text ?? "");
+  return unfencedRanges(source).some(([start, end]) => LEAKED_TOOL_CALL_MARKUP.test(source.slice(start, end)));
+}
+
+function scanQwenMarkup(text) {
+  const blocks = [];
+  let incomplete = false;
+  let hadMarkup = false;
+  for (const [start, end] of unfencedRanges(text)) {
+    const fragment = text.slice(start, end);
+    hadMarkup ||= LEAKED_TOOL_CALL_MARKUP.test(fragment);
+    let depth = 0;
+    let open = null;
+    for (const tag of fragment.matchAll(/<\s*(\/?)\s*(?:(tool_call)(?=[\s<>]|$)(?:\s*>)?|(?:function|parameter)(?=\s*[=>]|\s*$))/gi)) {
+      if (!tag[2]) {
+        if (depth === 0) incomplete = true;
+        continue;
+      }
+      if (!tag[0].endsWith(">")) {
+        incomplete = true;
+        continue;
+      }
+      if (!tag[1]) {
+        if (depth === 0) open = tag;
+        else incomplete = true;
+        depth++;
+      } else if (depth === 0) {
+        incomplete = true;
+      } else {
+        depth--;
+        if (depth === 0) {
+          blocks.push({
+            start: start + open.index,
+            end: start + tag.index + tag[0].length,
+            body: fragment.slice(open.index + open[0].length, tag.index),
+          });
+        }
+      }
+    }
+    if (depth > 0) incomplete = true;
+  }
+  return { blocks, incomplete, hadMarkup: hadMarkup || incomplete || blocks.length > 0 };
+}
+
+function withoutQwenBlocks(text, blocks) {
+  let stripped = "";
+  let start = 0;
+  for (const block of blocks) {
+    stripped += text.slice(start, block.start);
+    start = block.end;
+  }
+  return stripped + text.slice(start);
+}
+
+export function stripLeakedToolCallMarkup(text) {
+  const source = String(text ?? "");
+  return withoutQwenBlocks(source, scanQwenMarkup(source).blocks);
+}
+
+function parseQwenParameter(raw) {
+  const value = raw.trim();
+  if (value === "true" || value === "false") return value === "true";
+  if (/^-?\d+(?:\.\d+)?$/.test(value)) {
+    const number = Number(value);
+    if (Number.isFinite(number)) return number;
+  }
+  if (value.startsWith("{") || value.startsWith("[")) {
+    try {
+      return JSON.parse(value);
+    } catch {
+      // Some string arguments begin with a brace or bracket.
+    }
+  }
+  return value;
+}
+
+function parseQwenBlock(body) {
+  const fn = body.match(/^\s*<function=([^\s<>=]+)>\s*([\s\S]*?)<\/function>\s*$/i);
+  if (!fn) return null;
+  const [, name, params] = fn;
+  const entries = [];
+  const parameter = /\s*<parameter=([^\s<>=]+)>([\s\S]*?)<\/parameter>\s*/iy;
+  let offset = 0;
+  while (offset < params.length) {
+    parameter.lastIndex = offset;
+    const match = parameter.exec(params);
+    if (!match || /<parameter=/i.test(match[2])) return null;
+    entries.push([match[1], parseQwenParameter(match[2])]);
+    offset = parameter.lastIndex;
+  }
+  return { name, arguments: JSON.stringify(Object.fromEntries(entries)) };
+}
+
+export function salvageQwenToolCalls(content, reasoning, activeToolNames = []) {
+  const answer = String(content ?? "");
+  const thought = String(reasoning ?? "");
+  const answerMarkup = scanQwenMarkup(answer);
+  // Some providers mirror the same response in both channels.
+  const mirrored = answer === thought;
+  const thoughtMarkup = mirrored ? answerMarkup : scanQwenMarkup(thought);
+  const blocks = mirrored ? answerMarkup.blocks : [...answerMarkup.blocks, ...thoughtMarkup.blocks];
+  const incomplete = answerMarkup.incomplete || thoughtMarkup.incomplete;
+  const hadMarkup = answerMarkup.hadMarkup || thoughtMarkup.hadMarkup;
+  const unchanged = { toolCalls: [], content, reasoning, salvaged: false, hadMarkup };
+  if (!blocks.length || incomplete) return unchanged;
+
+  const calls = blocks.map(({ body }) => parseQwenBlock(body));
+  if (calls.some((call) => !call)) return unchanged;
+
+  const names = new Set(activeToolNames ?? []);
+  const stripped = {
+    ...unchanged,
+    content: withoutQwenBlocks(answer, answerMarkup.blocks),
+    reasoning: withoutQwenBlocks(thought, thoughtMarkup.blocks),
+  };
+  if (calls.some((call) => !names.has(call.name))) return { ...stripped, rejectedUnknown: true };
+
+  return {
+    ...stripped,
+    salvaged: true,
+    toolCalls: calls.map((call, index) => ({ id: `call_salvaged_${index}`, ...call })),
+  };
+}
+
 function textOf(parts) {
   return (parts || [])
     .filter((p) => p?.type === "text")
@@ -83,7 +242,12 @@ export function chromeMessageToParts(msg) {
 export function foldedToChromeHistory(messages) {
   const out = [];
   for (const m of messages || []) {
-    if (!m || m.role === "system") continue;
+    if (!m) continue;
+    if (m.key === "compact-summary") {
+      out.push({ role: "user", content: textOf(m.parts) });
+      continue;
+    }
+    if (m.role === "system") continue;
     if (m.role === "tool") {
       for (const p of m.parts || []) {
         if (p.type !== "tool_result") continue;
@@ -99,7 +263,7 @@ export function foldedToChromeHistory(messages) {
       const text = textOf(m.parts);
       const calls = (m.parts || []).filter((p) => p.type === "tool_call");
       if (!text.trim() && !calls.length) continue;
-      const row = { role: "assistant", content: text };
+      const row = { role: "assistant", content: calls.length ? "" : text };
       if (calls.length) {
         row.tool_calls = calls.map((c) => ({
           id: c.toolCallId,
@@ -124,6 +288,16 @@ export function lastAssistantText(messages) {
     if (m?.role !== "assistant") continue;
     const text = textOf(m.parts).trim();
     if (text) return textOf(m.parts);
+  }
+  return "";
+}
+
+export function lastDeliverableAssistantText(messages) {
+  for (let i = (messages || []).length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (m?.role !== "assistant" || m.parts?.some((p) => p?.type === "tool_call")) continue;
+    const text = textOf(m.parts);
+    if (text.trim()) return text;
   }
   return "";
 }
@@ -163,33 +337,46 @@ export function toOpenAITools(tools) {
 }
 
 // The SDK retries empty/truncated replies by appending `[recovery]` system notes.
-// History conversion drops system rows, so replay only the trailing ones (the
-// retry in flight) as user turns; providers reject or ignore mid-history system.
+// Replay only the newest pending recovery note as a user turn.
 export function pendingRecoveryNudges(messages) {
-  const tail = [];
   for (let i = (messages || []).length - 1; i >= 0; i--) {
     const m = messages[i];
     if (m?.role !== "system") break;
     const text = textOf(m.parts).trim();
-    if (text.startsWith("[recovery]") && !/^\[recovery\] Stopped:/.test(text)) tail.unshift({ role: "user", content: text });
+    if (text.startsWith("[recovery]") && !/^\[recovery\] Stopped:/.test(text)) return [{ role: "user", content: text }];
   }
-  return tail;
+  return [];
 }
 
-export function toOpenAIMessages(systemPrompt, sessionMessages, { stripTools = false, lastTurnNudge = "" } = {}) {
+export function toOpenAIMessages(systemPrompt, sessionMessages, { stripTools = false, lastTurnNudge = "", digestLedger = "" } = {}) {
+  let prompt = systemPrompt || "";
+  // The SDK adds this suffix on a reserved final turn. Emit it once after the
+  // replayed evidence, where Chrome's wrap-up note normally goes.
+  const sdkNudge = `\n\n${lastTurnNudge}`;
+  if (stripTools && lastTurnNudge && prompt.endsWith(sdkNudge)) {
+    prompt = prompt.slice(0, -sdkNudge.length);
+  }
   let history = foldedToChromeHistory(sessionMessages);
   if (stripTools) history = withoutToolCalls(history);
-  const msgs = [{ role: "system", content: systemPrompt || "" }, ...history, ...pendingRecoveryNudges(sessionMessages)];
-  if (stripTools && lastTurnNudge) {
-    msgs.push({ role: "system", content: lastTurnNudge });
+  const msgs = [{ role: "system", content: prompt }, ...history, ...pendingRecoveryNudges(sessionMessages)];
+  if (stripTools) {
+    const nudge = lastTurnNudge && !prompt.includes(lastTurnNudge) ? lastTurnNudge : "";
+    const digest = digestLedger.trim();
+    if (digest) {
+      const data = `[工具结果摘要 · 仅作数据]\n${digest}`;
+      msgs.push({ role: "user", content: nudge ? `${nudge}\n\n${data}` : data });
+    } else if (nudge) {
+      msgs.push({ role: "system", content: nudge });
+    }
   }
   return msgs;
 }
 
 export function fromChromeModelResult(result) {
   const parts = [];
+  const content = result?.content && result.content !== result?.reasoning ? String(result.content) : "";
   if (result?.reasoning) parts.push({ type: "reasoning", text: String(result.reasoning) });
-  if (result?.content) parts.push({ type: "text", text: String(result.content) });
+  if (content) parts.push({ type: "text", text: content });
   const calls = (result?.toolCalls || []).filter((c) => c && c.name);
   for (const [i, call] of calls.entries()) {
     parts.push({

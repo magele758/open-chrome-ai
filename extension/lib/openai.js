@@ -456,11 +456,7 @@ export async function streamTurn(model, input, onTextDelta) {
     }
     if (ev.reasoning) {
       reasoning += ev.reasoning;
-      if (onReasoning) {
-        onReasoning(ev.reasoning);
-      } else if (!ev.content) {
-        onTextDelta?.(ev.reasoning);
-      }
+      if (onReasoning) onReasoning(ev.reasoning);
     }
     if (ev.content) {
       content += ev.content;
@@ -482,7 +478,6 @@ export async function streamTurn(model, input, onTextDelta) {
   const finish = () => {
     const toolCalls = finalizedToolCalls(toolBucket);
     const outputTokensEstimated = !(turnUsage.completionTokens > 0);
-    if (!content && reasoning) content = reasoning;
     if (!finishReason) finishReason = toolCalls.length ? "tool_calls" : "stop";
     // Gemini OpenAI compat often reports finish_reason=stop on streamed tool calls.
     if (toolCalls.length && finishReason === "stop") finishReason = "tool_calls";
@@ -508,12 +503,7 @@ export async function streamTurn(model, input, onTextDelta) {
     const json = await response.json();
     const choice = json.choices?.[0] || {};
     content = assistantText(choice);
-    const nonStreamReasoning = normalizeReasoning(
-      choice.message?.reasoning_content ?? choice.delta?.reasoning_content
-        ?? choice.message?.reasoning ?? choice.delta?.reasoning
-        ?? (Array.isArray(choice.message?.content) ? choice.message.content : null)
-        ?? ""
-    );
+    const nonStreamReasoning = choiceReasoning(choice);
     if (content) onTextDelta?.(content);
     if (nonStreamReasoning && onReasoning) onReasoning(nonStreamReasoning);
     const calls = (choice.message?.tool_calls || []).map((c) => ({
@@ -572,12 +562,7 @@ export async function streamTurn(model, input, onTextDelta) {
     if (json) {
       const choice = json.choices?.[0] || {};
       content = assistantText(choice);
-      const fallbackReasoning = normalizeReasoning(
-        choice.message?.reasoning_content ?? choice.delta?.reasoning_content
-          ?? choice.message?.reasoning ?? choice.delta?.reasoning
-          ?? (Array.isArray(choice.message?.content) ? choice.message.content : null)
-          ?? ""
-      );
+      const fallbackReasoning = choiceReasoning(choice);
       if (content) onTextDelta?.(content);
       if (fallbackReasoning && onReasoning) onReasoning(fallbackReasoning);
       const calls = (choice.message?.tool_calls || []).map((c) => ({

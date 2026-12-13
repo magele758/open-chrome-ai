@@ -21,6 +21,7 @@ import { createBridge } from "../lib/bridge/index.js";
 import { ERROR_CODES } from "../lib/bridge/protocol.js";
 import { restrictCapsuleToCaller } from "../lib/bridge/tools-delegate.js";
 import { normalizeSettings } from "../lib/storage.js";
+import { createKernelAgentLoop } from "../lib/agent/loop-kernel.js";
 import { withWindowTask } from "../lib/window-scope.js";
 
 const TAB_URL = "https://news.example/post/1";
@@ -882,6 +883,85 @@ for (const status of [TASK_STATUS.DONE, TASK_STATUS.FAILED, TASK_STATUS.CANCELLE
     globalThis.chrome = previousChrome;
   }
   console.log("PASS blank auto_task mounts open_tab on turn 1 and does not offer run_js");
+}
+
+{
+  const requested = new Set();
+  const catalog = ["extract_page", "request_toolsets", "click", "run_shell"].map((name) => ({
+    name,
+    description: name,
+    parameters: { type: "object", properties: { toolsets: { type: "array", items: { type: "string" } } } },
+    async execute(args) {
+      if (name === "request_toolsets") {
+        for (const domain of args?.toolsets || []) requested.add(domain);
+      }
+      return name === "request_toolsets" ? `已动态挂载工具集：${(args?.toolsets || []).join(", ")}` : `${name} ok`;
+    },
+  }));
+  const activeTools = (wrapped) => wrapped.filter((tool) => {
+    if (tool.name === "extract_page" || tool.name === "request_toolsets") return true;
+    return tool.name === "click" && requested.has("dom_interact");
+  });
+  const seen = [];
+  let host = null;
+  const manager = createDelegateManager({
+    loadSettings: async () => ({ hitlMode: "balanced" }),
+    createRun: async () => ({
+      tools: catalog,
+      activeTools,
+      systemPrompt: "delegate dynamic tools",
+      getTabUrl: async () => TAB_URL,
+      model: {
+        model: "delegate-router",
+        async runTurn({ tools }) {
+          const names = (tools || []).map((tool) => tool.function?.name || tool.name);
+          seen.push(names);
+          if (!names.includes("click")) {
+            return {
+              content: "",
+              finishReason: "tool_calls",
+              toolCalls: [{
+                id: `c${seen.length}`,
+                name: "request_toolsets",
+                arguments: JSON.stringify({ toolsets: ["dom_interact"] }),
+              }],
+            };
+          }
+          return { content: "下一轮可以点击", finishReason: "stop", toolCalls: [] };
+        },
+      },
+    }),
+    createLoop(next) {
+      host = next;
+      return createKernelAgentLoop(next);
+    },
+  });
+  const started = await manager.start({
+    prompt: "点一下页面上的按钮",
+    capsule: { actions: ["input"], origins: ["news.example"] },
+    tabId: 7,
+    sourceUrl: TAB_URL,
+    maxSteps: 4,
+  });
+  const done = await manager.wait(started.id);
+  assert.equal(done.status, TASK_STATUS.DONE, done.error?.message || done.answer || done.status);
+  assert.equal(typeof Object.getOwnPropertyDescriptor(host, "tools").get, "function");
+  assert.equal(host.modelName, "delegate-router");
+  assert.equal(typeof host.contextLimits?.inputTokens, "number");
+  assert.ok(host.contextLimits.inputTokens > 0);
+  assert.ok(host.allTools.some((tool) => tool.name === "run_shell"));
+  assert.ok(host.allTools.some((tool) => tool.name === "click"));
+  assert.equal(host.tools.some((tool) => tool.name === "run_shell"), false, "model-visible tools stay on activeTools()");
+  assert.equal(host.tools.some((tool) => tool.name === "click"), true);
+  assert.ok(seen.length >= 2, `turns=${seen.length}`);
+  assert.equal(seen[0].includes("click"), false, `turn 1 tools: ${seen[0].join(",")}`);
+  assert.equal(seen[0].includes("run_shell"), false, "turn 1 must not receive the full catalog");
+  assert.ok(seen[0].includes("request_toolsets"));
+  assert.ok(seen[0].includes("extract_page"));
+  const clickTurn = seen.findIndex((names) => names.includes("click"));
+  assert.equal(clickTurn, 1, `click must be visible on the next turn, saw ${seen.map((names) => names.join("|")).join(" // ")}`);
+  assert.ok(seen.every((names) => !names.includes("run_shell")));
+  console.log("PASS delegated request_toolsets exposes click on the next turn only");
 }
 
 console.log("ALL PASS test_agent_delegate");

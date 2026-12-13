@@ -11,6 +11,7 @@
  * 环境相关部分（工具、模型、标签 URL）由 createRun 注入；SW 里的实现见 delegate-sw.js。
  */
 
+import { resolveModelContext } from "../model-context.js";
 import { withWindowTask } from "../window-scope.js";
 import { createKernelAgentLoop } from "./loop-kernel.js";
 import { resolveHitlTargetUrl, resolveHitlTargetUrls } from "./tools.js";
@@ -483,13 +484,18 @@ export function createDelegateManager({
           addStep(task, { kind: "note", name: hit.tool || "", summary: "工具结果疑似含提示词注入；会话标为高污染，胶囊外动作一律拒绝" });
         },
       });
+      const contextLimits = run.model ? await resolveModelContext(run.model, { signal }) : undefined;
       const loop = createLoop({
         maxTurns: task.maxSteps,
         allTools: tools,
-        tools: run.activeTools ? run.activeTools(tools) : tools,
+        get tools() {
+          return typeof run.activeTools === "function" ? run.activeTools(tools) : tools;
+        },
         systemPrompt: run.systemPrompt,
         interceptToolCall: interceptorFor(task, run, settings, session, () => taint),
         model: run.model,
+        ...(contextLimits ? { contextLimits } : {}),
+        modelName: run.model?.model || "",
       });
       const runLoop = () => loop.run(task.prompt, {
         sessionId: task.id,

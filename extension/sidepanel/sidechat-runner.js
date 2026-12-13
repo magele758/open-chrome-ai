@@ -125,7 +125,11 @@ export async function sendSideChatTurn(sideChatId, userText, { onUpdate, onDone 
 
     if (res?.content) botMsg.text = res.content;
     else if (botMsg.text === "…") {
-      botMsg.text = res?.reasoning ? "（已完成思考，未输出进一步正文）" : "模型未返回正文，请重试。";
+      const reasoningOnly = Boolean(res?.reasoning);
+      botMsg.text = reasoningOnly ? "（已完成思考，未输出进一步正文）" : "模型未返回正文，请重试。";
+      // A reasoning-only placeholder is not an answer. Mark it so the next turn
+      // skips it in history and it does not count as a distillable reply.
+      if (reasoningOnly) botMsg.error = true;
     }
     if (res?.reasoning && !botMsg.thinking) botMsg.thinking = res.reasoning;
     botMsg.metrics = {

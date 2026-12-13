@@ -5,23 +5,40 @@
 import { interceptToolOutput } from "./tool-guardian.js";
 import {
   ARCHIVE_SEARCH_STREAK,
+  BLOCKED_REPEAT_FORCE_LIMIT,
   BLOCKED_SHELL_STREAK,
+  CONSECUTIVE_BLOCKED_TURNS_LIMIT,
   DIR_BROWSE_LIMIT,
+  EMPTY_LOOKUP_STREAK,
+  HISTORY_LOOKUP_LIMIT,
+  HISTORY_LOOKUP_TOOLS,
+  MUTATING_TOOLS,
+  PROGRESS_READ_TOOLS,
+  REPEAT_LOOKUP_TOOL_LIMIT,
   REPEAT_TOOL_LIMIT,
+  SAME_LOOKUP_TOOL_ROUNDS,
   SEARCH_SHELL_LIMIT,
   SIMILAR_SEARCH_LIMIT,
+  WEB_SEARCH_LIMIT,
+  canonicalToolSignature,
   countCodeSearchRuns,
   countCompletedToolRuns,
   countDirectoryBrowseRuns,
   countSimilarSearchRuns,
   isCodeSearchCommand,
   isDirectoryBrowseCommand,
+  isHistoryLookupTool,
+  isLookupTool,
   shellPolicyBlock,
 } from "./shell-policy.js";
 import { debugLog } from "../debug-log.js";
 import { foldedToChromeHistory } from "./chrome-loop-codec.js";
 
 const TOOL_RESULT_CHARS = 12000;
+const DIGEST_SUMMARY_CHARS = 360;
+const DIGEST_LEDGER_CAP = 24;
+const URL_RE = /https?:\/\/[^\s"'<>\\]+/g;
+const HANDLE_RE = /`?(art_[a-zA-Z0-9_-]+)`?/;
 
 function listHostTools(host) {
   return Array.isArray(host.tools) ? host.tools : [];
@@ -48,7 +65,278 @@ function emitToolsDone(onEvent, payload) {
 }
 
 export function createChromeToolGate() {
-  return { forceAnswer: false, blockedShell: 0, archivedSearch: 0 };
+  return {
+    forceAnswer: false,
+    blockedShell: 0,
+    archivedSearch: 0,
+    blockedRepeatTotal: 0,
+    consecutiveBlockedTurns: 0,
+    blockedLookup: 0,
+    historyLookupCalls: 0,
+    webSearchCalls: 0,
+    sameLookupToolName: "",
+    sameLookupToolRounds: 0,
+    emptyLookup: 0,
+    forceAnswerReason: "",
+    resultDigest: new Map(),
+    triedQueriesByTool: new Map(),
+    digestLedger: [],
+    seenUrls: new Set(),
+    readSinceLastWebSearch: true,
+  };
+}
+
+function clip(text, max) {
+  const s = String(text || "").replace(/\s+/g, " ").trim();
+  if (s.length <= max) return s;
+  return `${s.slice(0, Math.max(0, max - 1))}…`;
+}
+
+export function extractToolDigest(content) {
+  const text = String(content ?? "");
+  const handleMatch = HANDLE_RE.exec(text);
+  const urls = [];
+  const seen = new Set();
+  for (const raw of text.match(URL_RE) || []) {
+    const url = raw.replace(/[),.;]+$/, "");
+    if (!url || seen.has(url)) continue;
+    seen.add(url);
+    urls.push(url);
+    if (urls.length >= 8) break;
+  }
+  return {
+    summary: clip(text, DIGEST_SUMMARY_CHARS),
+    handle: handleMatch ? handleMatch[1] : "",
+    urls,
+  };
+}
+
+function argsPreview(args) {
+  try {
+    return clip(JSON.stringify(args ?? {}), 160);
+  } catch {
+    return "";
+  }
+}
+
+function queryOf(args) {
+  if (!args || typeof args !== "object") return "";
+  const q = args.query ?? args.text ?? args.q;
+  return q == null ? "" : String(q).trim();
+}
+
+function rememberTriedQuery(gate, name, args) {
+  const q = queryOf(args);
+  if (!gate || !q) return;
+  if (!(gate.triedQueriesByTool instanceof Map)) gate.triedQueriesByTool = new Map();
+  let set = gate.triedQueriesByTool.get(name);
+  if (!(set instanceof Set)) {
+    set = new Set();
+    gate.triedQueriesByTool.set(name, set);
+  }
+  set.add(q);
+}
+
+function recordDigest(gate, { name, sig, args, content }) {
+  if (!gate) return extractToolDigest(content);
+  const digest = extractToolDigest(content);
+  const entry = {
+    tool: name,
+    argsPreview: argsPreview(args),
+    summary: digest.summary,
+    handle: digest.handle,
+  };
+  if (!(gate.resultDigest instanceof Map)) gate.resultDigest = new Map();
+  gate.resultDigest.set(sig, entry);
+  if (!Array.isArray(gate.digestLedger)) gate.digestLedger = [];
+  const idx = gate.digestLedger.findIndex((row) => row.sig === sig);
+  const ledgerRow = { sig, ...entry };
+  if (idx >= 0) gate.digestLedger[idx] = ledgerRow;
+  else {
+    gate.digestLedger.push(ledgerRow);
+    if (gate.digestLedger.length > DIGEST_LEDGER_CAP) gate.digestLedger.shift();
+  }
+  return digest;
+}
+
+export function formatGateDigestLedger(gate, maxChars = 2400) {
+  const rows = Array.isArray(gate?.digestLedger) ? gate.digestLedger : [];
+  if (!rows.length) return "";
+  const lines = ["已取得的工具摘要（请基于这些证据作答，不要再重复同一检索）："];
+  rows.forEach((row, i) => {
+    const handle = row.handle ? ` Handle=${row.handle}` : "";
+    lines.push(`${i + 1}. ${row.tool} ${row.argsPreview || ""} — ${row.summary || "（无摘要）"}${handle}`);
+  });
+  return clip(lines.join("\n"), maxChars);
+}
+
+function triedQueryList(gate, name, limit = 10) {
+  const set = gate?.triedQueriesByTool instanceof Map ? gate.triedQueriesByTool.get(name) : null;
+  if (!(set instanceof Set) || !set.size) return [];
+  return [...set].slice(0, limit);
+}
+
+function digestReminder(gate, sig, name) {
+  const cached = gate?.resultDigest instanceof Map ? gate.resultDigest.get(sig) : null;
+  const tried = triedQueryList(gate, name);
+  const parts = [];
+  if (cached?.summary) parts.push(`上次结果摘要：${cached.summary}`);
+  if (cached?.handle) {
+    parts.push(`完整结果 Handle=${cached.handle}。可用 search_tool_artifact / read_tool_page 阅读，不要再跑同一参数。`);
+  }
+  if (tried.length) parts.push(`已尝试查询：${tried.join("、")}`);
+  return parts.join(" ");
+}
+
+function nextLookupAction(name) {
+  if (name === "search_history") {
+    return "下一步：用 search_tool_artifact 阅读已有归档，或扩大 days / 改用 search_bookmarks；若证据已够请直接作答。";
+  }
+  if (name === "search_bookmarks") {
+    return "下一步：改用 search_history、search_tool_artifact，或直接根据已有摘要作答。";
+  }
+  if (name === "web_search") {
+    return "下一步：用 extract_page 阅读已打开的搜索结果页，或直接根据已有摘要作答。";
+  }
+  return "下一步：基于已有结果作答，或改用阅读类工具查看归档。";
+}
+
+export function buildRepeatBlockMessage(gate, { name, sig, prior, args }) {
+  const reminder = digestReminder(gate, sig, name);
+  const query = queryOf(args);
+  const queryBit = query ? ` query=${JSON.stringify(query)}` : "";
+  return [
+    `已拦截重复工具调用：${name}${queryBit} 同样参数已执行 ${prior} 次。`,
+    reminder,
+    nextLookupAction(name),
+    "请基于已有结果作答，不要再打开目录或重复同一条命令。",
+  ].filter(Boolean).join(" ");
+}
+
+function markForceAnswer(gate, reason) {
+  if (!gate) return;
+  gate.forceAnswer = true;
+  if (!gate.forceAnswerReason) gate.forceAnswerReason = reason;
+}
+
+export function noteDuplicateBlock(gate, name) {
+  if (!gate) return;
+  gate.blockedRepeatTotal = (gate.blockedRepeatTotal || 0) + 1;
+  if (isLookupTool(name)) gate.blockedLookup = (gate.blockedLookup || 0) + 1;
+  const lookupTrip = (gate.blockedLookup || 0) >= BLOCKED_REPEAT_FORCE_LIMIT;
+  const lookupRepeatTrip = isLookupTool(name) && (gate.blockedRepeatTotal || 0) >= BLOCKED_REPEAT_FORCE_LIMIT;
+  if (lookupTrip || lookupRepeatTrip) markForceAnswer(gate, "repeat_tool_limit");
+}
+
+export function checkLookupBudget(gate, name, sig) {
+  if (!gate || !isLookupTool(name)) return "";
+  if (isHistoryLookupTool(name) && (gate.historyLookupCalls || 0) >= HISTORY_LOOKUP_LIMIT) {
+    markForceAnswer(gate, "history_lookup_limit");
+    return `已拦截：本轮历史/书签检索已 ${gate.historyLookupCalls} 次。${digestReminder(gate, sig, name)} 请基于已有摘要直接作答。`.replace(/\s+/g, " ").trim();
+  }
+  if (name === "web_search" && (gate.webSearchCalls || 0) >= WEB_SEARCH_LIMIT && !gate.readSinceLastWebSearch) {
+    markForceAnswer(gate, "web_search_limit");
+    return `已拦截：连续网页搜索已 ${gate.webSearchCalls} 次且未阅读结果页。${digestReminder(gate, sig, name)} 请 extract_page 阅读或直接作答。`.replace(/\s+/g, " ").trim();
+  }
+  return "";
+}
+
+function isProgressTool(name) {
+  return PROGRESS_READ_TOOLS.has(name) || MUTATING_TOOLS.has(name) || name === "open_tab" || name === "navigate_tab";
+}
+
+function isEmptyLookupResult(content) {
+  const text = String(content ?? "").trim();
+  if (!text || text === "[]" || text === "{}") return true;
+  if (/\breturned\s*[=:]\s*0\b/i.test(text) || /\b0 hits\b/i.test(text)) return true;
+  try {
+    const parsed = JSON.parse(text);
+    if (Array.isArray(parsed)) return parsed.length === 0;
+    if (parsed && typeof parsed === "object") {
+      if (parsed.returned === 0 || parsed.hits === 0 || parsed.count === 0) return true;
+      if (Array.isArray(parsed.results) && parsed.results.length === 0) return true;
+      if (Array.isArray(parsed.items) && parsed.items.length === 0) return true;
+    }
+  } catch {
+    /* plain text */
+  }
+  return false;
+}
+
+export function noteSuccessfulChromeTool(gate, { name, sig, args, content }) {
+  if (!gate) return;
+  const digest = recordDigest(gate, { name, sig, args, content });
+  rememberTriedQuery(gate, name, args);
+  if (isProgressTool(name)) {
+    gate.sameLookupToolRounds = 0;
+    gate.sameLookupToolName = "";
+    gate.emptyLookup = 0;
+    gate.readSinceLastWebSearch = true;
+  }
+  if (isHistoryLookupTool(name)) gate.historyLookupCalls = (gate.historyLookupCalls || 0) + 1;
+  if (name === "web_search") {
+    gate.webSearchCalls = (gate.webSearchCalls || 0) + 1;
+    gate.readSinceLastWebSearch = false;
+  }
+  if (!isLookupTool(name)) return;
+  if (isHistoryLookupTool(name) && isEmptyLookupResult(content)) {
+    gate.emptyLookup = (gate.emptyLookup || 0) + 1;
+    if (gate.emptyLookup >= EMPTY_LOOKUP_STREAK) markForceAnswer(gate, "empty_lookup_streak");
+    return;
+  }
+  if (!(gate.seenUrls instanceof Set)) gate.seenUrls = new Set();
+  const fresh = (digest.urls || []).filter((url) => !gate.seenUrls.has(url));
+  if (fresh.length) {
+    for (const url of fresh) gate.seenUrls.add(url);
+    gate.emptyLookup = 0;
+  }
+}
+
+function resultContent(row) {
+  return String(row?.content ?? "");
+}
+
+function isBlockedContent(content) {
+  return /已拦截/.test(String(content || ""));
+}
+
+export function finalizeChromeToolTurn(gate, { calls, results } = {}) {
+  if (!gate || !Array.isArray(calls) || !calls.length) return;
+  const rows = Array.isArray(results) ? results : [];
+  const blockedFlags = calls.map((_, i) => isBlockedContent(resultContent(rows[i])));
+  const allBlocked = blockedFlags.length === calls.length && blockedFlags.every(Boolean);
+  const allLookup = calls.every((c) => isLookupTool(c?.name));
+  if (allBlocked && allLookup) {
+    gate.consecutiveBlockedTurns = (gate.consecutiveBlockedTurns || 0) + 1;
+    if (gate.consecutiveBlockedTurns >= CONSECUTIVE_BLOCKED_TURNS_LIMIT) {
+      markForceAnswer(gate, "consecutive_blocked_turns");
+    }
+  } else {
+    gate.consecutiveBlockedTurns = 0;
+  }
+
+  const executed = [];
+  for (let i = 0; i < calls.length; i += 1) {
+    if (!rows[i] || blockedFlags[i]) continue;
+    executed.push(String(calls[i]?.name || ""));
+  }
+  if (executed.some((name) => isProgressTool(name))) {
+    gate.sameLookupToolRounds = 0;
+    gate.sameLookupToolName = "";
+    return;
+  }
+  const lookupExecuted = executed.filter((name) => isLookupTool(name));
+  if (lookupExecuted.length && lookupExecuted.length === executed.length && new Set(lookupExecuted).size === 1) {
+    const name = lookupExecuted[0];
+    if (gate.sameLookupToolName && gate.sameLookupToolName !== name) gate.sameLookupToolRounds = 1;
+    else gate.sameLookupToolRounds = (gate.sameLookupToolRounds || 0) + 1;
+    gate.sameLookupToolName = name;
+    if (gate.sameLookupToolRounds >= SAME_LOOKUP_TOOL_ROUNDS) markForceAnswer(gate, "same_lookup_rounds");
+  }
+}
+
+export function repeatLimitForTool(name) {
+  return HISTORY_LOOKUP_TOOLS.has(String(name || "")) ? REPEAT_LOOKUP_TOOL_LIMIT : REPEAT_TOOL_LIMIT;
 }
 
 export async function executeChromeToolCalls({
@@ -115,6 +403,7 @@ export async function executeChromeToolCalls({
             continue;
           }
         }
+        const sig = canonicalToolSignature(call.name, chromeCall.arguments);
         const prior = countCompletedToolRuns(history, call.name, chromeCall.arguments);
         const command = String(args?.command || "");
         const policy = call.name === "run_shell" ? shellPolicyBlock(command) : "";
@@ -126,9 +415,14 @@ export async function executeChromeToolCalls({
           call.name === "run_shell" && isCodeSearchCommand(command)
             ? countSimilarSearchRuns(history, command)
             : 0;
-        if (prior >= REPEAT_TOOL_LIMIT) {
+        const lookupBudget = checkLookupBudget(gate, call.name, sig);
+        if (prior >= repeatLimitForTool(call.name)) {
           ok = false;
-          content = `已拦截重复工具调用：${call.name} 同样参数已执行 ${prior} 次。请基于已有结果作答，不要再打开目录或重复同一条命令。`;
+          content = buildRepeatBlockMessage(gate, { name: call.name, sig, prior, args });
+          noteDuplicateBlock(gate, call.name);
+        } else if (lookupBudget) {
+          ok = false;
+          content = lookupBudget;
         } else if (policy) {
           ok = false;
           content = policy;
@@ -179,6 +473,7 @@ export async function executeChromeToolCalls({
             }
           }
         }
+        if (ok) noteSuccessfulChromeTool(gate, { name: call.name, sig, args, content });
         if (gate && (call.name === "read_tool_page" || call.name === "search_tool_artifact") && ok) {
           gate.archivedSearch = 0;
         }
@@ -211,6 +506,12 @@ export async function executeChromeToolCalls({
     });
     results.push({ toolCallId: call.toolCallId, name: call.name, ok, content });
     history.push({ role: "tool", tool_call_id: call.toolCallId, content });
+  }
+  if (!signal?.aborted) {
+    finalizeChromeToolTurn(gate, {
+      calls: (toolCalls || []).map((c) => ({ name: c.name })),
+      results,
+    });
   }
   return results;
 }

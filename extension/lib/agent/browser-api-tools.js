@@ -191,7 +191,7 @@ export function createBrowserApiTools(ctx, { resolveTabId, api = globalThis.chro
     },
     {
       name: "recently_closed_tabs",
-      description: "列出最近关闭的标签/窗口（可恢复）。用户说「刚才关掉的那个页面」时用。",
+      description: "列出最近关闭的标签/窗口（可恢复）。用户说「刚才关掉的那个页面」时用。只覆盖刚关闭的标签；更早访问过的页面请用 search_history。",
       parameters: obj({ limit: { type: "integer", description: "默认 10，最大 25" } }),
       async execute(args) {
         const denied = await ensureToolPermissions(["sessions"]);

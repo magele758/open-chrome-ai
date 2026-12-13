@@ -120,4 +120,24 @@ const historyTools = resolveActiveTools({
 const histNames = historyTools.map((t) => t.name);
 assert(histNames.includes("library_info"), "has library_info when previous history mentioned obsidian/授权");
 
+const priorVisit = resolveActiveTools({
+  userText: "我之前有个访问的网页，好像是个开源组织的，那个网站是什么",
+  tools: allTools,
+  hasVideo: false,
+});
+const priorNames = priorVisit.map((t) => t.name);
+assert(priorNames.includes("search_history"), "prior-visit query routes search_history");
+assert(priorNames.includes("search_bookmarks"), "prior-visit query routes search_bookmarks");
+
+const visitedEn = resolveActiveTools({
+  userText: "which site did I visited about sharing coding agents",
+  tools: allTools,
+  hasVideo: false,
+});
+assert(visitedEn.map((t) => t.name).includes("search_history"), "English visited routes search_history");
+
+assert(!readerNames.includes("search_history"), "plain reading does not load search_history");
+assert(!readerNames.includes("search_bookmarks"), "plain reading does not load search_bookmarks");
+assert(readerTools.length <= 13, "plain current-page query stays minimal");
+
 console.log("PASS test_tool_router.mjs");

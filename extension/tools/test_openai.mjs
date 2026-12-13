@@ -278,8 +278,10 @@ assert.equal(streamed.toolCalls.length, 0);
 assert.equal(tracked.readsAfterDone, 0, "must not reader.read() after [DONE]");
 
 const deltas = [];
+const toolReasoningDeltas = [];
 const toolCounts = [];
 globalThis.fetch = async () => sseResponse([
+  `data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: "先提取页面" } }] })}\n\n`,
   `data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ id: "c1", function: { name: "extract_page", arguments: "{" } }] } }] })}\n\n`,
   `data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ function: { arguments: '"tabId":123456}' } }] } }] })}\n\n`,
   `data: ${JSON.stringify({ choices: [{ finish_reason: "stop", delta: {} }] })}\n\n`,
@@ -289,6 +291,7 @@ globalThis.fetch = async () => sseResponse([
 const tooled = await withTimeout(
   streamTurn(model, {
     messages: [], tools: [{ type: "function", function: { name: "extract_page" } }],
+    onReasoningDelta: (delta) => toolReasoningDeltas.push(delta),
     onToolCallOutput: (tokens) => toolCounts.push(tokens),
   }, (d) => deltas.push(d)),
   400,
@@ -298,22 +301,43 @@ assert.equal(tooled.toolCalls.length, 1);
 assert.equal(tooled.toolCalls[0].name, "extract_page");
 assert.equal(tooled.toolCalls[0].arguments, '{"tabId":123456}');
 assert.equal(tooled.finishReason, "tool_calls");
-assert.deepEqual(deltas, [], "function args must not become answer text");
+assert.equal(tooled.content, "");
+assert.equal(tooled.reasoning, "先提取页面");
+assert.deepEqual(deltas, []);
+assert.deepEqual(toolReasoningDeltas, ["先提取页面"]);
 assert.deepEqual(toolCounts, [estimateTokens("extract_page{"), estimateTokens('extract_page{"tabId":123456}')]);
 assert.equal(tooled.usage.completionTokens, 15);
 assert.equal(tooled.outputTokensEstimated, false);
 
-const thoughtDeltas = [];
-globalThis.fetch = async () => sseResponse([
+const thoughtFrames = [
   `data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: "先看" } }] })}\n\n`,
   `data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: "标题" } }] })}\n\n`,
   `data: ${JSON.stringify({ choices: [{ finish_reason: "stop", delta: {} }] })}\n\n`,
   "data: [DONE]\n\n",
-]);
-const thought = await streamTurn(model, { messages: [] }, (d) => thoughtDeltas.push(d));
-assert.equal(thought.content, "先看标题");
-assert.deepEqual(thoughtDeltas, ["先看", "标题"]);
-assert.equal(thought.outputTokensEstimated, true);
+];
+for (const optIn of [false, true]) {
+  globalThis.fetch = async () => sseResponse(thoughtFrames);
+  const textDeltas = [];
+  const reasoningDeltas = [];
+  const input = { messages: [] };
+  if (optIn) input.onReasoningDelta = (delta) => reasoningDeltas.push(delta);
+  const thought = await streamTurn(model, input, (delta) => textDeltas.push(delta));
+  assert.equal(thought.content, "");
+  assert.equal(thought.reasoning, "先看标题");
+  assert.deepEqual(textDeltas, []);
+  assert.deepEqual(reasoningDeltas, optIn ? ["先看", "标题"] : []);
+  assert.equal(thought.usage.completionTokens, estimateTokens("先看标题"));
+  assert.equal(thought.outputTokensEstimated, true);
+
+  globalThis.fetch = async () => sseResponse(proseFrames);
+  textDeltas.length = 0;
+  reasoningDeltas.length = 0;
+  const prose = await streamTurn(model, input, (delta) => textDeltas.push(delta));
+  assert.equal(prose.content, "Intro document");
+  assert.equal(prose.reasoning, "scratchdraftprivatelast");
+  assert.deepEqual(textDeltas, ["Intro", " document"]);
+  assert.deepEqual(reasoningDeltas, optIn ? ["scratch", "draft", "private", "last"] : []);
+}
 
 globalThis.fetch = async () => Response.json({
   choices: [{ message: { content: "非流式正文" }, finish_reason: "stop" }],
@@ -354,6 +378,32 @@ globalThis.fetch = async () => new Response(JSON.stringify({
   assert.equal(rawJson.content, "");
   assert.equal(rawJson.reasoning, "原始推理");
   assert.deepEqual(reasoningDeltas, ["原始推理"]);
+}
+
+for (const noBody of [false, true]) {
+  globalThis.fetch = async () => {
+    const response = Response.json({
+      choices: [{ message: { content: [
+        "公开",
+        { type: "text", text: "正文" },
+        { type: "thinking", thinking: "私有" },
+        { type: "reasoning", text: "推理" },
+      ] }, finish_reason: "stop" }],
+    });
+    if (noBody) Object.defineProperty(response, "body", { value: null });
+    return response;
+  };
+  const textDeltas = [];
+  const reasoningDeltas = [];
+  const mixed = await streamTurn(model, {
+    messages: [],
+    onReasoningDelta: (delta) => reasoningDeltas.push(delta),
+  }, (delta) => textDeltas.push(delta));
+  assert.equal(mixed.content, "公开正文");
+  assert.equal(mixed.reasoning, "私有推理");
+  assert.deepEqual(textDeltas, ["公开正文"]);
+  assert.deepEqual(reasoningDeltas, ["私有推理"]);
+  assert.equal(mixed.usage.completionTokens, estimateTokens("公开正文") + estimateTokens("私有推理"));
 }
 
 const localModel = { baseUrl: "http://127.0.0.1:3425/v1", model: "auto/gpt-6.1-sol" };

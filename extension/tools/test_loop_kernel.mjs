@@ -1,7 +1,18 @@
 import assert from "node:assert/strict";
-import { createKernelAgentLoop, LOOP_ENGINE_ID, resolveMaxTurns, MAX_TURNS } from "../lib/agent/loop-kernel.js";
+import {
+  CHROME_LAST_TURN_FALLBACK,
+  CHROME_LAST_TURN_NUDGE,
+  createKernelAgentLoop,
+  LOOP_ENGINE_ID,
+  MAX_TURNS,
+  resolveMaxTurns,
+} from "../lib/agent/loop-kernel.js";
 import { createAgentLoop } from "../lib/agent/loop.js";
 import { estimateTokens } from "../lib/openai.js";
+
+function countLastTurnNudges(messages) {
+  return messages.map((m) => m.content).join("\n").split(CHROME_LAST_TURN_NUDGE).length - 1;
+}
 
 const events = [];
 const modelOutput = [];
@@ -96,6 +107,8 @@ const boundary = createKernelAgentLoop({
       assert.ok(messages.every((m) => m.role !== "tool" && !m.tool_calls));
       assert.ok(messages.some((m) => String(m.content).includes("ARTICLE_EVIDENCE_2")));
       assert.match(messages.at(-1).content, /最后一轮/);
+      assert.equal(countLastTurnNudges(messages), 1);
+      assert.match(messages.at(-1).content, /工具结果摘要[\s\S]*ARTICLE_EVIDENCE_2/);
       return { content: "Summary from the available evidence.", usage: { promptTokens: 10, completionTokens: 5 } };
     },
   },
@@ -143,7 +156,7 @@ const uncapped = createKernelAgentLoop({
       uncappedCalls += 1;
       if (uncappedCalls < 15) {
         assert.ok(tools.length, "unlimited must keep tools open");
-        return { content: "", toolCalls: [{ id: `u${uncappedCalls}`, name: "extract_page", arguments: "{}" }] };
+        return { content: "", toolCalls: [{ id: `u${uncappedCalls}`, name: "extract_page", arguments: JSON.stringify({ page: uncappedCalls }) }] };
       }
       return { content: "done after 15", toolCalls: [] };
     },
@@ -247,6 +260,227 @@ assert.ok(!JSON.stringify(seenTools).includes("bash"));
 assert.ok(!JSON.stringify(seenTools).includes("browser_"));
 console.log("PASS kernel exposes only chrome host tools");
 
+function modelCall(id, name, args = {}) {
+  return { id, name, arguments: JSON.stringify(args) };
+}
+
+function exposedNames(tools) {
+  return tools.map((t) => t.function.name).sort();
+}
+
+{
+  const requests = [];
+  const executed = [];
+  let unlocked = false;
+  const requestToolsets = {
+    name: "request_toolsets",
+    async execute() {
+      unlocked = true;
+      return "Research toolset enabled.";
+    },
+  };
+  const expanded = {
+    name: "research_tool",
+    async execute() {
+      executed.push("expanded");
+      return "RESEARCH";
+    },
+  };
+  const old = {
+    name: "legacy_research",
+    async execute() {
+      executed.push("history");
+      return "LEGACY";
+    },
+  };
+  const dormant = Array.from({ length: 103 }, (_, i) => ({ name: `dormant_${i}`, execute: async () => "unused" }));
+  const scoped = await createKernelAgentLoop({
+    maxTurns: 5,
+    systemPrompt: "test",
+    get tools() { return unlocked ? [requestToolsets, expanded] : [requestToolsets]; },
+    allTools: [requestToolsets, expanded, old, ...dormant],
+    model: {
+      async runTurn({ messages, tools }) {
+        requests.push({ messages, names: exposedNames(tools) });
+        if (requests.length === 1) return { toolCalls: [modelCall("enable-research", "request_toolsets")] };
+        if (requests.length === 2) return { toolCalls: [modelCall("historical-tool", old.name), modelCall("expanded-tool", expanded.name)] };
+        return { content: "Scope preserved." };
+      },
+    },
+  }).run("Follow up", { history: [
+    { role: "user", content: "Earlier request" },
+    {
+      role: "assistant",
+      content: "",
+      tool_calls: [{ id: "old-call", type: "function", function: { name: old.name, arguments: "{}" } }],
+    },
+    { role: "tool", tool_call_id: "old-call", content: "EARLIER_RESEARCH" },
+  ] });
+  assert.deepEqual(requests.map((r) => r.names), [
+    ["legacy_research", "request_toolsets"],
+    ["legacy_research", "request_toolsets", "research_tool"],
+    ["legacy_research", "request_toolsets", "research_tool"],
+  ]);
+  assert.ok(requests[0].messages.some((m) => m.tool_calls?.some((c) => c.id === "old-call" && c.function.name === old.name)));
+  assert.ok(requests[0].messages.some((m) => m.role === "tool" && m.tool_call_id === "old-call" && m.content === "EARLIER_RESEARCH"));
+  assert.deepEqual(executed.sort(), ["expanded", "history"]);
+  assert.equal(scoped.text, "Scope preserved.");
+}
+console.log("PASS kernel scopes declarations to active tools and prior calls");
+
+function qwenToolCall(name, query) {
+  return `<tool_call>\n<function=${name}>\n<parameter=query>${query}</parameter>\n</function>\n</tool_call>`;
+}
+
+{
+  const calls = [];
+  const completed = [];
+  const firstCall = qwenToolCall("search_history", "first");
+  const secondCall = qwenToolCall("search_history", "second");
+  let turns = 0;
+  const salvaged = await createKernelAgentLoop({
+    maxTurns: 5,
+    systemPrompt: "test",
+    tools: [{
+      name: "search_history",
+      async execute(args) {
+        calls.push(args);
+        return `EVIDENCE:${args.query}`;
+      },
+    }],
+    model: {
+      async runTurn({ messages }) {
+        turns += 1;
+        if (turns === 1) return { content: `Checking history.\n${firstCall}`, toolCalls: [] };
+        if (turns === 2) return { reasoning: `Checking another source.\n${firstCall}\n${secondCall}`, toolCalls: [] };
+        const toolResults = messages.filter((m) => m.role === "tool").map((m) => m.content);
+        assert.equal(toolResults[0], "EVIDENCE:first");
+        assert.match(toolResults[1], /已拦截重复/);
+        assert.equal(toolResults[2], "EVIDENCE:second", "a fresh call is allowed in a mixed batch");
+        return { content: "Found both records." };
+      },
+    },
+  }).run("Find the records", { onEvent: (event) => { if (event.type === "model_done") completed.push(event); } });
+  assert.deepEqual(calls, [{ query: "first" }, { query: "second" }]);
+  assert.equal(salvaged.text, "Found both records.");
+  assert.equal(completed[0].content.trim(), "Checking history.");
+  assert.equal(completed[1].reasoning.trim(), "Checking another source.");
+  const resultIds = salvaged.history.filter((m) => m.role === "tool").map((m) => m.tool_call_id);
+  assert.equal(new Set(resultIds).size, 3, "separate salvaged turns have distinct tool call IDs");
+}
+
+for (const [kind, content] of [
+  ["unknown", `Safe answer.\n${qwenToolCall("inactive_lookup", "unknown")}`],
+  ["fenced", `Example:\n\`\`\`xml\n${qwenToolCall("search_history", "example")}\n\`\`\``],
+  ["unclosed", `${qwenToolCall("search_history", "first")}\n<tool_call>\n<function=search_history>`],
+  ["partial tag", "Checking the result. <tool_call"],
+]) {
+  let executions = 0;
+  let turns = 0;
+  const active = { name: "search_history", execute: async () => { executions += 1; return "unexpected"; } };
+  const inactive = { ...active, name: "inactive_lookup" };
+  const rejected = await createKernelAgentLoop({
+    maxTurns: 5,
+    systemPrompt: "test",
+    tools: [active],
+    allTools: [active, inactive],
+    model: { async runTurn() { return { content: ++turns === 1 ? content : "Safe answer.", toolCalls: [] }; } },
+  }).run("Answer safely");
+  assert.equal(executions, 0, `${kind} markup must not execute`);
+  assert.ok(rejected.history.every((m) => !m.tool_calls), `${kind} markup must not become a structured call`);
+  assert.equal(rejected.text.trim(), "Safe answer.");
+  if (kind === "unknown") {
+    assert.equal(turns, 1, "unknown complete markup is stripped without another model request");
+  }
+}
+
+{
+  let executions = 0;
+  const requests = [];
+  const duplicate = qwenToolCall("search_history", "same query");
+  const forced = await createKernelAgentLoop({
+    maxTurns: 6,
+    systemPrompt: "test",
+    tools: [{ name: "search_history", execute: async () => { executions += 1; return "FIRST_RESULT"; } }],
+    model: {
+      async runTurn({ messages, tools }) {
+        requests.push({ messages, names: exposedNames(tools) });
+        if (requests.length === 1) return { toolCalls: [modelCall("search-once", "search_history", { query: "same query", maxResults: 20 })] };
+        if (requests.length === 2) return { content: duplicate, toolCalls: [] };
+        return {
+          content: `Answer from evidence.\n${qwenToolCall("search_history", "fresh query")}`,
+          reasoning: `Evidence is sufficient.\n${qwenToolCall("search_history", "another query")}`,
+          toolCalls: [],
+        };
+      },
+    },
+  }).run("Search once");
+  assert.deepEqual(requests.map((r) => r.names), [["search_history"], ["search_history"], []]);
+  assert.equal(executions, 1);
+  assert.equal(forced.history.filter((m) => m.role === "tool").length, 1, "repeat-blocked XML was dropped before tool execution");
+  assert.ok(forced.traceSteps.some((step) => step.forceAnswerReason === "leaked_repeat_tool"));
+  assert.equal(forced.text.trim(), "Answer from evidence.");
+  assert.equal(forced.reasoning.trim(), "Evidence is sufficient.");
+  assert.match(requests.at(-1).messages.at(-1).content, /工具结果摘要[\s\S]*FIRST_RESULT/);
+}
+console.log("PASS kernel salvages active Qwen tools and rejects unsafe or blocked markup");
+
+{
+  const seen = [];
+  const plans = ["Checking  the same evidence.", "Checking\n the same evidence.", "Checking the same evidence. "];
+  const repeated = await createKernelAgentLoop({
+    maxTurns: 10,
+    systemPrompt: "test",
+    tools: [
+      { name: "web_search", execute: async () => "https://example.test/result" },
+      { name: "collect_evidence", execute: async () => "EVIDENCE" },
+    ],
+    model: {
+      async runTurn({ tools }) {
+        const turn = seen.length;
+        seen.push(exposedNames(tools));
+        if (turn >= plans.length) return { content: "Here is the evidence." };
+        const calls = [
+          modelCall(`web-${turn}`, "web_search", turn === 1 ? { newTab: true, query: "topic" } : { query: "topic" }),
+          modelCall(`collect-${turn}`, "collect_evidence", turn === 1 ? { page: 1, key: "topic" } : { key: "topic", page: 1 }),
+        ];
+        return { content: plans[turn], toolCalls: turn === 1 ? calls.reverse() : calls };
+      },
+    },
+  }).run("Collect evidence");
+  assert.deepEqual(seen.map((names) => names.length), [2, 2, 2, 0]);
+  assert.ok(repeated.traceSteps.some((step) => step.forceAnswerReason === "verbatim_repetition"));
+  assert.equal(repeated.text, "Here is the evidence.");
+}
+
+{
+  let executions = 0;
+  const seen = [];
+  const blockedLookup = await createKernelAgentLoop({
+    maxTurns: 10,
+    systemPrompt: "test",
+    tools: [{ name: "search_history", execute: async ({ query }) => { executions += 1; return `MATCH:${query}`; } }],
+    model: {
+      async runTurn({ tools }) {
+        const turn = seen.length;
+        seen.push(exposedNames(tools));
+        if (turn === 0) return { toolCalls: [modelCall("first-a", "search_history", { query: "a" }), modelCall("first-b", "search_history", { query: "b" })] };
+        if (turn <= 2) {
+          const query = turn === 1 ? "a" : "b";
+          return { content: `Checking ${query} again.`, toolCalls: [modelCall(`repeat-${turn}`, "search_history", { query })] };
+        }
+        return { content: "Both records are already available." };
+      },
+    },
+  }).run("Find both records");
+  assert.deepEqual(seen.map((names) => names.length), [1, 1, 1, 0]);
+  assert.equal(executions, 2);
+  assert.equal(blockedLookup.history.filter((m) => m.role === "tool" && /已拦截重复/.test(m.content)).length, 2);
+  assert.ok(blockedLookup.traceSteps.some((step) => step.forceAnswerReason === "consecutive_blocked_turns"));
+  assert.equal(blockedLookup.text, "Both records are already available.");
+}
+console.log("PASS kernel closes tools after verbatim repetition or consecutive blocked lookup turns");
+
 const distillStillWorks = createAgentLoop({
   maxTurns: 1,
   systemPrompt: "test",
@@ -289,3 +523,63 @@ console.log("PASS original distill loop still available");
   assert.equal(calls, 3, "one call plus two automatic retries");
   console.log("PASS empty-reply recovery reaches the model and ends as empty_assistant");
 }
+
+for (const { name, wrapText, wrapError, valid } of [
+  { name: "answer", wrapText: "Answer based on the saved evidence.", valid: true },
+  { name: "blank", wrapText: "  ", valid: false },
+  { name: "leaked markup", wrapText: `Possible answer.\n${qwenToolCall("extract_page", "again")}`, valid: false },
+  { name: "provider error", wrapError: new Error("Provider connection failed during wrap-up."), valid: false },
+]) {
+  const requests = [];
+  const events = [];
+  let executions = 0;
+  const wrapped = await createKernelAgentLoop({
+    maxTurns: 8,
+    systemPrompt: "test",
+    tools: [{ name: "extract_page", execute: async () => { executions += 1; return "SAVED_EVIDENCE"; } }],
+    model: {
+      async runTurn({ messages, tools }) {
+        requests.push({ messages, names: exposedNames(tools) });
+        if (requests.length === 1) {
+          return { content: "I will read the page.", toolCalls: [modelCall("wrap-evidence", "extract_page")] };
+        }
+        if (tools.length) return { content: "", toolCalls: [], finishReason: "stop" };
+        if (wrapError) throw wrapError;
+        return { content: wrapText, toolCalls: [], finishReason: "stop" };
+      },
+    },
+  }).run("Summarize the page", { onEvent: (event) => events.push(event) });
+
+  assert.deepEqual(requests.map((r) => r.names.length), [1, 1, 1, 1, 0], `${name}: exactly one additional tool-less call`);
+  const wrapRequest = requests.at(-1).messages;
+  assert.ok(wrapRequest.every((m) => m.role !== "tool" && !m.tool_calls));
+  assert.ok(wrapRequest.some((m) => m.role === "user" && String(m.content).includes("SAVED_EVIDENCE")));
+  assert.match(wrapRequest.at(-1).content, /工具结果摘要[\s\S]*SAVED_EVIDENCE/);
+  assert.equal(countLastTurnNudges(wrapRequest), 1);
+  assert.equal(executions, 1);
+  assert.equal(wrapped.reason, valid ? "stop" : "empty_assistant");
+  assert.equal(wrapped.wrapUp, valid);
+  assert.equal(wrapped.text, valid ? wrapText : CHROME_LAST_TURN_FALLBACK);
+  assert.deepEqual(events.filter((e) => e.type === "ended").map((e) => e.reason), [wrapped.reason]);
+  assert.equal(events.at(-1).lastText, wrapped.text);
+  if (valid) assert.equal(wrapped.history.at(-1).content, wrapText);
+}
+
+{
+  let turns = 0;
+  const providerError = new Error("Provider connection failed during a model turn.");
+  const errorAfterTool = createKernelAgentLoop({
+    maxTurns: 8,
+    systemPrompt: "test",
+    tools: [{ name: "extract_page", execute: async () => "SAVED_EVIDENCE" }],
+    model: {
+      async runTurn() {
+        if (++turns === 1) return { toolCalls: [modelCall("before-error", "extract_page")] };
+        throw providerError;
+      },
+    },
+  });
+  await assert.rejects(errorAfterTool.run("Summarize the page"), (error) => error === providerError);
+  assert.equal(turns, 2, "an unrelated provider error does not trigger overflow recovery or wrap-up");
+}
+console.log("PASS kernel uses one tool-less wrap-up after tool results and never delivers tool-turn planning");

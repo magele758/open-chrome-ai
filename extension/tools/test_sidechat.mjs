@@ -464,6 +464,44 @@ import { installMemoryIndexedDB } from "./idb_mem.mjs";
   assert.equal(document.getElementById("sc-header-count").textContent, "");
   assert.equal(document.querySelectorAll("#msgs mark.sc-anchor").length, 0);
   renderMessages();
+
+  const { sendSideChatTurn, distillSideChatNote } = await import("../sidepanel/sidechat-runner.js");
+  const reasonPayloads = [];
+  globalThis.fetch = async (_url, opts) => {
+    const payload = JSON.parse(opts.body);
+    reasonPayloads.push(payload);
+    if (reasonPayloads.length === 1) {
+      return Response.json({
+        choices: [{
+          message: { content: "", reasoning_content: "先把旁注问题想清楚。" },
+          finish_reason: "stop",
+        }],
+        usage: { prompt_tokens: 8, completion_tokens: 4, total_tokens: 12 },
+      });
+    }
+    return Response.json({
+      choices: [{ message: { content: "第二次给出正文。" }, finish_reason: "stop" }],
+      usage: { prompt_tokens: 9, completion_tokens: 4, total_tokens: 13 },
+    });
+  };
+  const reasonChat = createSideChat({
+    forkType: "message",
+    parentMessageId: "b2",
+    anchor: { quoteText: "全新的回复内容", status: "attached" },
+  });
+  assert.ok(reasonChat, "creates a side chat for the reasoning-only case");
+  await sendSideChatTurn(reasonChat.id, "只思考一下");
+  const reasonBot = reasonChat.messages.find((message) => message.role === "bot");
+  assert.equal(reasonBot.text, "（已完成思考，未输出进一步正文）");
+  assert.equal(reasonBot.error, true, "reasoning-only placeholder is not an answer");
+  assert.match(reasonBot.thinking || "", /先把旁注问题想清楚/);
+  await assert.rejects(() => distillSideChatNote(reasonChat.id), /至少完成一轮/);
+  await sendSideChatTurn(reasonChat.id, "请给正文");
+  const replayed = reasonPayloads[1].messages
+    .filter((message) => message.role === "assistant")
+    .map((message) => String(message.content));
+  assert.equal(replayed.some((text) => text.includes("已完成思考")), false, "placeholder is not sent on the next turn");
+  assert.ok(reasonChat.messages.some((message) => message.role === "bot" && !message.error && message.text.includes("第二次给出正文")));
 }
 
 console.log("PASS sidechat");

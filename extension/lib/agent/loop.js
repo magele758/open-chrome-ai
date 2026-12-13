@@ -12,9 +12,9 @@ import {
   ARCHIVE_SEARCH_STREAK,
   BLOCKED_SHELL_STREAK,
   DIR_BROWSE_LIMIT,
-  REPEAT_TOOL_LIMIT,
   SEARCH_SHELL_LIMIT,
   SIMILAR_SEARCH_LIMIT,
+  canonicalToolSignature,
   countCodeSearchRuns,
   countCompletedToolRuns,
   countDirectoryBrowseRuns,
@@ -23,6 +23,16 @@ import {
   isDirectoryBrowseCommand,
   shellPolicyBlock,
 } from "./shell-policy.js";
+import {
+  buildRepeatBlockMessage,
+  checkLookupBudget,
+  createChromeToolGate,
+  finalizeChromeToolTurn,
+  formatGateDigestLedger,
+  noteDuplicateBlock,
+  noteSuccessfulChromeTool,
+  repeatLimitForTool,
+} from "./chrome-loop-tools.js";
 import { debugLog } from "../debug-log.js";
 
 export const MAX_TURNS = 12;
@@ -51,7 +61,7 @@ async function runLoop(host, userText, options) {
   const budget = host.charBudget || CHAR_BUDGET;
   const maxTurns = resolveMaxTurns(host.maxTurns);
   const sessionId = options.sessionId || host.sessionId || "default";
-  const gate = { forceAnswer: false, blockedShell: 0, archivedSearch: 0 };
+  const gate = createChromeToolGate();
 
   let history = cloneHistory(options.history || []);
   if (!options.resume) {
@@ -128,9 +138,14 @@ async function runLoop(host, userText, options) {
     // Reserve the last call for a user-facing answer, never another tool batch.
     // Plain messages avoid providers rejecting historical tools without schemas.
     const packed = [{ role: "system", content: host.systemPrompt }, ...packedHist.messages];
+    const digestLedger = gate.forceAnswer ? formatGateDigestLedger(gate) : "";
+    const lastTurnNudge = [
+      "这是本次任务的最后一轮，工具已关闭。请基于已取得的正文和工具结果直接回答用户；明确说明未读取或未完成的部分。不要编造内容，不要继续规划、承诺稍后读取或声称未完成的操作成功。",
+      digestLedger,
+    ].filter(Boolean).join("\n\n");
     const modelMessages = finalTurn ? [
       ...withoutToolCalls(packed),
-      { role: 'system', content: '这是本次任务的最后一轮，工具已关闭。请基于已取得的正文和工具结果直接回答用户；明确说明未读取或未完成的部分。不要编造内容，不要继续规划、承诺稍后读取或声称未完成的操作成功。' },
+      { role: 'system', content: lastTurnNudge },
     ] : packed;
 
     let result;
@@ -219,8 +234,9 @@ async function runLoop(host, userText, options) {
     });
 
     if (finalTurn && (result.toolCalls?.length || !result.content?.trim())) {
+      const ledger = gate.forceAnswer ? formatGateDigestLedger(gate) : "";
       result.content = gate.forceAnswer
-        ? "已停止继续扫目录或重复同一条命令。请基于已有读取结果作答；细节可在 Trace 中查看。"
+        ? `已停止继续扫目录或重复同一条命令。请基于已有读取结果作答；细节可在 Trace 中查看。${ledger ? `\n${ledger}` : ""}`
         : "本次读取已达到轮次上限，尚未得到可交付的完整回答。请重试；已完成的读取和失败原因可在 Trace 中查看。";
       lastText = result.content;
     }
@@ -276,13 +292,16 @@ function withoutToolCalls(messages) {
 }
 
 async function appendToolResults(host, calls, history, signal, onEvent, checkpoint, sessionId = "default", traceSteps = [], gate = null, turn = 0) {
+  const turnResults = [];
   for (const call of calls) {
     if (signal?.aborted) return true;
     const drained = await runToolList(host, [call], signal, onEvent, sessionId, traceSteps, history, gate, turn);
     history.push(...drained.results);
+    turnResults.push(...drained.results);
     checkpoint();
     if (drained.aborted) return true;
   }
+  finalizeChromeToolTurn(gate, { calls, results: turnResults });
   return false;
 }
 
@@ -337,6 +356,7 @@ async function runToolList(host, calls, signal, onEvent, sessionId = "default", 
             continue;
           }
         }
+        const sig = canonicalToolSignature(call.name, call.arguments);
         const prior = countCompletedToolRuns(history, call.name, call.arguments);
         const command = String(args?.command || "");
         const policy = call.name === "run_shell" ? shellPolicyBlock(command) : "";
@@ -349,9 +369,14 @@ async function runToolList(host, calls, signal, onEvent, sessionId = "default", 
         const similarSearch = call.name === "run_shell" && isCodeSearchCommand(command)
           ? countSimilarSearchRuns(history, command)
           : 0;
-        if (prior >= REPEAT_TOOL_LIMIT) {
+        const lookupBudget = checkLookupBudget(gate, call.name, sig);
+        if (prior >= repeatLimitForTool(call.name)) {
           ok = false;
-          content = `已拦截重复工具调用：${call.name} 同样参数已执行 ${prior} 次。请基于已有结果作答，不要再打开目录或重复同一条命令。`;
+          content = buildRepeatBlockMessage(gate, { name: call.name, sig, prior, args });
+          noteDuplicateBlock(gate, call.name);
+        } else if (lookupBudget) {
+          ok = false;
+          content = lookupBudget;
         } else if (policy) {
           ok = false;
           content = policy;
@@ -404,6 +429,7 @@ async function runToolList(host, calls, signal, onEvent, sessionId = "default", 
             }
           }
         }
+        if (ok) noteSuccessfulChromeTool(gate, { name: call.name, sig, args, content });
         if (gate && (call.name === "read_tool_page" || call.name === "search_tool_artifact") && ok) {
           gate.archivedSearch = 0;
         }

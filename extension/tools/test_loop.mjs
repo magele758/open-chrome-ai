@@ -1,4 +1,5 @@
 import { createAgentLoop, resolveMaxTurns, MAX_TURNS } from "../lib/agent/loop.js";
+import { canonicalToolSignature, HISTORY_LOOKUP_LIMIT } from "../lib/agent/shell-policy.js";
 
 const events = [];
 const loop = createAgentLoop({
@@ -265,3 +266,261 @@ const diverse = await createAgentLoop({
 assert.equal(diverseExec, 4, "fifth distinct rg must not execute");
 assert.ok(diverse.history.some((m) => /代码搜索已/.test(m.content || "")));
 console.log("PASS code search budget");
+
+assert.equal(
+  canonicalToolSignature("search_history", '{"query":"w"}'),
+  canonicalToolSignature("search_history", '{"query":"w","maxResults":20}'),
+);
+assert.equal(
+  canonicalToolSignature("search_history", '{"maxResults":20,"query":"w","days":7}'),
+  canonicalToolSignature("search_history", '{"query":"w"}'),
+);
+assert.notEqual(
+  canonicalToolSignature("search_history", '{"query":"w","maxResults":30}'),
+  canonicalToolSignature("search_history", '{"query":"w"}'),
+);
+assert.equal(
+  canonicalToolSignature("web_search", '{"text":"cats","newTab":true}'),
+  canonicalToolSignature("web_search", '{"text":"cats"}'),
+);
+console.log("PASS canonical lookup signatures drop defaults and sort keys");
+
+{
+  let histExec = 0;
+  let histTurns = 0;
+  let sawForceClose = false;
+  const historyHit = JSON.stringify([
+    { title: "funstuie-bit/neonstartv", url: "https://github.com/funstuie-bit/neonstartv" },
+  ]);
+  const zombie = await createAgentLoop({
+    maxTurns: 0,
+    systemPrompt: "test",
+    tools: [{
+      name: "search_history",
+      execute: async () => {
+        histExec += 1;
+        return historyHit;
+      },
+    }],
+    model: {
+      async runTurn({ tools, messages }) {
+        histTurns += 1;
+        assert.ok(histTurns <= 5, "Trace 2 zombie loop must stop within 2-3 blocked turns");
+        if (!tools.length) {
+          sawForceClose = true;
+          const blob = messages.map((m) => String(m.content || "")).join("\n");
+          assert.match(blob, /neonstartv|已取得的工具摘要|上次结果摘要/);
+          return { content: "近 7 天历史命中 neonstartv", toolCalls: [] };
+        }
+        return {
+          content: "",
+          toolCalls: [{
+            id: `zh${histTurns}`,
+            name: "search_history",
+            arguments: JSON.stringify({ query: "w", maxResults: 30 }),
+          }],
+        };
+      },
+    },
+  }).run("找回共享 coding-agent 研究的网站");
+  assert.equal(histExec, 1, "identical history lookup must not re-execute");
+  assert.equal(sawForceClose, true);
+  assert.ok(histTurns <= 4, `forceAnswer should close tools by turn 4, got ${histTurns}`);
+  const blocked = zombie.history.filter((m) => m.role === "tool" && /已拦截重复工具调用/.test(m.content || ""));
+  assert.ok(blocked.length >= 1);
+  assert.match(blocked[0].content, /上次结果摘要/);
+  assert.match(blocked[0].content, /neonstartv/);
+  assert.match(zombie.text, /neonstartv/);
+  console.log("PASS Trace 2 repeated search_history digest + forceAnswer");
+}
+
+{
+  let canonExec = 0;
+  let canonTurns = 0;
+  const canon = await createAgentLoop({
+    maxTurns: 0,
+    systemPrompt: "test",
+    tools: [{
+      name: "search_history",
+      execute: async () => {
+        canonExec += 1;
+        return JSON.stringify([{ title: "CanonHit", url: "https://example.com/canon" }]);
+      },
+    }],
+    model: {
+      async runTurn({ tools }) {
+        canonTurns += 1;
+        if (!tools.length) return { content: "canon done", toolCalls: [] };
+        const args = canonTurns === 1
+          ? { query: "w" }
+          : { query: "w", maxResults: 20 };
+        return {
+          content: "",
+          toolCalls: [{ id: `cn${canonTurns}`, name: "search_history", arguments: JSON.stringify(args) }],
+        };
+      },
+    },
+  }).run("canonical");
+  assert.equal(canonExec, 1, '{"query":"w"} and default maxResults:20 must share a signature');
+  assert.ok(canon.history.some((m) => m.role === "tool" && /已拦截重复工具调用/.test(m.content || "")));
+  console.log("PASS canonical signature blocks default maxResults replay");
+}
+
+{
+  let budgetExec = 0;
+  let budgetTurns = 0;
+  let budgetClosed = false;
+  const budget = await createAgentLoop({
+    maxTurns: 0,
+    systemPrompt: "test",
+    tools: [{
+      name: "search_history",
+      execute: async (args) => {
+        budgetExec += 1;
+        return JSON.stringify([{ title: `hit-${args.query}`, url: `https://example.com/${args.query}` }]);
+      },
+    }],
+    model: {
+      async runTurn({ tools }) {
+        budgetTurns += 1;
+        assert.ok(budgetTurns < 8, "history lookup budget must not spin");
+        if (!tools.length) {
+          budgetClosed = true;
+          return { content: "budget answered", toolCalls: [] };
+        }
+        const start = (budgetTurns - 1) * 3;
+        return {
+          content: "",
+          toolCalls: [0, 1, 2].map((i) => ({
+            id: `bd${budgetTurns}_${i}`,
+            name: "search_history",
+            arguments: JSON.stringify({ query: `q${start + i}` }),
+          })),
+        };
+      },
+    },
+  }).run("history budget");
+  assert.equal(budgetExec, HISTORY_LOOKUP_LIMIT, "ninth distinct history lookup must not execute");
+  assert.equal(budgetClosed, true);
+  assert.ok(budget.history.some((m) => /历史\/书签检索已/.test(m.content || "")));
+  console.log("PASS history lookup budget escalation");
+}
+
+{
+  let searchExec = 0;
+  let extractExec = 0;
+  let researchTurns = 0;
+  const research = await createAgentLoop({
+    maxTurns: 0,
+    systemPrompt: "test",
+    tools: [
+      {
+        name: "web_search",
+        execute: async (args) => {
+          searchExec += 1;
+          return JSON.stringify({ text: args.text, tabId: searchExec });
+        },
+      },
+      {
+        name: "extract_page",
+        execute: async (args) => {
+          extractExec += 1;
+          return `PAGE ${args.tabId} https://example.com/r/${args.tabId}`;
+        },
+      },
+    ],
+    model: {
+      async runTurn({ tools }) {
+        researchTurns += 1;
+        assert.ok(tools.length, "deep research must keep tools open");
+        if (researchTurns > 10) return { content: "research done", toolCalls: [] };
+        if (researchTurns % 2 === 1) {
+          return {
+            content: "",
+            toolCalls: [{
+              id: `ws${researchTurns}`,
+              name: "web_search",
+              arguments: JSON.stringify({ text: `topic-${researchTurns}` }),
+            }],
+          };
+        }
+        return {
+          content: "",
+          toolCalls: [{
+            id: `ex${researchTurns}`,
+            name: "extract_page",
+            arguments: JSON.stringify({ tabId: researchTurns }),
+          }],
+        };
+      },
+    },
+  }).run("deep research");
+  assert.equal(research.reason, "stop");
+  assert.equal(research.text, "research done");
+  assert.equal(searchExec, 5);
+  assert.equal(extractExec, 5);
+  console.log("PASS deep research web_search + extract_page does not forceAnswer");
+}
+
+{
+  let fillExec = 0;
+  let pageExec = 0;
+  let formTurns = 0;
+  const form = await createAgentLoop({
+    maxTurns: 0,
+    systemPrompt: "test",
+    tools: [
+      {
+        name: "fill",
+        execute: async (args) => {
+          fillExec += 1;
+          return `filled ${args.selector}`;
+        },
+      },
+      {
+        name: "click",
+        execute: async (args) => `clicked ${args.selector}`,
+      },
+      {
+        name: "read_tool_page",
+        execute: async (args) => {
+          pageExec += 1;
+          return `page ${args.page} of ${args.handle}`;
+        },
+      },
+    ],
+    model: {
+      async runTurn({ tools }) {
+        formTurns += 1;
+        assert.ok(tools.length, "form filling and pagination must keep tools open");
+        if (formTurns <= 10) {
+          return {
+            content: "",
+            toolCalls: [{
+              id: `fl${formTurns}`,
+              name: "fill",
+              arguments: JSON.stringify({ selector: `#sku-${formTurns}`, value: `v${formTurns}` }),
+            }],
+          };
+        }
+        if (formTurns <= 15) {
+          const page = formTurns - 10;
+          return {
+            content: "",
+            toolCalls: [{
+              id: `pg${page}`,
+              name: "read_tool_page",
+              arguments: JSON.stringify({ handle: "art_form_page", page }),
+            }],
+          };
+        }
+        return { content: "form done", toolCalls: [] };
+      },
+    },
+  }).run("fill form");
+  assert.equal(form.reason, "stop");
+  assert.equal(form.text, "form done");
+  assert.equal(fillExec, 10);
+  assert.equal(pageExec, 5);
+  console.log("PASS form-filling mutations + pagination do not forceAnswer");
+}
