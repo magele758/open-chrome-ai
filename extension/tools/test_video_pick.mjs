@@ -521,4 +521,47 @@ assert(cleanTranslation("<think>plan</think>\n你好世界", "x") === "你好世
   delete globalThis.MediaRecorder;
 }
 
+{
+  // Selecting another player explicitly must override an active __plLiveWatch fast path.
+  let disposed = 0;
+  const makePlayer = (time) => ({
+    tagName: "VIDEO",
+    className: "html5-main-video",
+    offsetWidth: 1280,
+    offsetHeight: 720,
+    videoWidth: 1280,
+    videoHeight: 720,
+    duration: 120,
+    currentTime: time,
+    paused: false,
+    ended: false,
+    muted: false,
+    volume: 1,
+    readyState: 4,
+    playbackRate: 1,
+    isConnected: true,
+    closest: () => ({}),
+    getAttribute: () => "",
+    addEventListener() {},
+    removeEventListener() {},
+  });
+  const first = makePlayer(11);
+  const second = makePlayer(77);
+  globalThis.document = { querySelectorAll: () => [first, second] };
+  globalThis.getComputedStyle = () => ({ display: "block", visibility: "visible", opacity: "1" });
+  delete globalThis.__plVideoIndex;
+  delete globalThis.__plSelectedPlayer;
+  globalThis.__plLiveWatch = { el: first, dispose() { disposed++; } };
+  globalThis.__plSelectedPlayer = first;
+  assert(Math.abs(plVideo("state").currentTime - 11) < 0.01, "watched player returns fast-path state");
+  const sel = plVideo("select", { index: 1 });
+  assert(sel.ok && Math.abs(sel.video.currentTime - 77) < 0.01, "select picks second player");
+  assert(disposed === 1 && !globalThis.__plLiveWatch, "select disposes stale live watch on different player");
+  assert(Math.abs(plVideo("state").currentTime - 77) < 0.01, "state after select reads newly selected player");
+  delete globalThis.__plVideoIndex;
+  delete globalThis.__plSelectedPlayer;
+  delete globalThis.__plVideoCount;
+  delete globalThis.__plLiveWatch;
+}
+
 console.log("ok video-pick");

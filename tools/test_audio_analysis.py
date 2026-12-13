@@ -299,6 +299,14 @@ class AnalysisTest(unittest.TestCase):
             self.assertEqual(cached, final)
             self.assertEqual(json.loads(self.progress.read_text()), final)
 
+            # Hardlinked parts in a fresh job directory (as media_helper.apply_extract_cache does) must also hit warm cache.
+            linked_root = self.root.parent / 'job-hardlinked'
+            linked_root.mkdir(exist_ok=True)
+            os.link(self.root / 'part-00000.wav', linked_root / 'part-00000.wav')
+            with patch('audio_analysis._read_part', side_effect=AssertionError('pcm read across job dirs')):
+                linked_cached = analyze(linked_root, Mock(side_effect=AssertionError('classifier')), Mock(side_effect=AssertionError('diarizer')), partial_seconds=2)
+            self.assertEqual(linked_cached, final)
+
             wav = self.root / 'part-00000.wav'
             st = wav.stat()
             os.utime(wav, ns=(st.st_atime_ns, st.st_mtime_ns + 1000))

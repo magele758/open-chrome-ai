@@ -193,24 +193,27 @@ async function refreshTabNow() {
     if (tab.url && (state.pack?.hasVideo || state.pack?.video || /youtube\.com|youtu\.be|bilibili\.com/.test(tab.url))) {
       const videoId = videoIdentity(tab.url);
       if (videoId) {
-        if (keptArchive && keptArchive.videoId === videoId) {
+        const applyArchiveToPack = (archive) => {
+          state.pack = state.pack || {};
+          state.pack.archive = archive;
           renderCompactPlayer();
+          if (!state.pack.captionsText && archive.lines?.length) {
+            state.pack.captionsStatus = "ready";
+            state.pack.captionsSource = "dub-archive";
+            state.pack.captionsText = archive.lines.map((l) => l.zh).join("\n");
+            state.pack.captionsCues = archive.cues;
+            state.pack.captionsComplete = archive.complete === true;
+          }
+        };
+        if (keptArchive && keptArchive.videoId === videoId) {
+          applyArchiveToPack(keptArchive);
         } else {
         try {
           const archive = await loadFullMediaArchive(videoId);
           if (revision !== state.pageRevision) return;
           if (tab?.id !== state.tab?.id || tab?.url !== state.tab?.url) return;
           if (archive && (archive.hasAudio || archive.hasCompactAudio)) {
-            state.pack = state.pack || {};
-            state.pack.archive = archive;
-            renderCompactPlayer();
-            if (!state.pack.captionsText && archive.lines?.length) {
-              state.pack.captionsStatus = "ready";
-              state.pack.captionsSource = "dub-archive";
-              state.pack.captionsText = archive.lines.map((l) => l.zh).join("\n");
-              state.pack.captionsCues = archive.cues;
-              state.pack.captionsComplete = archive.complete === true;
-            }
+            applyArchiveToPack(archive);
           }
         } catch (err) {
           console.warn("[pagelens] load archive error", err);

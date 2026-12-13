@@ -202,7 +202,13 @@ def _part_identity(files, model_name):
     parts = []
     for file in files:
         st = file.stat()
-        parts.append({'name': str(file.resolve()), 'size': st.st_size, 'mtime_ns': st.st_mtime_ns})
+        parts.append({
+            'name': file.name,
+            'dev': st.st_dev,
+            'ino': st.st_ino,
+            'size': st.st_size,
+            'mtime_ns': st.st_mtime_ns,
+        })
     return {'model_name': model_name, 'parts': parts}
 
 

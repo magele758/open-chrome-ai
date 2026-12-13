@@ -149,6 +149,10 @@ export function plVideo(cmd, arg) {
     globalThis.__plVideoCount = all.length;
     const i = Number(o.index);
     if (!all[i]) return { ok: false, error: "no-video", count: all.length };
+    if (globalThis.__plLiveWatch && globalThis.__plLiveWatch.el !== all[i]) {
+      globalThis.__plLiveWatch.dispose?.();
+      delete globalThis.__plLiveWatch;
+    }
     globalThis[KEY] = i;
     mark(all[i]);
     return { ok: true, video: snapshot(all[i], i, all.length), count: all.length };
@@ -190,7 +194,10 @@ export function plVideo(cmd, arg) {
   let all = null;
   let idx;
   let count;
-  if (fastCmd && !o.fresh && !Number.isInteger(o.index) && watchedEl?.isConnected) {
+  if (
+    fastCmd && !o.fresh && !Number.isInteger(o.index) && watchedEl?.isConnected &&
+    (!globalThis.__plSelectedPlayer || watchedEl === globalThis.__plSelectedPlayer)
+  ) {
     el = watchedEl;
     idx = Number.isInteger(globalThis[KEY]) ? globalThis[KEY] : 0;
     count = Number.isInteger(globalThis.__plVideoCount) && globalThis.__plVideoCount > 0

@@ -26,7 +26,8 @@ export class RemoteInterpretController {
     this.currentTabId = null;
     this.listeners = new Set();
     this.captionHandlers = new Map();
-    this.eventSerial = 0;
+    this.archiveSerials = new Map();
+    this.disposed = false;
     this.onMessage = (msg) => {
       if (msg?.type === INTERPRET_EVENT) void this.receive(msg);
       return false;
@@ -36,6 +37,7 @@ export class RemoteInterpretController {
   }
 
   dispose() {
+    this.disposed = true;
     this.runtime?.onMessage?.removeListener?.(this.onMessage);
     this.listeners.clear();
   }
@@ -58,7 +60,7 @@ export class RemoteInterpretController {
   }
 
   async receive({ event, state, tasks }) {
-    const serial = ++this.eventSerial;
+    if (this.disposed) return;
     if (event?.type === "captions_ready") {
       this.mirror(tasks);
       const handler = this.captionHandlers.get(event.tabId);
@@ -68,11 +70,15 @@ export class RemoteInterpretController {
     this.mirror(tasks);
     let nextEvent = event;
     if (event?.type === "archive_saved" && event.archive?.videoId) {
-      const full = await this.loadArchive(event.archive.videoId).catch(() => null);
-      if (serial !== this.eventSerial) return;
+      const videoId = event.archive.videoId;
+      const serial = (this.archiveSerials.get(videoId) || 0) + 1;
+      this.archiveSerials.set(videoId, serial);
+      const full = await this.loadArchive(videoId).catch(() => null);
+      if (this.disposed || this.archiveSerials.get(videoId) !== serial) return;
       if (full) nextEvent = { ...event, archive: full };
+      this.notify(nextEvent, this.getState(nextEvent?.tabId));
+      return;
     }
-    if (serial !== this.eventSerial) return;
     if (nextEvent?.type === "idle" && nextEvent.tabId) this.captionHandlers.delete(nextEvent.tabId);
     this.notify(nextEvent, state || this.getState(nextEvent?.tabId));
   }

@@ -250,6 +250,42 @@ const tab = { id: 7, url: 'https://video.test/watch?v=flow', title: 'Flow' };
   await client.receive({ event: { type: 'archive_saved', tabId: 7, archive: { videoId: 'v1', complete: true } }, tasks: [] });
   assert.deepEqual(loaded, ['v1']);
   assert.equal(seen[0].archive.compactAudioBlob, blob);
+
+  // Slow archive_saved hydration must NOT be dropped when stopped/idle arrive in between,
+  // and must NOT overwrite the newer idle tasks mirror; a newer archive_saved for the same videoId supersedes older ones.
+  let releaseFirst, releaseSecond;
+  let loadCount = 0;
+  const raceClient = new RemoteInterpretController({
+    runtime: { onMessage: { addListener() {}, removeListener() {} }, sendMessage: async () => ({ ok: true, tasks: [] }) },
+    loadArchive: id => {
+      const n = ++loadCount;
+      return new Promise(resolve => {
+        const finish = () => resolve({ videoId: id, rev: n, complete: true, compactAudioBlob: blob });
+        if (n === 1) releaseFirst = finish;
+        else if (n === 2) releaseSecond = finish;
+        else finish();
+      });
+    },
+  });
+  const raceEvents = [];
+  raceClient.subscribe((ev, st) => raceEvents.push({ type: ev.type, rev: ev.archive?.rev, status: st?.status }));
+  const runningTask = { tabId: 7, status: 'running', fsmState: 'running' };
+  const pArchive1 = raceClient.receive({ event: { type: 'archive_saved', tabId: 7, archive: { videoId: 'v-race', complete: true } }, state: runningTask, tasks: [runningTask] });
+  await raceClient.receive({ event: { type: 'stopped', tabId: 7, complete: true }, state: { tabId: 7, status: 'stopped' }, tasks: [] });
+  await raceClient.receive({ event: { type: 'idle', tabId: 7 }, state: { tabId: 7, status: 'idle' }, tasks: [] });
+  assert.equal(raceClient.isRunning(7), false, 'idle mirror applies synchronously before slow archive load finishes');
+  releaseFirst();
+  await pArchive1;
+  assert.equal(raceClient.isRunning(7), false, 'slow archive hydration does not revert idle mirror');
+  assert.deepEqual(raceEvents.map(e => e.type), ['stopped', 'idle', 'archive_saved'], 'archive_saved is still delivered after stopped/idle');
+  assert.equal(raceEvents[2].rev, 1);
+  assert.equal(raceEvents[2].status, 'idle', 'archive_saved receives current post-idle state');
+  const pStale = raceClient.receive({ event: { type: 'archive_saved', tabId: 7, archive: { videoId: 'v-dup', complete: true } }, tasks: [] });
+  const pFresh = raceClient.receive({ event: { type: 'archive_saved', tabId: 7, archive: { videoId: 'v-dup', complete: true } }, tasks: [] });
+  await pFresh;
+  releaseSecond();
+  await pStale;
+  assert.deepEqual(raceEvents.filter(e => e.type === 'archive_saved').map(e => e.rev), [1, 3], 'older archive_saved for same videoId is superseded by newer one');
   console.log('PASS events are JSON-safe and archives are rehydrated in the panel');
 }
 
