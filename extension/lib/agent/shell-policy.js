@@ -12,7 +12,7 @@ export const ARCHIVE_SEARCH_STREAK = 2;
 export const SIMILAR_SEARCH_LIMIT = 2;
 export const BLOCKED_REPEAT_FORCE_LIMIT = 3;
 export const CONSECUTIVE_BLOCKED_TURNS_LIMIT = 2;
-export const HISTORY_LOOKUP_LIMIT = 8;
+export const HISTORY_LOOKUP_LIMIT = 30;
 export const WEB_SEARCH_LIMIT = 12;
 export const SAME_LOOKUP_TOOL_ROUNDS = 6;
 export const EMPTY_LOOKUP_STREAK = 6;
@@ -453,7 +453,7 @@ export function canonicalToolSignature(name, rawArgs) {
   if (!Array.isArray(args)) {
     if (tool === "search_history") {
       dropDefault(args, "maxResults", 20);
-      dropDefault(args, "days", 7);
+      dropDefault(args, "days", String(args.hostPrefix || "").trim() ? 30 : 7);
     }
     if (tool === "web_search") dropDefault(args, "newTab", true);
   }

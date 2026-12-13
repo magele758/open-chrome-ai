@@ -180,7 +180,7 @@ function renderHistoryResult({ query, days, cap, hits, truncated, broadened, hos
 async function collectHistoryHits({ query, days, cap, hostPrefix }) {
   const startTime = Date.now() - days * 86400000;
   if (hostPrefix) {
-    const fetchCap = Math.max(300, cap * 5);
+    const fetchCap = Math.min(3000, Math.max(1500, cap * 20));
     const raw = await chrome.history.search({ text: query || "", startTime, maxResults: fetchCap });
     const rows = Array.isArray(raw) ? raw : [];
     const seen = new Set();
@@ -1380,7 +1380,7 @@ export function createAgentTools(ctx) {
     {
       name: "search_history",
       description:
-        "搜索浏览历史。默认 7 天、20 条。days 可调 1–365（记不清日期时直接传 30 或 90）；maxResults 最大 100。hostPrefix 匹配主机名前缀并忽略开头的 www.（例如 \"w\" 命中 wandb.ai、warp.dev）。query 为空则列出该时间窗内最近页面。0 条或 truncated 时加大 days，或改调 search_bookmarks。不要用近义词反复搜索。",
+        "搜索浏览历史。默认 7 天、20 条。days 可调 1–365（记不清日期时直接传 30 或 90）；maxResults 最大 100。hostPrefix 匹配主机名前缀并忽略开头的 www.（例如 \"w\" 命中 wandb.ai、warp.dev）。已知 hostPrefix 时优先一次调用 query: \"\"、days: 90、maxResults: 100，先列出匹配主机，再拆成多次单词搜索。query 为空则列出该时间窗内最近页面。0 条或 truncated 时加大 days，或改调 search_bookmarks。不要用近义词反复搜索。",
       parameters: obj({
         query: { type: "string", description: "关键词，可空。空字符串列出时间窗内最近页面。多词按 AND；命中少于 3 条时自动按词并集。" },
         days: { type: "integer", minimum: 1, maximum: 365, description: "向前看的天数，默认 7，最大 365。未传且结果为 0 时自动放宽到 90 一次；显式传入则不改写。" },

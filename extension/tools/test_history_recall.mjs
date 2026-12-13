@@ -82,6 +82,10 @@ assert.equal(history.parameters.required.includes("query"), false);
 assert.match(history.description, /hostPrefix/);
 assert.match(history.description, /search_bookmarks/);
 assert.match(history.description, /1–365|1-365/);
+assert.match(history.description, /query: ""/);
+assert.match(history.description, /days: 90/);
+assert.match(history.description, /maxResults: 100/);
+assert.match(history.description, /一次调用/);
 assert.match(tools.read_tool_page.description, /6000/);
 assert.doesNotMatch(tools.read_tool_page.description, /3000/);
 assert.match(tools.request_toolsets.description, /浏览历史/);
@@ -133,7 +137,7 @@ const prefixed = await history.execute({ hostPrefix: "w", query: "" });
 const prefixCalls = takeCalls();
 assert.equal(prefixCalls.length, 1);
 assert.equal(prefixCalls[0].text, "");
-assert.equal(prefixCalls[0].maxResults, 300);
+assert.equal(prefixCalls[0].maxResults, 1500);
 near(prefixCalls[0].startTime, Date.now() - 30 * DAY);
 assert.match(prefixed, /hostPrefix="w"/);
 assert.match(prefixed, /days=30 /);
@@ -143,6 +147,39 @@ assert.doesNotMatch(prefixed, /example\.com\/wandb/);
 assert.doesNotMatch(prefixed, /news\.ycombinator\.com/);
 assert.doesNotMatch(prefixed, /not-w\.example/);
 assert.doesNotMatch(prefixed, /\d{12,}\.\d+/);
+
+const deepSearch = chrome.history.search;
+try {
+  chrome.history.search = async (query) => {
+    calls.push({ ...query });
+    const newer = Array.from({ length: 400 }, (_, i) => ({
+      title: `Newer ${i}`,
+      url: `https://newer${i}.example/p`,
+      visitCount: 1,
+      lastVisitTime: STAMP + (400 - i) * 1000,
+    }));
+    const buried = {
+      title: "Old W",
+      url: "https://wistful.example/old",
+      visitCount: 2,
+      lastVisitTime: STAMP - 20 * DAY,
+    };
+    const cap = Math.max(1, Number(query?.maxResults) || 20);
+    return [...newer, buried].slice(0, cap);
+  };
+  const deep = await history.execute({ query: "", hostPrefix: "w", days: 90 });
+  const deepCalls = takeCalls();
+  assert.equal(deepCalls.length, 1);
+  assert.equal(deepCalls[0].text, "");
+  assert.ok(deepCalls[0].maxResults >= 1500, `expected maxResults >= 1500, got ${deepCalls[0].maxResults}`);
+  near(deepCalls[0].startTime, Date.now() - 90 * DAY);
+  assert.match(deep, /hostPrefix="w"/);
+  assert.match(deep, /days=90 /);
+  assert.match(deep, /https:\/\/wistful\.example\/old/);
+  assert.doesNotMatch(deep, /newer0\.example/);
+} finally {
+  chrome.history.search = deepSearch;
+}
 
 const union = await history.execute({ query: "coding agent" });
 const unionCalls = takeCalls();

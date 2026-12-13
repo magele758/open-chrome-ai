@@ -236,8 +236,16 @@ async function runLoop(host, userText, options) {
 
     if (finalTurn && (result.toolCalls?.length || !result.content?.trim())) {
       const ledger = gate.forceAnswer ? formatGateDigestLedger(gate) : "";
+      const lookupBudgetReasons = new Set([
+        "history_lookup_limit",
+        "web_search_limit",
+        "empty_lookup_streak",
+        "same_lookup_rounds",
+      ]);
       result.content = gate.forceAnswer
-        ? `已停止继续扫目录或重复同一条命令。请基于已有读取结果作答；细节可在 Trace 中查看。${ledger ? `\n${ledger}` : ""}`
+        ? `${lookupBudgetReasons.has(gate.forceAnswerReason)
+          ? "已达到本阶段检索上限或连续无新增结果。请基于已有检索线索作答；细节可在 Trace 中查看。"
+          : "已停止继续扫目录或重复同一条命令。请基于已有读取结果作答；细节可在 Trace 中查看。"}${ledger ? `\n${ledger}` : ""}`
         : "本次读取已达到轮次上限，尚未得到可交付的完整回答。请重试；已完成的读取和失败原因可在 Trace 中查看。";
       lastText = result.content;
     }

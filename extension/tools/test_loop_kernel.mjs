@@ -8,6 +8,7 @@ import {
   resolveMaxTurns,
 } from "../lib/agent/loop-kernel.js";
 import { createAgentLoop } from "../lib/agent/loop.js";
+import { canonicalToolSignature } from "../lib/agent/shell-policy.js";
 import { estimateTokens } from "../lib/openai.js";
 
 function countLastTurnNudges(messages) {
@@ -811,3 +812,231 @@ for (const { name, turnReasoning, wrapText, wrapReasoning, wrapError, valid } of
   assert.equal(turns, 2, "an unrelated provider error does not trigger overflow recovery or wrap-up");
 }
 console.log("PASS kernel uses one tool-less wrap-up after tool results and never delivers tool-turn planning");
+
+assert.notEqual(
+  canonicalToolSignature("search_history", '{"query":"w","hostPrefix":"w","days":7}'),
+  canonicalToolSignature("search_history", '{"query":"w","hostPrefix":"w"}'),
+);
+console.log("PASS kernel canonical signature keeps hostPrefix days=7 distinct from omitted days");
+
+{
+  const hitQueries = new Set(["w", "agent", "coding"]);
+  let fanExec = 0;
+  const seen = [];
+  const fan = await createKernelAgentLoop({
+    maxTurns: 0,
+    systemPrompt: "test",
+    tools: [
+      {
+        name: "search_bookmarks",
+        execute: async (args) => {
+          fanExec += 1;
+          if (!hitQueries.has(String(args.query || ""))) return "0 hits";
+          return JSON.stringify([{ title: `bm-${args.query}`, url: `https://example.com/bm/${args.query}` }]);
+        },
+      },
+      {
+        name: "search_history",
+        execute: async (args) => {
+          fanExec += 1;
+          if (!hitQueries.has(String(args.query || ""))) return "0 hits";
+          return JSON.stringify([{ title: `hist-${args.query}`, url: `https://example.com/hist/${args.query}` }]);
+        },
+      },
+    ],
+    model: {
+      async runTurn({ tools }) {
+        seen.push(exposedNames(tools));
+        if (seen.length === 1) {
+          return {
+            toolCalls: [
+              modelCall("fan-bm", "search_bookmarks", { query: "w" }),
+              modelCall("fan-agent", "search_history", { query: "agent" }),
+              modelCall("fan-coding", "search_history", { query: "coding" }),
+              modelCall("fan-claude", "search_history", { query: "claude" }),
+              modelCall("fan-plan", "search_history", { query: "plan" }),
+              modelCall("fan-share", "search_history", { query: "share" }),
+              modelCall("fan-pool", "search_history", { query: "pool" }),
+              modelCall("fan-quota", "search_history", { query: "quota" }),
+              modelCall("fan-multi", "search_history", { days: 90, hostPrefix: "w", query: "multi" }),
+              modelCall("fan-community", "search_history", { days: 90, hostPrefix: "w", query: "community" }),
+            ],
+          };
+        }
+        return { content: "fan-out answered" };
+      },
+    },
+  }).run("exploratory fan-out");
+  assert.equal(fanExec, 10, "all 10 distinct exploratory lookups must execute");
+  assert.equal(fan.history.filter((m) => m.role === "tool" && /已拦截/.test(m.content || "")).length, 0);
+  assert.ok(seen[1]?.length > 0, "Turn 2 must keep tools open after a mixed empty/hit fan-out");
+  assert.equal(fan.traceSteps.some((step) => step.forceAnswerReason), false);
+  assert.equal(fan.text, "fan-out answered");
+  console.log("PASS kernel distinct exploratory history/bookmark fan-out is not blocked");
+}
+
+{
+  let phaseExec = 0;
+  let extractExec = 0;
+  let phaseTurns = 0;
+  const phase = await createKernelAgentLoop({
+    maxTurns: 0,
+    systemPrompt: "test",
+    tools: [
+      {
+        name: "search_history",
+        execute: async (args) => {
+          phaseExec += 1;
+          return JSON.stringify([{ title: `hit-${args.query}`, url: `https://example.com/phase/${args.query}` }]);
+        },
+      },
+      {
+        name: "extract_page",
+        execute: async () => {
+          extractExec += 1;
+          return "PAGE_OK";
+        },
+      },
+    ],
+    model: {
+      async runTurn({ tools }) {
+        phaseTurns += 1;
+        if (!tools.length) return { content: "phase answered" };
+        if (phaseTurns === 1) {
+          return {
+            toolCalls: Array.from({ length: 20 }, (_, i) => modelCall(`p1-${i}`, "search_history", { query: `phase-a-${i}` })),
+          };
+        }
+        if (phaseTurns === 2) return { toolCalls: [modelCall("p-read", "extract_page")] };
+        if (phaseTurns === 3) {
+          return {
+            toolCalls: Array.from({ length: 20 }, (_, i) => modelCall(`p2-${i}`, "search_history", { query: `phase-b-${i}` })),
+          };
+        }
+        return { content: "phase answered" };
+      },
+    },
+  }).run("per-phase history budget");
+  assert.equal(phaseExec, 40, "reading a page must reset the history lookup budget");
+  assert.equal(extractExec, 1);
+  assert.equal(phase.history.filter((m) => m.role === "tool" && /历史\/书签检索上限/.test(m.content || "")).length, 0);
+  assert.equal(phase.traceSteps.some((step) => step.forceAnswerReason === "history_lookup_limit"), false);
+  assert.equal(phase.text, "phase answered");
+  console.log("PASS kernel extract_page resets per-phase history lookup budget");
+}
+
+{
+  let emptyTurnExec = 0;
+  const seen = [];
+  const emptyTurn = await createKernelAgentLoop({
+    maxTurns: 0,
+    systemPrompt: "test",
+    tools: [{
+      name: "search_history",
+      execute: async () => {
+        emptyTurnExec += 1;
+        return "0 hits";
+      },
+    }],
+    model: {
+      async runTurn({ tools }) {
+        seen.push(exposedNames(tools));
+        if (seen.length === 1) {
+          return {
+            toolCalls: Array.from({ length: 8 }, (_, i) => modelCall(`empty-fan-${i}`, "search_history", { query: `empty-fan-${i}` })),
+          };
+        }
+        return { content: "empty fan-out still open" };
+      },
+    },
+  }).run("one empty fan-out turn");
+  assert.equal(emptyTurnExec, 8);
+  assert.ok(seen[1]?.length > 0, "one turn of 8 empty lookups must not forceAnswer");
+  assert.equal(emptyTurn.traceSteps.some((step) => step.forceAnswerReason === "empty_lookup_streak"), false);
+  console.log("PASS kernel one empty lookup turn does not trip empty_lookup_streak");
+}
+
+{
+  let emptyStreakTurns = 0;
+  const emptyStreak = await createKernelAgentLoop({
+    maxTurns: 0,
+    systemPrompt: "test",
+    tools: [{
+      name: "search_history",
+      execute: async (args) => `0 hits for ${args.query}`,
+    }],
+    model: {
+      async runTurn({ tools }) {
+        emptyStreakTurns += 1;
+        assert.ok(emptyStreakTurns <= 8, "empty lookup streak must close tools");
+        if (!tools.length) return { content: "empty streak answered" };
+        return {
+          toolCalls: [modelCall(`empty-streak-${emptyStreakTurns}`, "search_history", { query: `empty-streak-${emptyStreakTurns}` })],
+        };
+      },
+    },
+  }).run("empty lookup streak");
+  assert.ok(emptyStreak.traceSteps.some((step) => step.forceAnswerReason === "empty_lookup_streak"));
+  assert.equal(emptyStreak.text, "empty streak answered");
+  console.log("PASS kernel six all-empty lookup turns trip empty_lookup_streak");
+}
+
+{
+  let histExec = 0;
+  let histTurns = 0;
+  let sawForceClose = false;
+  const zombie = await createKernelAgentLoop({
+    maxTurns: 0,
+    systemPrompt: "test",
+    tools: [{
+      name: "search_history",
+      execute: async () => {
+        histExec += 1;
+        return JSON.stringify([{ title: "funstuie-bit/neonstartv", url: "https://github.com/funstuie-bit/neonstartv" }]);
+      },
+    }],
+    model: {
+      async runTurn({ tools }) {
+        histTurns += 1;
+        assert.ok(histTurns <= 5, "Trace 2 zombie loop must stop within 2-3 blocked turns");
+        if (!tools.length) {
+          sawForceClose = true;
+          return { content: "近 7 天历史命中 neonstartv" };
+        }
+        return {
+          toolCalls: [modelCall(`zh${histTurns}`, "search_history", { query: "w", maxResults: 30 })],
+        };
+      },
+    },
+  }).run("找回共享 coding-agent 研究的网站");
+  assert.equal(histExec, 1, "identical history lookup must not re-execute");
+  assert.equal(sawForceClose, true);
+  assert.ok(histTurns <= 4, `forceAnswer should close tools by turn 4, got ${histTurns}`);
+  assert.ok(zombie.history.some((m) => m.role === "tool" && /已拦截重复工具调用/.test(m.content || "")));
+  console.log("PASS kernel Trace 2 repeated search_history still blocks on call 2");
+}
+
+{
+  let spinTurns = 0;
+  const spin = await createKernelAgentLoop({
+    maxTurns: 0,
+    systemPrompt: "test",
+    tools: [{
+      name: "search_history",
+      execute: async (args) => `MATCH:${args.query}`,
+    }],
+    model: {
+      async runTurn({ tools }) {
+        spinTurns += 1;
+        assert.ok(spinTurns <= 8, "zero-fresh lookup turns must close tools");
+        if (!tools.length) return { content: "spin stopped" };
+        return {
+          toolCalls: [modelCall(`spin-${spinTurns}`, "search_history", { query: `spin-${spinTurns}` })],
+        };
+      },
+    },
+  }).run("same lookup rounds");
+  assert.ok(spin.traceSteps.some((step) => step.forceAnswerReason === "same_lookup_rounds"));
+  assert.equal(spin.text, "spin stopped");
+  console.log("PASS kernel six zero-fresh lookup turns trip same_lookup_rounds");
+}

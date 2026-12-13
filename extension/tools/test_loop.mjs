@@ -283,6 +283,10 @@ assert.equal(
   canonicalToolSignature("web_search", '{"text":"cats","newTab":true}'),
   canonicalToolSignature("web_search", '{"text":"cats"}'),
 );
+assert.notEqual(
+  canonicalToolSignature("search_history", '{"query":"w","hostPrefix":"w","days":7}'),
+  canonicalToolSignature("search_history", '{"query":"w","hostPrefix":"w"}'),
+);
 console.log("PASS canonical lookup signatures drop defaults and sort keys");
 
 {
@@ -383,7 +387,7 @@ console.log("PASS canonical lookup signatures drop defaults and sort keys");
     model: {
       async runTurn({ tools }) {
         budgetTurns += 1;
-        assert.ok(budgetTurns < 8, "history lookup budget must not spin");
+        assert.ok(budgetTurns < 20, "history lookup budget must not spin");
         if (!tools.length) {
           budgetClosed = true;
           return { content: "budget answered", toolCalls: [] };
@@ -400,9 +404,9 @@ console.log("PASS canonical lookup signatures drop defaults and sort keys");
       },
     },
   }).run("history budget");
-  assert.equal(budgetExec, HISTORY_LOOKUP_LIMIT, "ninth distinct history lookup must not execute");
+  assert.equal(budgetExec, HISTORY_LOOKUP_LIMIT, "history lookups beyond the per-phase limit must not execute");
   assert.equal(budgetClosed, true);
-  assert.ok(budget.history.some((m) => /历史\/书签检索已/.test(m.content || "")));
+  assert.ok(budget.history.some((m) => /历史\/书签检索上限/.test(m.content || "")));
   console.log("PASS history lookup budget escalation");
 }
 
@@ -761,4 +765,231 @@ console.log("PASS canonical lookup signatures drop defaults and sort keys");
   assert.equal(stuckExec, 2, "identical non-pagination clicks must still cap at 2");
   assert.ok(stuck.history.some((m) => m.role === "tool" && /已拦截重复工具调用/.test(m.content || "")));
   console.log("PASS stuck identical clicks still cap at repeat limit");
+}
+
+{
+  const hitQueries = new Set(["w", "agent", "coding"]);
+  let fanExec = 0;
+  let fanTurns = 0;
+  let turn2ToolsOpen = false;
+  const fan = await createAgentLoop({
+    maxTurns: 0,
+    systemPrompt: "test",
+    tools: [
+      {
+        name: "search_bookmarks",
+        execute: async (args) => {
+          fanExec += 1;
+          if (!hitQueries.has(String(args.query || ""))) return "0 hits";
+          return JSON.stringify([{ title: `bm-${args.query}`, url: `https://example.com/bm/${args.query}` }]);
+        },
+      },
+      {
+        name: "search_history",
+        execute: async (args) => {
+          fanExec += 1;
+          if (!hitQueries.has(String(args.query || ""))) return "0 hits";
+          return JSON.stringify([{ title: `hist-${args.query}`, url: `https://example.com/hist/${args.query}` }]);
+        },
+      },
+    ],
+    model: {
+      async runTurn({ tools }) {
+        fanTurns += 1;
+        if (fanTurns === 1) {
+          return {
+            content: "",
+            toolCalls: [
+              { id: "fan-bm", name: "search_bookmarks", arguments: JSON.stringify({ query: "w" }) },
+              { id: "fan-agent", name: "search_history", arguments: JSON.stringify({ query: "agent" }) },
+              { id: "fan-coding", name: "search_history", arguments: JSON.stringify({ query: "coding" }) },
+              { id: "fan-claude", name: "search_history", arguments: JSON.stringify({ query: "claude" }) },
+              { id: "fan-plan", name: "search_history", arguments: JSON.stringify({ query: "plan" }) },
+              { id: "fan-share", name: "search_history", arguments: JSON.stringify({ query: "share" }) },
+              { id: "fan-pool", name: "search_history", arguments: JSON.stringify({ query: "pool" }) },
+              { id: "fan-quota", name: "search_history", arguments: JSON.stringify({ query: "quota" }) },
+              { id: "fan-multi", name: "search_history", arguments: JSON.stringify({ days: 90, hostPrefix: "w", query: "multi" }) },
+              { id: "fan-community", name: "search_history", arguments: JSON.stringify({ days: 90, hostPrefix: "w", query: "community" }) },
+            ],
+          };
+        }
+        if (fanTurns === 2) {
+          turn2ToolsOpen = tools.length > 0;
+          return { content: "fan-out answered", toolCalls: [] };
+        }
+        return { content: "fan-out answered", toolCalls: [] };
+      },
+    },
+  }).run("exploratory fan-out");
+  assert.equal(fanExec, 10, "all 10 distinct exploratory lookups must execute");
+  assert.equal(fan.history.filter((m) => m.role === "tool" && /已拦截/.test(m.content || "")).length, 0);
+  assert.equal(turn2ToolsOpen, true, "Turn 2 must keep tools open after a mixed empty/hit fan-out");
+  assert.equal(fan.text, "fan-out answered");
+  console.log("PASS distinct exploratory history/bookmark fan-out is not blocked");
+}
+
+{
+  let phaseExec = 0;
+  let extractExec = 0;
+  let phaseTurns = 0;
+  const phase = await createAgentLoop({
+    maxTurns: 0,
+    systemPrompt: "test",
+    tools: [
+      {
+        name: "search_history",
+        execute: async (args) => {
+          phaseExec += 1;
+          return JSON.stringify([{ title: `hit-${args.query}`, url: `https://example.com/phase/${args.query}` }]);
+        },
+      },
+      {
+        name: "extract_page",
+        execute: async () => {
+          extractExec += 1;
+          return "PAGE_OK";
+        },
+      },
+    ],
+    model: {
+      async runTurn({ tools }) {
+        phaseTurns += 1;
+        if (!tools.length) return { content: "phase answered", toolCalls: [] };
+        if (phaseTurns === 1) {
+          return {
+            content: "",
+            toolCalls: Array.from({ length: 20 }, (_, i) => ({
+              id: `p1-${i}`,
+              name: "search_history",
+              arguments: JSON.stringify({ query: `phase-a-${i}` }),
+            })),
+          };
+        }
+        if (phaseTurns === 2) {
+          return { content: "", toolCalls: [{ id: "p-read", name: "extract_page", arguments: "{}" }] };
+        }
+        if (phaseTurns === 3) {
+          return {
+            content: "",
+            toolCalls: Array.from({ length: 20 }, (_, i) => ({
+              id: `p2-${i}`,
+              name: "search_history",
+              arguments: JSON.stringify({ query: `phase-b-${i}` }),
+            })),
+          };
+        }
+        return { content: "phase answered", toolCalls: [] };
+      },
+    },
+  }).run("per-phase history budget");
+  assert.equal(phaseExec, 40, "reading a page must reset the history lookup budget");
+  assert.equal(extractExec, 1);
+  assert.equal(phase.history.filter((m) => m.role === "tool" && /历史\/书签检索上限/.test(m.content || "")).length, 0);
+  assert.equal(phase.text, "phase answered");
+  console.log("PASS extract_page resets per-phase history lookup budget");
+}
+
+{
+  let emptyTurnExec = 0;
+  let emptyTurn = 0;
+  let emptyTurn2Open = false;
+  await createAgentLoop({
+    maxTurns: 0,
+    systemPrompt: "test",
+    tools: [{
+      name: "search_history",
+      execute: async () => {
+        emptyTurnExec += 1;
+        return "0 hits";
+      },
+    }],
+    model: {
+      async runTurn({ tools }) {
+        emptyTurn += 1;
+        if (emptyTurn === 1) {
+          return {
+            content: "",
+            toolCalls: Array.from({ length: 8 }, (_, i) => ({
+              id: `empty-fan-${i}`,
+              name: "search_history",
+              arguments: JSON.stringify({ query: `empty-fan-${i}` }),
+            })),
+          };
+        }
+        emptyTurn2Open = tools.length > 0;
+        return { content: "empty fan-out still open", toolCalls: [] };
+      },
+    },
+  }).run("one empty fan-out turn");
+  assert.equal(emptyTurnExec, 8);
+  assert.equal(emptyTurn2Open, true, "one turn of 8 empty lookups must not forceAnswer");
+  console.log("PASS one empty lookup turn does not trip empty_lookup_streak");
+}
+
+{
+  let emptyStreakTurns = 0;
+  let emptyStreakClosed = false;
+  const emptyStreak = await createAgentLoop({
+    maxTurns: 0,
+    systemPrompt: "test",
+    tools: [{
+      name: "search_history",
+      execute: async (args) => `0 hits for ${args.query}`,
+    }],
+    model: {
+      async runTurn({ tools }) {
+        emptyStreakTurns += 1;
+        assert.ok(emptyStreakTurns <= 8, "empty lookup streak must close tools");
+        if (!tools.length) {
+          emptyStreakClosed = true;
+          return { content: "", toolCalls: [{ id: "empty-force", name: "search_history", arguments: "{}" }] };
+        }
+        return {
+          content: "",
+          toolCalls: [{
+            id: `empty-streak-${emptyStreakTurns}`,
+            name: "search_history",
+            arguments: JSON.stringify({ query: `empty-streak-${emptyStreakTurns}` }),
+          }],
+        };
+      },
+    },
+  }).run("empty lookup streak");
+  assert.equal(emptyStreakClosed, true);
+  assert.match(emptyStreak.text, /已达到本阶段检索上限或连续无新增结果/);
+  console.log("PASS six all-empty lookup turns trip empty_lookup_streak");
+}
+
+{
+  let spinTurns = 0;
+  let spinClosed = false;
+  const spin = await createAgentLoop({
+    maxTurns: 0,
+    systemPrompt: "test",
+    tools: [{
+      name: "search_history",
+      execute: async (args) => `MATCH:${args.query}`,
+    }],
+    model: {
+      async runTurn({ tools }) {
+        spinTurns += 1;
+        assert.ok(spinTurns <= 8, "zero-fresh lookup turns must close tools");
+        if (!tools.length) {
+          spinClosed = true;
+          return { content: "spin stopped", toolCalls: [] };
+        }
+        return {
+          content: "",
+          toolCalls: [{
+            id: `spin-${spinTurns}`,
+            name: "search_history",
+            arguments: JSON.stringify({ query: `spin-${spinTurns}` }),
+          }],
+        };
+      },
+    },
+  }).run("same lookup rounds");
+  assert.equal(spinClosed, true);
+  assert.ok(spinTurns <= 8);
+  console.log("PASS six zero-fresh lookup turns trip same_lookup_rounds");
 }
