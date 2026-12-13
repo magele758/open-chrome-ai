@@ -2690,3 +2690,229 @@ for (const scenario of [
   assert.ok(run.traceSteps.some((step) => step.forceAnswerReason === "verbatim_repetition"));
   console.log("PASS Probe 8h mixed pagination + lookup repeated turns still trip verbatim_repetition at 3");
 }
+
+// --- Wave 2b edge-case regression probes (Probes 9a-9e) ---
+// Probe 9a (P1 #1): 6000-nested arrays JSON payload in kernel & cyclic c.input in foldMessages passed to executeChromeToolCalls.
+{
+  const deepJson = "[".repeat(6000) + "]".repeat(6000);
+  let deepExec = 0;
+  let turns = 0;
+  const run = await createKernelAgentLoop({
+    maxTurns: 4,
+    systemPrompt: "test",
+    tools: [{ name: "extract_page", execute: async () => { deepExec += 1; return deepJson; } }],
+    model: {
+      async runTurn({ tools }) {
+        turns += 1;
+        if (turns === 1 && tools.length) {
+          return { content: "", toolCalls: [{ id: "p9a-deep", name: "extract_page", arguments: deepJson }] };
+        }
+        return { content: "Kernel handled 6000-nested arrays." };
+      },
+    },
+  }).run("probe 9a deep nested arrays");
+  assert.equal(deepExec, 1);
+  assert.equal(run.reason, "stop");
+  assert.equal(run.text, "Kernel handled 6000-nested arrays.");
+
+  const cyclicInput = { query: "prior" };
+  cyclicInput.self = cyclicInput;
+  const gate = createChromeToolGate();
+  let callExec = 0;
+  const results = await executeChromeToolCalls({
+    host: { tools: [{ name: "extract_page", execute: async () => { callExec += 1; return "OK_AFTER_CYCLIC_FOLD"; } }] },
+    toolCalls: [{ toolCallId: "p9a-live", name: "extract_page", input: {} }],
+    foldMessages: [
+      { role: "user", parts: [{ type: "text", text: "prior" }] },
+      { role: "assistant", parts: [{ type: "tool_call", toolCallId: "p9a-prev", name: "search_history", input: cyclicInput }] },
+      { role: "tool", parts: [{ type: "tool_result", toolCallId: "p9a-prev", name: "search_history", ok: true, content: "ok" }] },
+    ],
+    gate,
+    sessionId: "p9a-cyclic-fold",
+    onEvent: () => {},
+    traceSteps: [],
+    turn: 1,
+  });
+  assert.equal(callExec, 1);
+  assert.equal(results[0].ok, true);
+  assert.equal(results[0].content, "OK_AFTER_CYCLIC_FOLD");
+  console.log("PASS Probe 9a kernel handles 6000-nested arrays and cyclic foldMessages without throwing");
+}
+
+// Probe 9b (P1 #2): list_tabs({}) x2 -> web_search({ text: "hello", newTab: false }) -> list_tabs({}) executes 3 times cleanly.
+{
+  let listExec = 0;
+  let webExec = 0;
+  let turns = 0;
+  const run = await createKernelAgentLoop({
+    maxTurns: 0,
+    systemPrompt: "test",
+    tools: [
+      { name: "list_tabs", execute: async () => { listExec += 1; return `TABS_SAME_TAB_${listExec}`; } },
+      { name: "web_search", execute: async () => { webExec += 1; return "searched in current tab"; } },
+    ],
+    model: {
+      async runTurn({ tools }) {
+        turns += 1;
+        if (!tools.length) return { content: "done" };
+        const plan = [
+          ["list_tabs", {}],
+          ["list_tabs", {}],
+          ["web_search", { text: "hello", newTab: false }],
+          ["list_tabs", {}],
+        ];
+        if (turns <= plan.length) {
+          const [name, args] = plan[turns - 1];
+          return { content: `p9b step ${turns}`, toolCalls: [modelCall(`p9b-${turns}`, name, args)] };
+        }
+        return { content: "probe 9b ok" };
+      },
+    },
+  }).run("probe 9b");
+  assert.equal(listExec, 3, "list_tabs must refresh after web_search({ newTab: false })");
+  assert.equal(webExec, 1);
+  assert.equal(toolResultsOf(run.history).filter((text) => /已拦截重复工具调用/.test(text)).length, 0);
+  console.log("PASS Probe 9b web_search({ newTab: false }) refreshes tabs epoch for list_tabs");
+}
+
+// Probe 9c (P1 #3): search_tool_artifact({ list: true, handle: "art_old" }) x2 -> long native timeout archived -> resume from kernel history -> executes cleanly.
+{
+  let artExec = 0;
+  let shellExec = 0;
+  let archivedEvents = 0;
+  let turns1 = 0;
+  const longTimeout = `exit null · 超时 · 30000ms\n${"KERNEL_TIMEOUT_LINE\n".repeat(400)}`;
+  assert.ok(longTimeout.length > 6500);
+  const tools = [
+    { name: "search_tool_artifact", execute: async () => { artExec += 1; return `KERNEL_ART_LIST_${artExec}`; } },
+    { name: "run_shell", execute: async () => { shellExec += 1; return longTimeout; } },
+  ];
+  const run1 = await createKernelAgentLoop({
+    maxTurns: 0,
+    systemPrompt: "test",
+    tools,
+    model: {
+      async runTurn({ tools: active }) {
+        turns1 += 1;
+        if (!active.length) return { content: "run1 done" };
+        const plan = [
+          ["search_tool_artifact", { list: true, handle: "art_old" }],
+          ["search_tool_artifact", { list: true, handle: "art_old" }],
+          ["run_shell", { command: "rg slow" }],
+        ];
+        if (turns1 <= plan.length) {
+          const [name, args] = plan[turns1 - 1];
+          return { content: `p9c r1 step ${turns1}`, toolCalls: [modelCall(`p9c-r1-${turns1}`, name, args)] };
+        }
+        return { content: "run1 paused after archived timeout" };
+      },
+    },
+  }).run("probe 9c run 1", {
+    sessionId: "p9c-kernel-resume-session",
+    onEvent: (ev) => { if (ev.type === "tool_archived") archivedEvents += 1; },
+  });
+  assert.equal(archivedEvents, 1, "long native timeout must be archived by interceptToolOutput");
+  assert.equal(artExec, 2);
+  assert.equal(shellExec, 1);
+
+  let turns2 = 0;
+  const run2 = await createKernelAgentLoop({
+    maxTurns: 0,
+    systemPrompt: "test",
+    tools,
+    model: {
+      async runTurn({ tools: active }) {
+        turns2 += 1;
+        if (turns2 === 1 && active.length) {
+          return {
+            content: "p9c resumed list",
+            toolCalls: [modelCall("p9c-r2-1", "search_tool_artifact", { list: true, handle: "art_old" })],
+          };
+        }
+        return { content: "probe 9c resumed ok" };
+      },
+    },
+  }).run("", { resume: true, history: run1.history, sessionId: "p9c-kernel-resume-session" });
+  assert.equal(artExec, 3, "resumed search_tool_artifact({ list: true, handle: 'art_old' }) must execute cleanly");
+  assert.equal(toolResultsOf(run2.history).filter((text) => /已拦截/.test(text)).length, 0);
+  console.log("PASS Probe 9c resuming kernel session after archived shell timeout advances artifacts epoch");
+}
+
+// Probe 9d (P1 #4): two identical rg calls returning native timeout do NOT trip 同类搜索已执行 2 次 on attempt 3.
+{
+  let rgExec = 0;
+  let turns = 0;
+  const run = await createKernelAgentLoop({
+    maxTurns: 0,
+    systemPrompt: "test",
+    tools: [{
+      name: "run_shell",
+      execute: async () => {
+        rgExec += 1;
+        if (rgExec <= 2) return "exit null · 超时 · 30000ms\n\n(无输出)";
+        return "packages/theme.css:10: custom css theme";
+      },
+    }],
+    model: {
+      async runTurn({ tools }) {
+        turns += 1;
+        if (!tools.length) return { content: "done" };
+        if (turns <= 3) {
+          return {
+            content: `p9d rg attempt ${turns}`,
+            toolCalls: [modelCall(`p9d-rg-${turns}`, "run_shell", { command: 'rg -n "custom css theme" packages' })],
+          };
+        }
+        return { content: "probe 9d rg succeeded on attempt 3" };
+      },
+    },
+  }).run("probe 9d");
+  assert.equal(rgExec, 3, "attempt 3 must execute without tripping 同类搜索已执行 2 次");
+  const results = toolResultsOf(run.history);
+  assert.equal(results.filter((text) => /已拦截|同类搜索|代码搜索已/.test(text)).length, 0);
+  assert.match(results[2], /packages\/theme\.css/);
+  console.log("PASS Probe 9d two native rg timeouts do not trip similar-search limit on attempt 3 in kernel");
+}
+
+// Probe 9e (P2 #5): omitted-days search_history({ query: "foo" }) broadened=true days=90 returned=1 allows explicit days=7.
+{
+  let histExec = 0;
+  let turns = 0;
+  const run = await createKernelAgentLoop({
+    maxTurns: 0,
+    systemPrompt: "test",
+    tools: [{
+      name: "search_history",
+      execute: async (args) => {
+        histExec += 1;
+        if (histExec === 1) {
+          return historyHeader({
+            query: args.query, days: 90, hitCount: 1, cap: 20, truncated: false, broadened: true, digest: "OLD_HIT_45D",
+          });
+        }
+        return historyHeader({
+          query: args.query, days: 7, hitCount: 0, cap: 20, truncated: false, broadened: false, digest: "NO_RECENT_HIT",
+        });
+      },
+    }],
+    model: {
+      async runTurn({ tools }) {
+        turns += 1;
+        if (!tools.length) return { content: "done" };
+        if (turns === 1) {
+          return { content: "p9e step 1", toolCalls: [modelCall("p9e-1", "search_history", { query: "foo" })] };
+        }
+        if (turns === 2) {
+          return { content: "p9e step 2", toolCalls: [modelCall("p9e-2", "search_history", { query: "foo", days: 7 })] };
+        }
+        return { content: "probe 9e ok" };
+      },
+    },
+  }).run("probe 9e");
+  assert.equal(histExec, 2, "explicit days=7 must execute cleanly after broadened 90d default search");
+  const results = toolResultsOf(run.history);
+  assert.equal(results.filter((text) => /已拦截/.test(text)).length, 0);
+  assert.match(results[0], /days=90 returned=1.*broadened=true/);
+  assert.match(results[1], /days=7 returned=0.*broadened=false/);
+  console.log("PASS Probe 9e broadened 90d default search does not block explicit days: 7 search in kernel");
+}

@@ -287,7 +287,7 @@ test("multi-tab reads refresh for member tabs and global mutations", () => {
   expectDecision(ledger, "allow", name, tabs);
 });
 
-test("web search refreshes history and the collection it actually changes", () => {
+test("web search refreshes history, tabs, and the DOM when replacing the current tab", () => {
   for (const newTab of [undefined, true, "true", false, "false"]) {
     const ledger = createToolRepeatLedger();
     const opensTab = newTab !== false && newTab !== "false";
@@ -299,11 +299,13 @@ test("web search refreshes history and the collection it actually changes", () =
     expectDecision(ledger, "subsumed", "search_history", narrow);
 
     record(ledger, "web_search", { text: "agent", newTab }, "search executed");
-    expectDecision(ledger, opensTab ? "allow" : "duplicate", "list_tabs");
+    expectDecision(ledger, "allow", "list_tabs");
     expectDecision(ledger, opensTab ? "duplicate" : "allow", "extract_page");
     expectDecision(ledger, "allow", "search_history", historyArgs);
     expectDecision(ledger, "allow", "search_history", narrow);
     assert.equal(ledger.historyOutcomes.length, 0);
+    assert.equal(ledger.epochs.tabs, 1);
+    assert.equal(ledger.epochs.dom, opensTab ? 0 : 1);
     assert.equal(ledger.epochs.domAny, opensTab ? 0 : 1);
   }
 });
@@ -500,13 +502,14 @@ test("blocked calls and runtime errors do not consume duplicate or mutation budg
   const name = "navigate_tab";
   const args = { tabId: 2, url: "https://example.test/" };
   record(ledger, name, args, "blocked", { blocked: true, archived: true });
+  assert.equal(ledger.epochs.artifacts, 0);
   record(ledger, name, args, "timeout", { ok: false, archived: true });
   assert.equal(ledger.completedByEpochSig.size, 0);
   assert.equal(ledger.actionHistory.length, 0);
   assert.equal(ledger.epochs.domTabs.size, 0);
   assert.equal(ledger.epochs.tabs, 0);
   assert.equal(ledger.epochs.history, 0);
-  assert.equal(ledger.epochs.artifacts, 0);
+  assert.equal(ledger.epochs.artifacts, 1);
   expectDecision(ledger, "allow", name, args);
 });
 
@@ -586,7 +589,7 @@ test("replaying untyped validation and timeout results preserves retry budgets",
   ]);
   assert.equal(ledger.epochs.fs, 0);
   assert.equal(ledger.epochs.tabs, 0);
-  assert.equal(ledger.epochs.artifacts, 0);
+  assert.equal(ledger.epochs.artifacts, 1);
   expectDecision(ledger, "allow", "web_search", queryArgs, { repeatLimit: 1 });
   expectDecision(ledger, "allow", "read_file", readArgs, { repeatLimit: 1 });
   expectDecision(ledger, "duplicate", "read_file", { path: "report.md" }, { repeatLimit: 1 });
@@ -850,4 +853,128 @@ test("redundancy messages identify the decision and reuse the covering result an
   }
   const cycle = messageFor(cycling, "cycle_stuck", action, args);
   assert.notEqual(noop, cycle);
+});
+
+test("6000-nested arrays in args or outcomes never throw RangeError", () => {
+  const deepJson = "[".repeat(6000) + "]".repeat(6000);
+  const deepObjJson = `{"payload":${deepJson}}`;
+  const deepArray = JSON.parse(deepJson);
+  const serialized = safeJsonStringify(deepArray);
+  assert.ok(serialized.includes("[MaxDepth]"));
+  assert.doesNotThrow(() => JSON.parse(serialized));
+
+  const callArr = normalizeToolCall("extract_page", deepJson);
+  assert.equal(callArr.tool, "extract_page");
+  const callObj = normalizeToolCall("extract_page", deepObjJson);
+  assert.ok(callObj.canonicalSig.includes("[MaxDepth]"));
+
+  const fp = outcomeFingerprint(deepJson);
+  assert.ok(fp.length > 0);
+  const ledger = createToolRepeatLedger();
+  assert.equal(assess(ledger, "extract_page", deepObjJson).decision, "allow");
+  assert.doesNotThrow(() => record(ledger, "extract_page", deepObjJson, deepJson));
+  assert.equal(assess(ledger, "extract_page", deepObjJson, { repeatLimit: 1 }).decision, "duplicate");
+
+  let dag = [1];
+  for (let i = 0; i < 30; i += 1) dag = [dag, dag];
+  const dagSerialized = safeJsonStringify(dag);
+  assert.ok(dagSerialized.includes("[MaxNodes]"));
+  assert.doesNotThrow(() => JSON.parse(dagSerialized));
+
+  const throwingDays = {};
+  Object.defineProperty(throwingDays, "days", {
+    enumerable: true,
+    get() { throw new Error("boom"); },
+  });
+  assert.doesNotThrow(() => normalizeToolCall("search_history", throwingDays));
+  assert.equal(normalizeToolCall("search_history", throwingDays).searchSpec.explicitDays, false);
+});
+
+test("archived timed-out shell output advances artifacts epoch live and on resumed seeding idempotently", () => {
+  const listArgs = { list: true, handle: "art_old" };
+  const shellArgs = { command: "rg slow" };
+  const rawTimeout = `exit null · 超时 · 30000ms\n${"line\n".repeat(1500)}`;
+  const archivedPreview = `【工具结果 · 已归档为分页本地文档】\n文档句柄 (Handle): \`art_timeout_resume\`\n\n前瞻预览：\nexit null · 超时 · 30000ms\nline`;
+
+  const live = createToolRepeatLedger();
+  exhaustRead(live, "search_tool_artifact", listArgs);
+  recordToolOutcome(live, {
+    name: "run_shell",
+    rawArgs: shellArgs,
+    ok: false,
+    blocked: false,
+    content: rawTimeout,
+    error: "exit null · 超时 · 30000ms",
+    archived: true,
+    handle: "art_timeout_resume",
+    toolCallId: "sh-timeout-1",
+  });
+  assert.equal(live.epochs.artifacts, 1);
+  assert.equal(live.epochs.fs, 0);
+  expectDecision(live, "allow", "search_tool_artifact", listArgs);
+
+  const history = [
+    ...historyPair("art-1", "search_tool_artifact", listArgs, "list-1"),
+    ...historyPair("art-2", "search_tool_artifact", listArgs, "list-2"),
+    ...historyPair("sh-timeout-1", "run_shell", shellArgs, archivedPreview),
+  ];
+  // Re-seeding the live ledger with the same toolCallId/handle must not double-bump artifacts.
+  seedToolRepeatLedger(live, history);
+  assert.equal(live.epochs.artifacts, 1);
+
+  // Resuming into a fresh ledger must still advance artifacts once (and idempotently on re-seed).
+  const resumed = createToolRepeatLedger();
+  seedToolRepeatLedger(resumed, history);
+  assert.equal(resumed.epochs.artifacts, 1);
+  assert.equal(resumed.epochs.fs, 0);
+  expectDecision(resumed, "allow", "search_tool_artifact", listArgs);
+  seedToolRepeatLedger(resumed, history);
+  assert.equal(resumed.epochs.artifacts, 1);
+
+  // Archived soft-blocked output must not replay as a completed shell mutation.
+  const archivedBlocked = createToolRepeatLedger();
+  seedToolRepeatLedger(archivedBlocked, [
+    ...historyPair("sh-blk-1", "run_shell", shellArgs, "【工具结果 · 已归档为分页本地文档】\n文档句柄 (Handle): `art_blk_1`\n\n前瞻预览：\n已拦截：禁止执行"),
+  ]);
+  assert.equal(archivedBlocked.completedByEpochSig.size, 0);
+  assert.equal(archivedBlocked.epochs.fs, 0);
+  assert.equal(archivedBlocked.epochs.artifacts, 1);
+
+  // Completed native exit headers mentioning timeout/ETIMEDOUT are not transient failures, while Native Host transport timeouts are.
+  assert.equal(isTransientOrFailedToolOutput("exit 0 · 12ms · cwd /repo\n\nstdout:\nsrc/net.js:42: const timeout = 5000;", { ok: false }), false);
+  assert.equal(isTransientOrFailedToolOutput("exit 0 · 15ms · cwd /repo\n\nstdout:\nsrc/http.js:12: ETIMEDOUT", { ok: false }), false);
+  assert.equal(isTransientOrFailedToolOutput("Native Host 超时（65s）", { ok: true }), true);
+  assert.equal(isTransientOrFailedToolOutput("Native Host 超时（65s）", { ok: false }), true);
+});
+
+test("broadened default 90-day search with older hits does not block subsequent explicit days: 7 search", () => {
+  const ledger = createToolRepeatLedger();
+  const name = "search_history";
+  const omitted = { query: "foo" };
+  const explicit7 = { query: "foo", days: 7 };
+  assert.equal(canonicalToolSignature(name, omitted), canonicalToolSignature(name, explicit7));
+
+  record(ledger, name, omitted, historyContent({ query: "foo", days: 90, hitCount: 1, broadened: true }));
+  expectDecision(ledger, "allow", name, explicit7);
+  expectDecision(ledger, "allow", name, { query: "foo", days: 7, maxResults: 10 });
+  expectDecision(ledger, "duplicate", name, omitted);
+  expectDecision(ledger, "subsumed", name, { query: "foo", days: 90 });
+
+  record(ledger, name, explicit7, historyContent({ query: "foo", days: 7, hitCount: 0, broadened: false }));
+  expectDecision(ledger, "duplicate", name, explicit7);
+  expectDecision(ledger, "duplicate", name, omitted);
+
+  // Truncated broadened 90-day search -> explicit days=7 -> omitted repeat must stay blocked (no ping-pong escape).
+  const truncatedLedger = createToolRepeatLedger();
+  record(truncatedLedger, name, omitted, historyContent({ query: "foo", days: 90, hitCount: 20, cap: 20, truncated: true, broadened: true }));
+  expectDecision(truncatedLedger, "allow", name, explicit7);
+  record(truncatedLedger, name, explicit7, historyContent({ query: "foo", days: 7, hitCount: 0, broadened: false }));
+  expectDecision(truncatedLedger, "duplicate", name, omitted);
+  expectDecision(truncatedLedger, "duplicate", name, explicit7);
+
+  // Broadened complete listing (query="") still subsumes unrelated queries with explicit days, while allowing same-query narrowing.
+  const listingLedger = createToolRepeatLedger();
+  record(listingLedger, name, { query: "" }, historyContent({ query: "", days: 90, hitCount: 3, truncated: false, broadened: true }));
+  assert.equal(expectDecision(listingLedger, "subsumed", name, { query: "foo", days: 7 }).reason, "history_listing_covered");
+  expectDecision(listingLedger, "allow", name, { query: "", days: 7 });
 });

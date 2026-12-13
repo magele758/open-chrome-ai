@@ -2,13 +2,27 @@
  * Chrome chat history <-> @ppeng/agent-loop SessionMessage parts.
  */
 
+import { safeJsonStringify } from "./tool-repeat-guard.js";
+
+function serializeToolInput(input) {
+  try {
+    return JSON.stringify(input ?? {}) ?? "{}";
+  } catch {
+    return safeJsonStringify(input ?? {}) || "{}";
+  }
+}
+
 export function parseToolArgs(raw) {
   try {
     const parsed = JSON.parse(String(raw || "{}"));
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
     return { _nonObject: parsed };
   } catch {
-    return { raw: String(raw || "") };
+    try {
+      return { raw: String(raw || "") };
+    } catch {
+      return { raw: safeJsonStringify(raw) };
+    }
   }
 }
 
@@ -268,7 +282,7 @@ export function foldedToChromeHistory(messages) {
         row.tool_calls = calls.map((c) => ({
           id: c.toolCallId,
           type: "function",
-          function: { name: c.name, arguments: JSON.stringify(c.input ?? {}) },
+          function: { name: c.name, arguments: serializeToolInput(c.input) },
         }));
       }
       out.push(row);

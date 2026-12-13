@@ -570,7 +570,7 @@ export async function executeChromeToolCalls({
     }
     let serializedArgs = "{}";
     try {
-      serializedArgs = safeJsonStringify(call.input ?? {});
+      serializedArgs = safeJsonStringify(call.input ?? {}) || "{}";
     } catch {
       serializedArgs = "{}";
     }
@@ -587,7 +587,12 @@ export async function executeChromeToolCalls({
     let archiveHandle = "";
     let gateBlocked = false;
     let assessed = false;
-    let args = call.input && typeof call.input === "object" ? { ...call.input } : {};
+    let args = {};
+    try {
+      args = call.input && typeof call.input === "object" ? { ...call.input } : {};
+    } catch {
+      args = {};
+    }
     const t0 = Date.now();
     onEvent({ type: "tools_start", name: call.name, args });
     debugLog("agent.tool.start", { name: call.name, args });
@@ -744,7 +749,7 @@ export async function executeChromeToolCalls({
         isReadOnlyShell: isShellCommandWhitelisted,
         toolCallId: call.toolCallId,
       });
-      if (wasArchived && !outcome.ok) {
+      if (wasArchived && outcome.blocked) {
         noteArtifactArchived(gate.repeatLedger);
       }
       if (outcome.ok && !outcome.blocked && didLastOutcomeChange(gate.repeatLedger)) {

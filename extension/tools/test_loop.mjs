@@ -1,5 +1,11 @@
 import { createAgentLoop, resolveMaxTurns, MAX_TURNS } from "../lib/agent/loop.js";
-import { canonicalToolSignature, HISTORY_LOOKUP_LIMIT } from "../lib/agent/shell-policy.js";
+import {
+  canonicalToolSignature,
+  countCodeSearchRuns,
+  countDirectoryBrowseRuns,
+  countSimilarSearchRuns,
+  HISTORY_LOOKUP_LIMIT,
+} from "../lib/agent/shell-policy.js";
 import {
   classifyToolOutcomeForLedger,
   createChromeToolGate,
@@ -2547,4 +2553,271 @@ function toolResultsOf(history) {
   assert.ok(blocked.length >= 2);
   for (const msg of blocked) assert.match(msg, /将重复已执行两轮的 2 步操作/);
   console.log("PASS Probe 7e: reversed Cycle 3 order still blocks all cycle members at 4 actions");
+}
+
+// --- Wave 2b edge-case regression probes (P1 #1..#4 + P2 #5) ---
+{
+  // Wave 2b P1 #1: 6000-nested arrays JSON payload in loop & cyclic c.input in foldMessages passed to executeChromeToolCalls
+  const deepJson = "[".repeat(6000) + "]".repeat(6000);
+  let deepExec = 0;
+  let turns = 0;
+  const deepRun = await createAgentLoop({
+    maxTurns: 4,
+    systemPrompt: "test",
+    tools: [{ name: "extract_page", execute: async () => { deepExec += 1; return deepJson; } }],
+    model: {
+      async runTurn({ tools }) {
+        turns += 1;
+        if (turns === 1 && tools.length) {
+          return { content: "", toolCalls: [{ id: "w2b-deep-1", name: "extract_page", arguments: deepJson }] };
+        }
+        return { content: "deep payload handled cleanly", toolCalls: [] };
+      },
+    },
+  }).run("wave 2b deep 6000 nested arrays");
+  assert.equal(deepExec, 1);
+  assert.equal(deepRun.text, "deep payload handled cleanly");
+
+  const cyclicInput = { query: "prior" };
+  cyclicInput.self = cyclicInput;
+  const foldMessages = [
+    { role: "user", parts: [{ type: "text", text: "hi" }] },
+    {
+      role: "assistant",
+      parts: [{ type: "tool_call", toolCallId: "prior-cyclic", name: "search_history", input: cyclicInput }],
+    },
+    {
+      role: "tool",
+      parts: [{ type: "tool_result", toolCallId: "prior-cyclic", name: "search_history", ok: true, content: "ok" }],
+    },
+  ];
+  let liveExec = 0;
+  const gate = createChromeToolGate();
+  const res = await executeChromeToolCalls({
+    host: { tools: [{ name: "extract_page", execute: async () => { liveExec += 1; return "PAGE_OK"; } }] },
+    toolCalls: [{ toolCallId: "call-live", name: "extract_page", input: {} }],
+    foldMessages,
+    gate,
+    sessionId: "w2b-cyclic-fold",
+    onEvent: () => {},
+    traceSteps: [],
+    turn: 1,
+  });
+  assert.equal(liveExec, 1);
+  assert.equal(res[0].ok, true);
+  assert.equal(res[0].content, "PAGE_OK");
+  console.log("PASS Wave 2b P1 #1: 6000-nested arrays and cyclic foldMessages input never throw");
+}
+
+{
+  // Wave 2b P1 #2: list_tabs x2 -> web_search({ text: 'hello', newTab: false }) -> list_tabs executes cleanly
+  let listExec = 0;
+  let webExec = 0;
+  let turns = 0;
+  const run = await createAgentLoop({
+    maxTurns: 0,
+    systemPrompt: "test",
+    tools: [
+      { name: "list_tabs", execute: async () => { listExec += 1; return `TABS_SAME_TAB_${listExec}`; } },
+      { name: "web_search", execute: async () => { webExec += 1; return "searched in current tab"; } },
+    ],
+    model: {
+      async runTurn({ tools }) {
+        turns += 1;
+        if (!tools.length) return { content: "done", toolCalls: [] };
+        const plan = [
+          ["list_tabs", {}],
+          ["list_tabs", {}],
+          ["web_search", { text: "hello", newTab: false }],
+          ["list_tabs", {}],
+        ];
+        if (turns <= plan.length) {
+          const [name, args] = plan[turns - 1];
+          return { content: "", toolCalls: [{ id: `w2b-p2-${turns}`, name, arguments: JSON.stringify(args) }] };
+        }
+        return { content: "web_search newTab:false refreshed list_tabs", toolCalls: [] };
+      },
+    },
+  }).run("wave 2b web_search newTab false");
+  assert.equal(listExec, 3, "list_tabs must execute a 3rd time after web_search({ newTab: false })");
+  assert.equal(webExec, 1);
+  assert.equal(toolResultsOf(run.history).filter((text) => /已拦截/.test(text)).length, 0);
+  console.log("PASS Wave 2b P1 #2: web_search({ newTab: false }) refreshes list_tabs");
+}
+
+{
+  // Wave 2b P1 #3: search_tool_artifact({ list: true, handle: 'art_old' }) x2 -> long native timeout archived -> resume -> executes cleanly
+  let artExec = 0;
+  let shellExec = 0;
+  let archivedEvents = 0;
+  let turns1 = 0;
+  const longTimeout = `exit null · 超时 · 30000ms\n${"TIMEOUT_OUTPUT_LINE\n".repeat(400)}`;
+  assert.ok(longTimeout.length > 6500);
+  const tools = [
+    { name: "search_tool_artifact", execute: async () => { artExec += 1; return `ART_LIST_${artExec}`; } },
+    { name: "run_shell", execute: async () => { shellExec += 1; return longTimeout; } },
+  ];
+  const run1 = await createAgentLoop({
+    maxTurns: 0,
+    systemPrompt: "test",
+    tools,
+    model: {
+      async runTurn({ tools: active }) {
+        turns1 += 1;
+        if (!active.length) return { content: "run1 done", toolCalls: [] };
+        const plan = [
+          ["search_tool_artifact", { list: true, handle: "art_old" }],
+          ["search_tool_artifact", { list: true, handle: "art_old" }],
+          ["run_shell", { command: "rg slow" }],
+        ];
+        if (turns1 <= plan.length) {
+          const [name, args] = plan[turns1 - 1];
+          return { content: "", toolCalls: [{ id: `w2b-p3-r1-${turns1}`, name, arguments: JSON.stringify(args) }] };
+        }
+        return { content: "paused before listing new archive", toolCalls: [] };
+      },
+    },
+  }).run("wave 2b p3 part 1", {
+    sessionId: "w2b-p3-loop-session",
+    onEvent: (ev) => { if (ev.type === "tool_archived") archivedEvents += 1; },
+  });
+  assert.equal(archivedEvents, 1, "long native timeout must be archived");
+  assert.equal(artExec, 2);
+  assert.equal(shellExec, 1);
+
+  let turns2 = 0;
+  const run2 = await createAgentLoop({
+    maxTurns: 0,
+    systemPrompt: "test",
+    tools,
+    model: {
+      async runTurn({ tools: active }) {
+        turns2 += 1;
+        if (turns2 === 1 && active.length) {
+          return {
+            content: "",
+            toolCalls: [{
+              id: "w2b-p3-r2-1",
+              name: "search_tool_artifact",
+              arguments: JSON.stringify({ list: true, handle: "art_old" }),
+            }],
+          };
+        }
+        return { content: "resumed artifact listing ok", toolCalls: [] };
+      },
+    },
+  }).run("", { resume: true, history: run1.history, sessionId: "w2b-p3-loop-session" });
+  assert.equal(artExec, 3, "resumed search_tool_artifact({ list: true, handle: 'art_old' }) must execute cleanly");
+  assert.equal(toolResultsOf(run2.history).filter((text) => /已拦截/.test(text)).length, 0);
+  console.log("PASS Wave 2b P1 #3: resuming after archived timed-out shell output advances artifacts epoch");
+}
+
+{
+  // Wave 2b P1 #4: two identical rg calls returning native timeout do NOT trip 同类搜索已执行 2 次 on attempt 3
+  const timeoutHistory = [
+    { role: "assistant", tool_calls: [{ id: "t1", function: { name: "run_shell", arguments: JSON.stringify({ command: "rg -n custom css theme packages" }) } }] },
+    { role: "tool", tool_call_id: "t1", content: "exit null · 超时 · 30000ms\n\n(无输出)" },
+    { role: "assistant", tool_calls: [{ id: "t2", function: { name: "run_shell", arguments: JSON.stringify({ command: "rg -n custom css theme packages" }) } }] },
+    { role: "tool", tool_call_id: "t2", content: "【工具结果 · 已归档为分页本地文档】\nHandle=art_to\n\n前瞻预览：\nexit null · 超时 · 30000ms\n…" },
+    { role: "assistant", tool_calls: [{ id: "t3", function: { name: "run_shell", arguments: JSON.stringify({ command: "ls /tmp/dir" }) } }] },
+    { role: "tool", tool_call_id: "t3", content: "exit null · 超时 · 30000ms\n\n(无输出)" },
+    { role: "assistant", tool_calls: [{ id: "t4", function: { name: "run_shell", arguments: JSON.stringify({ command: "rg -n custom css theme packages" }) } }] },
+    { role: "tool", tool_call_id: "t4", content: "Native Host 超时（65s）" },
+    { role: "assistant", tool_calls: [{ id: "t5", function: { name: "run_shell", arguments: JSON.stringify({ command: "ls /tmp/dir" }) } }] },
+    { role: "tool", tool_call_id: "t5", content: "【已修补】工具 run_shell 没有返回结果（回合中断）。" },
+  ];
+  assert.equal(countCodeSearchRuns(timeoutHistory), 0);
+  assert.equal(countSimilarSearchRuns(timeoutHistory, "rg -n custom css theme packages"), 0);
+  assert.equal(countDirectoryBrowseRuns(timeoutHistory), 0);
+
+  // Completed exit 0 runs whose stdout mentions "timeout" or "ETIMEDOUT" must still be counted.
+  const completedTimeoutWordHistory = [
+    { role: "assistant", tool_calls: [{ id: "ok1", function: { name: "run_shell", arguments: JSON.stringify({ command: "rg -n request timeout client" }) } }] },
+    { role: "tool", tool_call_id: "ok1", content: "exit 0 · 12ms · cwd /repo\n\nstdout:\npackages/net.js:42: const timeout = 5000; // ETIMEDOUT" },
+    { role: "assistant", tool_calls: [{ id: "ok2", function: { name: "run_shell", arguments: JSON.stringify({ command: "ls packages" }) } }] },
+    { role: "tool", tool_call_id: "ok2", content: "exit 0 · 5ms · cwd /repo\n\nstdout:\nindex.js\ntimeout.js" },
+  ];
+  assert.equal(countCodeSearchRuns(completedTimeoutWordHistory), 1);
+  assert.equal(countSimilarSearchRuns(completedTimeoutWordHistory, "rg -n request timeout client"), 1);
+  assert.equal(countDirectoryBrowseRuns(completedTimeoutWordHistory), 1);
+
+  let rgExec = 0;
+  let turns = 0;
+  const run = await createAgentLoop({
+    maxTurns: 0,
+    systemPrompt: "test",
+    tools: [{
+      name: "run_shell",
+      execute: async () => {
+        rgExec += 1;
+        if (rgExec <= 2) return "exit null · 超时 · 30000ms\n\n(无输出)";
+        return "packages/theme.css:10: custom css theme";
+      },
+    }],
+    model: {
+      async runTurn({ tools }) {
+        turns += 1;
+        if (!tools.length) return { content: "done", toolCalls: [] };
+        if (turns <= 3) {
+          return {
+            content: "",
+            toolCalls: [{
+              id: `w2b-rg-${turns}`,
+              name: "run_shell",
+              arguments: JSON.stringify({ command: 'rg -n "custom css theme" packages' }),
+            }],
+          };
+        }
+        return { content: "rg succeeded on attempt 3", toolCalls: [] };
+      },
+    },
+  }).run("wave 2b rg native timeout");
+  assert.equal(rgExec, 3, "attempt 3 must execute without tripping 同类搜索已执行 2 次");
+  const results = toolResultsOf(run.history);
+  assert.equal(results.filter((text) => /已拦截|同类搜索|代码搜索已/.test(text)).length, 0);
+  assert.match(results[2], /packages\/theme\.css/);
+  console.log("PASS Wave 2b P1 #4: native timeouts do not consume similar/code/dir search budgets in loop.js");
+}
+
+{
+  // Wave 2b P2 #5: omitted-days search_history broadened=true days=90 returned=1 allows subsequent explicit days=7
+  let histExec = 0;
+  let turns = 0;
+  const run = await createAgentLoop({
+    maxTurns: 0,
+    systemPrompt: "test",
+    tools: [{
+      name: "search_history",
+      execute: async (args) => {
+        histExec += 1;
+        if (histExec === 1) {
+          return historyHeader({
+            query: args.query, days: 90, hitCount: 1, cap: 20, truncated: false, broadened: true, digest: "OLD_HIT_45_DAYS_AGO",
+          });
+        }
+        return historyHeader({
+          query: args.query, days: 7, hitCount: 0, cap: 20, truncated: false, broadened: false, digest: "NO_RECENT_HITS",
+        });
+      },
+    }],
+    model: {
+      async runTurn({ tools }) {
+        turns += 1;
+        if (!tools.length) return { content: "done", toolCalls: [] };
+        if (turns === 1) {
+          return { content: "", toolCalls: [{ id: "w2b-h1", name: "search_history", arguments: JSON.stringify({ query: "foo" }) }] };
+        }
+        if (turns === 2) {
+          return { content: "", toolCalls: [{ id: "w2b-h2", name: "search_history", arguments: JSON.stringify({ query: "foo", days: 7 }) }] };
+        }
+        return { content: "explicit 7d check completed", toolCalls: [] };
+      },
+    },
+  }).run("wave 2b broadened default vs explicit 7d");
+  assert.equal(histExec, 2, "explicit days=7 must not be blocked by broadened 90-day result");
+  const results = toolResultsOf(run.history);
+  assert.equal(results.filter((text) => /已拦截/.test(text)).length, 0);
+  assert.match(results[0], /days=90 returned=1.*broadened=true/);
+  assert.match(results[1], /days=7 returned=0.*broadened=false/);
+  console.log("PASS Wave 2b P2 #5: broadened 90d default search does not block explicit days: 7 search");
 }

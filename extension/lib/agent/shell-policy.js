@@ -2,7 +2,11 @@
  * Hard stops for run_shell: GUI folder launchers, unbounded walks, and browse loops.
  */
 
-import { canonicalToolSignature as guardCanonicalToolSignature } from "./tool-repeat-guard.js";
+import {
+  canonicalToolSignature as guardCanonicalToolSignature,
+  isTransientOrFailedToolOutput,
+  safeJsonStringify,
+} from "./tool-repeat-guard.js";
 
 export const REPEAT_TOOL_LIMIT = 2;
 export const REPEAT_LOOKUP_TOOL_LIMIT = 1;
@@ -79,7 +83,7 @@ export function paginationArgValue(args) {
     if (!isNonEmptyPaginationValue(value)) continue;
     collected[key] = value;
   }
-  return Object.keys(collected).length ? JSON.stringify(collected) : "";
+  return Object.keys(collected).length ? safeJsonStringify(collected) : "";
 }
 
 export function hasPaginationArg(args) {
@@ -125,7 +129,7 @@ export function isPaginationProgressCall(history, name, rawArgs) {
   const tool = String(name || "");
   if (PAGINATION_SCROLL_TOOLS.has(tool)) return true;
   if (!PAGINATION_CLICK_TOOLS.has(tool)) return false;
-  const argText = typeof rawArgs === "string" ? rawArgs : JSON.stringify(rawArgs || {});
+  const argText = typeof rawArgs === "string" ? rawArgs : safeJsonStringify(rawArgs || {});
   if (PAGINATION_TARGET_RE.test(argText)) return true;
 
   const sig = canonicalToolSignature(tool, rawArgs);
@@ -411,11 +415,14 @@ export function isShellCommandWhitelisted(cmd, { cwd } = {}) {
 
 export function toolCallSignature(name, rawArgs) {
   const tool = String(name || "");
-  let args = String(rawArgs || "{}");
+  let args = "{}";
   try {
+    args = String(rawArgs || "{}");
     args = JSON.stringify(JSON.parse(args));
   } catch {
-    /* keep raw */
+    if (args === "{}" && rawArgs != null && typeof rawArgs !== "string") {
+      args = safeJsonStringify(rawArgs) || "{}";
+    }
   }
   return `${tool}:${args}`;
 }
@@ -425,7 +432,7 @@ export function canonicalToolSignature(name, rawArgs) {
   return guardCanonicalToolSignature(name, rawArgs);
 }
 
-const BLOCKED_TOOL_MESSAGE_RE = /^(?:已拦截|\[安全拦截\]|已达到单阶段)/;
+const BLOCKED_TOOL_MESSAGE_RE = /^(?:已拦截|\[安全拦截\]|已达到单阶段|【已修补】)/;
 
 export function countCompletedToolRunsBy(history, match) {
   const ids = new Set();
@@ -440,7 +447,9 @@ export function countCompletedToolRunsBy(history, match) {
   let n = 0;
   for (const m of history || []) {
     if (m.role !== "tool" || !ids.has(String(m.tool_call_id || ""))) continue;
-    if (m.blocked || BLOCKED_TOOL_MESSAGE_RE.test(String(m.content || "").trimStart())) continue;
+    const content = String(m.content || "");
+    if (m.blocked || BLOCKED_TOOL_MESSAGE_RE.test(content.trimStart())) continue;
+    if (isTransientOrFailedToolOutput(content, { ok: false })) continue;
     n += 1;
   }
   return n;

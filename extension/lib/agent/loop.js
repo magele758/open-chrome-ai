@@ -48,7 +48,7 @@ import { debugLog } from "../debug-log.js";
 function serializeToolArgs(raw) {
   if (typeof raw === "string") return raw;
   try {
-    return safeJsonStringify(raw ?? {});
+    return safeJsonStringify(raw ?? {}) || "{}";
   } catch {
     return "{}";
   }
@@ -541,7 +541,7 @@ async function runToolList(host, calls, signal, onEvent, sessionId = "default", 
         isReadOnlyShell: isShellCommandWhitelisted,
         toolCallId: call.id,
       });
-      if (wasArchived && !outcome.ok) {
+      if (wasArchived && outcome.blocked) {
         noteArtifactArchived(gate.repeatLedger);
       }
       if (outcome.ok && !outcome.blocked && didLastOutcomeChange(gate.repeatLedger)) {

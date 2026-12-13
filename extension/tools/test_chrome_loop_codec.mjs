@@ -6,6 +6,7 @@ import {
   hasLeakedToolCallMarkup,
   lastAssistantText,
   lastDeliverableAssistantText,
+  parseToolArgs,
   pendingRecoveryNudges,
   salvageQwenToolCalls,
   stripLeakedToolCallMarkup,
@@ -326,4 +327,30 @@ test("OpenAI wrap-up messages preserve compacted findings and use one last-turn 
   });
   assert.equal(messages.at(-1).role, "tool");
   assert.ok(messages.every((row) => !row.content.includes(nudge) && !row.content.includes(digestLedger)));
+});
+
+test("foldedToChromeHistory and toOpenAIMessages safely serialize cyclic and deeply nested tool_call inputs", () => {
+  const cyclic = { query: "notes" };
+  cyclic.self = cyclic;
+  const deepArray = JSON.parse("[".repeat(6000) + "]".repeat(6000));
+  const messages = [
+    message("user", "Run tools with unusual inputs."),
+    {
+      role: "assistant",
+      parts: [
+        { type: "tool_call", toolCallId: "call_cyclic", name: "search_history", input: cyclic },
+        { type: "tool_call", toolCallId: "call_deep", name: "extract_page", input: { payload: deepArray } },
+      ],
+    },
+  ];
+
+  const chromeHistory = foldedToChromeHistory(messages);
+  assert.equal(chromeHistory.length, 2);
+  const [cyclicCall, deepCall] = chromeHistory[1].tool_calls;
+  assert.equal(cyclicCall.id, "call_cyclic");
+  assert.deepEqual(JSON.parse(cyclicCall.function.arguments), { query: "notes", self: null });
+  assert.equal(deepCall.id, "call_deep");
+  assert.doesNotThrow(() => JSON.parse(deepCall.function.arguments));
+  assert.doesNotThrow(() => toOpenAIMessages("You are PageLens.", messages));
+  assert.doesNotThrow(() => parseToolArgs(Object.create(null)));
 });

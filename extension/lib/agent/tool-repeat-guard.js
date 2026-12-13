@@ -55,6 +55,8 @@ const ARTIFACT_HANDLE = /\bart_[a-zA-Z0-9_-]+/;
 const ACTION_HISTORY_LIMIT = 64;
 const ERROR_LIMIT = 3;
 const HISTORY_BROADENED_DAYS = 90;
+const MAX_STABLE_DEPTH = 32;
+const MAX_STABLE_NODES = 10000;
 
 function parseJson(value) {
   if (typeof value !== "string") return value;
@@ -69,23 +71,44 @@ function isObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-function stableValue(value, omitNullKeys = false, ancestors = new Set()) {
+function stableValue(value, omitNullKeys = false, ancestors = new Set(), depth = 0, budget = { nodes: 0 }) {
   if (typeof value === "bigint") return String(value);
   if (typeof value === "function") return undefined;
   if (value === null || typeof value !== "object") return value;
   if (ancestors.has(value)) return null;
+  if (depth >= MAX_STABLE_DEPTH) return "[MaxDepth]";
+  budget.nodes += 1;
+  if (budget.nodes > MAX_STABLE_NODES) return "[MaxNodes]";
   ancestors.add(value);
-  const sorted = Array.isArray(value)
-    ? value.map((item) => stableValue(item, omitNullKeys, ancestors))
-    : Object.fromEntries(Object.keys(value).sort()
-      .filter((key) => !omitNullKeys || value[key] != null)
-      .map((key) => [key, stableValue(value[key], omitNullKeys, ancestors)]));
-  ancestors.delete(value);
-  return sorted;
+  try {
+    if (Array.isArray(value)) {
+      return value.map((item) => stableValue(item, omitNullKeys, ancestors, depth + 1, budget));
+    }
+    const entries = [];
+    for (const key of Object.keys(value).sort()) {
+      let prop;
+      try {
+        prop = value[key];
+      } catch {
+        continue;
+      }
+      if (omitNullKeys && prop == null) continue;
+      entries.push([key, stableValue(prop, omitNullKeys, ancestors, depth + 1, budget)]);
+    }
+    return Object.fromEntries(entries);
+  } catch {
+    return null;
+  } finally {
+    ancestors.delete(value);
+  }
 }
 
 export function safeJsonStringify(value) {
-  return JSON.stringify(stableValue(value)) ?? "";
+  try {
+    return JSON.stringify(stableValue(value)) ?? "";
+  } catch {
+    return "";
+  }
 }
 
 function safeString(value) {
@@ -145,14 +168,22 @@ function paginationKeyOf(args) {
 export function normalizeToolCall(name, rawArgs, { isReadOnlyShell } = {}) {
   const tool = safeString(name);
   const parsed = parseJson(rawArgs);
-  const args = isObject(parsed) ? stableValue(parsed, true) : {};
+  let args = {};
+  if (isObject(parsed)) {
+    try {
+      const normalized = stableValue(parsed, true);
+      if (isObject(normalized)) args = normalized;
+    } catch {
+      args = {};
+    }
+  }
   const paginationKey = paginationKeyOf(args);
   let searchSpec = null;
 
   if (tool === "search_history") {
     const hostPrefix = safeString(args.hostPrefix).trim().toLowerCase().replace(/^www\./, "");
     const defaultDays = hostPrefix ? 30 : 7;
-    const givenDays = Object.hasOwn(parsed ?? {}, "days") ? finiteNumberArg(parsed.days) : null;
+    const givenDays = Object.hasOwn(args, "days") ? finiteNumberArg(args.days) : null;
     const days = boundedInt(givenDays, defaultDays, 365);
     const maxResults = boundedInt(finiteNumberArg(args.maxResults), 20, 100);
     const tokens = searchTokens(args.query);
@@ -254,7 +285,7 @@ function epochOf(ledger, call) {
 }
 
 function completionKey(call, epoch) {
-  return JSON.stringify([call.domain, epoch, call.canonicalSig]);
+  return safeJsonStringify([call.domain, epoch, call.canonicalSig]);
 }
 
 export function noteArtifactArchived(ledger) {
@@ -266,7 +297,7 @@ function advanceEpochs(ledger, call) {
   if (!call.isStatefulAction && !webSearch) return;
   const { epochs } = ledger;
   const replacesCurrentTab = call.args.newTab === false || call.args.newTab === "false";
-  const domains = webSearch ? [replacesCurrentTab ? "dom" : "tabs", "history"] : MUTATION_DOMAINS.get(call.tool);
+  const domains = webSearch ? (replacesCurrentTab ? ["dom", "tabs", "history"] : ["tabs", "history"]) : MUTATION_DOMAINS.get(call.tool);
   for (const domain of domains) {
     if (domain === "dom") {
       epochs.domAny += 1;
@@ -327,7 +358,7 @@ export function outcomeFingerprint(content) {
   const text = archivePreview(contentText(content)).trim();
   if (!text) return "";
   const parsed = parseJson(text);
-  const normalized = parsed === undefined ? compactSpace(text) : safeJsonStringify(parsed);
+  const normalized = parsed === undefined ? compactSpace(text) : (safeJsonStringify(parsed) || compactSpace(text));
   let hash = 0x811c9dc5;
   for (let i = 0; i < normalized.length; i += 1) {
     hash = Math.imul(hash ^ normalized.charCodeAt(i), 0x01000193);
@@ -372,17 +403,27 @@ export function recordToolOutcome(ledger, {
   const epoch = epochOf(ledger, call);
   const key = completionKey(call, epoch);
   const text = contentText(content);
+  const archiveHandle = handle || ARTIFACT_HANDLE.exec(text)?.[0] || "";
+  const didArchive = archived ?? text.trimStart().startsWith(ARCHIVE_HEADER);
+  const id = toolCallId ?? callId;
   if (!ok || isTransientOrFailedToolOutput(text, { ok })) {
     const normalizedError = compactSpace(error?.message ?? error ?? content);
     const previous = ledger.consecutiveSameError.get(key);
     const count = previous?.error === normalizedError ? previous.count + 1 : 1;
     ledger.consecutiveSameError.set(key, { error: normalizedError, count });
+    if (didArchive) {
+      noteArtifactArchived(ledger);
+      if (id != null) {
+        const replayKey = resultReplayKey(id, call, text, archiveHandle);
+        ledger.replayedResults.set(replayKey, (ledger.replayedResults.get(replayKey) ?? 0) + 1);
+      }
+    }
     return;
   }
   ledger.consecutiveSameError.delete(key);
 
-  const archiveHandle = handle || ARTIFACT_HANDLE.exec(text)?.[0] || "";
-  const didArchive = archived ?? text.trimStart().startsWith(ARCHIVE_HEADER);
+  const previousCompleted = ledger.completedByEpochSig.get(key);
+  const historyOutcome = call.searchSpec?.kind === "history" ? parseHistoryOutcome(call.searchSpec, text) : null;
   const entry = {
     canonicalSig: call.canonicalSig,
     name: call.tool,
@@ -392,8 +433,10 @@ export function recordToolOutcome(ledger, {
     outcomeHash: outcomeFingerprint(text),
     domain: call.domain,
     epoch,
-    historyOutcome: call.searchSpec?.kind === "history" ? parseHistoryOutcome(call.searchSpec, text) : null,
-    count: (ledger.completedByEpochSig.get(key)?.count ?? 0) + 1,
+    historyOutcome,
+    seenExplicitDays: Boolean(previousCompleted?.seenExplicitDays || historyOutcome?.explicitDays),
+    seenOmittedDays: Boolean(previousCompleted?.seenOmittedDays || (historyOutcome && !historyOutcome.explicitDays)),
+    count: (previousCompleted?.count ?? 0) + 1,
   };
   ledger.completedByEpochSig.set(key, entry);
   if (entry.historyOutcome?.hasHeader && !entry.historyOutcome.hasPagination) ledger.historyOutcomes.push(entry);
@@ -410,7 +453,6 @@ export function recordToolOutcome(ledger, {
   if (didArchive) noteArtifactArchived(ledger);
   advanceEpochs(ledger, call);
 
-  const id = toolCallId ?? callId;
   if (id != null) {
     const replayKey = resultReplayKey(id, call, text, didArchive ? archiveHandle : "");
     ledger.replayedResults.set(replayKey, (ledger.replayedResults.get(replayKey) ?? 0) + 1);
@@ -426,16 +468,19 @@ export function isTransientOrFailedToolOutput(content, { ok } = {}) {
   const text = archivePreview(output).trimStart();
   // Native host separates the timeout marker from the rest of the header with whitespace and ·.
   if (/^exit\s+\S+\s*·\s*超时(?=\s|·|$)/.test(text)) return true;
-  if (/^(?:搜索词不能为空。|本机命令失败。|未授予权限。|当前未授权 \w+。|设置里关闭了本机命令。)/.test(text)) return true;
+  if (/^exit\s+\S+\s*·/.test(text)) return false;
+  if (/^(?:搜索词不能为空。|本机命令失败。|未授予权限。|当前未授权 \w+。|设置里关闭了本机命令。|Native Host (?:超时|意外退出。|调用失败。)|未安装 Native Host|当前环境没有 Native Messaging。|host 返回无效。)/.test(text)) return true;
   if (ok === true) return false;
   if (/^(?:aborted$|unknown tool\b|(?:error|[a-z]+error):|执行失败|工具(?:执行)?失败|并行任务全部失败)/i.test(text)) return true;
   return output.length <= 400
-    && /\b(?:connection\s+timeout|timed?\s*out|ETIMEDOUT|ECONNRESET|ECONNREFUSED|ENOTFOUND|network\s+error)\b/i.test(text);
+    && /\b(?:connection\s+timeout|timed?\s+out|ETIMEDOUT|ECONNRESET|ECONNREFUSED|ENOTFOUND|network\s+error)\b/i.test(text);
 }
 
 function replayFailed(result, text) {
   if (result.blocked || result.ok === false || result.isError || result.error) return true;
+  const preview = archivePreview(text).trimStart();
   return /^(?:已拦截|\[安全拦截\]|已达到单阶段历史\/书签检索上限|【已修补】)/.test(text)
+    || /^(?:已拦截|\[安全拦截\]|已达到单阶段历史\/书签检索上限|【已修补】)/.test(preview)
     || isTransientOrFailedToolOutput(text, { ok: result.ok });
 }
 
@@ -460,10 +505,23 @@ export function seedToolRepeatLedger(ledger, history, { isReadOnlyShell } = {}) 
       if (!input) continue;
       pending.delete(id);
       const text = contentText(result.content);
-      if (replayFailed(result, text.trimStart())) continue;
+      const archived = result.archived ?? text.trimStart().startsWith(ARCHIVE_HEADER);
+      if (replayFailed(result, text.trimStart())) {
+        if (archived && !result.blocked) {
+          const call = normalizeToolCall(input.name, input.rawArgs);
+          const handle = result.handle ?? ARTIFACT_HANDLE.exec(text)?.[0] ?? "";
+          const key = resultReplayKey(id, call, text, handle);
+          const occurrence = (occurrences.get(key) ?? 0) + 1;
+          occurrences.set(key, occurrence);
+          if (occurrence > (ledger.replayedResults.get(key) ?? 0)) {
+            noteArtifactArchived(ledger);
+            ledger.replayedResults.set(key, (ledger.replayedResults.get(key) ?? 0) + 1);
+          }
+        }
+        continue;
+      }
 
       const call = normalizeToolCall(input.name, input.rawArgs);
-      const archived = result.archived ?? text.trimStart().startsWith(ARCHIVE_HEADER);
       const handle = result.handle ?? ARTIFACT_HANDLE.exec(text)?.[0];
       const key = resultReplayKey(id, call, text, archived ? handle : "");
       const occurrence = (occurrences.get(key) ?? 0) + 1;
@@ -485,6 +543,7 @@ function historyCoverage(ledger, spec, epoch) {
     if (!spec.explicitDays && prior.effectiveDays < HISTORY_BROADENED_DAYS && !(prior.hitCount > 0)) continue;
 
     const sameQuery = spec.queryTokens === prior.queryTokens;
+    if (spec.explicitDays && sameQuery && prior.broadened && prior.hitCount > 0 && spec.days < prior.effectiveDays) continue;
     const prefixCovered = !prior.hostPrefix || spec.hostPrefix.startsWith(prior.hostPrefix);
     const listed = prior.queryTokens === "" && !prior.truncated && prefixCovered;
     const empty = prior.hitCount === 0 && !prior.truncated && prefixCovered && (!prior.queryTokens || sameQuery);
@@ -563,12 +622,16 @@ export function assessToolCall(ledger, {
     }
   } else {
     const priorHistory = completed?.historyOutcome;
-    if (call.searchSpec?.explicitDays === false && priorHistory?.hasHeader && priorHistory.explicitDays
-      && priorHistory.hitCount === 0 && priorHistory.effectiveDays < HISTORY_BROADENED_DAYS) {
-      return { ...assessment, decision: "allow" };
-    }
+    const canBroadenOmitted = call.searchSpec?.explicitDays === false
+      && !completed?.seenOmittedDays
+      && priorHistory?.hasHeader && priorHistory.explicitDays
+      && priorHistory.hitCount === 0 && priorHistory.effectiveDays < HISTORY_BROADENED_DAYS;
+    const narrowsBroadenedHits = call.searchSpec?.explicitDays === true
+      && !completed?.seenExplicitDays
+      && priorHistory?.broadened === true && priorHistory.hitCount > 0
+      && call.searchSpec.days < priorHistory.effectiveDays;
     const limit = HISTORY_LOOKUPS.has(call.tool) ? lookupRepeatLimit : repeatLimit;
-    if (completed && completed.count >= limit) {
+    if (completed && completed.count >= limit && !canBroadenOmitted && !narrowsBroadenedHits) {
       return { ...assessment, decision: "duplicate", reason: "same_epoch_signature", coveredBy: completed };
     }
     if (call.searchSpec?.kind === "history") {
