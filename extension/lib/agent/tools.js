@@ -30,6 +30,8 @@ import {
   runJsInTab,
   sleep,
   toToolText,
+  clampHistoryDays,
+  clampHistoryMaxResults,
   waitForTabNavigation,
   withCaptureFocusOwner,
 } from "../chrome.js";
@@ -102,7 +104,7 @@ import {
   parseExplicitSourceUrl,
   willReadArticleSourceTab,
 } from "../../flows/article-publish/contracts.js";
-import { searchArtifacts, readArtifactPage } from "./artifact-store.js";
+import { searchArtifacts, readArtifactPage, listSessionArtifacts } from "./artifact-store.js";
 
 const NOTES_KEY = "pagelensNotes";
 // Tie host approval to this call so a detached research tab cannot fall back to tabs.remove.
@@ -114,6 +116,108 @@ function obj(properties, required = []) {
 
 function tabIdProp() {
   return { type: "integer", minimum: 1, description: "真实标签 id（来自 list_tabs）；省略则用本次任务绑定的标签，不要填 0" };
+}
+
+function clipToolTitle(value, max = 80) {
+  return String(value || "").replace(/\s+/g, " ").trim().slice(0, max);
+}
+
+function formatVisitStamp(ms) {
+  const d = new Date(Number(ms));
+  if (!Number.isFinite(d.getTime())) return "-- -- --:--";
+  const p = (n) => String(n).padStart(2, "0");
+  return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+function historyCallerSetDays(args) {
+  if (!args || typeof args !== "object" || !Object.prototype.hasOwnProperty.call(args, "days")) return false;
+  if (args.days == null || args.days === "") return false;
+  return Number.isFinite(Number(args.days));
+}
+
+function normalizeHostPrefix(raw) {
+  return String(raw || "").trim().toLowerCase().replace(/^www\./, "");
+}
+
+function hostStartsWith(url, prefix) {
+  try {
+    const host = new URL(url).hostname.replace(/^www\./i, "").toLowerCase();
+    return host.startsWith(prefix);
+  } catch {
+    return false;
+  }
+}
+
+function historyRow(hit, matchedTerm) {
+  const row = {
+    title: hit?.title,
+    url: String(hit?.url || ""),
+    visitCount: hit?.visitCount,
+    lastVisitTime: hit?.lastVisitTime,
+  };
+  if (matchedTerm) row.matchedTerm = matchedTerm;
+  return row;
+}
+
+function formatHistoryHit(hit) {
+  const term = hit.matchedTerm ? `  [term:${hit.matchedTerm}]` : "";
+  const visits = Number.isFinite(Number(hit.visitCount)) ? Math.trunc(Number(hit.visitCount)) : 0;
+  return `${formatVisitStamp(hit.lastVisitTime)}  v${visits}  ${clipToolTitle(hit.title)}  ${hit.url || ""}${term}`;
+}
+
+function renderHistoryResult({ query, days, cap, hits, truncated, broadened, hostPrefix, broadenedFrom }) {
+  const parts = [`history query=${JSON.stringify(query)}`, `days=${days}`];
+  if (hostPrefix) parts.push(`hostPrefix=${JSON.stringify(hostPrefix)}`);
+  parts.push(`returned=${hits.length}`, `cap=${cap}`, `truncated=${Boolean(truncated)}`, `broadened=${Boolean(broadened)}`);
+  if (broadened) parts.push(`broadenedFrom=${broadenedFrom ?? 7}`);
+  const lines = [parts.join(" ")];
+  for (const hit of hits) lines.push(formatHistoryHit(hit));
+  if (!hits.length) lines.push('0 hits. Next: try days=90, hostPrefix, query="", or search_bookmarks.');
+  else if (truncated) lines.push("Note: hit cap; narrow query/hostPrefix or raise maxResults (up to 100), or check search_bookmarks.");
+  return lines.join("\n");
+}
+
+async function collectHistoryHits({ query, days, cap, hostPrefix }) {
+  const startTime = Date.now() - days * 86400000;
+  if (hostPrefix) {
+    const fetchCap = Math.max(300, cap * 5);
+    const raw = await chrome.history.search({ text: query || "", startTime, maxResults: fetchCap });
+    const rows = Array.isArray(raw) ? raw : [];
+    const seen = new Set();
+    const filtered = [];
+    for (const hit of rows) {
+      const url = String(hit?.url || "");
+      if (!url || seen.has(url) || !hostStartsWith(url, hostPrefix)) continue;
+      seen.add(url);
+      filtered.push(historyRow(hit));
+    }
+    return {
+      hits: filtered.slice(0, cap),
+      truncated: filtered.length > cap || rows.length >= fetchCap,
+    };
+  }
+  const exactRaw = await chrome.history.search({ text: query, maxResults: cap, startTime });
+  const exact = Array.isArray(exactRaw) ? exactRaw : [];
+  let hits = exact.slice(0, cap).map((hit) => historyRow(hit));
+  let truncated = exact.length >= cap;
+  const terms = String(query || "").trim().split(/\s+/).filter(Boolean);
+  if (exact.length < 3 && terms.length >= 2 && terms.length <= 5) {
+    const seen = new Set(hits.map((hit) => hit.url).filter(Boolean));
+    for (const term of terms) {
+      const partRaw = await chrome.history.search({ text: term, maxResults: cap, startTime });
+      const part = Array.isArray(partRaw) ? partRaw : [];
+      if (part.length >= cap) truncated = true;
+      for (const hit of part) {
+        const url = String(hit?.url || "");
+        if (!url || seen.has(url)) continue;
+        seen.add(url);
+        hits.push(historyRow(hit, term));
+      }
+    }
+    if (hits.length > cap) truncated = true;
+    hits = hits.slice(0, cap);
+  }
+  return { hits, truncated };
 }
 
 function formatPack(pack) {
@@ -1155,16 +1259,22 @@ export function createAgentTools(ctx) {
     },
     {
       name: "search_bookmarks",
-      description: "搜索浏览器书签。",
+      description: "按标题或 URL 搜索书签。无 7 天限制，search_history 没找到时优先用它。",
       parameters: obj({ query: { type: "string", description: "标题或 URL 关键词" } }, ["query"]),
       async execute(args) {
         const denied = await requireOptionalFeature("bookmarks");
         if (denied) return denied;
         if (!chrome.bookmarks?.search) return "当前未授权 bookmarks。";
-        const hits = await chrome.bookmarks.search(String(args.query || ""));
-        return toToolText(
-          hits.slice(0, 30).map((b) => ({ id: b.id, title: b.title, url: b.url, parentId: b.parentId })),
-        );
+        const query = String(args.query || "");
+        const found = await chrome.bookmarks.search(query);
+        const hits = (Array.isArray(found) ? found : []).slice(0, 30);
+        const lines = [`bookmarks query=${JSON.stringify(query)} returned=${hits.length}`];
+        for (const mark of hits) {
+          const title = clipToolTitle(mark.title);
+          const url = String(mark.url || "");
+          lines.push(url ? `${title}  ${url}` : title);
+        }
+        return lines.join("\n");
       },
     },
     {
@@ -1269,28 +1379,40 @@ export function createAgentTools(ctx) {
     },
     {
       name: "search_history",
-      description: "搜索最近浏览历史（默认 7 天、最多 20 条）。",
+      description:
+        "搜索浏览历史。默认 7 天、20 条。days 可调 1–365（记不清日期时直接传 30 或 90）；maxResults 最大 100。hostPrefix 匹配主机名前缀并忽略开头的 www.（例如 \"w\" 命中 wandb.ai、warp.dev）。query 为空则列出该时间窗内最近页面。0 条或 truncated 时加大 days，或改调 search_bookmarks。不要用近义词反复搜索。",
       parameters: obj({
-        query: { type: "string", description: "关键词，可空" },
-        maxResults: { type: "integer", description: "默认 20，最大 30" },
+        query: { type: "string", description: "关键词，可空。空字符串列出时间窗内最近页面。多词按 AND；命中少于 3 条时自动按词并集。" },
+        days: { type: "integer", minimum: 1, maximum: 365, description: "向前看的天数，默认 7，最大 365。未传且结果为 0 时自动放宽到 90 一次；显式传入则不改写。" },
+        maxResults: { type: "integer", minimum: 1, maximum: 100, description: "返回条数，默认 20，最大 100。" },
+        hostPrefix: { type: "string", description: "主机名前缀，忽略开头的 www.。例如 w 匹配 www.wandb.ai 与 warp.dev。" },
       }),
       async execute(args) {
         const denied = await requireOptionalFeature("history");
         if (denied) return denied;
         if (!chrome.history?.search) return "当前未授权 history。";
-        const hits = await chrome.history.search({
-          text: String(args.query || ""),
-          maxResults: Math.min(Math.max(Number(args.maxResults) || 20, 1), 30),
-          startTime: Date.now() - 7 * 86400000,
+        const query = String(args?.query ?? "");
+        const hostPrefix = normalizeHostPrefix(args?.hostPrefix);
+        const explicitDays = historyCallerSetDays(args);
+        const cap = clampHistoryMaxResults(args?.maxResults, 20);
+        let days = clampHistoryDays(explicitDays ? args.days : hostPrefix ? 30 : 7, hostPrefix ? 30 : 7);
+        let { hits, truncated } = await collectHistoryHits({ query, days, cap, hostPrefix });
+        let broadened = false;
+        if (!explicitDays && hits.length === 0) {
+          broadened = true;
+          days = 90;
+          ({ hits, truncated } = await collectHistoryHits({ query, days, cap, hostPrefix }));
+        }
+        return renderHistoryResult({
+          query,
+          days,
+          cap,
+          hits,
+          truncated,
+          broadened,
+          hostPrefix,
+          broadenedFrom: broadened ? 7 : undefined,
         });
-        return toToolText(
-          hits.map((h) => ({
-            title: h.title,
-            url: h.url,
-            visitCount: h.visitCount,
-            lastVisitTime: h.lastVisitTime,
-          })),
-        );
       },
     },
     {
@@ -1328,25 +1450,32 @@ export function createAgentTools(ctx) {
     {
       name: "search_tool_artifact",
       description:
-        "搜索被归档暂存的长工具输出内容（支持关键词或正则表达式）。若不传 handle，则自动在当前会话的所有归档文档中全局搜索。返回匹配行、页码及上下文片段。",
-      parameters: obj(
-        {
-          query: { type: "string", description: "搜索关键词或正则表达式" },
-          handle: { type: "string", description: "可选的目标文档句柄，如 art_s1_extract_xxx；省略则搜索全部" },
-        },
-        ["query"],
-      ),
+        "搜索被归档暂存的长工具输出内容（支持关键词或正则表达式）。若不传 handle，则自动在当前会话的所有归档文档中全局搜索。返回匹配行、页码及上下文片段。list 为 true 或 query 为空时，列出本会话全部归档清单（handle、sourceTool、totalPages、totalChars），不用猜 art_ 句柄。",
+      parameters: obj({
+        query: { type: "string", description: "搜索关键词或正则表达式。list 为 true 或留空时改为列出归档清单" },
+        handle: { type: "string", description: "可选的目标文档句柄，如 art_s1_extract_xxx；省略则搜索全部" },
+        list: { type: "boolean", description: "为 true 时列出当前会话全部归档（handle、sourceTool、totalPages、totalChars）" },
+      }),
       async execute(args) {
         const sessionId = ctx.getSessionId?.() || "default";
-        const query = String(args?.query || "").trim();
+        const query = String(args?.query ?? "");
+        const wantList = args?.list === true || query.trim() === "";
+        if (wantList) {
+          const manifests = await listSessionArtifacts(sessionId);
+          const lines = [`artifacts returned=${manifests.length}`];
+          for (const manifest of manifests) {
+            lines.push(`${manifest.handle}  sourceTool=${manifest.sourceTool}  totalPages=${manifest.totalPages}  totalChars=${manifest.totalChars}`);
+          }
+          return lines.join("\n");
+        }
         const handle = args?.handle ? String(args.handle).trim() : null;
-        const res = await searchArtifacts({ query, handle, sessionId });
+        const res = await searchArtifacts({ query: query.trim(), handle, sessionId });
         return toToolText(res);
       },
     },
     {
       name: "read_tool_page",
-      description: "按页读取被归档暂存的工具输出内容（每页约 3000 字）。",
+      description: "按页读取被归档暂存的工具输出内容（每页约 6000 字）。",
       parameters: obj(
         {
           handle: { type: "string", description: "目标文档句柄，如 art_s1_extract_xxx" },
@@ -2077,7 +2206,7 @@ export function createAgentTools(ctx) {
     {
       name: "request_toolsets",
       description:
-        "当当前任务需要更多专业能力时申请挂载工具集。可选工具集：'dom_interact'（页面点击与填写）、'browser_mgmt'（标签管理与书签）、'system_ops'（本地文件/Shell/技能）、'media_player'（视频控制与转写）、'settings'（读取和修改 PageLens 自身设置）。",
+        "当当前任务需要更多专业能力时申请挂载工具集。可选工具集：'dom_interact'（页面点击与填写）、'browser_mgmt'（标签管理、书签与浏览历史）、'system_ops'（本地文件/Shell/技能）、'media_player'（视频控制与转写）、'settings'（读取和修改 PageLens 自身设置）。",
       parameters: obj(
         {
           toolsets: {
@@ -2590,9 +2719,9 @@ export function resolveActiveTools({
     activeDomains.add("dom_interact");
   }
 
-  // 标签管理意图
+  // 标签管理意图，以及「之前访问过的网页」这类离页回忆
   if (
-    /标签|分组|折叠|展开|解散|归类|收纳|暂存|窗口|收件箱|委派|协作|派发|swarm|inbox|delegate|书签|历史|关闭|切到|刷新|导航|下载|存档|恢复|搜索|cookie|tab|group|ungroup|collapse|expand|saved|stash|bookmark|history|window|download|restore|search/i.test(
+    /标签|分组|折叠|展开|解散|归类|收纳|暂存|窗口|收件箱|委派|协作|派发|swarm|inbox|delegate|书签|历史|关闭|切到|刷新|导航|下载|存档|恢复|搜索|cookie|tab|group|ungroup|collapse|expand|saved|stash|bookmark|history|window|download|restore|search|之前访问|访问过的网页|以前打开|上次那个网页|访问历史|浏览历史|历史记录|visited|(?:之前|以前).{0,8}访问/i.test(
       text,
     )
   ) {

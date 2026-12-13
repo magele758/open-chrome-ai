@@ -471,11 +471,29 @@ function extractWriteUrls(method, args) {
   return [];
 }
 
-function clampHistoryQuery(query) {
+function clampHistorySpan(value, fallback, min, max) {
+  if (value == null || value === "") return fallback;
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, Math.trunc(n)));
+}
+
+/** Shared history.search bounds. days 1..365 (default 7), maxResults 1..100 (default 20). Explicit startTime wins, including 0. */
+export function clampHistoryQuery(query) {
   const q = { ...(query || {}) };
-  q.maxResults = Math.min(Math.max(Number(q.maxResults) || 20, 1), 30);
-  if (q.startTime == null) q.startTime = Date.now() - 7 * 86400000;
+  const days = clampHistorySpan(q.days, 7, 1, 365);
+  q.maxResults = clampHistorySpan(q.maxResults, 20, 1, 100);
+  if (q.startTime == null || q.startTime === "") q.startTime = Date.now() - days * 86400000;
+  delete q.days;
   return q;
+}
+
+export function clampHistoryDays(value, fallback = 7) {
+  return clampHistorySpan(value, fallback, 1, 365);
+}
+
+export function clampHistoryMaxResults(value, fallback = 20) {
+  return clampHistorySpan(value, fallback, 1, 100);
 }
 
 function withNotificationDefaults(method, params) {

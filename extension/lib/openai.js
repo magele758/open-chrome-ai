@@ -25,7 +25,7 @@ function headersFor(model) {
 }
 
 function isReasoningPart(part) {
-  return /thinking|thought|reasoning/i.test(String(part?.type || ""));
+  return part?.thought === true || /thinking|thought|reasoning/i.test(String(part?.type || ""));
 }
 
 export function normalizeContent(raw) {
@@ -51,21 +51,26 @@ export function normalizeReasoning(raw) {
   if (Array.isArray(raw)) {
     return raw.map((part) => {
       if (typeof part === "string") return part;
-      if (!part || typeof part !== "object") return "";
-      if (isReasoningPart(part)) {
-        return part.thinking || part.thought || part.reasoning || (typeof part.text === "string" ? part.text : "");
-      }
-      return "";
+      return isReasoningPart(part) ? normalizeReasoning(part) : "";
     }).join("");
   }
   if (typeof raw === "object") {
-    return raw.thinking || raw.thought || raw.reasoning || (typeof raw.text === "string" ? raw.text : "");
+    return (typeof raw.thinking === "string" && raw.thinking)
+      || (typeof raw.thought === "string" && raw.thought)
+      || (typeof raw.reasoning === "string" && raw.reasoning)
+      || (typeof raw.text === "string" ? raw.text : "");
   }
   return "";
 }
 
-function assistantText(choice) {
-  return normalizeContent(choice?.message?.content ?? choice?.delta?.content ?? choice?.text ?? "").trim();
+function withoutMirroredReasoning(content, reasoning) {
+  const thought = reasoning.trim();
+  return thought && content.trim() === thought ? "" : content;
+}
+
+function assistantText(choice, reasoning = choiceReasoning(choice)) {
+  const content = normalizeContent(choice?.message?.content ?? choice?.delta?.content ?? choice?.text ?? "");
+  return withoutMirroredReasoning(content, reasoning).trim();
 }
 
 export function messageText(json) {
@@ -130,14 +135,16 @@ function parseSseTurn(line) {
   try {
     const json = JSON.parse(data);
     const choice = json.choices?.[0] || {};
+    const content = normalizeContent(choice.delta?.content ?? choice.message?.content ?? choice.text ?? "");
+    const reasoning = choiceReasoning(choice);
     const usage = json.usage ? {
       promptTokens: json.usage.prompt_tokens ?? json.usage.input_tokens ?? 0,
       completionTokens: json.usage.completion_tokens ?? json.usage.output_tokens ?? 0,
       totalTokens: json.usage.total_tokens ?? 0,
     } : null;
     return {
-      content: normalizeContent(choice.delta?.content ?? choice.message?.content ?? choice.text ?? ""),
-      reasoning: choiceReasoning(choice),
+      content: choice.message && !choice.delta ? withoutMirroredReasoning(content, reasoning) : content,
+      reasoning,
       toolCalls: Array.isArray(choice.delta?.tool_calls)
         ? choice.delta.tool_calls
         : (Array.isArray(choice.message?.tool_calls) ? choice.message.tool_calls : []),
@@ -360,7 +367,7 @@ export async function streamChat(model, input, onDelta) {
     const json = await response.json();
     const choice = json.choices?.[0];
     const reasoning = choiceReasoning(choice);
-    const content = assistantText(choice);
+    const content = assistantText(choice, reasoning);
     if (reasoning) input.onReasoningDelta?.(reasoning);
     if (content) onDelta?.(content);
     return content;
@@ -456,11 +463,7 @@ export async function streamTurn(model, input, onTextDelta) {
     }
     if (ev.reasoning) {
       reasoning += ev.reasoning;
-      if (onReasoning) {
-        onReasoning(ev.reasoning);
-      } else if (!ev.content) {
-        onTextDelta?.(ev.reasoning);
-      }
+      if (onReasoning) onReasoning(ev.reasoning);
     }
     if (ev.content) {
       content += ev.content;
@@ -482,7 +485,6 @@ export async function streamTurn(model, input, onTextDelta) {
   const finish = () => {
     const toolCalls = finalizedToolCalls(toolBucket);
     const outputTokensEstimated = !(turnUsage.completionTokens > 0);
-    if (!content && reasoning) content = reasoning;
     if (!finishReason) finishReason = toolCalls.length ? "tool_calls" : "stop";
     // Gemini OpenAI compat often reports finish_reason=stop on streamed tool calls.
     if (toolCalls.length && finishReason === "stop") finishReason = "tool_calls";
@@ -507,13 +509,8 @@ export async function streamTurn(model, input, onTextDelta) {
   if (!response.body) {
     const json = await response.json();
     const choice = json.choices?.[0] || {};
-    content = assistantText(choice);
-    const nonStreamReasoning = normalizeReasoning(
-      choice.message?.reasoning_content ?? choice.delta?.reasoning_content
-        ?? choice.message?.reasoning ?? choice.delta?.reasoning
-        ?? (Array.isArray(choice.message?.content) ? choice.message.content : null)
-        ?? ""
-    );
+    const nonStreamReasoning = choiceReasoning(choice);
+    content = assistantText(choice, nonStreamReasoning);
     if (content) onTextDelta?.(content);
     if (nonStreamReasoning && onReasoning) onReasoning(nonStreamReasoning);
     const calls = (choice.message?.tool_calls || []).map((c) => ({
@@ -571,13 +568,8 @@ export async function streamTurn(model, input, onTextDelta) {
     const json = parseCompletionJson(rawAll + decoder.decode());
     if (json) {
       const choice = json.choices?.[0] || {};
-      content = assistantText(choice);
-      const fallbackReasoning = normalizeReasoning(
-        choice.message?.reasoning_content ?? choice.delta?.reasoning_content
-          ?? choice.message?.reasoning ?? choice.delta?.reasoning
-          ?? (Array.isArray(choice.message?.content) ? choice.message.content : null)
-          ?? ""
-      );
+      const fallbackReasoning = choiceReasoning(choice);
+      content = assistantText(choice, fallbackReasoning);
       if (content) onTextDelta?.(content);
       if (fallbackReasoning && onReasoning) onReasoning(fallbackReasoning);
       const calls = (choice.message?.tool_calls || []).map((c) => ({

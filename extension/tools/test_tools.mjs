@@ -14,6 +14,7 @@ import {
 import { runJs } from "../lib/agent/page-fns.js";
 
 const notes = {};
+const historySearches = [];
 const groupCalls = [];
 let nextTabId = 10;
 const tabs = [
@@ -137,9 +138,12 @@ globalThis.chrome = {
     create: async (n) => ({ id: n.url ? "b-" + n.url.slice(-4) : "folder-1", parentId: n.parentId || "1", ...n }),
   },
   history: {
-    search: async () => [
-      { title: "Alpha", url: "https://a.example/post", visitCount: 3, lastVisitTime: Date.now() },
-    ],
+    search: async (query) => {
+      historySearches.push(query);
+      return [
+        { title: "Alpha", url: "https://a.example/post", visitCount: 3, lastVisitTime: Date.now() },
+      ];
+    },
   },
   notifications: { create: async () => "nid" },
   storage: {
@@ -271,6 +275,14 @@ assert(badNav.ok === false, "deny javascript url");
 
 const hist = await chromeCall("history.search", [{ text: "", maxResults: 99 }]);
 assert(hist.ok, "history.search");
+const seenHist = historySearches.at(-1);
+assert(seenHist.maxResults === 99, "history maxResults 99 stays under the 100 cap");
+assert(Math.abs(Date.now() - 7 * 86400000 - seenHist.startTime) < 5000, "history default window is 7 days");
+const keptStart = await chromeCall("history.search", [{ text: "x", startTime: 1, maxResults: 10 }]);
+assert(keptStart.ok && historySearches.at(-1).startTime === 1, "explicit history startTime is preserved");
+assert(historySearches.at(-1).maxResults === 10, "history maxResults 10 kept");
+const cappedHist = await chromeCall("history.search", [{ text: "x", maxResults: 500 }]);
+assert(cappedHist.ok && historySearches.at(-1).maxResults === 100, "history maxResults clamped to 100");
 
 const js = await runJs("return 1+1");
 assert(js.ok && js.result === 2, "runJs return");

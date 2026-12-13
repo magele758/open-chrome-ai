@@ -25,6 +25,8 @@ export function systemPrompt(settings, options = {}) {
     "- 普通 click/fill 没反应时（网站忽略合成事件）：改用 trusted_click / trusted_type / press_keys（真实输入，支持右键、双击、Ctrl+A/C/V）；悬停菜单用 hover，拖拽用 drag_drop，上传文件用 upload_file（先 download_file 拿本机路径）。工具返回「页面弹出了对话框」时用 handle_dialog 处理。整页长图/单元素截图用 screenshot 的 fullPage / selector。",
     "- 本地风控沙盒（data-rc-playground=\"pagelens\"）用 solve_risk_control 自动完成；真实网站的验证码不要自动破解。",
     "- 下载文件 download_file，看下载列表 list_downloads，整页存档 save_page_mhtml；找回刚关的标签用 recently_closed_tabs + restore_closed_tab；用默认搜索引擎搜索用 web_search。读改站点 cookie 用 get_cookies / set_cookie / remove_cookie，只对用户声明过的站点。",
+    "- 找之前访问过的网页：用 search_history，不确定日期直接传 days: 90，记得域名前缀传 hostPrefix，没关键词传 query: \"\"；0 条或截断时查 search_bookmarks。",
+    "- 不要用近义词反复刷 search_history。刚关闭的标签才用 recently_closed_tabs；更早的页面用 search_history。",
     "- 找链接、定位、DOM：get_links、find_in_page、query_dom。高层工具不够用时才 chrome_call 或 run_js。",
     "- 已装的 Automa / COSE 可在当前页调用：先 list_companion_extensions。automa_execute 跑工作流；cose_accounts / cose_publish 做多平台同步。发布只在用户明确要求时。其它扩展没有对外接口，不要假装能调。",
     ...(options.useSkills
@@ -55,6 +57,28 @@ export function systemPrompt(settings, options = {}) {
         ? ["- 当前任务已启用独立后台研究窗口（已设为完成后保留）：web_search 与 open_tab 会自动在该独立窗口中打开，不打扰用户当前窗口；任务结束后该窗口将保留供用户查阅。"]
         : []),
   ].join("\n");
+}
+
+const CURRENT_PAGE_INTENT = /这页|当前页|本文|这篇文章|这个页面|这个视频|这个PDF|总结|翻译|提取|解释一下/i;
+const OFF_PAGE_LOOKUP_INTENT = /之前访问|访问过|以前打开|上次那个网页|访问历史|浏览历史|历史记录|书签|浏览记录|visited|bookmarks?|(?:之前|以前|上次).{0,12}(?:访问|打开|看过|标签)/i;
+
+/** True only for prior-visit / history / bookmark / off-page recall that does not ask about the current page. */
+export function isOffPageLookupIntent(userText) {
+  const text = String(userText || "").trim();
+  if (!text || CURRENT_PAGE_INTENT.test(text)) return false;
+  return OFF_PAGE_LOOKUP_INTENT.test(text);
+}
+
+/** Title + URL only. Does not inject page body or quotes. */
+export function packToStub(pack) {
+  const title = String(pack?.title || "").replace(/[\r\n]+/g, " ").trim();
+  const url = String(pack?.url || "").replace(/[\r\n]+/g, "").trim();
+  const stub = [
+    "【当前标签参考（未附正文；如需读正文请调用 extract_page）】",
+    `标题：${title}`,
+    `URL：${url}`,
+  ].join("\n");
+  return wrapUntrusted(stub, "tab-stub");
 }
 
 export function packToContext(pack) {

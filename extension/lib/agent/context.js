@@ -194,10 +194,54 @@ function shrinkText(text, keep) {
   return `【已压缩 ${s.length}→${keep} 字】\n${s.slice(0, keep)}\n…`;
 }
 
-export function formatToolResultStub(name = "tool", ref = null) {
+function stripUntrustedTags(text) {
+  return String(text || "")
+    .replace(/<\/?untrusted_page(?:\s[^>]*)?>/gi, "")
+    .trim();
+}
+
+function extractFirstConciseLine(text, maxLen = 140) {
+  if (typeof text !== "string" || !text.trim()) return "";
+  const cleaned = text
+    .replace(/^<untrusted_page(?:\s[^>]*)?>\s*/i, "")
+    .replace(/\s*<\/untrusted_page>(?:\s*[….]+)?\s*$/i, "")
+    .trim();
+  if (!cleaned) return "";
+  const lines = cleaned
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (!lines.length) return "";
+  let chosen = lines[0];
+  if (chosen.includes("已归档为分页本地文档")) {
+    const handleLine = lines.find((line) => line.includes("文档句柄") || /art_[a-zA-Z0-9_-]+/.test(line));
+    const previewIdx = lines.findIndex((line) => /^前瞻预览\s*[：:]/.test(line));
+    let previewFirst = "";
+    if (previewIdx >= 0) {
+      for (let i = previewIdx + 1; i < lines.length; i += 1) {
+        const candidate = stripUntrustedTags(lines[i]);
+        if (candidate && candidate !== "…") {
+          previewFirst = candidate;
+          break;
+        }
+      }
+    }
+    const combined = [handleLine, previewFirst].filter(Boolean).join(" | ");
+    if (combined) chosen = combined;
+  }
+  const normalized = stripUntrustedTags(chosen).replace(/\s+/g, " ").trim();
+  if (!normalized) return "";
+  if (normalized.length <= maxLen) return normalized;
+  return `${normalized.slice(0, maxLen - 1).trimEnd()}…`;
+}
+
+export function formatToolResultStub(name = "tool", ref = null, originalContent = "") {
+  const resolvedRef = ref || extractHandle(originalContent);
   const base = `[previous: used ${name} — output dropped from context]`;
-  if (ref) return `${base} ref=${ref}`;
-  return base;
+  const withRef = resolvedRef ? `${base} ref=${resolvedRef}` : base;
+  const firstLine = extractFirstConciseLine(originalContent, 140);
+  if (firstLine) return `${withRef} | ${firstLine}`;
+  return withRef;
 }
 
 export function extractHandle(text) {
@@ -242,12 +286,12 @@ export function microCompactMessages(messages, { keepRecent = 2 } = {}) {
 
     const m = msgs[msgIdx];
     const content = stringifyContent(m.content);
-    // Don't compact already short stubs
-    if (content.length <= 160 && content.includes("output dropped from context")) return;
+    // Don't compact already stubbed outputs
+    if (content.includes("output dropped from context")) return;
 
     const name = findToolCallName(msgs, m.tool_call_id);
     const ref = extractHandle(content);
-    m.content = formatToolResultStub(name, ref);
+    m.content = formatToolResultStub(name, ref, content);
   });
 
   return msgs;
@@ -332,11 +376,12 @@ export function compressMessages(messages, budget = CHAR_BUDGET, keepTail = KEEP
     const m = msgs[i];
     if (m.role === "tool") {
       const content = stringifyContent(m.content);
+      if (content.includes("output dropped from context")) continue;
       if (content.length > 480) {
         const ref = extractHandle(content);
         const name = findToolCallName(msgs, m.tool_call_id);
         if (ref) {
-          m.content = formatToolResultStub(name, ref);
+          m.content = formatToolResultStub(name, ref, content);
         } else {
           m.content = shrinkText(content, 480);
         }
@@ -354,13 +399,15 @@ export function compressMessages(messages, budget = CHAR_BUDGET, keepTail = KEEP
   for (let i = msgs.length - 1; i >= 0; i -= 1) {
     if (msgs[i].role !== "tool") continue;
     keptTools += 1;
-    if (keptTools > 2 && stringifyContent(msgs[i].content).length > 240) {
-      const ref = extractHandle(msgs[i].content);
+    const content = stringifyContent(msgs[i].content);
+    if (content.includes("output dropped from context")) continue;
+    if (keptTools > 2 && content.length > 240) {
+      const ref = extractHandle(content);
       const name = findToolCallName(msgs, msgs[i].tool_call_id);
       if (ref) {
-        msgs[i].content = formatToolResultStub(name, ref);
+        msgs[i].content = formatToolResultStub(name, ref, content);
       } else {
-        msgs[i].content = shrinkText(msgs[i].content, 240);
+        msgs[i].content = shrinkText(content, 240);
       }
     }
   }

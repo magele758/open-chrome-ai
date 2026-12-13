@@ -64,7 +64,8 @@ import { mergePage } from "../lib/sessions.js";
 import { splitThinking } from "../lib/markdown.js";
 import { multimodalUserContent, streamTurn } from "../lib/openai.js";
 import { loadTabPack } from "../lib/page-pack.js";
-import { packToContext, systemPrompt } from "../lib/prompts.js";
+import { resolveModelContext } from "../lib/model-context.js";
+import { isOffPageLookupIntent, packToContext, packToStub, systemPrompt } from "../lib/prompts.js";
 import { ensureSkillBody } from "../lib/skill-folder.js";
 import { composeSkillPrompt, userInvokedSkill } from "../lib/slash.js";
 import { isModelReady, resolveModel } from "../lib/storage.js";
@@ -296,6 +297,7 @@ async function executeLoop({
   capturedPack = null,
   share = state.share,
   userText,
+  rawUserText,
   history,
   resume,
   turnsUsed,
@@ -524,6 +526,8 @@ async function executeLoop({
       }) : createKernelAgentLoop({
         maxTurns: 0,
         allTools: [...tools, ...hubTools],
+        contextLimits: await resolveModelContext(model, { signal: controller.signal }),
+        modelName: model?.model || "",
         systemPrompt: [systemPrompt(state.settings, {
           useSkills,
           windowMail: true,
@@ -531,8 +535,10 @@ async function executeLoop({
         }), useSkills ? skillCatalogText(skills) : ""].filter(Boolean).join("\n\n"),
         get tools() {
           const lastUser = [...session.messages].reverse().find((m) => m.role === "user" && m.text);
+          // Tool routing uses the original prompt, captured before page context is appended.
+          const routeText = String(rawUserText || "").trim() || lastUser?.text || "";
           const active = resolveActiveTools({
-            userText: userText || lastUser?.text || "",
+            userText: routeText,
             history,
             tools,
             hasVideo: Boolean((capturedPack ?? state.pack)?.hasVideo),
@@ -873,16 +879,27 @@ async function executeLoop({
       },
     });
     if (!botMsg.error) {
-      if (result?.text) botMsg.text = result.text;
-      if (result?.reasoning && !botMsg.thinking) botMsg.thinking = result.reasoning;
-      const parsed = splitThinking(botMsg.text, botMsg.thinking);
-      if (parsed.thinking) botMsg.thinking = parsed.thinking;
-      if (parsed.answer) botMsg.text = parsed.answer;
-      else if (isPlaceholderBotText(botMsg.text)) {
-        botMsg.text = result?.reason === "abort"
-          ? "已停止。"
-          : (botMsg.thinking ? "（已完成思考，未输出进一步正文）" : (result?.reason === "empty_assistant" ? "模型连续多次未返回内容（已自动重试），请重试或检查模型服务。" : "模型未返回正文，请重试或检查模型服务。"));
-        botMsg.error = result?.reason !== "abort" && !botMsg.thinking;
+      const failedEmpty = result?.reason === "empty_assistant" && result?.wrapUp !== true;
+      if (failedEmpty) {
+        if (result?.reasoning && !botMsg.thinking) botMsg.thinking = result.reasoning;
+        const delivered = String(result?.text || "").trim();
+        const leaked = /<\s*\/?\s*tool_call\b/i.test(delivered);
+        botMsg.text = delivered && !leaked
+          ? delivered
+          : "模型连续多次未返回内容（已自动重试），请重试或检查模型服务。";
+        botMsg.error = true;
+      } else {
+        if (result?.text) botMsg.text = result.text;
+        if (result?.reasoning && !botMsg.thinking) botMsg.thinking = result.reasoning;
+        const parsed = splitThinking(botMsg.text, botMsg.thinking);
+        if (parsed.thinking) botMsg.thinking = parsed.thinking;
+        if (parsed.answer) botMsg.text = parsed.answer;
+        else if (isPlaceholderBotText(botMsg.text)) {
+          botMsg.text = result?.reason === "abort"
+            ? "已停止。"
+            : (botMsg.thinking ? "（已完成思考，未输出进一步正文）" : "模型未返回正文，请重试或检查模型服务。");
+          botMsg.error = result?.reason !== "abort" && !botMsg.thinking;
+        }
       }
       if (result?.metrics) {
         botMsg.metrics = result.metrics;
@@ -1166,7 +1183,12 @@ async function sendWindowPrompt(session, text, userText, options, ctx) {
       pack = state.pack;
     }
     const reference = !summarize ? capturedChatRef : null;
-    const context = summarize ? "" : reference?.context || (pack ? packToContext(pack) : "（用户未分享页面）");
+    let pageContext = "（用户未分享页面）";
+    if (pack) {
+      const keepFull = Boolean(pack.selection) || Boolean(pack.videoIsPrimary) || !isOffPageLookupIntent(text);
+      pageContext = keepFull ? packToContext(pack) : packToStub(pack);
+    }
+    const context = summarize ? "" : reference?.context || pageContext;
     if (pack || reference?.context) {
       ingestTaint({ source: reference?.context ? "reference" : "page", tool: "context", origin: urlOrigin(pack?.url) }, session);
     }
@@ -1205,13 +1227,15 @@ async function sendWindowPrompt(session, text, userText, options, ctx) {
       return;
     }
     handedOff = true;
+    const rawUserText = loopText;
     await executeLoop({
       session,
       controller,
       capturedTab,
       capturedPack,
       share,
-      userText: context ? `${loopText}\n\n${context}` : loopText,
+      rawUserText,
+      userText: context ? `${rawUserText}\n\n${context}` : rawUserText,
       history: prior,
       resume: false,
       botMsg,
