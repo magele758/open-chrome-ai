@@ -178,3 +178,37 @@ test("compact-mapped playback seeks per cue and pauses audio in silent gaps", as
     { time: 2.75, paused: false },
   ]);
 });
+
+test("markReady finishes a waiting live job without preprocessing it, and leaves other rows alone", async () => {
+  installMemoryIndexedDB();
+  const ran = [];
+  const started = Promise.withResolvers();
+  const queue = new DubQueue({ process: async (row, progress, signal) => {
+    ran.push(row.id);
+    if (row.id === "busy") {
+      started.resolve();
+      await new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
+    }
+    return Date.now() + 1000;
+  } });
+  for (const id of ["busy", "live", "later"]) await queue.enqueue({ id });
+  await queue.setPaused("later", true);
+  const worker = queue.drain();
+  await started.promise;
+  await queue.claimLive("live");
+  await queue.markReady("live", 4242);
+  await queue.markReady("later", 1);
+  await queue.markReady("missing", 1);
+  await queue.markReady("busy", 777);
+  await worker;
+  queue.live.delete("live");
+  await queue.drain();
+  assert.deepEqual(ran, ["busy"], "ready rows are never preprocessed");
+  const rows = Object.fromEntries((await queue.list()).map(row => [row.id, row]));
+  assert.equal(rows.live.status, "ready");
+  assert.equal(rows.live.expireAt, 4242);
+  assert.equal(rows.busy.status, "ready", "a running background job is stopped and marked ready");
+  assert.equal(rows.busy.expireAt, 777);
+  assert.equal(rows.later.status, "paused", "paused rows keep their state");
+  assert.equal((await idbGet("dub-queue:live")).status, "ready");
+});

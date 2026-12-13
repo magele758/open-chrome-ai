@@ -22,6 +22,7 @@ const MAX_OBJECT_KEYS = 40;
 const MAX_ARRAY_ITEMS = 30;
 const MAX_DEPTH = 5;
 const DAY_MS = 86_400_000;
+const prunedDirectoryDays = new Set();
 
 const SECRET_KEY = /api.?key|authorization|cookie|password|secret|token|headers|blob|buffer|base64/i;
 const AUTH_SCHEME_SECRET = /(\bauthorization\s*[:=]\s*)(?:basic|bearer|digest|token|apikey)\s+\S+/gi;
@@ -290,7 +291,8 @@ function writeBatch(req, options) {
   }
 
   const dir = resolveEventsDir(options.dir);
-  const file = path.join(dir, `events-${utcDay(now)}.jsonl`);
+  const day = utcDay(now);
+  const file = path.join(dir, `events-${day}.jsonl`);
   if (lines.length === 0) return { ok: true, written: 0, dropped, file };
 
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -302,6 +304,9 @@ function writeBatch(req, options) {
 
   const runPrune = () => {
     if (options.prune === false) return;
+    const key = `${day}:${path.resolve(dir)}`;
+    if (prunedDirectoryDays.has(key)) return;
+    prunedDirectoryDays.add(key);
     pruneOldEventFiles(dir, {
       retentionDays: options.retentionDays,
       now,

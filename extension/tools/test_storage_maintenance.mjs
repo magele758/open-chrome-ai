@@ -2,6 +2,8 @@ import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
 import { installMemoryIndexedDB } from "./idb_mem.mjs";
 import { idbGet, idbSet } from "../lib/idb-kv.js";
+import { INTERPRET_HOST } from "../lib/interpret-messages.js";
+import { AUDIO_PAGE } from "../lib/offscreen-doc.js";
 import {
   STORAGE_CLEANUP_ALARM,
   STORAGE_LIMITS,
@@ -53,6 +55,7 @@ function clearBag(bag) {
 const bag = {};
 const alarms = { created: [], listeners: [] };
 let byteQuery = null;
+let byteQueries = 0;
 
 function installChrome() {
   globalThis.chrome = {
@@ -74,6 +77,7 @@ function installChrome() {
         },
         async getBytesInUse(arg) {
           byteQuery = arg;
+          byteQueries++;
           return 42;
         },
       },
@@ -228,7 +232,9 @@ await idbSet("dub-v2:over", {
 });
 await idbSet("dub-v2:plan", { expires: future, value: { lines: [{ id: "keep" }] } });
 await idbSet("pl.sessions.item.keep", { id: "keep", messages: [{ role: "user", text: "stay" }] });
+const queriesBeforeMeasuredPrune = byteQueries;
 const pruned = await pruneOversizedStorage({ maxDubCacheBytes: 10, maxArchiveBytes: 10 });
+assert.equal(byteQueries - queriesBeforeMeasuredPrune, 2, "manual prune measures before and after");
 assert.equal(pruned.expiredArchives, 1);
 assert.equal(pruned.prunedArchives, 1);
 assert.equal(pruned.prunedDubKeys, 2);
@@ -241,6 +247,12 @@ assert.equal((await idbGet("dub-v2:plan")).value.lines[0].id, "keep");
 assert.equal((await idbGet("pl.sessions.item.keep")).id, "keep");
 assert.equal(STORAGE_LIMITS.maxDubCacheBytes, 250 * 1024 * 1024);
 assert.equal(STORAGE_LIMITS.maxArchiveBytes, 500 * 1024 * 1024);
+await idbSet("dub-v2:unmeasured", { expires: 1, byteLength: 30, value: { blobBuffer: new ArrayBuffer(30) } });
+const queriesBeforeUnmeasuredPrune = byteQueries;
+const unmeasured = await pruneOversizedStorage({ measureFreed: false });
+assert.equal(byteQueries, queriesBeforeUnmeasuredPrune, "unmeasured prune skips both full usage scans");
+assert.equal(unmeasured.prunedDubKeys, 1);
+assert.equal(unmeasured.freedBytes, 30);
 
 console.log("migration");
 installMemoryIndexedDB();
@@ -475,12 +487,35 @@ await idbSet("dub-v2:alarm-live", {
 alarms.listeners[0]({ name: "other-alarm" });
 await new Promise((resolve) => setTimeout(resolve, 30));
 assert.ok(await idbGet("dub-v2:alarm-expired"));
+let hostBusy = true;
+const hostQueries = [];
+const offscreenUrl = `chrome-extension://pagelens/${AUDIO_PAGE}`;
+chrome.runtime = {
+  async getContexts() { return [{ documentUrl: offscreenUrl }]; },
+  getURL: () => offscreenUrl,
+  async sendMessage(message) {
+    hostQueries.push(message);
+    return { ok: true, busy: hostBusy };
+  },
+};
+const queriesBeforeAlarm = byteQueries;
 alarms.listeners[0]({ name: STORAGE_CLEANUP_ALARM });
+await new Promise(resolve => setTimeout(resolve, 0));
+assert.deepEqual(hostQueries, [{ type: INTERPRET_HOST, op: "busy" }]);
+const deferred = alarms.created.at(-1);
+assert.notEqual(deferred.name, STORAGE_CLEANUP_ALARM, "one-shot retry preserves the periodic alarm");
+assert.deepEqual(deferred.info, { delayInMinutes: 15 });
+assert.ok(await idbGet("dub-v2:alarm-expired"), "busy host defers cleanup");
+assert.equal(byteQueries, queriesBeforeAlarm);
+hostBusy = false;
+alarms.listeners[0]({ name: deferred.name });
 const started = Date.now();
 while (await idbGet("dub-v2:alarm-expired") && Date.now() - started < 1500) {
   await new Promise((resolve) => setTimeout(resolve, 20));
 }
 assert.equal(await idbGet("dub-v2:alarm-expired"), undefined);
+assert.equal(hostQueries.length, 2, "retry checks the host again before cleaning");
+assert.equal(byteQueries, queriesBeforeAlarm, "scheduled cleanup skips both full usage scans");
 assert.equal((await idbGet("dub-v2:alarm-live")).byteLength, 8);
 assert.equal((await idbGet("pl.sessions.item.live")).marker, "live-session");
 
@@ -529,5 +564,36 @@ const existingAlarms = {
 installStorageMaintenanceAlarm({ chromeApi: { alarms: existingAlarms } });
 await new Promise((resolve) => setTimeout(resolve, 20));
 assert.equal(existingAlarms.created.length, 0, "existing alarm schedule is preserved across SW restarts");
+
+console.log("migration retry cooldown");
+installMemoryIndexedDB();
+clearBag(bag);
+const local = chrome.storage.local;
+const setLocal = local.set;
+const getLocal = local.get;
+let migrationRuns = 0;
+local.get = async keys => {
+  if (keys === "plSyncTombstones") migrationRuns++;
+  return getLocal(keys);
+};
+local.set = async () => { throw new DOMException("storage full", "QuotaExceededError"); };
+try {
+  await assert.rejects(runStorageMigrationOnce(), { name: "QuotaExceededError" });
+  assert.equal(migrationRuns, 1);
+  const restarted = await import("../lib/storage-maintenance.js?migration-restart-test");
+  const skipped = await restarted.runStorageMigrationOnce();
+  assert.equal(skipped.skipped, true);
+  assert.ok(skipped.retryAt > Date.now(), "retry stamp survives a worker restart when local storage is full");
+  assert.equal(migrationRuns, 1, "cooldown skips the migration scans");
+  await assert.rejects(restarted.runStorageMigrationOnce({ force: true }), { name: "QuotaExceededError" });
+  assert.equal(migrationRuns, 2);
+  const backedOff = await restarted.runStorageMigrationOnce();
+  assert.ok(backedOff.retryAt >= skipped.retryAt + 15 * 60_000, "a repeated failure lengthens the cooldown");
+} finally {
+  local.set = setLocal;
+  local.get = getLocal;
+}
+assert.equal((await runStorageMigrationOnce({ force: true })).skipped, false, "manual retry recovers after quota is available");
+assert.equal(bag[STORAGE_MIGRATION_KEY], STORAGE_MIGRATION_VERSION);
 
 console.log("PASS: storage maintenance");

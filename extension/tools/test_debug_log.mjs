@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { mock } from 'node:test';
 import { debugLog, debugId, exportDebugLog, DEBUG_LIMIT } from '../lib/debug-log.js';
 import { setDebugLogContext, setDebugLogSink, flushDebugLog, installNativeDebugLogSink } from '../lib/debug-log.js';
 const original = console.info;
@@ -59,6 +60,23 @@ try {
   assert(redacted.includes('sk-short'), 'short tokens stay readable');
   assert(redacted.includes('[redacted]'));
 
+  let inlinePasses = 0;
+  const replace = String.prototype.replace;
+  String.prototype.replace = function (pattern, ...args) {
+    if (pattern?.source?.startsWith('sk-') && this.includes('single-pass')) inlinePasses++;
+    return replace.call(this, pattern, ...args);
+  };
+  try {
+    debugLog('single-pass', {
+      text: `single-pass https://www.youtube.com/watch?v=video-id&private=hidden#hidden ${sk} api_key=private-value`,
+    });
+  } finally {
+    String.prototype.replace = replace;
+  }
+  const singlePass = JSON.parse(exportDebugLog()).entries.find((e) => e.event === 'single-pass');
+  assert.equal(inlinePasses, 1, 'applies inline redaction once per string');
+  assert.equal(singlePass.text, 'single-pass https://www.youtube.com/watch?v=video-id [redacted] api_key=[redacted]');
+
   debugLog('keep.error', { level: 'error', text: 'priority-error-marker' });
   debugLog('keep.warn', { level: 'warn', text: 'priority-warn-marker' });
   debugLog('translation.raw', { level: 'info', errorCode: 'INTERPRET_TIMEOUT', text: 'priority-code-marker' });
@@ -85,7 +103,10 @@ try {
   assert.equal(over.windowId, null);
 
   for (let i = 0; i < DEBUG_LIMIT + 3; i++) debugLog('priority.only', { level: 'error', errorCode: 'WINDOW_SCOPE', i });
-  assert.equal(JSON.parse(exportDebugLog()).entries.length, DEBUG_LIMIT, 'priority-only ring still evicts oldest');
+  const priorityEntries = JSON.parse(exportDebugLog()).entries;
+  assert.equal(priorityEntries.length, DEBUG_LIMIT);
+  assert.equal(priorityEntries[0].i, 3, 'priority-only ring evicts oldest');
+  assert.equal(priorityEntries.at(-1).i, DEBUG_LIMIT + 2);
 
   const batches = [];
   let mode = 'ok';
@@ -249,3 +270,94 @@ try {
   setDebugLogSink(null);
 }
 console.log('PASS debug logs: error codes, priority retention, context, batch sink');
+
+const nativeBatches = [];
+const nativeChrome = { runtime: { sendNativeMessage: async (_host, payload) => {
+  nativeBatches.push(payload.entries);
+  return { ok: true };
+} } };
+const nativeLog = await import('../lib/debug-log.js?native-sink-tests');
+const originalChrome = globalThis.chrome;
+console.info = () => {};
+mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 0 });
+try {
+  const cleanup = nativeLog.installNativeDebugLogSink({ chromeApi: nativeChrome, batchSize: 3 });
+  for (let i = 0; i < 10; i++) nativeLog.debugLog('tts.cooldown', { level: 'error', i });
+  assert.deepEqual(nativeBatches.map((batch) => batch.length), [1], 'ten rapid errors start just one native flush');
+  mock.timers.tick(4999);
+  nativeLog.debugLog('tts.cooldown', { level: 'error', i: 10 });
+  assert.equal(nativeBatches.length, 1, 'a full batch cannot bypass the error cooldown');
+  mock.timers.tick(1);
+  nativeLog.debugLog('tts.cooldown', { level: 'error', i: 11 });
+  assert.deepEqual(nativeBatches.map((batch) => batch.length), [1, 11], 'errors flush immediately when the cooldown expires');
+  cleanup();
+
+  nativeBatches.length = 0;
+  const defaultCleanup = nativeLog.installNativeDebugLogSink({ chromeApi: nativeChrome });
+  nativeLog.debugLog('interpret.metric', { text: 'silent-native-metric' });
+  nativeLog.debugLog('interpret.metric', { level: 'info', text: 'info-native-metric' });
+  nativeLog.debugLog('interpret.metric', { level: 'warn' });
+  mock.timers.tick(14999);
+  assert.equal(nativeBatches.length, 0, 'default native timer waits 15 seconds');
+  mock.timers.tick(1);
+  assert.deepEqual(nativeBatches.flat().map((entry) => entry.level), ['warn']);
+  nativeLog.debugLog('interpret.metric', { level: 'error' });
+  assert.equal(nativeBatches.length, 1, 'a timer flush also starts the error cooldown');
+  mock.timers.tick(15000);
+  assert.deepEqual(nativeBatches.flat().map((entry) => entry.level), ['warn', 'error']);
+  const exported = JSON.parse(await nativeLog.exportDebugLogFresh());
+  assert.ok(exported.entries.some((entry) => entry.text === 'silent-native-metric'));
+  assert.ok(exported.entries.some((entry) => entry.text === 'info-native-metric'));
+  defaultCleanup();
+
+  nativeBatches.length = 0;
+  const metricCleanup = nativeLog.installNativeDebugLogSink({
+    chromeApi: nativeChrome, flushMs: 15, errorFlushCooldownMs: 20, includeMetrics: true,
+  });
+  nativeLog.debugLog('interpret.metric', { level: 'info' });
+  mock.timers.tick(14);
+  assert.equal(nativeBatches.length, 0);
+  mock.timers.tick(1);
+  assert.equal(nativeBatches[0][0].event, 'interpret.metric', 'opt-in metrics use the configured timer');
+  mock.timers.tick(20);
+  nativeLog.debugLog('tts.cooldown', { level: 'error' });
+  assert.equal(nativeBatches.length, 2, 'native installer honors the configured error cooldown');
+  metricCleanup();
+
+  let resolvePrevious;
+  nativeLog.installNativeDebugLogSink({ chromeApi: { runtime: {
+    sendNativeMessage: () => new Promise((resolve) => { resolvePrevious = resolve; }),
+  } } });
+  nativeLog.debugLog('native.previous', { level: 'error' });
+  nativeBatches.length = 0;
+  const nextCleanup = nativeLog.installNativeDebugLogSink({ chromeApi: nativeChrome });
+  resolvePrevious({ ok: false });
+  await new Promise(setImmediate);
+  nativeLog.debugLog('native.replacement', { level: 'error' });
+  assert.deepEqual(nativeBatches.flat().map((entry) => entry.event), ['native.replacement']);
+  nextCleanup();
+
+  const persisted = [];
+  globalThis.chrome = { storage: { session: {
+    get: async () => ({}),
+    set: async (value) => { persisted.push(value['pl.debug.log'].entries); },
+  } } };
+  nativeLog.debugLog('persist.timer');
+  mock.timers.tick(3999);
+  assert.equal(persisted.length, 0);
+  mock.timers.tick(1);
+  assert.equal(persisted.length, 1, 'session persistence waits four seconds');
+  nativeLog.debugLog('persist.fresh');
+  await nativeLog.exportDebugLogFresh();
+  assert.equal(persisted.length, 2, 'fresh export persists pending entries immediately');
+  assert.equal(persisted.at(-1).at(-1).event, 'persist.fresh');
+  mock.timers.tick(4000);
+  assert.equal(persisted.length, 2, 'fresh export clears the pending persistence timer');
+} finally {
+  mock.timers.reset();
+  if (originalChrome === undefined) delete globalThis.chrome;
+  else globalThis.chrome = originalChrome;
+  console.info = quietInfo;
+  nativeLog.setDebugLogSink(null);
+}
+console.log('PASS debug logs: native cooldown, timer overrides, metric filtering and session persistence');

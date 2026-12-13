@@ -80,34 +80,310 @@ export function reconcileAnalysisDuration(analysis, duration) {
   return normalized;
 }
 
+const EMPTY_LIST = [];
+const EMPTY_F64 = new Float64Array(0);
+const EMPTY_LINES_INDEX = { hasNonFinite: false, ordered: EMPTY_LIST, prefixMaxEnd: EMPTY_F64 };
+const EMPTY_SPANS_INDEX = {
+  hasNonFinite: false,
+  ordered: EMPTY_LIST,
+  prefixMaxEnd: EMPTY_F64,
+  isDisjoint: true,
+  chainEnd: EMPTY_F64,
+  nonQuietOrdered: EMPTY_LIST,
+  nonQuietPrefixMaxEnd: EMPTY_F64,
+};
+const EMPTY_SUBTITLES_INDEX = {
+  hasNonFinite: false,
+  allOrdered: EMPTY_LIST,
+  allPrefixMaxEnd: EMPTY_F64,
+  nonEmptyOrdered: EMPTY_LIST,
+  nonEmptyPrefixMaxEnd: EMPTY_F64,
+};
+
+const linesIndexCache = new WeakMap();
+const spansIndexCache = new WeakMap();
+const subtitlesIndexCache = new WeakMap();
+
+function isQuietKind(kind) {
+  return kind === 'silence' || kind === 'music';
+}
+
+function arrayCacheMatches(entry, arr) {
+  const len = arr.length;
+  if (entry.length !== len) return false;
+  const first = arr[0];
+  const mid = arr[len >> 1];
+  const last = arr[len - 1];
+  return entry.first === first
+    && entry.mid === mid
+    && entry.last === last
+    && Object.is(entry.firstStart, first?.start)
+    && Object.is(entry.lastEnd, last?.end);
+}
+
+function arrayCacheSignature(arr) {
+  const len = arr.length;
+  const first = arr[0];
+  const mid = arr[len >> 1];
+  const last = arr[len - 1];
+  return {
+    length: len,
+    first,
+    mid,
+    last,
+    firstStart: first?.start,
+    lastEnd: last?.end,
+  };
+}
+
+function scanFiniteAndOrder(arr) {
+  let hasNonFinite = false;
+  let alreadySorted = true;
+  for (let i = 0; i < arr.length; i += 1) {
+    const item = arr[i];
+    if (!item || !Number.isFinite(item.start) || !Number.isFinite(item.end)) {
+      hasNonFinite = true;
+      break;
+    }
+    if (i > 0 && item.start < arr[i - 1].start) alreadySorted = false;
+  }
+  return { hasNonFinite, alreadySorted };
+}
+
+function buildPrefixMaxEnd(ordered) {
+  const n = ordered.length;
+  if (n === 0) return EMPTY_F64;
+  const out = new Float64Array(n);
+  let maxEnd = -Infinity;
+  for (let i = 0; i < n; i += 1) {
+    const end = ordered[i].end;
+    if (end > maxEnd) maxEnd = end;
+    out[i] = maxEnd;
+  }
+  return out;
+}
+
+function firstEndAfter(prefixMaxEnd, t) {
+  let lo = 0;
+  let hi = prefixMaxEnd.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (prefixMaxEnd[mid] > t) hi = mid;
+    else lo = mid + 1;
+  }
+  return lo;
+}
+
+function getLinesIndex(lines) {
+  if (!lines || lines.length === 0) return EMPTY_LINES_INDEX;
+  const cached = linesIndexCache.get(lines);
+  if (cached && arrayCacheMatches(cached, lines)) return cached;
+  const sig = arrayCacheSignature(lines);
+  const { hasNonFinite, alreadySorted } = scanFiniteAndOrder(lines);
+  let entry;
+  if (hasNonFinite) {
+    entry = { ...sig, hasNonFinite: true };
+  } else {
+    const ordered = alreadySorted ? lines.slice() : lines.slice().sort((a, b) => a.start - b.start);
+    entry = { ...sig, hasNonFinite: false, ordered, prefixMaxEnd: buildPrefixMaxEnd(ordered) };
+  }
+  linesIndexCache.set(lines, entry);
+  return entry;
+}
+
+function getSpansIndex(spans) {
+  if (!spans || spans.length === 0) return EMPTY_SPANS_INDEX;
+  const cached = spansIndexCache.get(spans);
+  if (cached && arrayCacheMatches(cached, spans)) return cached;
+  const sig = arrayCacheSignature(spans);
+  const { hasNonFinite, alreadySorted } = scanFiniteAndOrder(spans);
+  let entry;
+  if (hasNonFinite) {
+    entry = { ...sig, hasNonFinite: true };
+  } else {
+    const ordered = alreadySorted ? spans.slice() : spans.slice().sort((a, b) => a.start - b.start);
+    const n = ordered.length;
+    const prefixMaxEnd = new Float64Array(n);
+    const nonQuietOrdered = [];
+    let maxEnd = -Infinity;
+    let isDisjoint = true;
+    for (let i = 0; i < n; i += 1) {
+      const s = ordered[i];
+      if (s.end > maxEnd) maxEnd = s.end;
+      prefixMaxEnd[i] = maxEnd;
+      if (isDisjoint && (!(s.end > s.start) || (i > 0 && s.start < ordered[i - 1].end))) {
+        isDisjoint = false;
+      }
+      if (!isQuietKind(s.kind)) nonQuietOrdered.push(s);
+    }
+    let chainEnd = null;
+    if (isDisjoint) {
+      chainEnd = new Float64Array(n);
+      for (let i = n - 1; i >= 0; i -= 1) {
+        const s = ordered[i];
+        if (
+          isQuietKind(s.kind)
+          && i + 1 < n
+          && isQuietKind(ordered[i + 1].kind)
+          && ordered[i + 1].start <= s.end + .001
+        ) {
+          chainEnd[i] = chainEnd[i + 1];
+        } else {
+          chainEnd[i] = s.end;
+        }
+      }
+    }
+    const nonQuietPrefixMaxEnd = nonQuietOrdered.length === n ? prefixMaxEnd : buildPrefixMaxEnd(nonQuietOrdered);
+    entry = {
+      ...sig,
+      hasNonFinite: false,
+      ordered,
+      prefixMaxEnd,
+      isDisjoint,
+      chainEnd,
+      nonQuietOrdered,
+      nonQuietPrefixMaxEnd,
+    };
+  }
+  spansIndexCache.set(spans, entry);
+  return entry;
+}
+
+function getSubtitlesIndex(subtitles) {
+  if (!subtitles || subtitles.length === 0) return EMPTY_SUBTITLES_INDEX;
+  const cached = subtitlesIndexCache.get(subtitles);
+  if (cached && arrayCacheMatches(cached, subtitles)) return cached;
+  const sig = arrayCacheSignature(subtitles);
+  const { hasNonFinite, alreadySorted } = scanFiniteAndOrder(subtitles);
+  let entry;
+  if (hasNonFinite) {
+    entry = { ...sig, hasNonFinite: true };
+  } else {
+    const allOrdered = alreadySorted ? subtitles.slice() : subtitles.slice().sort((a, b) => a.start - b.start);
+    const allPrefixMaxEnd = buildPrefixMaxEnd(allOrdered);
+    const nonEmpty = [];
+    for (let i = 0; i < allOrdered.length; i += 1) {
+      const c = allOrdered[i];
+      if (String(c.src || c.text || '').trim()) nonEmpty.push(c);
+    }
+    const same = nonEmpty.length === allOrdered.length;
+    const nonEmptyOrdered = same ? allOrdered : nonEmpty;
+    const nonEmptyPrefixMaxEnd = same ? allPrefixMaxEnd : buildPrefixMaxEnd(nonEmptyOrdered);
+    entry = {
+      ...sig,
+      hasNonFinite: false,
+      allOrdered,
+      allPrefixMaxEnd,
+      nonEmptyOrdered,
+      nonEmptyPrefixMaxEnd,
+    };
+  }
+  subtitlesIndexCache.set(subtitles, entry);
+  return entry;
+}
+
 // Keep each subtitle whole at preparation boundaries, rather than translating
 // the same text once on each side of the boundary.
 /** A known stretch with no speech. Unknown time stays null so playback keeps waiting. */
 export function knownQuietUntil(time, { lines, subtitles, spans, subtitlesComplete = false } = {}) {
-  lines ||= []; subtitles ||= []; spans ||= [];
+  const lineList = lines || EMPTY_LIST;
+  const subList = subtitles || EMPTY_LIST;
+  const spanList = spans || EMPTY_LIST;
   const t = Number(time) || 0;
-  if (lines.some(line => line.start <= t + .04 && line.end > t)) return null;
-  const ordered = [...spans].sort((a, b) => a.start - b.start);
-  const current = ordered.find(span => span.start <= t && span.end > t);
-  if (current && !['silence', 'music'].includes(current.kind)) return null;
+
+  const lineIdx = getLinesIndex(lineList);
+  let lineLo = 0;
+  if (lineIdx.hasNonFinite) {
+    if (lineList.some(line => line.start <= t + .04 && line.end > t)) return null;
+  } else {
+    lineLo = firstEndAfter(lineIdx.prefixMaxEnd, t);
+    if (lineLo < lineIdx.ordered.length && lineIdx.ordered[lineLo].start <= t + .04) return null;
+  }
+
+  const spanIdx = getSpansIndex(spanList);
   let end = t;
-  if (current) {
-    end = current.end;
-    for (const span of ordered) {
-      if (span.end <= end) continue;
-      if (span.start > end + .001 || !['silence', 'music'].includes(span.kind)) break;
-      end = span.end;
+  if (spanIdx.hasNonFinite) {
+    const ordered = [...spanList].sort((a, b) => a.start - b.start);
+    const current = ordered.find(span => span.start <= t && span.end > t);
+    if (current && !isQuietKind(current.kind)) return null;
+    if (current) {
+      end = current.end;
+      for (const span of ordered) {
+        if (span.end <= end) continue;
+        if (span.start > end + .001 || !isQuietKind(span.kind)) break;
+        end = span.end;
+      }
+    } else if (subtitlesComplete) {
+      const subIdx = getSubtitlesIndex(subList);
+      let next;
+      if (subIdx.hasNonFinite) {
+        next = subList.filter(c => String(c.src || c.text || '').trim() && c.end > t).sort((a, b) => a.start - b.start)[0];
+      } else {
+        const nextIdx = firstEndAfter(subIdx.nonEmptyPrefixMaxEnd, t);
+        next = nextIdx < subIdx.nonEmptyOrdered.length ? subIdx.nonEmptyOrdered[nextIdx] : undefined;
+      }
+      if (!next || next.start <= t + .04) return null;
+      end = next.start;
+      const conflict = ordered.find(span => span.end > t && span.start < end && !isQuietKind(span.kind));
+      if (conflict) end = Math.min(end, Math.max(t, conflict.start));
     }
-  } else if (subtitlesComplete) {
-    const next = subtitles.filter(c => String(c.src || c.text || '').trim() && c.end > t).sort((a, b) => a.start - b.start)[0];
-    if (!next || next.start <= t + .04) return null;
-    end = next.start;
-    const conflict = ordered.find(span => span.end > t && span.start < end && !['silence', 'music'].includes(span.kind));
-    if (conflict) end = Math.min(end, Math.max(t, conflict.start));
+  } else {
+    const spanLo = firstEndAfter(spanIdx.prefixMaxEnd, t);
+    const current = spanLo < spanIdx.ordered.length && spanIdx.ordered[spanLo].start <= t ? spanIdx.ordered[spanLo] : null;
+    if (current && !isQuietKind(current.kind)) return null;
+    if (current) {
+      if (spanIdx.isDisjoint) {
+        end = spanIdx.chainEnd[spanLo];
+      } else {
+        end = current.end;
+        const ordered = spanIdx.ordered;
+        for (let i = spanLo + 1; i < ordered.length; i += 1) {
+          const span = ordered[i];
+          if (span.end <= end) continue;
+          if (span.start > end + .001 || !isQuietKind(span.kind)) break;
+          end = span.end;
+        }
+      }
+    } else if (subtitlesComplete) {
+      const subIdx = getSubtitlesIndex(subList);
+      let next;
+      if (subIdx.hasNonFinite) {
+        next = subList.filter(c => String(c.src || c.text || '').trim() && c.end > t).sort((a, b) => a.start - b.start)[0];
+      } else {
+        const nextIdx = firstEndAfter(subIdx.nonEmptyPrefixMaxEnd, t);
+        next = nextIdx < subIdx.nonEmptyOrdered.length ? subIdx.nonEmptyOrdered[nextIdx] : undefined;
+      }
+      if (!next || next.start <= t + .04) return null;
+      end = next.start;
+      const conflictIdx = firstEndAfter(spanIdx.nonQuietPrefixMaxEnd, t);
+      if (conflictIdx < spanIdx.nonQuietOrdered.length && spanIdx.nonQuietOrdered[conflictIdx].start < end) {
+        end = Math.min(end, Math.max(t, spanIdx.nonQuietOrdered[conflictIdx].start));
+      }
+    }
   }
-  for (const cue of [...lines, ...subtitles]) {
-    if (cue.end > t && cue.start < end) end = Math.max(t, cue.start);
+
+  if (!(end > t + .001)) return null;
+
+  if (lineIdx.hasNonFinite) {
+    for (const cue of lineList) {
+      if (cue.end > t && cue.start < end) end = Math.max(t, cue.start);
+    }
+  } else if (lineLo < lineIdx.ordered.length && lineIdx.ordered[lineLo].start < end) {
+    end = Math.max(t, lineIdx.ordered[lineLo].start);
   }
+
+  const subIdx = getSubtitlesIndex(subList);
+  if (subIdx.hasNonFinite) {
+    for (const cue of subList) {
+      if (cue.end > t && cue.start < end) end = Math.max(t, cue.start);
+    }
+  } else {
+    const subLo = firstEndAfter(subIdx.allPrefixMaxEnd, t);
+    if (subLo < subIdx.allOrdered.length && subIdx.allOrdered[subLo].start < end) {
+      end = Math.max(t, subIdx.allOrdered[subLo].start);
+    }
+  }
+
   return end > t + .001 ? end : null;
 }
 
@@ -115,12 +391,30 @@ export function knownQuietUntil(time, { lines, subtitles, spans, subtitlesComple
 export function subtitleLeadGap(cues, start, duration, { spans = [], subtitlesComplete = false } = {}) {
   const from = Number(start) || 0;
   if (!(duration > from)) return null;
-  const next = (cues || []).filter(c => String(c.src || c.text || '').trim() && c.end > from).sort((a, b) => a.start - b.start)[0];
+  const cueList = cues || EMPTY_LIST;
+  const spanList = spans || EMPTY_LIST;
+  const subIdx = getSubtitlesIndex(cueList);
+  let next;
+  if (subIdx.hasNonFinite) {
+    next = cueList.filter(c => String(c.src || c.text || '').trim() && c.end > from).sort((a, b) => a.start - b.start)[0];
+  } else {
+    const nextIdx = firstEndAfter(subIdx.nonEmptyPrefixMaxEnd, from);
+    next = nextIdx < subIdx.nonEmptyOrdered.length ? subIdx.nonEmptyOrdered[nextIdx] : undefined;
+  }
   if (next && next.start <= from + .001) return null;
   let end = subtitlesComplete ? Math.min(next?.start ?? duration, duration)
-    : knownQuietUntil(from, { spans, subtitles: cues });
+    : knownQuietUntil(from, { spans: spanList, subtitles: cueList });
   if (!(end > from)) return null;
-  const conflict = spans.filter(s => s.end > from && s.start < end && !['silence', 'music'].includes(s.kind)).sort((a, b) => a.start - b.start)[0];
+  const spanIdx = getSpansIndex(spanList);
+  let conflict;
+  if (spanIdx.hasNonFinite) {
+    conflict = spanList.filter(s => s.end > from && s.start < end && !isQuietKind(s.kind)).sort((a, b) => a.start - b.start)[0];
+  } else {
+    const conflictIdx = firstEndAfter(spanIdx.nonQuietPrefixMaxEnd, from);
+    if (conflictIdx < spanIdx.nonQuietOrdered.length && spanIdx.nonQuietOrdered[conflictIdx].start < end) {
+      conflict = spanIdx.nonQuietOrdered[conflictIdx];
+    }
+  }
   if (conflict) end = Math.min(end, Math.max(from, conflict.start));
   return end > from + .001 ? { kind: next ? 'gap' : 'rest', end } : null;
 }

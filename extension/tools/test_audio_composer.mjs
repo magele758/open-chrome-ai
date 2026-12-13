@@ -11,13 +11,14 @@ import {
   isArchiveExpired,
   saveFullMediaArchive,
   loadFullMediaArchive,
+  loadArchiveMeta,
   cleanExpiredMediaArchives,
   deleteMediaArchive,
   mapTimelineToCompact,
   enforceArchiveStorageBudget,
   ARCHIVE_TTL_DAYS,
 } from "../lib/audio-composer.js";
-import { muxOpusPacketsToOgg, isValidAudioHeader, encodeAudioForStorage, audioExtensionForMime, oggCrc32 } from "../lib/audio-codec.js";
+import { AUDIO_STORAGE_BITRATE, muxOpusPacketsToOgg, isValidAudioHeader, encodeAudioForStorage, audioExtensionForMime, oggCrc32 } from "../lib/audio-codec.js";
 import { idbSet, idbGet } from "../lib/idb-kv.js";
 
 console.log("--- 1. Testing PCM Extraction & Encoding ---");
@@ -78,6 +79,35 @@ assert.equal(compactRes.cues[0].compactEnd, 0.5, "First cue ends at 0.5s");
 assert.equal(compactRes.cues[1].compactStart, 0.75, "Second cue starts after 0.25s gap (0.75s)");
 assert.equal(compactRes.cues[1].compactEnd, 1.75, "Second cue ends at 1.75s");
 assert.ok(Math.abs(compactRes.duration - 1.75) < 0.01, "Total compact duration is 1.75s");
+assert.equal(compactRes.sampleRate, sampleRate);
+
+let contexts = 0, decodes = 0, closes = 0;
+globalThis.AudioContext = class {
+  constructor() { contexts++; }
+  async decodeAudioData(buffer) {
+    decodes++;
+    if (new Uint8Array(buffer)[0] === 0) throw new Error("decode failed");
+    return {
+      length: sampleRate / 2,
+      sampleRate,
+      numberOfChannels: 2,
+      getChannelData: c => new Float32Array(sampleRate / 2).fill(c ? 0.75 : 0.25),
+    };
+  }
+  async close() { closes++; }
+};
+try {
+  const nonWav = new Blob([Uint8Array.of(1)], { type: "audio/ogg" });
+  const mixed = await composeCompactDubTrack([{ blob: nonWav }, { blob: seg1Blob }, { blob: nonWav }]);
+  assert.deepEqual([contexts, decodes, closes], [1, 2, 1], "Non-WAV segments share one decoder");
+  const mixedPcm = extractPcmSamplesFromWav(await mixed.blob.arrayBuffer());
+  assert.ok(Math.abs(mixedPcm.samples[0] - 0.5) < 0.001, "Downmix still averages both channels");
+  const badClip = new Blob([Uint8Array.of(0)], { type: "audio/ogg" });
+  await assert.rejects(composeCompactDubTrack([{ blob: nonWav }, { blob: badClip }]), /decode failed/);
+  assert.deepEqual([contexts, decodes, closes], [2, 4, 2], "Decoder closes after a failed segment");
+} finally {
+  delete globalThis.AudioContext;
+}
 console.log("PASS: Compose compact dub track without video timeline gaps");
 
 console.log("--- 3. Testing 7-Day TTL Expiration & Storage ---");
@@ -113,6 +143,58 @@ assert.ok(deleted.includes("pl.media.archive.expired-video"), "Expired archive c
 const expiredLoad = await loadFullMediaArchive("expired-video");
 assert.equal(expiredLoad, null, "Expired archive cannot be loaded");
 console.log("PASS: 7-Day TTL archive storage & automatic cleanup");
+
+console.log("--- 3.1 Testing lightweight archive metadata ---");
+const metadataDb = installMemoryIndexedDB();
+const archiveGets = [];
+const openMemory = indexedDB.open;
+indexedDB.open = (...args) => {
+  const request = openMemory(...args);
+  const db = request.result;
+  const transaction = db.transaction.bind(db);
+  db.transaction = (...transactionArgs) => {
+    const tx = transaction(...transactionArgs);
+    const objectStore = tx.objectStore.bind(tx);
+    tx.objectStore = (...storeArgs) => {
+      const store = objectStore(...storeArgs);
+      const get = store.get.bind(store);
+      store.get = key => {
+        if (key.startsWith("pl.media.archive.")) archiveGets.push(key);
+        return get(key);
+      };
+      return store;
+    };
+    return tx;
+  };
+  return request;
+};
+
+for (const [id, expiry] of [["still-valid", now + 60000], ["indexed-expired", now - 1000], ["legacy", now + 60000]]) {
+  await idbSet(`pl.media.archive.${id}`, {
+    videoId: id, expireAt: expiry, audioBuffer: new ArrayBuffer(1024 * 1024), complete: true,
+    processingVersion: "current-version",
+  });
+  if (id !== "legacy") {
+    await idbSet(`pl.media.info.${id}`, { id, expireAt: expiry, complete: true, processingVersion: "current-version" });
+  }
+}
+assert.equal((await loadArchiveMeta("still-valid")).processingVersion, "current-version");
+assert.equal(await loadArchiveMeta("indexed-expired"), null);
+assert.deepEqual(archiveGets, [], "Current metadata never loads an archive record");
+assert.equal((await loadArchiveMeta("legacy")).processingVersion, "current-version");
+assert.equal((await loadArchiveMeta("legacy")).complete, true);
+assert.deepEqual(archiveGets, ["pl.media.archive.legacy"], "Missing metadata is backfilled once");
+await idbSet("pl.media.info.legacy", { id: "legacy", expireAt: now + 60000 });
+assert.equal((await loadArchiveMeta("legacy")).processingVersion, "current-version", "Older indexes are upgraded");
+assert.equal((await loadArchiveMeta("legacy")).complete, true);
+assert.deepEqual(archiveGets, ["pl.media.archive.legacy", "pl.media.archive.legacy"]);
+
+archiveGets.length = 0;
+assert.deepEqual(await cleanExpiredMediaArchives(), ["pl.media.archive.indexed-expired"]);
+assert.deepEqual(archiveGets, [], "Indexed archives are kept or removed without deserializing their audio");
+assert.ok(metadataDb.has("pl.media.archive.still-valid"));
+assert.ok(!metadataDb.has("pl.media.archive.indexed-expired") && !metadataDb.has("pl.media.info.indexed-expired"));
+console.log("PASS: Archive metadata lookup and expiration skip full audio for indexed records");
 
 console.log("--- 4. Testing Stale / Corrupted Blob Handling & Upgrade ---");
 // Simulate a legacy archive containing a corrupted/stale blob (arrayBuffer fails)
@@ -221,15 +303,20 @@ const alreadyOgg = await encodeAudioForStorage(new Blob([oggBuf], { type: "audio
 assert.deepEqual([alreadyOgg.compressed, alreadyOgg.mime, alreadyOgg.buffer.byteLength], [true, "audio/ogg", oggBuf.byteLength]);
 assert.deepEqual(await encodeAudioForStorage(null), { buffer: null, mime: "audio/wav", compressed: false });
 let configured, encoded = 0, packetSize = 20;
+const probedBitrates = [];
 globalThis.AudioData = class { constructor(init) { this.init = init; } close() {} };
-globalThis.AudioEncoder = class {
-  static async isConfigSupported(config) { return { supported: config.codec === "opus" }; }
+const SupportedEncoder = class {
+  static async isConfigSupported(config) {
+    probedBitrates.push(config.bitrate);
+    return { supported: config.codec === "opus" };
+  }
   constructor({ output }) { this.output = output; this.encodeQueueSize = 0; }
   configure(config) { configured = config; }
   encode() { encoded++; this.output({ byteLength: packetSize, copyTo: dest => dest.fill(0xf8) }, {}); }
   async flush() {}
   close() {}
 };
+globalThis.AudioEncoder = SupportedEncoder;
 try {
   const opus = await encodeAudioForStorage(fakeWav, { bitrate: 16000 });
   assert.equal(opus.compressed, true);
@@ -238,10 +325,39 @@ try {
   assert.equal(encoded, 101, "2 s + 312 pre-skip flush => 101 frames of 20 ms");
   assert.equal(configured.bitrate, 16000);
   assert.equal(configured.sampleRate, 48000);
+  await Promise.all([encodeAudioForStorage(fakeWav, { bitrate: 16000 }), encodeAudioForStorage(fakeWav, { bitrate: 16000 })]);
+  assert.deepEqual(probedBitrates, [16000], "Repeated requests share the capability probe for this encoder and bitrate");
   // Output not smaller than the source => keep the original.
   packetSize = 2000;
   assert.equal((await encodeAudioForStorage(fakeWav)).compressed, false);
+  assert.deepEqual(probedBitrates, [16000, AUDIO_STORAGE_BITRATE], "A different bitrate gets its own probe");
   packetSize = 20;
+
+  let wavReads = 0;
+  const materialize = compactRes.blob.arrayBuffer.bind(compactRes.blob);
+  compactRes.blob.arrayBuffer = () => {
+    wavReads++;
+    return materialize();
+  };
+  const compactOpus = await saveFullMediaArchive({ videoId: "compact-opus", compactAudioBlob: compactRes.blob });
+  assert.equal(wavReads, 0, "Composed PCM encodes without materializing the WAV");
+  assert.equal(compactOpus.compactAudioMime, "audio/ogg; codecs=opus");
+  assert.deepEqual(probedBitrates, [16000, AUDIO_STORAGE_BITRATE], "The PCM path shares the Blob encoder's probe");
+
+  let unsupportedProbes = 0;
+  globalThis.AudioEncoder = class {
+    static async isConfigSupported() { unsupportedProbes++; return { supported: false }; }
+    constructor() { assert.fail("An unsupported encoder must not be instantiated"); }
+  };
+  const compactFallback = await saveFullMediaArchive({ videoId: "compact-wav", compactAudioBlob: compactRes.blob });
+  assert.equal(wavReads, 1, "Unsupported Opus uses the existing WAV");
+  assert.equal(compactFallback.compactAudioMime, "audio/wav");
+  assert.equal((await encodeAudioForStorage(fakeWav)).compressed, false);
+  assert.equal(unsupportedProbes, 1, "A swapped constructor has its own capability cache");
+  globalThis.AudioEncoder = SupportedEncoder;
+  assert.equal((await encodeAudioForStorage(fakeWav)).compressed, true);
+  assert.deepEqual(probedBitrates, [16000, AUDIO_STORAGE_BITRATE], "The original constructor retains its cached capabilities");
+
   globalThis.AudioEncoder.isConfigSupported = async () => { throw new Error("boom"); };
   assert.equal((await encodeAudioForStorage(fakeWav)).compressed, false, "errors never throw");
 } finally {
@@ -286,6 +402,42 @@ assert.equal(at(5).active, false, "before first line");
 assert.equal(at(13).active, false, "silent gap");
 assert.equal(at(-1).active, false);
 assert.equal(mapTimelineToCompact([], mapCues, 10.5).active, false);
+
+const tiedLines = [{ id: "first", start: 10, end: 20 }, { start: 10, end: 11 }, { id: "next", start: 12, end: 14 }];
+const tiedCues = [{ id: "first", compactStart: 0, compactEnd: 2 }, { compactStart: 4, compactEnd: 5 }, { id: "next", compactStart: 6, compactEnd: 8 }];
+assert.strictEqual(mapTimelineToCompact(tiedLines, tiedCues, 10.5).line, tiedLines[0], "Equal starts keep stable line order");
+assert.deepEqual(mapTimelineToCompact(tiedLines, tiedCues, 12.5), {
+  active: false, line: tiedLines[0], cue: tiedCues[0],
+}, "The first overlapping video slot remains selected when its dubbing ends");
+assert.strictEqual(mapTimelineToCompact(tiedLines, [tiedCues[2], tiedCues[0], tiedCues[1]], 10.5).cue, tiedCues[0], "ID matches take precedence over position");
+const positionalLine = [{ id: "missing", start: 2, end: 4 }];
+assert.strictEqual(mapTimelineToCompact(positionalLine, tiedCues, 3).cue, tiedCues[0], "Legacy tracks retain positional cue fallback");
+
+let startReads = 0, cueReads = 0;
+const manyCues = Array.from({ length: 1500 }, (_, i) => ({
+  id: i, get compactStart() { cueReads++; return i * 2; }, compactEnd: i * 2 + 1,
+}));
+const manyLines = Array.from({ length: manyCues.length }, (_, i) => ({
+  id: i, get start() { startReads++; return i * 3; }, end: i * 3 + 1,
+})).reverse();
+for (let step = 0; step < 3000; step++) {
+  const i = (step * 41) % manyCues.length;
+  const mapped = mapTimelineToCompact(manyLines, manyCues, i * 3 + 0.5);
+  assert.equal(mapped.line?.id, i);
+  assert.equal(mapped.compactTime, i * 2 + 0.5);
+  assert.equal(mapTimelineToCompact(manyLines, manyCues, i * 3 + 1.5).active, false);
+}
+assert.deepEqual([startReads, cueReads], [1500, 1500], "Thousands of queries reuse the original sorted index");
+const replacementCues = manyCues.slice();
+replacementCues[0] = { id: 0, compactStart: 6000, compactEnd: 6001 };
+assert.equal(mapTimelineToCompact(manyLines, replacementCues, 0.5).compactTime, 6000.5, "Replacing the cues invalidates the index");
+replacementCues.push({ id: "extra", compactStart: 7000, compactEnd: 7001 });
+manyLines.push({ id: "extra", start: 4501, end: 4502 });
+assert.equal(mapTimelineToCompact(manyLines, replacementCues, 4501.5).compactTime, 7000.5, "Appends invalidate the index");
+manyLines.pop();
+assert.equal(mapTimelineToCompact(manyLines, replacementCues, 4501.5).active, false, "Line length alone invalidates the index");
+replacementCues.shift();
+assert.equal(mapTimelineToCompact(manyLines, replacementCues, 0.5).compactTime, 7000.5, "Cue length alone invalidates the index");
 console.log("PASS: mapTimelineToCompact");
 
 console.log("--- 7.2 Testing archive LRU budget ---");

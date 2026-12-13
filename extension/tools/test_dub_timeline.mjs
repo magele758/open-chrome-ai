@@ -175,3 +175,46 @@ console.log('PASS subtitleSpeaker tolerance and reconcileAnalysisDuration');
   assert.equal(subtitleSentenceWindowEnd(cueSet, 8, 12, 14), 13.4, 'clamped to duration');
 }
 console.log('PASS fitDub pacing floor and subtitleSentenceWindowEnd');
+
+// Indexed quiet-stretch lookup: cache invalidation on mutation, overlapping spans, empty cues, and non-finite fallback.
+{
+  const mutSpans = [{ start: 0, end: 4, kind: 'music' }, { start: 4, end: 9, kind: 'silence' }];
+  const mutLines = [];
+  const mutSubs = [{ start: 20, end: 24, src: 'Later' }];
+  assert.equal(knownQuietUntil(1, { lines: mutLines, subtitles: mutSubs, spans: mutSpans }), 9);
+  mutSpans.push({ start: 9, end: 12, kind: 'music' });
+  assert.equal(knownQuietUntil(1, { lines: mutLines, subtitles: mutSubs, spans: mutSpans }), 12, 'in-place span push invalidates cache');
+  mutSpans[mutSpans.length - 1].end = 14;
+  assert.equal(knownQuietUntil(1, { lines: mutLines, subtitles: mutSubs, spans: mutSpans }), 14, 'in-place lastEnd mutation invalidates cache');
+  mutLines.push({ start: 6, end: 8 });
+  assert.equal(knownQuietUntil(1, { lines: mutLines, subtitles: mutSubs, spans: mutSpans }), 6, 'in-place line push clamps quiet end');
+  assert.equal(knownQuietUntil(6, { lines: mutLines, subtitles: mutSubs, spans: mutSpans }), null, 'active line blocks quiet stretch');
+
+  // Overlapping spans & zero-length spans fall back cleanly from disjoint chainEnd.
+  const overlapping = [
+    { start: 0, end: 10, kind: 'music' },
+    { start: 2, end: 5, kind: 'speech' },
+    { start: 9, end: 15, kind: 'silence' },
+  ];
+  assert.equal(knownQuietUntil(1, { spans: overlapping }), 15);
+  const zeroLen = [
+    { start: 0, end: 2, kind: 'music' },
+    { start: 2, end: 2, kind: 'speech' },
+    { start: 2, end: 6, kind: 'silence' },
+  ];
+  assert.equal(knownQuietUntil(1, { spans: zeroLen }), 6);
+
+  // Empty-text subtitle cues still clamp knownQuietUntil while being skipped for next-cue lookup.
+  const mixedSubs = [
+    { start: 5, end: 8, src: '   ' },
+    { start: 10, end: 12, src: 'Hello' },
+  ];
+  assert.equal(knownQuietUntil(0, { subtitles: mixedSubs, subtitlesComplete: true }), 5);
+  assert.deepEqual(subtitleLeadGap(mixedSubs, 0, 20, { subtitlesComplete: true }), { kind: 'gap', end: 10 });
+
+  // Non-finite timestamps fall back to linear behavior without throwing.
+  const badSpans = [{ start: 0, end: 4, kind: 'music' }, { start: Number.NaN, end: 7, kind: 'speech' }];
+  assert.equal(knownQuietUntil(1, { spans: badSpans }), 4);
+  assert.deepEqual(subtitleLeadGap([{ start: 6, end: Number.POSITIVE_INFINITY, src: 'ok' }], 0, 10, { subtitlesComplete: true }), { kind: 'gap', end: 6 });
+}
+console.log('PASS indexed knownQuietUntil/subtitleLeadGap edge cases');

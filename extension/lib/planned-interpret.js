@@ -717,8 +717,86 @@ export async function prepareDubPlan({ source, settings, signal, status = () => 
   return { ...result, incompleteRecognition, spans, sourceKey, background: analysis.background };
 }
 
-export async function audioDuration(blob) {
-  const context = new AudioContext();
+const PRUNE_DUB_CACHE_INTERVAL_MS = 15 * 60 * 1000;
+let lastPruneDubCacheAt = 0;
+
+function maybePruneDubCache() {
+  const now = Date.now();
+  if (lastPruneDubCacheAt > 0 && now - lastPruneDubCacheAt < PRUNE_DUB_CACHE_INTERVAL_MS) return;
+  lastPruneDubCacheAt = now;
+  void pruneDubCache();
+}
+
+function parseWavDurationFromBuffer(buffer, totalBytes) {
+  if (!buffer || buffer.byteLength < 44) return null;
+  const bytes = new Uint8Array(buffer);
+  if (
+    bytes[0] !== 0x52 || bytes[1] !== 0x49 || bytes[2] !== 0x46 || bytes[3] !== 0x46 ||
+    bytes[8] !== 0x57 || bytes[9] !== 0x41 || bytes[10] !== 0x56 || bytes[11] !== 0x45
+  ) return null;
+  const view = new DataView(buffer);
+  let byteRate = 0;
+  let fmtFound = false;
+  let dataSize = -1;
+  let dataOffset = -1;
+  let offset = 12;
+  while (offset + 8 <= buffer.byteLength) {
+    const id0 = bytes[offset], id1 = bytes[offset + 1], id2 = bytes[offset + 2], id3 = bytes[offset + 3];
+    const size = view.getUint32(offset + 4, true);
+    const bodyStart = offset + 8;
+    if (id0 === 0x66 && id1 === 0x6d && id2 === 0x74 && id3 === 0x20) {
+      if (size < 16 || bodyStart + 16 > buffer.byteLength) return null;
+      const audioFormat = view.getUint16(bodyStart, true);
+      const channels = view.getUint16(bodyStart + 2, true);
+      const sampleRate = view.getUint32(bodyStart + 4, true);
+      const headerByteRate = view.getUint32(bodyStart + 8, true);
+      const bitsPerSample = view.getUint16(bodyStart + 14, true);
+      if ((audioFormat !== 1 && audioFormat !== 3) || !channels || !sampleRate || !bitsPerSample || (bitsPerSample % 8 !== 0)) {
+        return null;
+      }
+      const computedByteRate = sampleRate * channels * (bitsPerSample / 8);
+      if (!(computedByteRate > 0) || (headerByteRate > 0 && headerByteRate !== computedByteRate)) return null;
+      byteRate = headerByteRate || computedByteRate;
+      fmtFound = true;
+    } else if (id0 === 0x64 && id1 === 0x61 && id2 === 0x74 && id3 === 0x61) {
+      dataOffset = bodyStart;
+      dataSize = size;
+    }
+    if (fmtFound && dataSize >= 0) break;
+    const next = bodyStart + size + (size & 1);
+    if (next <= offset) return null;
+    offset = next;
+  }
+  if (!fmtFound || dataSize <= 0 || dataOffset < 0) return null;
+  if (dataSize === 0xffffffff || dataOffset + dataSize > totalBytes) return null;
+  const duration = dataSize / byteRate;
+  return Number.isFinite(duration) && duration > 0 ? duration : null;
+}
+
+export async function audioDuration(blob, options = {}) {
+  if (blob && typeof blob.slice === 'function' && typeof blob.size === 'number' && blob.size >= 44) {
+    try {
+      const headSize = Math.min(blob.size, 4096);
+      const headBuf = await blob.slice(0, headSize).arrayBuffer();
+      const fast = parseWavDurationFromBuffer(headBuf, blob.size);
+      if (fast != null) return fast;
+      const headBytes = new Uint8Array(headBuf);
+      if (
+        headSize < blob.size &&
+        headBytes[0] === 0x52 && headBytes[1] === 0x49 && headBytes[2] === 0x46 && headBytes[3] === 0x46 &&
+        headBytes[8] === 0x57 && headBytes[9] === 0x41 && headBytes[10] === 0x56 && headBytes[11] === 0x45
+      ) {
+        const fullFast = parseWavDurationFromBuffer(await blob.arrayBuffer(), blob.size);
+        if (fullFast != null) return fullFast;
+      }
+    } catch { /* fall back to AudioContext */ }
+  }
+  const externalCtx = options?.decodeCtx || (typeof options?.getDecodeContext === 'function' ? options.getDecodeContext() : null);
+  if (externalCtx) {
+    return (await externalCtx.decodeAudioData(await blob.arrayBuffer())).duration;
+  }
+  const AC = globalThis.AudioContext || globalThis.webkitAudioContext;
+  const context = new AC();
   try { return (await context.decodeAudioData(await blob.arrayBuffer())).duration; }
   finally { await context.close(); }
 }
@@ -735,16 +813,47 @@ export async function runPlannedInterpret(opts) {
   const video = opts.video || ((cmd, arg) => injectVideo(tabId, cmd, arg));
   const emit = event => { if (!signal.aborted) { try { opts.onEvent?.({ mode: 'audio', ...event }); } catch { /* UI callback */ } } };
   let stageHint = '';
+  let lastWaitText = '';
   const status = message => {
     if (stageHint === message) return;
     stageHint = message || '';
+    lastWaitText = '';
     emit({ type: 'status', message, hint: message });
   };
   const showWait = message => {
     const stage = stageHint && !stageHint.startsWith('画面已暂停') ? stageHint : '';
     const text = stage ? `${stage} ${message}` : message;
+    if (lastWaitText === text) return;
+    lastWaitText = text;
     emit({ type: 'status', message: text, hint: text });
   };
+  let runDecodeCtx = null;
+  let runDecodeCtor = null;
+  const getDecodeContext = () => {
+    const AC = globalThis.AudioContext || globalThis.webkitAudioContext;
+    if (!AC) return null;
+    if (runDecodeCtx && (runDecodeCtor !== AC || runDecodeCtx.state === 'closed')) {
+      const stale = runDecodeCtx;
+      runDecodeCtx = null;
+      runDecodeCtor = null;
+      try { stale.close?.()?.catch?.(() => {}); } catch {}
+    }
+    if (!runDecodeCtx) {
+      runDecodeCtx = new AC();
+      runDecodeCtor = AC;
+    }
+    return runDecodeCtx;
+  };
+  const closeDecodeContext = async () => {
+    const ctx = runDecodeCtx;
+    runDecodeCtx = null;
+    runDecodeCtor = null;
+    if (ctx) {
+      try { await ctx.close?.(); } catch {}
+    }
+  };
+  const measureAudioDuration = opts.audioDuration || (blob => audioDuration(blob, { getDecodeContext }));
+  const extractVoiceRef = opts.voiceRef || (blob => voiceRefFromBlob(blob, { getDecodeContext }));
   const videoId = opts.sourceUrl ? videoIdentity(opts.sourceUrl) : null;
   const videoCache = await createVideoDubCache(videoId);
   const cacheGet = opts.cacheGet || videoCache.get, cacheSet = opts.cacheSet || videoCache.set;
@@ -763,7 +872,7 @@ export async function runPlannedInterpret(opts) {
     gapMs: Number(settings?.tts?.gapMs) || 0,
     playbackRate: Number(settings?.tts?.playbackRate) || 1.0,
     volume: Number.isFinite(Number(opts.volume)) ? Math.max(0, Math.min(1, Number(opts.volume))) : 1.0,
-    audioDuration: opts.audioDuration || audioDuration,
+    audioDuration: measureAudioDuration,
     AudioContextClass: opts.AudioContextClass,
     createAudioElement: opts.createAudioElement || (opts.createAudio ? (() => opts.createAudio()) : undefined),
     signal,
@@ -786,11 +895,13 @@ export async function runPlannedInterpret(opts) {
   })) : null;
   if (streamPlayer) opts.onStreamPlayer?.(streamPlayer);
   let plan, preparing = true, preparationMonitor = Promise.resolve();
-  let archiveJob;
+  let archiveJob = null;
+  let archiveGeneration = 0;
   let reusedArchiveAt;
   let configuredKey = 'none';
   const archiveLinesReused = new WeakSet();
-  async function archiveCompletedAudio() {
+  async function archiveCompletedAudio(gen = archiveGeneration) {
+    const superseded = () => Boolean(opts.signal?.aborted || gen !== archiveGeneration);
     try {
       const snapshot = [...plan.lines];
       const dubbedSegments = [];
@@ -808,9 +919,10 @@ export async function runPlannedInterpret(opts) {
           });
         }
       }
-      if (!opts.signal?.aborted && fullyPrepared && !plan.incompleteRecognition && !plan.incompleteTranslation && !plan.incompleteAudio && videoId && dubbedSegments.length > 0 && dubbedSegments.length === plan.lines.length) {
+      if (!superseded() && fullyPrepared && !plan.incompleteRecognition && !plan.incompleteTranslation && !plan.incompleteAudio && videoId && dubbedSegments.length > 0 && dubbedSegments.length === plan.lines.length) {
         if (snapshot.every(line => archiveLinesReused.has(line))) {
           const existing = await loadFullMediaArchive(videoId);
+          if (superseded()) return;
           const sameTimeline = existing?.timelineMode === 'compact-mapped' && existing.createdAt === reusedArchiveAt
             && existing.duration === source.duration && existing.lines.length === snapshot.length && existing.lines.every((line, i) => {
               const current = snapshot[i];
@@ -818,14 +930,14 @@ export async function runPlannedInterpret(opts) {
                 && line.start === current.start && line.end === current.end;
             });
           if (sameTimeline && fullyPrepared && snapshot.length === plan.lines.length && snapshot.every((line, i) => line === plan.lines[i])) {
-            if (!opts.signal?.aborted) opts.onEvent?.({ type: 'archive_saved', mode: 'audio', archive: existing });
+            if (!superseded()) opts.onEvent?.({ type: 'archive_saved', mode: 'audio', archive: existing });
             return;
           }
         }
         opts.onEvent?.({ type: 'status', message: '整段配音已生成，正在拼接并保存完整音频…' });
         const compactAudio = await composeCompactDubTrack(dubbedSegments, { sampleRate: 24000, gapMs: 250 });
         opts.signal?.throwIfAborted();
-        if (!fullyPrepared || snapshot.some((line, i) => line !== plan.lines[i]) || snapshot.length !== plan.lines.length) return;
+        if (superseded() || !fullyPrepared || snapshot.some((line, i) => line !== plan.lines[i]) || snapshot.length !== plan.lines.length) return;
         const archive = await saveFullMediaArchive({
           videoId,
           title: opts.title || '视频同传',
@@ -842,47 +954,62 @@ export async function runPlannedInterpret(opts) {
           configuredVoiceKey: configuredKey ?? '',
           complete: true,
         });
+        if (superseded()) return;
         await clearVideoDubAudioCache(videoId);
-        if (!opts.signal?.aborted) opts.onEvent?.({ type: 'archive_saved', mode: 'audio', archive });
+        if (!superseded()) opts.onEvent?.({ type: 'archive_saved', mode: 'audio', archive });
       }
     } catch (error) {
-      if (!opts.signal?.aborted) opts.onEvent?.({ type: 'warn', message: '完整音频拼接或保存失败：' + error.message });
+      if (!superseded()) opts.onEvent?.({ type: 'warn', message: '完整音频拼接或保存失败：' + error.message });
     }
   }
   let emittedDubComplete = false;
   const ttsOn = isTtsReady(settings.tts);
   const read = async () => { const s = await video('state'); if (!s?.ok) throw new Error('播放器已关闭'); return s; };
-  const hold = async () => {
+  const hold = async currentState => {
     if (isStreamMode) {
       try {
-        const state = await read();
-        if (!state.paused) await video('control', { action: 'pause', system: true });
+        const state = currentState || await read();
+        if (!state.paused) {
+          await video('control', { action: 'pause', system: true });
+          held = true;
+          return true;
+        }
       } catch {}
       held = true;
-      return;
+      return false;
     }
-    const state = await read();
-    if (!state.paused) await video('control', { action: 'pause', system: true });
-    if (!state.paused && !(await read()).paused) throw new Error('无法暂停画面，已停止配音。');
+    const state = currentState || await read();
+    let changed = false;
+    if (!state.paused) {
+      await video('control', { action: 'pause', system: true });
+      if (!(await read()).paused) throw new Error('无法暂停画面，已停止配音。');
+      changed = true;
+    }
     held = true;
+    return changed;
   };
   const resume = async () => {
     if (isStreamMode) {
       held = false;
-      return;
+      return false;
     }
-    if (!held || signal.aborted) return;
+    if (!held || signal.aborted) return false;
     const s = await read();
-    if (s.userPaused) return;
+    if (s.userPaused) return false;
     const result = await video('control', { action: 'play', system: true });
     if (!result?.ok || result.paused) throw new Error('无法恢复视频播放');
     held = false;
+    return true;
   };
-  const speaker = async original => {
+  const speaker = async (original, currentState) => {
     if (muted === !original) {
-      // The panel or host player may have changed the actual gate since last tick.
-      const actual = await read();
-      if (actual.silenced === undefined || actual.silenced === !original) return;
+      if (currentState && typeof currentState.silenced === 'boolean') {
+        if (currentState.silenced === !original) return;
+      } else {
+        // The panel or host player may have changed the actual gate since last tick.
+        const actual = await read();
+        if (actual.silenced === undefined || actual.silenced === !original) return;
+      }
     }
     const result = await video(original ? 'restore' : 'silence', { fadeSeconds: original ? .08 : 0 });
     if (!result?.ok) throw new Error('无法切换原声');
@@ -925,7 +1052,8 @@ export async function runPlannedInterpret(opts) {
       await hold();
       preparationMonitor = (async () => {
         while (preparing && !signal.aborted) {
-          if (!(await read()).paused) await hold();
+          const s = await read();
+          if (!s.paused) await hold(s);
           await sleep(100);
         }
       })().catch(error => { productionError = error; controller.abort(); });
@@ -955,8 +1083,17 @@ export async function runPlannedInterpret(opts) {
     plan = savedPlan || (progressive ? { lines: previous?.lines || [], cues: [], spans: [], sourceKey: await dubKey({ url: opts.sourceUrl ? videoIdentity(opts.sourceUrl) : 'unknown', duration: Math.round(Number(source.duration) || 0) }), background: false }
       : await prepareDubPlan({ source, settings, signal, status, cacheGet, cacheSet, transcribe: opts.transcribe, chat: opts.chat }));
     if (progressive && opts.generateFull) {
-      saveProgress = () => {
+      const PROGRESS_SAVE_INTERVAL_MS = 15000;
+      let lastProgressSaveAt = 0;
+      let progressDirty = false;
+      saveProgress = ({ force = false } = {}) => {
         if (plan.incompleteRecognition || plan.incompleteTranslation) return;
+        if (!force) progressDirty = true;
+        if (force && !progressDirty) return;
+        const now = Date.now();
+        if (!force && lastProgressSaveAt > 0 && now - lastProgressSaveAt < PROGRESS_SAVE_INTERVAL_MS) return;
+        lastProgressSaveAt = now;
+        progressDirty = false;
         return cacheSet(progressKey, { lines: [...plan.lines], coverage: [...coverage] });
       };
     }
@@ -1078,6 +1215,60 @@ export async function runPlannedInterpret(opts) {
       let briefStarted = false;
       let carried = [];
       let recognizedUntil = 0;
+      let cachedSubtitlesRef = null;
+      let cachedSubtitlesLen = -1;
+      let cachedSubtitlesHash = '';
+      let cachedSortedSubtitles = null;
+      const getSubtitlesHash = async () => {
+        const subs = source.subtitles;
+        if (!subs) return '';
+        if (subs === cachedSubtitlesRef && subs.length === cachedSubtitlesLen && cachedSubtitlesHash) {
+          return cachedSubtitlesHash;
+        }
+        cachedSubtitlesHash = await dubKey(subs);
+        if (subs !== cachedSubtitlesRef || subs.length !== cachedSubtitlesLen) {
+          cachedSubtitlesRef = subs;
+          cachedSubtitlesLen = subs.length;
+          cachedSortedSubtitles = null;
+        }
+        return cachedSubtitlesHash;
+      };
+      const getSortedSubtitles = () => {
+        const subs = source.subtitles;
+        if (!subs?.length) return [];
+        if (subs === cachedSubtitlesRef && subs.length === cachedSubtitlesLen && cachedSortedSubtitles) {
+          return cachedSortedSubtitles;
+        }
+        let sorted = true;
+        for (let i = 1; i < subs.length; i++) {
+          if (subs[i].start < subs[i - 1].start) { sorted = false; break; }
+        }
+        cachedSortedSubtitles = sorted ? subs : [...subs].sort((a, b) => a.start - b.start);
+        if (subs !== cachedSubtitlesRef || subs.length !== cachedSubtitlesLen) {
+          cachedSubtitlesRef = subs;
+          cachedSubtitlesLen = subs.length;
+          cachedSubtitlesHash = '';
+        }
+        return cachedSortedSubtitles;
+      };
+      const sliceLookaheadSubtitles = (afterTime, maxCues = 32) => {
+        const ordered = getSortedSubtitles();
+        if (!ordered.length) return [];
+        const targetTime = afterTime - 1e-6;
+        let lo = 0, hi = ordered.length;
+        while (lo < hi) {
+          const mid = (lo + hi) >>> 1;
+          if (ordered[mid].start < targetTime) lo = mid + 1;
+          else hi = mid;
+        }
+        const out = [];
+        for (let i = lo; i < ordered.length && out.length < maxCues; i++) {
+          const cue = ordered[i];
+          const src = stripSubtitleDirections(cue.src || cue.text || '');
+          if (src) out.push({ ...cue, src });
+        }
+        return out;
+      };
       while (!signal.aborted) {
         const windowRevision = analysisRevision;
         const audioPlayhead = Number(opts.getAudioPlayhead?.()) || 0;
@@ -1122,7 +1313,7 @@ export async function runPlannedInterpret(opts) {
           const end = hasSubtitles ? subtitleWindowEnd(source.subtitles, start, desiredEnd, source.duration) : desiredEnd;
           const slice = hasSubtitles ? null : await source.slice(start, end - start);
           if (!hasSubtitles && !slice) throw new Error('原音轨切片缺失');
-          const fingerprint = hasSubtitles ? await dubKey({ source: plan.sourceKey, start, end, subtitles: source.subtitles }) : await dubBlobKey(slice.blob);
+          const fingerprint = hasSubtitles ? await dubKey({ source: plan.sourceKey, start, end, subtitlesHash: await getSubtitlesHash() }) : await dubBlobKey(slice.blob);
           const spans = sliceWindowSpans(plan.spans, start, end);
           const context = lines.filter(l => l.end <= start).slice(-12).map(l => `${l.src} → ${l.zh}`).join('\n').slice(-6000);
           status(hasSubtitles ? `正在准备 ${Math.floor(start)}–${Math.ceil(end)} 秒的口播翻译与配音…` : `正在后台准备 ${Math.floor(start)}–${Math.ceil(end)} 秒的中文配音…`);
@@ -1183,10 +1374,10 @@ export async function runPlannedInterpret(opts) {
         if (!(end > newStart)) { await sleep(100); continue; }
         const slice = hasSubtitles ? null : await source.slice(newStart, end - newStart);
         if (!hasSubtitles && !slice) throw new Error('原音轨切片缺失');
-        const fingerprint = hasSubtitles ? await dubKey({ source: plan.sourceKey, start: newStart, end, subtitles: source.subtitles }) : await dubBlobKey(slice.blob);
+        const fingerprint = hasSubtitles ? await dubKey({ source: plan.sourceKey, start: newStart, end, subtitlesHash: await getSubtitlesHash() }) : await dubBlobKey(slice.blob);
         const spans = sliceWindowSpans(plan.spans, newStart, end);
         const later = hasSubtitles
-          ? groupSentences(source.subtitles.filter(cue => cue.start >= end - 1e-6).map(cue => ({ ...cue, src: stripSubtitleDirections(cue.src || cue.text || '') })).filter(cue => cue.src), SENTENCE_MERGE_OPTIONS).slice(0, 4).map(unit => ({ id: unit.id, src: unit.src }))
+          ? groupSentences(sliceLookaheadSubtitles(end, 32), SENTENCE_MERGE_OPTIONS).slice(0, 4).map(unit => ({ id: unit.id, src: unit.src }))
           : [];
         status(hasSubtitles ? `正在准备 ${Math.floor(newStart)}–${Math.ceil(end)} 秒的口播翻译与配音…` : `正在后台准备 ${Math.floor(newStart)}–${Math.ceil(end)} 秒的中文配音…`);
         const partSubtitles = hasSubtitles ? source.subtitles.filter(cue => cue.end > newStart && cue.start < end) : null;
@@ -1234,11 +1425,12 @@ export async function runPlannedInterpret(opts) {
       const edited = lines[i] = { ...lines[i], zh };
       fullyPrepared = false;
       emittedDubComplete = false;
-      const oldArchiveJob = archiveJob;
-      archiveJob = null;
+      archiveGeneration++;
       ready.delete(id); completed.delete(id); pending.add(id);
+      const oldArchiveJob = archiveJob;
       edits[id] = zh;
       await oldArchiveJob;
+      if (archiveJob === oldArchiveJob) archiveJob = null;
       await cacheSet(editsKey, edits);
       if (active?.dubItem.id === id) clearAudio();
       await hold();
@@ -1252,10 +1444,14 @@ export async function runPlannedInterpret(opts) {
     const saveCompletedPlan = async () => {
       if (progressive && coveredUntil(0) < source.duration) return;
       if (!fullyPrepared) {
+        await saveProgress?.({ force: true });
         fullyPrepared = true;
         if (!plan.incompleteRecognition && !plan.incompleteTranslation && !plan.incompleteAudio) await cacheSet(savedPlanKey, plan);
       }
-      if (ttsOn && ready.size >= lines.length && lines.length && !archiveJob) archiveJob = archiveCompletedAudio();
+      if (ttsOn && ready.size >= lines.length && lines.length && !archiveJob) {
+        const gen = ++archiveGeneration;
+        archiveJob = archiveCompletedAudio(gen);
+      }
     };
     // One worker preserves voice-service capacity, while playback is independent.
     let sharedVoice = null, sharedVoiceSearched = false, sharedVoiceRounds = 0;
@@ -1264,7 +1460,7 @@ export async function runPlannedInterpret(opts) {
       await source.audioReady?.();
       try {
         return await withInterpretDeadline(s => prepareSpeakerReference({ line, spans: plan.spans,
-          source, signal: s, voiceRef: opts.voiceRef || voiceRefFromBlob }), signal, opts.referenceTimeoutMs ?? 8000, { stage: '音色参考提取' });
+          source, signal: s, voiceRef: extractVoiceRef }), signal, opts.referenceTimeoutMs ?? 8000, { stage: '音色参考提取' });
       } catch { signal.throwIfAborted(); return null; }
     };
     // Without diarization every cue is an unknown speaker. Sampling each cue's own
@@ -1304,7 +1500,7 @@ export async function runPlannedInterpret(opts) {
       try {
         return await withInterpretDeadline(async () => {
           const sample = await source.slice(line.start, Math.min(10, line.end - line.start));
-          return sample?.blob ? await (opts.voiceRef || voiceRefFromBlob)(sample.blob) : null;
+          return sample?.blob ? await extractVoiceRef(sample.blob) : null;
         }, signal, opts.referenceTimeoutMs ?? 8000, { stage: '情绪参考提取' });
       } catch { signal.throwIfAborted(); return null; }
     };
@@ -1337,6 +1533,10 @@ export async function runPlannedInterpret(opts) {
       if (value?.audioRefKey && !value.blob) {
         const audio = await cacheGet(value.audioRefKey);
         value = { ...value, blob: audio?.blob };
+      }
+      if (value?.backgroundRefKey && !value.backgroundBlob) {
+        const bg = await cacheGet(value.backgroundRefKey);
+        value = { ...value, backgroundBlob: bg?.backgroundBlob || bg?.blob || null };
       }
       if (!value?.blob || !(value.audioSeconds > 0) || !Number.isFinite(value.audioSeconds)) return null;
       try { await value.blob.slice(0, 16).arrayBuffer(); return value; } catch { return null; }
@@ -1440,7 +1640,7 @@ export async function runPlannedInterpret(opts) {
         if (cachedContent?.blob) {
           try {
             await cachedContent.blob.slice(0, 16).arrayBuffer();
-            const seconds = cachedContent.audioSeconds || (await (opts.audioDuration || audioDuration)(cachedContent.blob));
+            const seconds = cachedContent.audioSeconds || (await measureAudioDuration(cachedContent.blob));
             if (seconds > 0 && Number.isFinite(seconds)) {
               prepared = await prepareClip(line, i, cachedContent.blob, seconds);
               storeReferences = true;
@@ -1463,7 +1663,7 @@ export async function runPlannedInterpret(opts) {
             onRetry: ({ attempt, attempts }) => status(`正在重试当前句配音（第 ${attempt + 1}/${attempts} 次），已完成内容保留…`),
           });
           if (!output?.blob) throw new Error('配音生成失败');
-          const seconds = await withInterpretDeadline(() => (opts.audioDuration || audioDuration)(output.blob), lineSignal, 5000, { stage: '配音时长解码' });
+          const seconds = await withInterpretDeadline(() => measureAudioDuration(output.blob), lineSignal, 5000, { stage: '配音时长解码' });
           if (!(seconds > 0) || !Number.isFinite(seconds)) throw new Error('配音时长无效');
           prepared = await prepareClip(line, i, output.blob, seconds);
           storeReferences = await cacheSet(ttsContentKey, { blob: output.blob, audioSeconds: seconds, zh: line.zh }) !== false;
@@ -1504,7 +1704,12 @@ export async function runPlannedInterpret(opts) {
         if (storeReferences) {
           const { blob: _audio, backgroundBlob, ...metadata } = prepared;
           const reference = { ...metadata, audioRefKey: ttsContentKey };
-          if (plan.background && backgroundBlob) reference.backgroundBlob = backgroundBlob;
+          if (plan.background && backgroundBlob) {
+            const backgroundRefKey = `${key}:bg`;
+            const bgSaved = await cacheSet(backgroundRefKey, { backgroundBlob, __dubAudioRef: true });
+            if (bgSaved !== false) reference.backgroundRefKey = backgroundRefKey;
+            else reference.backgroundBlob = backgroundBlob;
+          }
           await cacheSet(key, reference);
           await cacheSet(stableAudioKey, reference);
         }
@@ -1719,27 +1924,30 @@ export async function runPlannedInterpret(opts) {
       // delays and overlapping cues must not move the delivery cursor forward.
       currentIndex = lines.findIndex(l => l.end > playbackFrom && !completed.has(l.id));
       if (state.ended && !active && currentIndex < 0 && (!progressive || coveredUntil(playhead) >= source.duration)) break;
-      const quietUntil = progressive && !full ? knownQuietUntil(playhead, { lines, subtitles: source?.subtitles, spans: plan?.spans, subtitlesComplete: source?.subtitlesComplete === true }) : null;
-      if (quietUntil && !active && (currentIndex < 0 || lines[currentIndex].start > playhead + .04)) {
+      const quietUntil = (!active && progressive && !full && (currentIndex < 0 || lines[currentIndex].start > playhead + .04))
+        ? knownQuietUntil(playhead, { lines, subtitles: source?.subtitles, spans: plan?.spans, subtitlesComplete: source?.subtitlesComplete === true })
+        : null;
+      if (quietUntil) {
         buffering = false;
-        await speaker(true);
+        lastWaitText = '';
+        await speaker(true, state);
         if (!state.userPaused && !state.ended) await resume();
         if (stageHint !== '无台词，播放原声') {
           shown = null;
           status('无台词，播放原声');
         }
-        await sleep(state.userPaused ? 200 : 50);
+        await sleep(state.userPaused ? 400 : 50);
         continue;
       }
       const knownEnd = progressive ? coveredUntil(playhead) : source.duration;
       const rate = Math.max(.25, Number(state.playbackRate) || 1);
-      const ahead = Math.min(continuousReadySeconds(lines, ready, playhead, source.duration), Math.max(0, knownEnd - playhead)) / rate;
       if (progressive && knownEnd <= playhead && playhead < source.duration && !active) {
         if (!buffering) refill = true;
         buffering = true;
       }
       const isPureAudio = false; // Video sync never changes mode based on another player.
       if (buffering) {
+        const ahead = Math.min(continuousReadySeconds(lines, ready, playhead, source.duration), Math.max(0, knownEnd - playhead)) / rate;
         const bufferTarget = realtime ? bufferingTarget({ refill, configured: target, latencySeconds: productionLatency, playbackRate: rate, remaining: source.duration - playhead }) : target;
         const nextReady = currentIndex >= 0 && ready.has(lines[currentIndex].id);
         // Start with the first complete utterance. A refill deadline relaxes the
@@ -1750,19 +1958,19 @@ export async function runPlannedInterpret(opts) {
         if (!enough) {
           if (!waitSince || state.userPaused) waitSince = Date.now();
           if (!isPureAudio) {
-            await hold();
+            await hold(state);
             showWait(full ? `画面已暂停，等待完整配音 ${ready.size}/${lines.length}…` : `画面已暂停，连续配音缓冲 ${Math.floor(ahead)}/${bufferTarget} 秒…`);
           }
           await sleep(100); continue;
         }
         if (waitSince) emit({ type: 'metric', stage: 'buffer-wait', durationMs: Date.now() - waitSince });
         waitSince = 0; buffering = false;
-        refill = false;
+        refill = false; lastWaitText = '';
       }
       const next = currentIndex < 0 ? null : lines[currentIndex];
       if (!active && next && playhead >= next.start - .04) {
         let item = ready.get(next.id);
-        if (!item) { buffering = true; refill = true; if (!isPureAudio) await hold(); continue; }
+        if (!item) { buffering = true; refill = true; if (!isPureAudio) await hold(state); continue; }
         // Refit even cached audio against the currently known next turn. Never
         // borrow unprocessed time; later windows may contain another speaker.
         if (ttsOn && item.audioSeconds > 0) {
@@ -1771,7 +1979,7 @@ export async function runPlannedInterpret(opts) {
           ready.set(next.id, item);
         }
         if (ttsOn && item.fallbackOriginal) {
-          await hold();
+          await hold(state);
           throw new Error(`该句${item.translationStatus === 'failed' ? '翻译' : '配音'}失败，画面已暂停，请重试同传（${Math.floor(item.start)} 秒）。`);
         }
         if (!ttsOn) {
@@ -1803,17 +2011,19 @@ export async function runPlannedInterpret(opts) {
       const speechNow = lines.some(l => l.start <= playhead && l.end > playhead);
       if (shown && !active && !speechNow && !isPureAudio) {
         shown = null;
+        lastWaitText = '';
         emit({ type: 'status', clearLine: true, message: '间奏 / 停顿', hint: '' });
       }
       if (!isPureAudio) {
-        await speaker(Boolean(opts.wantOriginalAudio?.()) || !ttsOn);
+        await speaker(Boolean(opts.wantOriginalAudio?.()) || !ttsOn, state);
       }
+      let controlChanged = false;
       const voice = active;
       if (state.userPaused || state.readyState < 3 && !held && !state.ended) {
         active?.pause();
       } else if (voice) {
-        if (playhead >= voice.dubItem.slotEnd) await hold();
-        else if (!state.ended) await resume();
+        if (playhead >= voice.dubItem.slotEnd) controlChanged = await hold(state);
+        else if (!state.ended) controlChanged = await resume();
         // Audio may end, fail, or be replaced while the video command is pending.
         if (active !== voice || signal.aborted) continue;
         voice.playbackRate = Math.min(4, Math.max(.25, (Number(state.playbackRate) || 1) * voice.dubItem.rate));
@@ -1825,12 +2035,12 @@ export async function runPlannedInterpret(opts) {
         }
       } else {
         if (!isPureAudio) {
-          await resume();
+          controlChanged = await resume();
         }
       }
       const accompaniment = background;
       if (accompaniment) {
-        const live = await read();
+        const live = controlChanged ? await read() : state;
         if (background !== accompaniment || signal.aborted) continue;
         if (live.paused || live.seeking || live.userPaused || !speechNow || opts.wantOriginalAudio?.()) accompaniment.pause();
         else {
@@ -1846,7 +2056,7 @@ export async function runPlannedInterpret(opts) {
           }
         }
       }
-      await sleep(state?.userPaused ? 200 : 50);
+      await sleep(state?.userPaused ? 400 : 50);
     }
     }
     signal.throwIfAborted();
@@ -1865,7 +2075,7 @@ export async function runPlannedInterpret(opts) {
     streamPlayer?.stop();
     await preparationMonitor;
     await Promise.all([production, planning]);
-    if (!fullyPrepared) await saveProgress?.();
+    if (!fullyPrepared) await saveProgress?.({ force: true });
     if (watching) {
       const state = await read().catch(() => null);
       if (muted) await video('restore').catch(() => {});
@@ -1875,6 +2085,7 @@ export async function runPlannedInterpret(opts) {
     await source?.close();
     opts.signal?.removeEventListener('abort', stop);
     await archiveJob;
-    void pruneDubCache();
+    await closeDecodeContext();
+    maybePruneDubCache();
   }
 }

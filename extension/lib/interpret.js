@@ -329,36 +329,131 @@ export function joinSegmentText(segments) {
     .trim();
 }
 
+const SHARED_DECODE_IDLE_MS = 3000;
+let sharedDecodeEntry = null;
+
+async function closeDecodeContextSafely(ctx) {
+  if (!ctx || typeof ctx.close !== "function" || ctx.state === "closed") return;
+  try {
+    await ctx.close();
+  } catch {
+    /* ignore */
+  }
+}
+
+function clearDecodeEntryTimer(entry) {
+  if (entry?.timer) {
+    clearTimeout(entry.timer);
+    entry.timer = null;
+  }
+}
+
+function retireDecodeEntry(entry) {
+  if (!entry) return;
+  clearDecodeEntryTimer(entry);
+  if (sharedDecodeEntry === entry) sharedDecodeEntry = null;
+  if (entry.active === 0) {
+    closeDecodeContextSafely(entry.ctx);
+  } else {
+    entry.retired = true;
+  }
+}
+
+function acquireSharedDecodeEntry() {
+  const AC = globalThis.AudioContext || globalThis.webkitAudioContext;
+  if (!AC) {
+    if (sharedDecodeEntry) retireDecodeEntry(sharedDecodeEntry);
+    return null;
+  }
+  if (
+    sharedDecodeEntry
+    && (sharedDecodeEntry.ctor !== AC || sharedDecodeEntry.ctx.state === "closed")
+  ) {
+    retireDecodeEntry(sharedDecodeEntry);
+  }
+  if (!sharedDecodeEntry) {
+    sharedDecodeEntry = { ctor: AC, ctx: new AC(), active: 0, timer: null, retired: false };
+  }
+  clearDecodeEntryTimer(sharedDecodeEntry);
+  sharedDecodeEntry.active += 1;
+  return sharedDecodeEntry;
+}
+
+function releaseSharedDecodeEntry(entry) {
+  if (!entry) return;
+  if (entry.active > 0) entry.active -= 1;
+  if (entry.active > 0) return;
+  if (entry.retired || sharedDecodeEntry !== entry) {
+    clearDecodeEntryTimer(entry);
+    closeDecodeContextSafely(entry.ctx);
+    return;
+  }
+  clearDecodeEntryTimer(entry);
+  entry.timer = setTimeout(async () => {
+    entry.timer = null;
+    if (entry.active > 0) return;
+    if (sharedDecodeEntry === entry) sharedDecodeEntry = null;
+    await closeDecodeContextSafely(entry.ctx);
+  }, SHARED_DECODE_IDLE_MS);
+  entry.timer.unref?.();
+}
+
 /** Index-TTS prompt from a captured slice. Quiet/failed clips or non-voice audio are ignored. */
 export async function voiceRefFromBlob(blob, options = {}) {
   if (!blob || isQuietBlob(blob)) return null;
-  let wav = blob;
-  try {
-    wav = await blobToWav(blob);
-  } catch {
-    wav = blob;
-  }
-  if (options.checkQuality !== false) {
-    try {
-      const AC = globalThis.AudioContext || globalThis.webkitAudioContext;
-      if (AC && typeof wav.arrayBuffer === "function") {
-        const ctx = new AC();
-        try {
-          const audio = await ctx.decodeAudioData(await wav.arrayBuffer());
-          const assessment = voiceSample(audio.getChannelData(0), audio.sampleRate);
-          if (!assessment.ok) {
-            return null; // Reject low SNR / pure noise / insufficient speech
-          }
-          if (assessment.gain > 1) wav = encodeMonoWav(assessment.samples, audio.sampleRate);
-        } finally {
-          ctx.close?.().catch(() => {});
-        }
+  const opts = options || {};
+  const hasExternalDecode = Boolean(
+    opts.decodeCtx || typeof opts.getDecodeContext === "function",
+  );
+  let resolvedExternalCtx = opts.decodeCtx || null;
+  let externalResolved = Boolean(resolvedExternalCtx);
+  const resolveExternalCtx = async () => {
+    if (!externalResolved || resolvedExternalCtx?.state === "closed") {
+      if (typeof opts.getDecodeContext === "function") {
+        resolvedExternalCtx = (await opts.getDecodeContext()) || null;
       }
-    } catch {
-      /* If decoding is not supported in the current environment, fallback to wav */
+      externalResolved = true;
     }
+    return resolvedExternalCtx;
+  };
+  let sharedEntry = null;
+  const resolveDecodeCtx = async () => {
+    const external = hasExternalDecode ? await resolveExternalCtx() : null;
+    if (external) return external;
+    if (!sharedEntry) sharedEntry = acquireSharedDecodeEntry();
+    return sharedEntry?.ctx || null;
+  };
+  try {
+    let wav = blob;
+    try {
+      wav = await blobToWav(blob, {
+        decodeCtx: opts.decodeCtx,
+        getDecodeContext: resolveDecodeCtx,
+      });
+    } catch {
+      wav = blob;
+    }
+    if (opts.checkQuality !== false) {
+      try {
+        if (typeof wav.arrayBuffer === "function") {
+          const ctx = await resolveDecodeCtx();
+          if (ctx) {
+            const audio = await ctx.decodeAudioData(await wav.arrayBuffer());
+            const assessment = voiceSample(audio.getChannelData(0), audio.sampleRate);
+            if (!assessment.ok) {
+              return null; // Reject low SNR / pure noise / insufficient speech
+            }
+            if (assessment.gain > 1) wav = encodeMonoWav(assessment.samples, audio.sampleRate);
+          }
+        }
+      } catch {
+        /* If decoding is not supported in the current environment, fallback to wav */
+      }
+    }
+    return wav;
+  } finally {
+    if (sharedEntry) releaseSharedDecodeEntry(sharedEntry);
   }
-  return wav;
 }
 
 export function voiceSliceEnd(slice, fallbackSeconds = VOICE_SAMPLE_SECONDS) {

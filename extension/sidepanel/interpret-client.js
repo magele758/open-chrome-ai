@@ -26,6 +26,8 @@ export class RemoteInterpretController {
     this.currentTabId = null;
     this.listeners = new Set();
     this.captionHandlers = new Map();
+    this.archiveSerials = new Map();
+    this.disposed = false;
     this.onMessage = (msg) => {
       if (msg?.type === INTERPRET_EVENT) void this.receive(msg);
       return false;
@@ -35,6 +37,7 @@ export class RemoteInterpretController {
   }
 
   dispose() {
+    this.disposed = true;
     this.runtime?.onMessage?.removeListener?.(this.onMessage);
     this.listeners.clear();
   }
@@ -57,19 +60,31 @@ export class RemoteInterpretController {
   }
 
   async receive({ event, state, tasks }) {
+    if (this.disposed) return;
     if (event?.type === "captions_ready") {
       this.mirror(tasks);
       const handler = this.captionHandlers.get(event.tabId);
       try { handler?.(event.captions); } catch (err) { console.error("[interpret-client] captions", err); }
       return;
     }
-    if (event?.type === "archive_saved" && event.archive?.videoId) {
-      const full = await this.loadArchive(event.archive.videoId).catch(() => null);
-      if (full) event = { ...event, archive: full };
-    }
     this.mirror(tasks);
-    if (event?.type === "idle" && event.tabId) this.captionHandlers.delete(event.tabId);
-    this.notify(event, state || this.getState(event?.tabId));
+    let nextEvent = event;
+    if (event?.type === "archive_saved" && event.archive?.videoId) {
+      const videoId = event.archive.videoId;
+      const serial = (this.archiveSerials.get(videoId) || 0) + 1;
+      this.archiveSerials.set(videoId, serial);
+      const full = await this.loadArchive(videoId).catch(() => null);
+      if (this.disposed || this.archiveSerials.get(videoId) !== serial) return;
+      if (full) nextEvent = { ...event, archive: full };
+      const currentState = this.getState(nextEvent?.tabId);
+      const notifyState = nextEvent?.tabId && !currentState?.tabId
+        ? { ...currentState, tabId: nextEvent.tabId }
+        : currentState;
+      this.notify(nextEvent, notifyState);
+      return;
+    }
+    if (nextEvent?.type === "idle" && nextEvent.tabId) this.captionHandlers.delete(nextEvent.tabId);
+    this.notify(nextEvent, state || this.getState(nextEvent?.tabId));
   }
 
   subscribe(listener) {
@@ -122,11 +137,16 @@ export class RemoteInterpretController {
     if (!tab?.id) throw new Error("没有可操作的标签页");
     this.currentTabId = tab.id;
     if (onCaptionsReady) this.captionHandlers.set(tab.id, onCaptionsReady);
-    await this.command("start", {
-      tab: { id: tab.id, url: tab.url || "", title: tab.title || "" },
-      settings,
-      generateFull,
-    });
+    try {
+      await this.command("start", {
+        tab: { id: tab.id, url: tab.url || "", title: tab.title || "" },
+        settings,
+        generateFull,
+      });
+    } catch (err) {
+      if (this.captionHandlers.get(tab.id) === onCaptionsReady) this.captionHandlers.delete(tab.id);
+      throw err;
+    }
   }
 
   async stop(tabId) {

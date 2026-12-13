@@ -209,8 +209,18 @@ export function joinBase64Chunks(chunks) {
   return merged;
 }
 
+/** False for local-change notices that only touch keys sync never transfers. */
+export function hasSyncableChange(detail) {
+  if (detail?.kind === "idb") return isSyncableIdbKey(detail.key);
+  if (detail?.kind === "idbBatch" || detail?.kind === "idbDelete") {
+    return Array.isArray(detail.keys) && detail.keys.some(isSyncableIdbKey);
+  }
+  return detail?.kind !== "clearVideoDubCache";
+}
+
 export function notifySyncChange(detail) {
   try {
+    if (!hasSyncableChange(detail)) return;
     if (typeof chrome === "undefined" || typeof chrome.runtime?.sendMessage !== "function") return;
     Promise.resolve(chrome.runtime.sendMessage({ type: SYNC_NOTIFY_MSG, ...detail })).catch(() => {});
   } catch {
@@ -781,6 +791,8 @@ export function installInterpretSync({
   }
 
   async function handleLocalChange(msg) {
+    // Skip the tombstone lock and storage reads for local-only keys.
+    if (!hasSyncableChange(msg)) return;
     const { peerId } = await readSyncState();
     try {
       if (msg.kind === "ttsRef") {

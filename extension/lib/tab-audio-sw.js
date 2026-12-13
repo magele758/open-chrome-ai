@@ -23,7 +23,9 @@ export async function handleAudioMessage(msg) {
   }
   if (msg?.type === "pl.audio.stop") {
     try {
-      if (!offscreenBusy) return { ok: false, error: "没有在录音" };
+      // `offscreenBusy` resets when the worker restarts; an existing document
+      // may still be recording, so stop it instead of stranding the recorder.
+      if (!offscreenBusy && !(await offscreenDoc.exists().catch(() => false))) return { ok: false, error: "没有在录音" };
       return await offscreenDoc.send({ type: "pl.offscreen.stop" });
     } finally {
       offscreenBusy = false;

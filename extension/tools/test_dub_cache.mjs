@@ -2,16 +2,36 @@ import { installMemoryIndexedDB } from "./idb_mem.mjs";
 installMemoryIndexedDB();
 
 import assert from "node:assert/strict";
-import { clearVideoDubAudioCache, createVideoDubCache, dubKey, pruneDubCache, readDubCache, writeDubCache } from "../lib/dub-cache.js";
+import { clearAllDubCache, clearVideoDubAudioCache, createVideoDubCache, dubKey, flushDubCacheLru, pruneDubCache, readDubCache, writeDubCache } from "../lib/dub-cache.js";
 import { idbSet, idbGet, idbDel, idbIterate, idbDeletePrefix, idbListKeys, idbValuesWithPrefix } from "../lib/idb-kv.js";
 import { encodeMonoWav } from "../lib/tts.js";
 
-let opens = 0, closes = 0, opened;
+const lruKey = "dub-v2:__lru__";
+let opens = 0, closes = 0, lruReads = 0, lruWrites = 0, opened;
 const openMemory = indexedDB.open;
 indexedDB.open = (...args) => {
   opens++;
   const request = openMemory(...args);
   opened = request.result;
+  const transaction = opened.transaction;
+  opened.transaction = (...txArgs) => {
+    const tx = transaction(...txArgs);
+    const objectStore = tx.objectStore;
+    tx.objectStore = (...storeArgs) => {
+      const store = objectStore(...storeArgs);
+      const { get, put } = store;
+      store.get = key => {
+        if (key === lruKey) lruReads++;
+        return get(key);
+      };
+      store.put = (value, key) => {
+        if (key === lruKey) lruWrites++;
+        return put(value, key);
+      };
+      return store;
+    };
+    return tx;
+  };
   opened.onclose = null;
   opened.close = () => { closes++; };
   return request;
@@ -111,6 +131,21 @@ const purged = await readDubCache(keyBadAudio);
 assert.equal(purged, null, "Corrupt audio buffer should be purged and return null");
 const idbDirect = await idbGet(keyBadAudio);
 assert.equal(idbDirect, undefined, "Corrupt key should be removed from storage");
+await idbSet(keyBadAudio, { expires: Date.now() + 86400000, value: { blobBuffer: new ArrayBuffer(64) } });
+const NativeBlob = globalThis.Blob;
+let blobAllocations = 0;
+globalThis.Blob = class extends NativeBlob {
+  constructor(...args) {
+    super(...args);
+    blobAllocations++;
+  }
+};
+try {
+  assert.equal(await readDubCache(keyBadAudio), null);
+  assert.equal(blobAllocations, 0, "The cached buffer header is checked before allocating a blob");
+} finally {
+  globalThis.Blob = NativeBlob;
+}
 console.log("  PASS: Corrupt audio buffer purge");
 
 // 5b. True LRU: reading an older audio entry keeps it ahead of a newer unread entry during pruning,
@@ -167,7 +202,43 @@ assert.ok(await other.get("clip"));
 assert.deepEqual(await video.get("plan"), testPlan);
 assert.deepEqual(await video.get("edits"), { "cue-0": "改写" });
 assert.equal((await createVideoDubCache(videoId)).cleared, undefined);
+await flushDubCacheLru();
+const remainingLru = await idbGet(lruKey);
+assert.ok(!Object.keys(remainingLru).some(key => key.startsWith("dub-v2:video:video%3Aone:")));
+assert.ok(remainingLru["dub-v2:video:video%3Atwo:clip"]);
 console.log("  PASS: video audio cleanup removes payloads and aliases while keeping text and other videos");
+
+await clearAllDubCache();
+const batchReads = lruReads;
+const batchWrites = lruWrites;
+const [firstClip, secondClip, thirdClip] = ["dub-v2:batch-1", "dub-v2:batch-2", "dub-v2:batch-3"];
+for (const key of [firstClip, secondClip, thirdClip]) {
+  assert.equal(await writeDubCache(key, { blob: dummyBlob }), true);
+}
+for (let i = 0; i < 25; i++) {
+  assert.ok(await readDubCache(secondClip));
+  assert.equal(await writeDubCache(thirdClip, { blob: dummyBlob }), true);
+}
+assert.equal(lruReads, batchReads, "Clip cache hits and writes avoid reading the whole LRU map");
+assert.equal(lruWrites, batchWrites, "Clip cache hits and writes buffer LRU touches");
+await Promise.all([flushDubCacheLru(), flushDubCacheLru()]);
+assert.equal(lruReads, batchReads + 1);
+assert.equal(lruWrites, batchWrites + 1, "All 53 touches coalesce into one LRU write");
+assert.ok(await readDubCache(firstClip), "Touch the oldest clip after the explicit flush");
+assert.deepEqual(await pruneDubCache({ maxBytes: 200 }), { deletedExpired: 0, deletedOverBudget: 1, freedBytes: 100 });
+assert.ok(await idbGet(firstClip));
+assert.equal(await idbGet(secondClip), undefined, "Prune evicts the least recently touched clip");
+assert.ok(await idbGet(thirdClip), "Repeated replacement writes advance LRU order");
+assert.ok(!Object.hasOwn(await idbGet(lruKey), secondClip));
+assert.ok(await readDubCache(firstClip));
+const offscreenCache = await import("../lib/dub-cache.js?separate-lru-context");
+assert.ok(await offscreenCache.readDubCache(firstClip));
+await idbSet("dub-v2:video:batch:cleared", Date.now());
+assert.equal(await clearAllDubCache(), 4, "Clear counts both audio and metadata records");
+await flushDubCacheLru();
+await offscreenCache.flushDubCacheLru();
+assert.equal(await idbGet(lruKey), undefined, "Clear drops queued touches as well as persisted LRU");
+console.log("  PASS: 53 clip touches coalesce into one LRU write and retain exact prune order");
 
 await Promise.all([idbSet("scan:one", 1), idbSet("scan:\ufffftwo", 2), idbSet("scan;gap", 3)]);
 const visited = [];
@@ -188,7 +259,10 @@ assert.equal(opens, 2);
 opened.onclose();
 assert.equal(await idbGet("scan;gap"), 3);
 assert.equal(opens, 3);
+assert.equal(await writeDubCache("dub-v2:old-factory", { blob: dummyBlob }), true);
 installMemoryIndexedDB();
+await flushDubCacheLru();
+assert.equal(await idbGet(lruKey), undefined, "Replacing IndexedDB drops touches from the old factory");
 assert.equal(await idbGet("scan;gap"), undefined);
 assert.equal(closes, 3, "Version changes, closure and factory replacement retire old handles");
 assert.equal(await idbSet("fresh", true), true);

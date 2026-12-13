@@ -48,6 +48,37 @@ async function pickTargetTab() {
 }
 
 async function refreshTab() {
+  const bucket = refreshTab.bucket || (refreshTab.bucket = { flight: null, key: "", seenYield: false });
+  const key = [
+    state.surfaceMode,
+    state.pinnedTabId ?? "",
+    state.share ? 1 : 0,
+    state.tab?.id ?? "",
+    state.tab?.url ?? "",
+    state.mediaTab?.id ?? "",
+    state.mediaTab?.url ?? "",
+  ].join("\u0001");
+  if (bucket.flight && bucket.key === key && !bucket.seenYield) return bucket.flight;
+  bucket.seenYield = false;
+  const run = (async () => {
+    try {
+      return await refreshTabNow();
+    } finally {
+      if (bucket.flight === run) {
+        bucket.flight = null;
+        bucket.key = "";
+      }
+    }
+  })();
+  bucket.flight = run;
+  bucket.key = key;
+  Promise.resolve().then(() => {
+    if (bucket.flight === run) bucket.seenYield = true;
+  });
+  return run;
+}
+
+async function refreshTabNow() {
   const focusRevision = state.surfaceMode === "tab" ? ++state.pageRevision : null;
   ensureMediaSourceFromPlayback(state.tab);
 
@@ -135,6 +166,9 @@ async function refreshTab() {
     const result = await loadTabPack(tab.id);
     if (revision !== state.pageRevision) return;
     if (tab?.id !== state.tab?.id || tab?.url !== state.tab?.url) return;
+    const keptArchive = !changed && state.pack?.archive?.videoId && videoIdentity(tab.url) === state.pack.archive.videoId
+      ? state.pack.archive
+      : null;
     state.pack = result || {
       title: tab.title,
       url: tab.url,
@@ -142,6 +176,7 @@ async function refreshTab() {
       quotes: [],
       video: null,
     };
+    if (keptArchive) state.pack.archive = keptArchive;
     if (state.mediaTab?.id === tab.id) state.mediaPack = state.pack;
     if (result && (result.videoIsPrimary || result.video || /youtube\.com|youtu\.be|bilibili\.com/.test(tab.url || ""))) {
       const caps = await loadPageCaptions(tab.id, tab.url);
@@ -158,24 +193,31 @@ async function refreshTab() {
     if (tab.url && (state.pack?.hasVideo || state.pack?.video || /youtube\.com|youtu\.be|bilibili\.com/.test(tab.url))) {
       const videoId = videoIdentity(tab.url);
       if (videoId) {
+        const applyArchiveToPack = (archive) => {
+          state.pack = state.pack || {};
+          state.pack.archive = archive;
+          renderCompactPlayer();
+          if (!state.pack.captionsText && archive.lines?.length) {
+            state.pack.captionsStatus = "ready";
+            state.pack.captionsSource = "dub-archive";
+            state.pack.captionsText = archive.lines.map((l) => l.zh).join("\n");
+            state.pack.captionsCues = archive.cues;
+            state.pack.captionsComplete = archive.complete === true;
+          }
+        };
+        if (keptArchive && keptArchive.videoId === videoId) {
+          applyArchiveToPack(keptArchive);
+        } else {
         try {
           const archive = await loadFullMediaArchive(videoId);
           if (revision !== state.pageRevision) return;
           if (tab?.id !== state.tab?.id || tab?.url !== state.tab?.url) return;
           if (archive && (archive.hasAudio || archive.hasCompactAudio)) {
-            state.pack = state.pack || {};
-            state.pack.archive = archive;
-            renderCompactPlayer();
-            if (!state.pack.captionsText && archive.lines?.length) {
-              state.pack.captionsStatus = "ready";
-              state.pack.captionsSource = "dub-archive";
-              state.pack.captionsText = archive.lines.map((l) => l.zh).join("\n");
-              state.pack.captionsCues = archive.cues;
-              state.pack.captionsComplete = archive.complete === true;
-            }
+            applyArchiveToPack(archive);
           }
         } catch (err) {
           console.warn("[pagelens] load archive error", err);
+        }
         }
       }
     }

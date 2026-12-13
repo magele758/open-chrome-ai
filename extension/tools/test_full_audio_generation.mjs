@@ -6,6 +6,9 @@ import { encodeMonoWav } from '../lib/tts.js';
 import { loadFullMediaArchive, composeCompactDubTrack } from '../lib/audio-composer.js';
 import { videoIdentity } from '../lib/library.js';
 import { createVideoDubCache, clearVideoDubCache, dubKey, writeDubCache, pruneDubCache } from '../lib/dub-cache.js';
+import { idbSet } from '../lib/idb-kv.js';
+import { preprocessAudio } from '../lib/preprocess-audio.js';
+import { loadTimelineArchive, playTimelineArchive } from '../lib/timeline-archive.js';
 const db = installMemoryIndexedDB();
 const url = 'https://www.youtube.com/watch?v=full-audio-test';
 const videoId = videoIdentity(url);
@@ -76,6 +79,77 @@ for (const { value } of aliases) {
 assert.equal(afterArchive.size, 0, 'Archive event follows removal of payloads and references');
 assert.ok(db.keys(cachePrefix(videoId)).some(key => db.get(key)?.value?.lines?.length === 30));
 console.log('PASS: full generation without playback produces all 30 segments and a downloadable joined WAV');
+
+const archiveKey = `pl.media.archive.${videoId}`;
+const storedArchive = db.get(archiveKey);
+const compactBytes = storedArchive.compactAudioBuffer;
+let audioReads = 0;
+Object.defineProperty(storedArchive, 'compactAudioBuffer', {
+  configurable: true,
+  get() { audioReads++; return compactBytes; },
+});
+try {
+  assert.equal(await preprocessAudio({ id: videoId, url }, { asr: settings.asr }, () => {}), archive.expireAt);
+  assert.equal(audioReads, 0, 'the queue reuses completed archive metadata without accessing audio');
+} finally {
+  Object.defineProperty(storedArchive, 'compactAudioBuffer', { value: compactBytes, writable: true, configurable: true });
+}
+assert.ok(compactBytes.byteLength > 65_536);
+const validatedBytes = [];
+const blobArrayBuffer = Blob.prototype.arrayBuffer;
+Blob.prototype.arrayBuffer = function () {
+  validatedBytes.push(this.size);
+  return blobArrayBuffer.call(this);
+};
+try {
+  assert.equal((await loadTimelineArchive(url)).audioBlob.size, compactBytes.byteLength);
+  await idbSet(archiveKey, { ...storedArchive, compactAudioBuffer: compactBytes.slice(0, -1) });
+  assert.equal(await loadTimelineArchive(url), null, 'a long WAV missing its last byte cannot be replayed');
+  assert.deepEqual(validatedBytes, [65_536, 65_536]);
+} finally {
+  Blob.prototype.arrayBuffer = blobArrayBuffer;
+  await idbSet(archiveKey, storedArchive);
+}
+console.log('PASS: queue reuse reads metadata and archived WAV playback validates only the prefix');
+
+const playbackStates = [
+  { currentTime: 5 },
+  { currentTime: 5, paused: true },
+  { currentTime: 3 },
+  { currentTime: 9 },
+  { ended: true },
+];
+const playbackEvents = [], pollDelays = [];
+const nativeSetTimeout = globalThis.setTimeout;
+globalThis.setTimeout = (callback, delay, ...args) => {
+  if (delay === 100 || delay === 400) {
+    pollDelays.push(delay);
+    delay = 0;
+  }
+  return nativeSetTimeout(callback, delay, ...args);
+};
+try {
+  await playTimelineArchive({ audioBlob: archive.compactAudioBlob, lines: [
+    { id: 'same', start: 4, end: 7, zh: 'first in original order' },
+    { id: 'same', start: 0, end: 6, zh: 'earlier onset' },
+  ] }, {
+    video: async cmd => ({ ok: true, paused: false, readyState: 4, ...(cmd === 'state' && playbackStates.shift()) }),
+    signal: new AbortController().signal,
+    onEvent: event => playbackEvents.push(event),
+    wantOriginalAudio: () => true,
+    createAudio: () => ({ currentTime: 0, paused: true,
+      play() { this.paused = false; return Promise.resolve(); },
+      pause() { this.paused = true; },
+    }),
+  });
+} finally {
+  globalThis.setTimeout = nativeSetTimeout;
+}
+assert.deepEqual(pollDelays, [400, 100, 100]);
+assert.deepEqual(playbackEvents.filter(event => event.type === 'line').map(line => line.zh), ['first in original order', 'earlier onset']);
+assert.equal(playbackEvents.at(-1).clearLine, true);
+console.log('PASS: archived playback polls at 400 ms when paused and preserves overlapping captions');
+
 chatCalls = ttsCalls = 0;
 let secondRunAudioKeys = 0;
 const second = await run({ onEvent: ev => {

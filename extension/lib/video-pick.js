@@ -77,35 +77,39 @@ export function plVideo(cmd, arg) {
 
   const pick = () => {
     const all = nodes();
+    globalThis.__plVideoCount = all.length;
     if (!all.length) return null;
     if (Number.isInteger(o.index) && all[o.index]) {
       globalThis[KEY] = o.index;
       mark(all[o.index]);
-      return all[o.index];
+      return { el: all[o.index], all, idx: o.index };
     }
-    const ranked = all.slice().sort((a, b) => score(b) - score(a));
-    const best = ranked[0];
+    const scored = all.map((el, i) => ({ el, i, s: score(el) }));
+    const ranked = scored.slice().sort((a, b) => b.s - a.s);
+    const bestEntry = ranked[0];
+    const best = bestEntry.el;
     const stored = globalThis[KEY];
-    const storedEl = Number.isInteger(stored) && all[stored] ? all[stored] : null;
+    const storedEntry = Number.isInteger(stored) && scored[stored] ? scored[stored] : null;
     const prev = globalThis.__plSelectedPlayer;
-    const marked = prev && prev.isConnected && all.includes(prev) ? prev : null;
-    const sticky = storedEl || marked;
+    const markedEntry = prev && prev.isConnected ? scored.find((entry) => entry.el === prev) || null : null;
+    const stickyEntry = storedEntry || markedEntry;
+    const sticky = stickyEntry?.el || null;
     const staleSticky = Boolean(
-      sticky &&
-      best &&
+      stickyEntry &&
+      bestEntry &&
       sticky !== best &&
-      score(best) - score(sticky) > 80 &&
+      bestEntry.s - stickyEntry.s > 80 &&
       looksIdle(sticky) &&
       ((!best.paused && !best.ended) || (best.currentTime || 0) > (sticky.currentTime || 0) + 2)
     );
-    if (!o.fresh && sticky && !staleSticky) {
+    if (!o.fresh && stickyEntry && !staleSticky) {
       mark(sticky);
-      globalThis[KEY] = all.indexOf(sticky);
-      return sticky;
+      globalThis[KEY] = stickyEntry.i;
+      return { el: sticky, all, idx: stickyEntry.i };
     }
-    globalThis[KEY] = all.indexOf(best);
+    globalThis[KEY] = bestEntry.i;
     mark(best);
-    return best;
+    return { el: best, all, idx: bestEntry.i };
   };
 
   const playResult = (el) => {
@@ -137,22 +141,76 @@ export function plVideo(cmd, arg) {
 
   if (cmd === "list") {
     const all = nodes();
+    globalThis.__plVideoCount = all.length;
     return all.map((el, i) => snapshot(el, i, all.length));
   }
   if (cmd === "select") {
     const all = nodes();
+    globalThis.__plVideoCount = all.length;
     const i = Number(o.index);
     if (!all[i]) return { ok: false, error: "no-video", count: all.length };
+    if (globalThis.__plLiveWatch && globalThis.__plLiveWatch.el !== all[i]) {
+      globalThis.__plLiveWatch.dispose?.();
+      delete globalThis.__plLiveWatch;
+    }
     globalThis[KEY] = i;
     mark(all[i]);
     return { ok: true, video: snapshot(all[i], i, all.length), count: all.length };
   }
+  if (cmd === "unwatch") {
+    globalThis.__plLiveWatch?.dispose?.();
+    delete globalThis.__plLiveWatch;
+    return { ok: true };
+  }
+  if (cmd === "restore") {
+    globalThis.__plSiMute = false;
+    const tap = globalThis.__plAudioTap;
+    if (tap?.speaker) {
+      if (o.fadeSeconds && tap.speaker.gain.linearRampToValueAtTime) {
+        const now = tap.ctx?.currentTime ?? 0;
+        tap.speaker.gain.cancelScheduledValues?.(now);
+        tap.speaker.gain.setValueAtTime(tap.speaker.gain.value, now);
+        tap.speaker.gain.linearRampToValueAtTime(1, now + Math.min(.2, o.fadeSeconds));
+      } else {
+        tap.speaker.gain.cancelScheduledValues?.(tap.ctx?.currentTime ?? 0);
+        tap.speaker.gain.value = 1;
+      }
+    }
+    if (tap?.guard) {
+      tap.el?.removeEventListener?.("volumechange", tap.guard);
+      tap.el?.removeEventListener?.("play", tap.guard);
+      delete tap.guard;
+    }
+    if (tap?.el) {
+      tap.el.muted = Boolean(tap.prevMuted);
+      if (Number.isFinite(Number(tap.prevVolume))) tap.el.volume = tap.prevVolume;
+    }
+    return { ok: true, index: Number.isInteger(globalThis[KEY]) ? globalThis[KEY] : 0 };
+  }
 
-  const el = pick();
-  if (!el) return { ok: false, error: "no-video", count: 0 };
-
-  const all = nodes();
-  const idx = all.indexOf(el);
+  const fastCmd = cmd === "state" || cmd === "control" || cmd === "silence" || cmd === "seek";
+  const watchedEl = globalThis.__plLiveWatch?.el;
+  let el;
+  let all = null;
+  let idx;
+  let count;
+  if (
+    fastCmd && !o.fresh && !Number.isInteger(o.index) && watchedEl?.isConnected &&
+    (!globalThis.__plSelectedPlayer || watchedEl === globalThis.__plSelectedPlayer)
+  ) {
+    el = watchedEl;
+    idx = Number.isInteger(globalThis[KEY]) ? globalThis[KEY] : 0;
+    count = Number.isInteger(globalThis.__plVideoCount) && globalThis.__plVideoCount > 0
+      ? globalThis.__plVideoCount
+      : 1;
+  } else {
+    const picked = pick();
+    if (!picked) return { ok: false, error: "no-video", count: 0 };
+    el = picked.el;
+    all = picked.all;
+    idx = picked.idx;
+    count = all.length;
+  }
   if (cmd === "pick" || cmd === "snapshot") {
     return { ok: true, video: snapshot(el, idx, all.length), videos: all.map((n, i) => snapshot(n, i, all.length)) };
   }
@@ -164,9 +222,7 @@ export function plVideo(cmd, arg) {
       const ctx = new AC();
       const src = ctx.createMediaElementSource(node);
       const speaker = ctx.createGain();
-      const dest = ctx.createMediaStreamDestination();
       src.connect(speaker);
-      src.connect(dest);
       speaker.connect(ctx.destination);
       speaker.gain.value = 0;
       ctx.resume?.();
@@ -174,7 +230,7 @@ export function plVideo(cmd, arg) {
         ctx,
         src,
         speaker,
-        dest,
+        dest: null,
         el: node,
         prevMuted: node.muted,
         prevVolume: node.volume,
@@ -213,11 +269,6 @@ export function plVideo(cmd, arg) {
     globalThis.__plLiveWatch = watch;
     return { ok: true };
   }
-  if (cmd === "unwatch") {
-    globalThis.__plLiveWatch?.dispose();
-    delete globalThis.__plLiveWatch;
-    return { ok: true };
-  }
   if (cmd === "state") {
     const tap = globalThis.__plAudioTap;
     const live = tapLive(tap, el);
@@ -238,7 +289,7 @@ export function plVideo(cmd, arg) {
       } : {}),
       silenced: Boolean(globalThis.__plSiMute && live && (speakerOff(tap) || (tap?.fallback && el.muted))),
       index: idx,
-      count: all.length,
+      count,
     };
   }
   if (cmd === "control") {
@@ -256,20 +307,40 @@ export function plVideo(cmd, arg) {
     let rebound = false;
     if (live && tap.speaker) {
       if (o.fadeSeconds && tap.speaker.gain.linearRampToValueAtTime) {
-        const now = tap.ctx.currentTime;
-        tap.speaker.gain.cancelScheduledValues(now);
+        const now = tap.ctx?.currentTime ?? 0;
+        tap.speaker.gain.cancelScheduledValues?.(now);
         tap.speaker.gain.setValueAtTime(tap.speaker.gain.value, now);
         tap.speaker.gain.linearRampToValueAtTime(0, now + Math.min(.2, o.fadeSeconds));
       } else {
         // Cancel a previous restore ramp before closing the original track.
-        tap.speaker.gain.cancelScheduledValues?.(tap.ctx.currentTime);
+        tap.speaker.gain.cancelScheduledValues?.(tap.ctx?.currentTime ?? 0);
         tap.speaker.gain.value = 0;
       }
     } else if (live && tap.fallback && tap.el) {
       tap.el.muted = true;
       tap.el.volume = 0;
     } else {
-      if (tap && !live) globalThis.__plAudioTap = null;
+      if (tap && !live) {
+        if (tap.guard) {
+          try {
+            tap.el?.removeEventListener?.("volumechange", tap.guard);
+            tap.el?.removeEventListener?.("play", tap.guard);
+          } catch {
+            /* ignore */
+          }
+          delete tap.guard;
+        }
+        try { tap.src?.disconnect?.(); } catch { /* ignore */ }
+        try { tap.speaker?.disconnect?.(); } catch { /* ignore */ }
+        try { tap.dest?.disconnect?.(); } catch { /* ignore */ }
+        try {
+          const closed = tap.ctx?.close?.();
+          if (closed && typeof closed.catch === "function") closed.catch(() => {});
+        } catch {
+          /* ignore */
+        }
+        globalThis.__plAudioTap = null;
+      }
       attachSilence(el);
       rebound = Boolean(tap && !live);
     }
@@ -290,34 +361,12 @@ export function plVideo(cmd, arg) {
       index: idx,
     };
   }
-  if (cmd === "restore") {
-    globalThis.__plSiMute = false;
-    const tap = globalThis.__plAudioTap;
-    if (tap?.speaker) {
-      if (o.fadeSeconds && tap.speaker.gain.linearRampToValueAtTime) {
-        const now = tap.ctx.currentTime;
-        tap.speaker.gain.cancelScheduledValues(now);
-        tap.speaker.gain.setValueAtTime(tap.speaker.gain.value, now);
-        tap.speaker.gain.linearRampToValueAtTime(1, now + Math.min(.2, o.fadeSeconds));
-      } else tap.speaker.gain.value = 1;
-    }
-    if (tap?.guard) {
-      tap.el.removeEventListener('volumechange', tap.guard);
-      tap.el.removeEventListener('play', tap.guard);
-      delete tap.guard;
-    }
-    if (tap?.el) {
-      tap.el.muted = Boolean(tap.prevMuted);
-      if (Number.isFinite(Number(tap.prevVolume))) tap.el.volume = tap.prevVolume;
-    }
-    return { ok: true, index: idx };
-  }
   if (cmd === "seek") {
     if (o.paused) el.pause();
     el.currentTime = Number(o.seconds) || 0;
     const play = o.paused ? null : el.play?.();
     if (play && typeof play.catch === "function") play.catch(() => {});
-    return { ok: true, currentTime: el.currentTime, duration: el.duration, index: idx, count: all.length };
+    return { ok: true, currentTime: el.currentTime, duration: el.duration, index: idx, count };
   }
   if (cmd === "media") {
     const src = el.currentSrc || el.src || "";
@@ -382,6 +431,23 @@ export function plPageAudio(cmd, arg) {
 
   const startRec = (el) => {
     const tap = g.__plAudioTap;
+    if (
+      tap &&
+      !tap.dest &&
+      tap.ctx &&
+      tap.src &&
+      (!tap.el || tap.el === el) &&
+      typeof tap.ctx.createMediaStreamDestination === "function"
+    ) {
+      try {
+        const dest = tap.ctx.createMediaStreamDestination();
+        tap.src.connect(dest);
+        tap.dest = dest;
+        tap.destLazy = true;
+      } catch {
+        /* fall back to captureStream */
+      }
+    }
     let stream = null;
     if (tap?.dest?.stream && tap.dest.stream.getAudioTracks?.().length) {
       stream = tap.dest.stream;
@@ -488,6 +554,15 @@ export function plPageAudio(cmd, arg) {
       sess?.stream?.getTracks?.().forEach((t) => t.stop());
     } catch {
       /* ignore */
+    }
+    if (g.__plAudioTap?.destLazy) {
+      try {
+        g.__plAudioTap.src?.disconnect?.(g.__plAudioTap.dest);
+      } catch {
+        /* ignore */
+      }
+      g.__plAudioTap.dest = null;
+      g.__plAudioTap.destLazy = false;
     }
     return { ok: true };
   }

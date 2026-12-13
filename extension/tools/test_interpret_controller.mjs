@@ -1,7 +1,7 @@
 import assert from "node:assert";
 import { InterpretController, InterpretState } from "../lib/interpret-controller.js";
 import { createInterpretHost } from "../lib/interpret-host.js";
-import { INTERPRET_EVENT, INTERPRET_VIDEO } from "../lib/interpret-messages.js";
+import { INTERPRET_EVENT, INTERPRET_VIDEO, toMessage } from "../lib/interpret-messages.js";
 import { until } from "./interpret-test-harness.mjs";
 
 console.log("Starting InterpretController test suite...");
@@ -198,6 +198,58 @@ function createHostFixture(replyToVideo, options = {}) {
     tasks: [],
   });
   console.log("  PASS: Unexpected host start rejection is logged and broadcast");
+}
+
+{
+  const a = { id: "a" };
+  const node = { name: "root", shared: a, again: a, list: [a, a], fn() {} };
+  node.self = node;
+  node.list.push(node);
+  const deep = {};
+  let cursor = deep;
+  for (let i = 0; i < 40; i++) cursor = cursor.next = { i };
+  assert.deepStrictEqual(toMessage(node), { name: "root", shared: { id: "a" }, again: { id: "a" }, list: [{ id: "a" }, { id: "a" }, null] });
+  assert.doesNotThrow(() => JSON.stringify(toMessage({ node, deep })));
+  console.log("  PASS: toMessage drops cycles but keeps shared siblings");
+}
+
+{
+  const previous = globalThis.chrome;
+  const listeners = new Set();
+  globalThis.chrome = { tabs: { onRemoved: { addListener: fn => listeners.add(fn), removeListener: fn => listeners.delete(fn) } } };
+  try {
+    const ctrl = new InterpretController();
+    assert.strictEqual(listeners.size, 1);
+    ctrl.dispose();
+    assert.strictEqual(listeners.size, 0, "dispose removes the tab-close listener");
+    ctrl.dispose();
+  } finally {
+    globalThis.chrome = previous;
+  }
+  console.log("  PASS: dispose detaches chrome.tabs.onRemoved");
+}
+
+{
+  const releases = [];
+  const ctrl = new InterpretController({
+    video: async () => ({ ok: true, paused: true, currentTime: 0 }),
+    run: ({ signal }) => new Promise((_, reject) => {
+      signal.addEventListener("abort", () => releases.push(() => reject(Object.assign(new Error("aborted"), { name: "AbortError" }))), { once: true });
+    }),
+  });
+  const first = ctrl.start({ tab });
+  const second = ctrl.start({ tab: { ...tab, id: 8 } });
+  await until(() => ctrl.getTask(7)?.fsmState === InterpretState.RUNNING && ctrl.getTask(8)?.fsmState === InterpretState.RUNNING);
+  ctrl.currentTabId = null;
+  let stopped = false;
+  const stopping = ctrl.stop().then(() => { stopped = true; });
+  await until(() => releases.length === 2);
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.strictEqual(stopped, false, "stop() waits for every task to settle");
+  releases.forEach(release => release());
+  await Promise.all([stopping, first, second]);
+  assert.strictEqual(ctrl.tasks.size, 0);
+  console.log("  PASS: stop() without a tab waits for all tasks to settle");
 }
 
 console.log("All InterpretController tests passed successfully!");

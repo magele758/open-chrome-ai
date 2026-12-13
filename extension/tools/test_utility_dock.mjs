@@ -571,3 +571,74 @@ test("dispose stops pin and dub tab clicks and leaves media state unchanged on D
   assert.equal(trigger.classList.contains("has-media"), true);
   assert.equal(meta.textContent, "就绪");
 });
+
+test("unchanged pause controls and repeated status text are not rewritten", async (t) => {
+  const { document, root, init, find, panel } = createFixture(t);
+  init();
+  const dub = panel("dub-queue");
+  const zone = find("#media-zone", dub);
+  const pause = find("#btn-dock-media-pause", root);
+  const icon = find("use", pause);
+  let ariaWrites = 0;
+  let hrefWrites = 0;
+  const pauseSet = pause.setAttribute.bind(pause);
+  const iconSet = icon.setAttribute.bind(icon);
+  pause.setAttribute = (name, value) => {
+    if (name === "aria-label" || name === "title") ariaWrites += 1;
+    return pauseSet(name, value);
+  };
+  icon.setAttribute = (name, value) => {
+    if (name === "href") hrefWrites += 1;
+    return iconSet(name, value);
+  };
+  zone.classList.remove("hidden");
+  Object.assign(zone.dataset, {
+    mediaAvailable: "true", mediaState: "playing", mediaActive: "true",
+    mediaPlayback: "true", mediaPaused: "false", mediaStatusText: "播放中",
+  });
+  await domTurn();
+  const ariaAfterFirst = ariaWrites;
+  const hrefAfterFirst = hrefWrites;
+  zone.dataset.mediaStatusText = "仍在播放";
+  await domTurn();
+  assert.equal(ariaWrites, ariaAfterFirst, "identical pause label is not rewritten");
+  assert.equal(hrefWrites, hrefAfterFirst, "identical pause icon is not rewritten");
+  assert.equal(pause.getAttribute("aria-label"), "暂停同传播放");
+  assert.equal(icon.getAttribute("href"), "#i-pause");
+});
+
+test("hidden queue pane does not poll while the live dub tab is showing", async (t) => {
+  const { window, document, init, panel } = createFixture(t);
+  const previousDocument = globalThis.document;
+  const previousChrome = globalThis.chrome;
+  const calls = [];
+  globalThis.document = document;
+  Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "visible" });
+  globalThis.chrome = {
+    runtime: {
+      sendMessage: async (msg) => {
+        calls.push(msg);
+        return { ok: true, jobs: [] };
+      },
+    },
+  };
+  try {
+    const { bindDubQueue } = await import("../sidepanel/dub-queue-ui.js");
+    init();
+    bindDubQueue(async () => {});
+    const dub = panel("dub-queue");
+    assert.equal(document.getElementById("dub-pane-queue").hidden, true);
+    dub.open = true;
+    dub.dispatchEvent(new window.Event("toggle"));
+    await new Promise((resolve) => setTimeout(resolve, 2200));
+    assert.equal(calls.filter((msg) => msg.op === "queueList").length, 0, "live tab does not poll");
+    document.getElementById("btn-dub-tab-queue").click();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.ok(calls.some((msg) => msg.op === "queueList"), "showing the queue pane refreshes");
+    dub.open = false;
+    dub.dispatchEvent(new window.Event("toggle"));
+  } finally {
+    globalThis.document = previousDocument;
+    globalThis.chrome = previousChrome;
+  }
+});

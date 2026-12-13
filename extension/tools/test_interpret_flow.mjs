@@ -8,8 +8,8 @@ import { videoIdentity } from '../lib/library.js';
 import { encodeMonoWav } from '../lib/tts.js';
 import { installMemoryIndexedDB } from './idb_mem.mjs';
 import { createInterpretHost } from '../lib/interpret-host.js';
-import { createInterpretRouter } from '../lib/interpret-host-sw.js';
-import { INTERPRET_VIDEO, INTERPRET_CMD, toMessage } from '../lib/interpret-messages.js';
+import { createInterpretRouter, createNativeEventPort } from '../lib/interpret-host-sw.js';
+import { INTERPRET_EVENT, INTERPRET_NATIVE, INTERPRET_VIDEO, INTERPRET_CMD, toMessage } from '../lib/interpret-messages.js';
 import { AUDIO_PAGE, createOffscreenDoc } from '../lib/offscreen-doc.js';
 import { RemoteInterpretController } from '../sidepanel/interpret-client.js';
 import { blob, chat, settings, sleep, source, until } from './interpret-test-harness.mjs';
@@ -68,13 +68,14 @@ function createPlayer() {
 
 const subtitles = Array.from({ length: 9 }, (_, i) => ({ id: `s${i}`, start: 1 + i * 4, end: 5 + i * 4, src: `Sentence ${i}.` }));
 
-function createExtension({ player, audioSeconds = 3, openSource = async () => source(subtitles, 38), preprocess = async () => Date.now() + 60000, nativeReply = { ok: true, pong: true } }) {
+function createExtension({ player, audioSeconds = 3, openSource = async () => source(subtitles, 38), preprocess = async () => Date.now() + 60000, nativeReply = { ok: true, pong: true }, engine = {} }) {
   const bus = createBus();
   const sw = bus.context('sw.js');
   const audios = [];
   let offscreen = null, host = null, created = 0;
+  const updatedListeners = new Set();
   const chromeApi = {
-    tabs: { get: async () => tab },
+    tabs: { get: async () => tab, onUpdated: { addListener: fn => updatedListeners.add(fn) } },
     alarms: { create: async () => {}, onAlarm: { addListener() {} } },
     runtime: {
       ...sw.runtime,
@@ -97,6 +98,7 @@ function createExtension({ player, audioSeconds = 3, openSource = async () => so
             audios.push(audio);
             return audio;
           },
+          ...engine,
         } });
       },
       closeDocument: async () => { if (offscreen) bus.close(offscreen); offscreen = null; },
@@ -115,6 +117,7 @@ function createExtension({ player, audioSeconds = 3, openSource = async () => so
   }, 5);
   return {
     bus, doc, audios, chromeApi,
+    updateTab: (tabId, changeInfo) => { for (const fn of updatedListeners) fn(tabId, changeInfo, { id: tabId, ...changeInfo }); },
     get host() { return host; },
     get offscreen() { return offscreen; },
     get created() { return created; },
@@ -247,6 +250,43 @@ const tab = { id: 7, url: 'https://video.test/watch?v=flow', title: 'Flow' };
   await client.receive({ event: { type: 'archive_saved', tabId: 7, archive: { videoId: 'v1', complete: true } }, tasks: [] });
   assert.deepEqual(loaded, ['v1']);
   assert.equal(seen[0].archive.compactAudioBlob, blob);
+
+  // Slow archive_saved hydration must NOT be dropped when stopped/idle arrive in between,
+  // and must NOT overwrite the newer idle tasks mirror; a newer archive_saved for the same videoId supersedes older ones.
+  let releaseFirst, releaseSecond;
+  let loadCount = 0;
+  const raceClient = new RemoteInterpretController({
+    runtime: { onMessage: { addListener() {}, removeListener() {} }, sendMessage: async () => ({ ok: true, tasks: [] }) },
+    loadArchive: id => {
+      const n = ++loadCount;
+      return new Promise(resolve => {
+        const finish = () => resolve({ videoId: id, rev: n, complete: true, compactAudioBlob: blob });
+        if (n === 1) releaseFirst = finish;
+        else if (n === 2) releaseSecond = finish;
+        else finish();
+      });
+    },
+  });
+  const raceEvents = [];
+  raceClient.subscribe((ev, st) => raceEvents.push({ type: ev.type, rev: ev.archive?.rev, status: st?.status, tabId: st?.tabId }));
+  const runningTask = { tabId: 7, status: 'running', fsmState: 'running' };
+  const pArchive1 = raceClient.receive({ event: { type: 'archive_saved', tabId: 7, archive: { videoId: 'v-race', complete: true } }, state: runningTask, tasks: [runningTask] });
+  await raceClient.receive({ event: { type: 'stopped', tabId: 7, complete: true }, state: { tabId: 7, status: 'stopped' }, tasks: [] });
+  await raceClient.receive({ event: { type: 'idle', tabId: 7 }, state: { tabId: 7, status: 'idle' }, tasks: [] });
+  assert.equal(raceClient.isRunning(7), false, 'idle mirror applies synchronously before slow archive load finishes');
+  releaseFirst();
+  await pArchive1;
+  assert.equal(raceClient.isRunning(7), false, 'slow archive hydration does not revert idle mirror');
+  assert.deepEqual(raceEvents.map(e => e.type), ['stopped', 'idle', 'archive_saved'], 'archive_saved is still delivered after stopped/idle');
+  assert.equal(raceEvents[2].rev, 1);
+  assert.equal(raceEvents[2].status, 'idle', 'archive_saved receives current post-idle state');
+  assert.equal(raceEvents[2].tabId, 7, 'post-idle archive_saved retains event tabId for cross-tab guards');
+  const pStale = raceClient.receive({ event: { type: 'archive_saved', tabId: 7, archive: { videoId: 'v-dup', complete: true } }, tasks: [] });
+  const pFresh = raceClient.receive({ event: { type: 'archive_saved', tabId: 7, archive: { videoId: 'v-dup', complete: true } }, tasks: [] });
+  await pFresh;
+  releaseSecond();
+  await pStale;
+  assert.deepEqual(raceEvents.filter(e => e.type === 'archive_saved').map(e => e.rev), [1, 3], 'older archive_saved for same videoId is superseded by newer one');
   console.log('PASS events are JSON-safe and archives are rehydrated in the panel');
 }
 
@@ -325,4 +365,138 @@ const tab = { id: 7, url: 'https://video.test/watch?v=flow', title: 'Flow' };
     assert.equal((await view.client.command('queueList')).jobs.find(r => r.id === id).status, 'ready');
   } finally { view.close(); ext.stop(); }
   console.log('PASS ready timeline audio follows the video playhead without reopening the source or re-enqueuing generation');
+}
+
+// A closed-panel live session stops when its tab navigates to another video or reloads.
+{
+  for (const change of [{ url: 'https://video.test/watch?v=next' }, { status: 'loading' }]) {
+    const player = createPlayer();
+    const ext = createExtension({ player });
+    try {
+      const view = ext.openPanel();
+      await view.client.ready;
+      await view.client.start({ tab, settings });
+      await until(() => view.events.some(e => e.event.type === 'line'), 5000);
+      view.close();
+      ext.updateTab(99, change);
+      ext.updateTab(tab.id, { title: 'Renamed' });
+      ext.updateTab(tab.id, { url: `${tab.url}#t=3` });
+      await sleep(30);
+      assert(ext.host.controller.isRunning(tab.id), 'unrelated tabs, title changes and same-video URLs keep running');
+      ext.updateTab(tab.id, change);
+      await until(() => ext.host.controller.tasks.size === 0, 500);
+      assert.equal(player.state.ended, false, 'navigation stopped live session early before video ended');
+      assert(ext.audios.filter(a => a.played).length < subtitles.length, 'stopped early rather than playing to natural end');
+      assert(player.commands.some(c => c.cmd === 'restore' || c.cmd === 'unwatch'), 'navigation hands the page back');
+      await until(() => !ext.offscreen, 2000);
+    } finally { ext.stop(); }
+  }
+  console.log('PASS SPA navigation or reload stops a closed-panel live session');
+}
+
+// Remote broadcasts stay small: no dub segments, no line/cue arrays in archive_saved or stopped.
+{
+  const ext = createExtension({ player: createPlayer() });
+  const spy = ext.bus.context('spy.html');
+  const broadcasts = [];
+  spy.listeners.add(msg => { if (msg?.type === INTERPRET_EVENT) broadcasts.push({ msg, bytes: JSON.stringify(msg).length }); return false; });
+  try {
+    await ext.doc.ensure();
+    const lines = Array.from({ length: 1500 }, (_, i) => ({ id: `l${i}`, start: i, end: i + 1, src: `Source sentence ${i}`, zh: `译文 ${i}`, captionSources: [{ id: `c${i}`, text: 'x'.repeat(40) }] }));
+    const cyclic = { lines };
+    cyclic.self = cyclic;
+    const ctrl = ext.host.controller;
+    ctrl.notify({ type: 'dub_segment', segment: { id: 'seg', blob, lines }, tabId: tab.id }, tab.id);
+    ctrl.notify({ type: 'archive_saved', tabId: tab.id, archive: { videoId: 'big', complete: false, expireAt: 123, lines, cues: lines, compactCues: lines } }, tab.id);
+    ctrl.notify({ type: 'stopped', tabId: tab.id, result: { complete: true, lines, captions: { cues: lines }, streamPlayer: cyclic } }, tab.id);
+    await until(() => broadcasts.length >= 2);
+    await sleep(20);
+    assert.deepEqual(broadcasts.map(b => b.msg.event.type), ['archive_saved', 'stopped'], 'dub_segment is not broadcast remotely');
+    for (const { bytes, msg } of broadcasts) assert(bytes < 2048, `${msg.event.type} broadcast is ${bytes} bytes`);
+    assert.deepEqual(broadcasts[0].msg.event, { type: 'archive_saved', tabId: tab.id, archive: { videoId: 'big', complete: false, expireAt: 123 } });
+    assert.deepEqual(broadcasts[1].msg.event, { type: 'stopped', tabId: tab.id, complete: true });
+  } finally { ext.stop(); }
+  console.log('PASS archive_saved and stopped broadcasts are slim; dub_segment stays in-process');
+}
+
+// A live run that saves its complete archive marks its queue row ready, so no redundant preprocessing follows.
+{
+  let jobs = 0;
+  const wav = encodeMonoWav(new Float32Array(8000), 8000);
+  const ext = createExtension({ player: createPlayer(), preprocess: async () => { jobs++; return Date.now() + 60000; },
+    engine: { synthesizeTts: async () => ({ blob: wav }) } });
+  const view = ext.openPanel();
+  const liveTab = { ...tab, url: 'https://video.test/watch?v=complete' };
+  try {
+    await view.client.ready;
+    await view.client.start({ tab: liveTab, settings });
+    await until(() => view.events.some(e => e.event.type === 'idle'), 10000);
+    const saved = view.events.find(e => e.event.type === 'archive_saved')?.event;
+    assert.equal(saved?.archive?.complete, true, 'live run saved its complete archive');
+    assert(!saved.archive.lines, 'archive arrives slim');
+    await sleep(50);
+    const row = (await view.client.command('queueList')).jobs.find(r => r.id === videoIdentity(liveTab.url));
+    assert.equal(row?.status, 'ready');
+    assert.equal(row.expireAt, saved.archive.expireAt);
+    assert.equal(jobs, 0, 'completed live archive is not preprocessed again');
+  } finally { view.close(); ext.stop(); }
+  console.log('PASS completed live archive marks its queue row ready without re-preprocessing');
+}
+
+// Event-log batches reuse one idle-closing native port; failures fall back to one-shot messages.
+{
+  const AUDIO = BASE + AUDIO_PAGE;
+  function fakeChrome({ broken = false } = {}) {
+    const stats = { connects: 0, posts: [], oneShot: [], disconnects: 0 };
+    let replies = 0;
+    const chromeApi = {
+      runtime: {
+        getURL: p => BASE + p,
+        lastError: undefined,
+        sendNativeMessage: async (_name, message) => { stats.oneShot.push(message.op); return { ok: true, oneShot: true }; },
+        connectNative: () => {
+          stats.connects++;
+          const msgFns = new Set(), dcFns = new Set();
+          const port = {
+            onMessage: { addListener: fn => msgFns.add(fn) },
+            onDisconnect: { addListener: fn => dcFns.add(fn) },
+            postMessage: message => {
+              stats.posts.push(message);
+              if (broken) { setTimeout(() => { chromeApi.runtime.lastError = { message: 'host not found' }; for (const fn of dcFns) fn(port); chromeApi.runtime.lastError = undefined; }, 1); return; }
+              // Replies arrive asynchronously and in order, with no request id.
+              setTimeout(() => { const n = ++replies; for (const fn of msgFns) fn({ ok: true, n, batch: message.batch }); }, 5);
+            },
+            disconnect: () => { stats.disconnects++; },
+          };
+          return port;
+        },
+      },
+    };
+    return { chromeApi, stats };
+  }
+  const append = (router, batch) => router.handle({ type: INTERPRET_NATIVE, message: { op: 'events.append', batch } }, { url: AUDIO });
+
+  const { chromeApi, stats } = fakeChrome();
+  const router = createInterpretRouter({ chromeApi, doc: {}, video: async () => ({}), nativePortOptions: { idleMs: 40 } });
+  const replies = await Promise.all([append(router, 1), append(router, 2), append(router, 3)]);
+  assert.deepEqual(replies.map(r => r.result.batch), [1, 2, 3], 'each batch gets its own reply');
+  assert.equal(stats.connects, 1, 'one native process serves every batch');
+  assert.deepEqual(stats.oneShot, []);
+  const ping = await router.handle({ type: INTERPRET_NATIVE, message: { op: 'ping' } }, { url: AUDIO });
+  assert.equal(ping.result.oneShot, true, 'other native calls keep the one-shot path');
+  await sleep(80);
+  assert.equal(stats.disconnects, 1, 'idle port closes');
+  await append(router, 4);
+  assert.equal(stats.connects, 2, 'next batch reopens the port');
+
+  const broken = fakeChrome({ broken: true });
+  const fallback = createInterpretRouter({ chromeApi: broken.chromeApi, doc: {}, video: async () => ({}) });
+  const res = await append(fallback, 5);
+  assert.equal(res.result.oneShot, true, 'disconnected port falls back to sendNativeMessage');
+  assert.deepEqual(broken.stats.oneShot, ['events.append']);
+
+  const slow = createNativeEventPort({ runtime: { connectNative: () => ({ onMessage: { addListener() {} }, onDisconnect: { addListener() {} }, postMessage() {}, disconnect() {} }) } }, { timeoutMs: 10 });
+  await assert.rejects(slow.send({ op: 'events.append' }), /timed out/);
+  assert.equal(slow.connected, false, 'timed-out port is dropped so late replies cannot be mismatched');
+  console.log('PASS event-log batches reuse an idle-closing native port with one-shot fallback');
 }

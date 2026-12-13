@@ -1,7 +1,8 @@
 import { archiveKeys } from "./audio-composer.js";
 import { idbDel, idbSet, idbSetAll, idbValuesWithPrefix } from "./idb-kv.js";
-import { notifySyncChange } from "./interpret-sync.js";
 
+// Queue rows and dub archives are local-only (see isSyncableIdbKey), so queue
+// writes do not notify cross-extension sync.
 const prefix = "dub-queue:";
 const order = row => row.order ?? row.added ?? 0;
 export const canMoveDubJob = row => ["running", "queued", "paused"].includes(row.status);
@@ -11,7 +12,6 @@ export async function loadDubJobs() {
 export async function saveDubJob(row) {
   const saved = { ...row, updatedAt: Date.now() };
   if (!await idbSet(prefix + saved.id, saved)) throw Error("预处理队列保存失败，请检查浏览器存储空间");
-  notifySyncChange({ kind: "idb", key: prefix + saved.id });
 }
 export const unfinished = row => ["queued", "running"].includes(row.status);
 
@@ -108,7 +108,6 @@ export class DubQueue {
       const moved = waiting.map((row, i) => ({ ...row, order: i, updatedAt: now }));
       if (!await idbSetAll(Object.fromEntries(moved.map(row => [prefix + row.id, row])))) throw Error("队列顺序保存失败");
       for (const row of moved) { this.rows.get(row.id).order = row.order; this.rows.get(row.id).updatedAt = row.updatedAt; }
-      notifySyncChange({ kind: "idbBatch", keys: moved.map(row => prefix + row.id) });
     });
   }
 
@@ -118,7 +117,19 @@ export class DubQueue {
       const keys = [prefix + id, ...archiveKeys(id)];
       if (!await idbDel(keys)) throw Error("删除配音失败");
       this.rows.delete(id);
-      notifySyncChange({ kind: "idbDelete", keys, deletedAt: Date.now() });
+    });
+  }
+
+  /** Marks a waiting job done when live interpretation already saved its complete archive. */
+  markReady(id, expireAt) {
+    return this.update(async () => {
+      if (!this.rows.get(id) || !unfinished(this.rows.get(id))) return;
+      await this.stopBackground(id);
+      const row = this.rows.get(id);
+      if (!row) return;
+      const next = { ...row, status: "ready", expireAt: expireAt ?? row.expireAt, detail: "" };
+      await this.save(next);
+      this.rows.set(id, next);
     });
   }
 

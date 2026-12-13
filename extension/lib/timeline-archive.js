@@ -4,7 +4,44 @@ import { linesToCaptions } from "./interpret.js";
 import { withInterpretDeadline } from "./interpret-semantic.js";
 import { videoIdentity } from "./library.js";
 
-const hasValidAudio = async blob => isPlayableAudioBuffer(await blob.arrayBuffer());
+async function hasValidAudio(blob) {
+  const header = typeof blob.slice === "function" ? blob.slice(0, 65_536) : blob;
+  return isPlayableAudioBuffer(await header.arrayBuffer(), blob.size);
+}
+
+function indexTimelineLines(lines) {
+  const byId = new Map();
+  const ranges = [];
+  for (const [order, line] of lines.entries()) {
+    const start = Number(line.start);
+    const end = Number(line.end);
+    if (!(end > start)) continue;
+    const id = line.id == null || byId.has(line.id) ? Symbol() : line.id;
+    byId.set(id, line);
+    ranges.push({ id, order, start, end });
+  }
+  ranges.sort((a, b) => a.start - b.start);
+  let latestEnd = -Infinity;
+  for (const range of ranges) {
+    latestEnd = Math.max(latestEnd, range.end);
+    range.latestEnd = latestEnd;
+  }
+  return time => {
+    let lo = 0, hi = ranges.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (ranges[mid].start <= time) lo = mid + 1;
+      else hi = mid;
+    }
+    let first;
+    // Only overlapping ranges need inspection. Preserve the original line order on ties.
+    for (let i = lo - 1; i >= 0 && ranges[i].latestEnd > time; i--) {
+      const range = ranges[i];
+      if (range.end > time && (!first || range.order < first.order)) first = range;
+    }
+    return first && byId.get(first.id);
+  };
+}
 
 export async function loadTimelineArchive(url) {
   const id = videoIdentity(url);
@@ -33,6 +70,7 @@ export async function loadTimelineArchive(url) {
 // player remains the clock, including after the side panel closes or reopens.
 export async function playTimelineArchive(archive, { video, signal, onEvent, wantOriginalAudio, createAudio = url => new Audio(url) }) {
   const lines = archive.lines?.length ? archive.lines : (archive.cues || []).map(cue => ({ ...cue, zh: cue.text }));
+  const lineAt = indexTimelineLines(lines);
   const url = URL.createObjectURL(archive.audioBlob);
   const mappedAt = time => mapTimelineToCompact(lines, archive.compactCues, time);
   let audio, shown, revision, watching = false, mappedCue;
@@ -72,12 +110,12 @@ export async function playTimelineArchive(archive, { video, signal, onEvent, wan
       else if (audio.paused && !audio.ended) {
         await withInterpretDeadline(() => audio.play(), signal, 15000, { stage: "缓存配音播放" });
       }
-      const line = lines.find(line => line.start <= time && line.end > time);
+      const line = lineAt(time);
       if (line !== shown) {
         shown = line;
         onEvent(line ? { ...line, type: "line", editable: false } : { type: "status", message, clearLine: true });
       }
-      await new Promise(resolve => setTimeout(resolve, 100));
+      await new Promise(resolve => setTimeout(resolve, live.paused ? 400 : 100));
     }
     return { mode: "audio", lines, captions: linesToCaptions(lines), complete: true };
   } catch (error) {

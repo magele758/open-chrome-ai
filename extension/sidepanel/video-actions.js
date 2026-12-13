@@ -24,7 +24,6 @@ import { syncPackToLibrary, videoIdentity } from "../lib/library.js";
 import { completeChat, estimateTokens } from "../lib/openai.js";
 import { loadTimelineArchive } from "../lib/timeline-archive.js";
 import { isAsrReady, isModelReady, resolveModel } from "../lib/storage.js";
-import { getSharedAudioContext } from "../lib/streaming-audio-player.js";
 import { summarizeTranscript } from "../lib/summarize-transcript.js";
 import { captureFramesViaBrowser } from "../lib/video-article-capture.js";
 import { runVideoToArticle } from "../lib/video-article-pipeline.js";
@@ -341,7 +340,6 @@ function noInterpretTargetNotice() {
 }
 
 async function startInterpret() {
-  try { if (typeof getSharedAudioContext === 'function') getSharedAudioContext(); } catch {}
   const shownId = state.mediaTab?.id;
   if (shownId && interpretController.isRunning(shownId)) {
     // The panel shows this video as running: the button means "stop" for exactly this tab.

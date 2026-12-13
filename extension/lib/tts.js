@@ -22,17 +22,45 @@ export const TTS_EMO_WEIGHT = 0.8;
 let promptCache = { origin: "", key: "", file: null };
 // A shared per-speaker voice is reused for every line; upload each blob once.
 const segmentUploads = new WeakMap();
+const emotionUploads = new WeakMap();
 // OpenAI /v1 caches stay separate so a Gradio upload never satisfies a /v1 voice.
 let v1PromptCache = { baseUrl: "", key: "", voiceName: "" };
 let v1PromptInflight = null;
 let v1SegSeq = 0;
 const v1SegmentUploads = new WeakMap();
-async function uploadSegmentRef(origin, blob, filename, signal, fresh = false) {
-  const hit = segmentUploads.get(blob);
-  if (!fresh && hit?.origin === origin) return hit.file;
-  const file = asFileData(await gradioUpload(origin, blob, filename, signal), filename, blob.type);
-  segmentUploads.set(blob, { origin, file });
-  return file;
+const IS_LITTLE_ENDIAN = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
+
+function uploadCachedGradioRef(cache, origin, blob, filename, signal, fresh = false) {
+  const hit = cache.get(blob);
+  if (!fresh && hit?.origin === origin) {
+    if (hit.promise) return hit.promise;
+    if (hit.file) return Promise.resolve(hit.file);
+  }
+  let promise;
+  promise = gradioUpload(origin, blob, filename, signal)
+    .then((uploaded) => {
+      const file = asFileData(uploaded, filename, blob.type);
+      const current = cache.get(blob);
+      if (!current || current.promise === promise) {
+        cache.set(blob, { origin, file });
+      }
+      return file;
+    })
+    .catch((err) => {
+      const current = cache.get(blob);
+      if (current?.promise === promise) cache.delete(blob);
+      throw err;
+    });
+  cache.set(blob, { origin, promise });
+  return promise;
+}
+
+function uploadSegmentRef(origin, blob, filename, signal, fresh = false) {
+  return uploadCachedGradioRef(segmentUploads, origin, blob, filename, signal, fresh);
+}
+
+function uploadEmotionRef(origin, blob, filename, signal, fresh = false) {
+  return uploadCachedGradioRef(emotionUploads, origin, blob, filename, signal, fresh);
 }
 
 export function encodeMonoWav(samples, sampleRate) {
@@ -56,19 +84,38 @@ export function encodeMonoWav(samples, sampleRate) {
   view.setUint16(34, 16, true);
   writeStr(36, "data");
   view.setUint32(40, dataSize, true);
-  for (let i = 0; i < n; i += 1) {
-    const s = Math.max(-1, Math.min(1, samples[i] || 0));
-    view.setInt16(44 + i * 2, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+  if (IS_LITTLE_ENDIAN) {
+    const pcm = new Int16Array(buf, 44, n);
+    for (let i = 0; i < n; i += 1) {
+      const raw = samples[i] || 0;
+      const s = raw < -1 ? -1 : raw > 1 ? 1 : raw;
+      pcm[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+    }
+  } else {
+    for (let i = 0; i < n; i += 1) {
+      const raw = samples[i] || 0;
+      const s = raw < -1 ? -1 : raw > 1 ? 1 : raw;
+      view.setInt16(44 + i * 2, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+    }
   }
   return new Blob([buf], { type: "audio/wav" });
 }
 
-export async function blobToWav(blob) {
+export async function blobToWav(blob, options = {}) {
   if (!blob) throw new Error("没有音频。");
   if (/wav/i.test(blob.type || "")) return blob;
-  const AC = globalThis.AudioContext || globalThis.webkitAudioContext;
-  if (!AC) throw new Error("当前环境不能把音频转成 wav。");
-  const ctx = new AC();
+  const opts = options || {};
+  let ctx = opts.decodeCtx || null;
+  if (!ctx && typeof opts.getDecodeContext === "function") {
+    ctx = (await opts.getDecodeContext()) || null;
+  }
+  let owned = false;
+  if (!ctx) {
+    const AC = globalThis.AudioContext || globalThis.webkitAudioContext;
+    if (!AC) throw new Error("当前环境不能把音频转成 wav。");
+    ctx = new AC();
+    owned = true;
+  }
   try {
     const audio = await ctx.decodeAudioData(await blob.arrayBuffer());
     const n = audio.length;
@@ -80,10 +127,12 @@ export async function blobToWav(blob) {
     }
     return encodeMonoWav(samples, audio.sampleRate);
   } finally {
-    try {
-      await ctx.close();
-    } catch {
-      /* ignore */
+    if (owned) {
+      try {
+        await ctx.close();
+      } catch {
+        /* ignore */
+      }
     }
   }
 }
@@ -601,15 +650,36 @@ const V1_VOICE_MISSING = /requires\s+'ref_audio'|uploaded\s+audio\s+voice|voice.
 
 // 0x8000 stays under the call-stack limit for String.fromCharCode in extension workers and Node.
 const DATA_URI_CHUNK = 0x8000;
+const dataUriCache = new WeakMap();
 
-export async function blobToDataUri(blob) {
-  const bytes = new Uint8Array(await blob.arrayBuffer());
-  let binary = "";
-  for (let i = 0; i < bytes.length; i += DATA_URI_CHUNK) {
-    binary += String.fromCharCode.apply(null, bytes.subarray(i, i + DATA_URI_CHUNK));
+export function blobToDataUri(blob) {
+  const cacheable = blob != null && typeof blob === "object";
+  if (cacheable) {
+    const cached = dataUriCache.get(blob);
+    if (cached) return cached;
   }
-  const mime = String(blob?.type || "audio/wav").split(";")[0].trim() || "audio/wav";
-  return `data:${mime};base64,${btoa(binary)}`;
+  const promise = (async () => {
+    const bytes = new Uint8Array(await blob.arrayBuffer());
+    let base64;
+    if (typeof bytes.toBase64 === "function") {
+      base64 = bytes.toBase64();
+    } else {
+      let binary = "";
+      for (let i = 0; i < bytes.length; i += DATA_URI_CHUNK) {
+        binary += String.fromCharCode.apply(null, bytes.subarray(i, i + DATA_URI_CHUNK));
+      }
+      base64 = btoa(binary);
+    }
+    const mime = String(blob?.type || "audio/wav").split(";")[0].trim() || "audio/wav";
+    return `data:${mime};base64,${base64}`;
+  })();
+  if (cacheable) {
+    dataUriCache.set(blob, promise);
+    promise.catch(() => {
+      if (dataUriCache.get(blob) === promise) dataUriCache.delete(blob);
+    });
+  }
+  return promise;
 }
 
 export function resolveEmoAlpha(tts, emoAlpha) {
@@ -732,12 +802,12 @@ export async function synthesizeTts(tts, text, { signal, lang, durationFactor, s
     return file;
   })();
   const emotionUpload = emotionBlob
-    ? gradioUpload(origin, emotionBlob, "emotion-ref.wav", signal).then(file => asFileData(file, "emotion-ref.wav", emotionBlob.type))
+    ? uploadEmotionRef(origin, emotionBlob, "emotion-ref.wav", signal)
     : Promise.resolve(null);
   const uploaded = await Promise.all([promptUpload, emotionUpload]);
   promptFile = uploaded[0];
-  const emotionFile = uploaded[1];
-  const callOnce = async (dataFile) => {
+  let emotionFile = uploaded[1];
+  const callOnce = async (dataFile, emoFile) => {
     const call = await ttsFetch(origin, `${origin}/gradio_api/call/gen_single`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -747,7 +817,7 @@ export async function synthesizeTts(tts, text, { signal, lang, durationFactor, s
           text: line,
           lang: lang || tts.lang || "ZH",
           durationFactor: durationFactor ?? tts.durationFactor ?? 1,
-          emotionFile,
+          emotionFile: emoFile,
         }),
         // The simple /call API reads results by event_id. In Gradio 5.45,
         // a custom session_hash stores them in a different queue and the
@@ -764,19 +834,25 @@ export async function synthesizeTts(tts, text, { signal, lang, durationFactor, s
   };
   let result;
   try {
-    result = await callOnce(promptFile);
+    result = await callOnce(promptFile, emotionFile);
   } catch (err) {
     if (err?.name === "AbortError") throw err;
     // Re-upload only for an expired reference/queue file. Network recovery is
     // bounded by the caller; auth and server errors cannot repair a reference.
     if (!/\b404\b|file.*(?:not found|does not exist)|no such file|not uploaded by a user|invalidpath|参考.*(?:失效|不存在)/i.test(err?.message || '')) throw err;
-    if (temporary) promptFile = await uploadSegmentRef(origin, blob, filename, signal, true);
-    else {
-      promptCache = { origin: "", key: "", file: null };
-      promptFile = asFileData(await gradioUpload(origin, blob, filename, signal), filename, ref.type);
-      promptCache = { origin, key: cacheKey, file: promptFile };
-    }
-    result = await callOnce(promptFile);
+    const reuploadPrompt = temporary
+      ? uploadSegmentRef(origin, blob, filename, signal, true)
+      : (async () => {
+        promptCache = { origin: "", key: "", file: null };
+        const file = asFileData(await gradioUpload(origin, blob, filename, signal), filename, ref.type);
+        promptCache = { origin, key: cacheKey, file };
+        return file;
+      })();
+    const reuploadEmotion = emotionBlob
+      ? uploadEmotionRef(origin, emotionBlob, "emotion-ref.wav", signal, true)
+      : Promise.resolve(null);
+    [promptFile, emotionFile] = await Promise.all([reuploadPrompt, reuploadEmotion]);
+    result = await callOnce(promptFile, emotionFile);
   }
   const file = unwrapFile(result);
   const abs = resolveGradioFileUrl(origin, file);
