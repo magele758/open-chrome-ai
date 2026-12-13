@@ -16,23 +16,27 @@ import {
   SIMILAR_SEARCH_LIMIT,
   canonicalToolSignature,
   countCodeSearchRuns,
-  countCompletedToolRuns,
   countDirectoryBrowseRuns,
   countSimilarSearchRuns,
   isCodeSearchCommand,
   isDirectoryBrowseCommand,
+  isShellCommandWhitelisted,
   shellPolicyBlock,
 } from "./shell-policy.js";
 import {
-  buildRepeatBlockMessage,
+  assessChromeToolRepeat,
   checkLookupBudget,
+  classifyToolOutcomeForLedger,
   createChromeToolGate,
   finalizeChromeToolTurn,
   formatGateDigestLedger,
   noteDuplicateBlock,
   noteSuccessfulChromeTool,
-  repeatLimitForTool,
 } from "./chrome-loop-tools.js";
+import {
+  buildRedundancyBlockMessage,
+  recordToolOutcome,
+} from "./tool-repeat-guard.js";
 import { debugLog } from "../debug-log.js";
 
 export const MAX_TURNS = 12;
@@ -302,9 +306,10 @@ function withoutToolCalls(messages) {
 
 async function appendToolResults(host, calls, history, signal, onEvent, checkpoint, sessionId = "default", traceSteps = [], gate = null, turn = 0) {
   const turnResults = [];
+  const turnState = { actionStuck: false };
   for (const call of calls) {
     if (signal?.aborted) return true;
-    const drained = await runToolList(host, [call], signal, onEvent, sessionId, traceSteps, history, gate, turn);
+    const drained = await runToolList(host, [call], signal, onEvent, sessionId, traceSteps, history, gate, turn, turnState);
     history.push(...drained.results);
     turnResults.push(...drained.results);
     checkpoint();
@@ -314,7 +319,7 @@ async function appendToolResults(host, calls, history, signal, onEvent, checkpoi
   return false;
 }
 
-async function runToolList(host, calls, signal, onEvent, sessionId = "default", traceSteps = [], history = [], gate = null, turn = 0) {
+async function runToolList(host, calls, signal, onEvent, sessionId = "default", traceSteps = [], history = [], gate = null, turn = 0, turnState = { actionStuck: false }) {
   const results = [];
   const allHostTools = host.allTools || host.tools || [];
   for (const call of calls) {
@@ -322,6 +327,11 @@ async function runToolList(host, calls, signal, onEvent, sessionId = "default", 
     const tool = (host.tools || []).find((t) => t.name === call.name) || allHostTools.find((t) => t.name === call.name);
     let ok = true;
     let content = "";
+    let rawContent = "";
+    let wasArchived = false;
+    let archiveHandle = "";
+    let gateBlocked = false;
+    let assessed = false;
     let args = {};
     const t0 = Date.now();
     try {
@@ -366,7 +376,20 @@ async function runToolList(host, calls, signal, onEvent, sessionId = "default", 
           }
         }
         const sig = canonicalToolSignature(call.name, call.arguments);
-        const prior = countCompletedToolRuns(history, call.name, call.arguments);
+        assessed = true;
+        let repeatCheck = assessChromeToolRepeat(gate, {
+          name: call.name,
+          rawArgs: call.arguments,
+          history,
+        });
+        if (turnState.actionStuck && repeatCheck.decision === "allow" && repeatCheck.isReadOnly && repeatCheck.prior >= 1) {
+          repeatCheck = assessChromeToolRepeat(gate, {
+            name: call.name,
+            rawArgs: call.arguments,
+            history,
+            repeatLimit: 1,
+          });
+        }
         const command = String(args?.command || "");
         const policy = call.name === "run_shell" ? shellPolicyBlock(command) : "";
         const dirUsed = call.name === "run_shell" && isDirectoryBrowseCommand(command)
@@ -379,29 +402,39 @@ async function runToolList(host, calls, signal, onEvent, sessionId = "default", 
           ? countSimilarSearchRuns(history, command)
           : 0;
         const lookupBudget = checkLookupBudget(gate, call.name, sig);
-        if (prior >= repeatLimitForTool(call.name, { history, rawArgs: call.arguments })) {
+        if (repeatCheck.decision !== "allow") {
           ok = false;
-          content = buildRepeatBlockMessage(gate, { name: call.name, sig, prior, args });
-          noteDuplicateBlock(gate, call.name);
+          gateBlocked = true;
+          if (repeatCheck.decision === "cycle_stuck" || repeatCheck.decision === "noop_stuck") {
+            turnState.actionStuck = true;
+          }
+          content = buildRedundancyBlockMessage(repeatCheck, gate, { name: call.name, sig, args });
+          noteDuplicateBlock(gate, call.name, repeatCheck.decision);
         } else if (lookupBudget) {
           ok = false;
+          gateBlocked = true;
           content = lookupBudget;
         } else if (policy) {
           ok = false;
+          gateBlocked = true;
           content = policy;
         } else if (dirUsed >= DIR_BROWSE_LIMIT) {
           ok = false;
+          gateBlocked = true;
           content = `已拦截：本轮列目录已 ${dirUsed} 次。不要再 ls/find/open，请根据已有结果直接回答。`;
         } else if (searchUsed >= SEARCH_SHELL_LIMIT) {
           ok = false;
+          gateBlocked = true;
           content = `已拦截：本轮代码搜索已 ${searchUsed} 次。请用 read_tool_page / search_tool_artifact 阅读已归档结果后直接回答，不要再换关键词 rg/grep。`;
           if (gate) gate.forceAnswer = true;
         } else if (similarSearch >= SIMILAR_SEARCH_LIMIT) {
           ok = false;
+          gateBlocked = true;
           content = `已拦截：同类搜索已执行 ${similarSearch} 次。先 read_tool_page / search_tool_artifact，不要改几个词再搜一遍。`;
           if (gate) gate.forceAnswer = true;
         } else if (gate && isCodeSearchCommand(command) && (gate.archivedSearch || 0) >= ARCHIVE_SEARCH_STREAK) {
           ok = false;
+          gateBlocked = true;
           content = `已拦截：连续 ${gate.archivedSearch} 次搜索结果已归档且未翻页。请先 read_tool_page 或 search_tool_artifact，不要再开新的 rg。`;
           gate.forceAnswer = true;
         } else {
@@ -418,6 +451,7 @@ async function runToolList(host, calls, signal, onEvent, sessionId = "default", 
         if (content != null && typeof content !== "string") {
           content = JSON.stringify(content);
         }
+        rawContent = String(content ?? "");
         if (ok && content) {
           const guarded = await interceptToolOutput({
             sessionId,
@@ -426,6 +460,8 @@ async function runToolList(host, calls, signal, onEvent, sessionId = "default", 
             threshold: host.toolArchiveThreshold,
           });
           if (guarded.intercepted) {
+            wasArchived = true;
+            archiveHandle = guarded.handle || "";
             onEvent({
               type: "tool_archived",
               name: call.name,
@@ -446,6 +482,22 @@ async function runToolList(host, calls, signal, onEvent, sessionId = "default", 
     } catch (err) {
       ok = false;
       content = err?.message || String(err);
+      rawContent = content;
+    }
+    if (tool && assessed && gate?.repeatLedger) {
+      const outcome = classifyToolOutcomeForLedger({ ok, gateBlocked, content, rawContent });
+      recordToolOutcome(gate.repeatLedger, {
+        name: call.name,
+        rawArgs: call.arguments,
+        ok: outcome.ok,
+        blocked: outcome.blocked,
+        content: wasArchived ? rawContent : content,
+        error: outcome.error,
+        archived: Boolean(wasArchived),
+        handle: archiveHandle || undefined,
+        isReadOnlyShell: isShellCommandWhitelisted,
+        toolCallId: call.id,
+      });
     }
     const durationMs = Date.now() - t0;
     traceSteps.push({

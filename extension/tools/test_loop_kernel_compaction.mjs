@@ -410,3 +410,73 @@ for (const { label, overflow, summaryReply } of [
   assert.ok(scenario.out.traceSteps.some((step) => step.kind === "model_error" && step.data?.overflow && step.data.message.includes(overflow.message)));
   console.log(`PASS kernel ${label} forces WAL compaction and retries with deterministic fallback memory`);
 }
+
+{
+  const sessionId = "kernel-tier2-repeat-memory";
+  const inputTokens = 5350;
+  const digest = "EARLIEST_TARGET_DIGEST https://history.example/earliest-target/1";
+  const firstResult = `history query="earliest-target" days=7 returned=1 cap=20 truncated=false broadened=false\n${digest}`;
+  const summary = "Working memory retained the earliest-target history digest after WAL compaction.";
+  const waveCount = 4;
+  const charsPerWave = 930;
+  let searchExec = 0;
+  let wave = 0;
+  let retried = false;
+  const modelInputs = [];
+  const summaries = [];
+  const tools = [
+    {
+      name: "search_history",
+      execute: async () => {
+        searchExec += 1;
+        return firstResult;
+      },
+    },
+    {
+      name: "extract_page",
+      execute: async ({ id }) => `Full evidence for ${id} at https://evidence.example/${id}\n${"重".repeat(charsPerWave)}\nTAIL_${id}`,
+    },
+  ];
+  const loop = kernel(sessionId, inputTokens, tools, async ({ messages, tools: modelTools }) => {
+    if (modelTools.length === 0) {
+      summaries.push(messages);
+      return answer(summary);
+    }
+    modelInputs.push(messages);
+    if (searchExec === 0) {
+      return toolTurn(call("hist-first", "search_history", { query: "earliest-target" }));
+    }
+    const sawSummary = messages.some(({ role, content }) => role === "user" && String(content).includes(summary));
+    if (!sawSummary) {
+      wave += 1;
+      assert.ok(wave <= waveCount + 2, "WAL compaction must trigger before the duplicate retry");
+      return toolTurn(call(`wave-${wave}`, "extract_page", { id: `wave-${wave}` }));
+    }
+    if (!retried) {
+      retried = true;
+      return toolTurn(call("hist-retry", "search_history", { query: "Earliest-Target" }));
+    }
+    return answer("Reused the cached earliest-target digest after compaction.");
+  });
+
+  const out = await loop.run("Find the earliest target in history, then keep reading heavy pages.");
+  assert.equal(out.reason, "stop");
+  assert.equal(out.text, "Reused the cached earliest-target digest after compaction.");
+  assert.equal(searchExec, 1, "post-compaction case-variant search_history must not re-execute");
+  assert.equal(retried, true);
+  const compressed = out.traceSteps.filter((step) => step.type === "compressed");
+  assert.ok(compressed.length >= 1, "Tier 2 WAL compaction must replace earlier tool rows");
+  assert.ok(summaries.length >= 1);
+  const compactedInputs = modelInputs.filter((messages) =>
+    messages.some(({ role, content }) => role === "user" && String(content).includes(summary)));
+  assert.ok(compactedInputs.length, "the model retries only after the WAL summary is visible");
+  const foldedTools = toolResults(out.history);
+  assert.equal([...foldedTools.values()].some((content) => content === firstResult), false, "foldMessages no longer has the original search_history row");
+  assert.ok(out.history.some(({ role, content }) => role === "user" && String(content).includes(summary)));
+  const blocked = [...foldedTools.values()].find((content) => /已拦截重复工具调用/.test(content));
+  assert.ok(blocked, "repeatLedger must still block the duplicate after WAL compaction");
+  assert.match(blocked, /上次结果摘要/);
+  assert.match(blocked, /EARLIEST_TARGET_DIGEST/);
+  assert.equal([...toolResults(compactedInputs[0]).values()].includes(firstResult), false, "the compacted model view dropped the original tool row");
+  console.log("PASS kernel WAL compaction keeps repeatLedger duplicate memory and cached digest");
+}

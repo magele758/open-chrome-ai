@@ -993,3 +993,553 @@ console.log("PASS canonical lookup signatures drop defaults and sort keys");
   assert.ok(spinTurns <= 8);
   console.log("PASS six zero-fresh lookup turns trip same_lookup_rounds");
 }
+
+function historyHeader({
+  query = "w", days = 90, hostPrefix = "", hitCount = 3, cap = 100,
+  truncated = false, broadened = false, digest = "HISTORY_DIGEST",
+} = {}) {
+  const hostField = hostPrefix ? ` hostPrefix=${JSON.stringify(hostPrefix)}` : "";
+  const broadenedField = broadened ? " broadenedFrom=7" : "";
+  return `history query=${JSON.stringify(query)} days=${days}${hostField} returned=${hitCount} cap=${cap} truncated=${truncated} broadened=${broadened}${broadenedField}\n${digest}`;
+}
+
+function toolResultsOf(history) {
+  return history.filter((m) => m.role === "tool").map((m) => String(m.content || ""));
+}
+
+{
+  let histExec = 0;
+  let turns = 0;
+  const digest = "CACHED_DIGEST_CODING_AGENT https://history.example/coding-agent";
+  const semantic = await createAgentLoop({
+    maxTurns: 0,
+    systemPrompt: "test",
+    tools: [{
+      name: "search_history",
+      execute: async () => {
+        histExec += 1;
+        return historyHeader({ query: "coding agent", days: 7, hitCount: 1, cap: 20, digest });
+      },
+    }],
+    model: {
+      async runTurn({ tools }) {
+        turns += 1;
+        if (!tools.length) return { content: "used cached semantic digest", toolCalls: [] };
+        if (turns === 1) {
+          return { content: "", toolCalls: [{ id: "sem-1", name: "search_history", arguments: JSON.stringify({ query: "Coding  Agent" }) }] };
+        }
+        if (turns === 2) {
+          return { content: "", toolCalls: [{ id: "sem-2", name: "search_history", arguments: JSON.stringify({ query: "agent coding" }) }] };
+        }
+        return { content: "used cached semantic digest", toolCalls: [] };
+      },
+    },
+  }).run("semantic query duplicate");
+  assert.equal(histExec, 1, "token-order/case/whitespace variants must not re-execute");
+  const blocked = toolResultsOf(semantic.history).filter((text) => /已拦截重复工具调用/.test(text));
+  assert.ok(blocked.length >= 1);
+  assert.match(blocked[0], /上次结果摘要/);
+  assert.match(blocked[0], /CACHED_DIGEST_CODING_AGENT/);
+  console.log("PASS semantic search_history query variants are blocked with cached digest");
+}
+
+{
+  let histExec = 0;
+  let turns = 0;
+  const digest = "CACHED_DIGEST_WANDB https://wandb.ai/home";
+  const hosts = await createAgentLoop({
+    maxTurns: 0,
+    systemPrompt: "test",
+    tools: [{
+      name: "search_history",
+      execute: async () => {
+        histExec += 1;
+        return historyHeader({ query: "", hostPrefix: "wandb.ai", days: 30, hitCount: 1, cap: 20, digest });
+      },
+    }],
+    model: {
+      async runTurn({ tools }) {
+        turns += 1;
+        if (!tools.length) return { content: "used cached host digest", toolCalls: [] };
+        if (turns === 1) {
+          return { content: "", toolCalls: [{ id: "host-1", name: "search_history", arguments: JSON.stringify({ query: "", hostPrefix: "www.Wandb.ai" }) }] };
+        }
+        if (turns === 2) {
+          return { content: "", toolCalls: [{ id: "host-2", name: "search_history", arguments: JSON.stringify({ query: "", hostPrefix: "wandb.ai" }) }] };
+        }
+        return { content: "used cached host digest", toolCalls: [] };
+      },
+    },
+  }).run("semantic hostPrefix duplicate");
+  assert.equal(histExec, 1, "www-stripped hostPrefix variants must not re-execute");
+  const blocked = toolResultsOf(hosts.history).filter((text) => /已拦截重复工具调用/.test(text));
+  assert.ok(blocked.length >= 1);
+  assert.match(blocked[0], /上次结果摘要/);
+  assert.match(blocked[0], /CACHED_DIGEST_WANDB/);
+  console.log("PASS semantic hostPrefix www variants are blocked with cached digest");
+}
+
+{
+  let histExec = 0;
+  const digest = "CACHED_DIGEST_SAME_TURN https://history.example/agent";
+  const batch = await createAgentLoop({
+    maxTurns: 0,
+    systemPrompt: "test",
+    tools: [{
+      name: "search_history",
+      execute: async () => {
+        histExec += 1;
+        return historyHeader({ query: "agent", days: 7, hitCount: 1, cap: 20, digest });
+      },
+    }],
+    model: {
+      async runTurn({ tools, messages }) {
+        const last = messages[messages.length - 1];
+        if (!tools.length || last.role === "tool") return { content: "same-turn batch answered", toolCalls: [] };
+        return {
+          content: "",
+          toolCalls: [
+            { id: "batch-1", name: "search_history", arguments: JSON.stringify({ query: "Agent" }) },
+            { id: "batch-2", name: "search_history", arguments: JSON.stringify({ query: "agent " }) },
+          ],
+        };
+      },
+    },
+  }).run("same-turn semantic batch");
+  assert.equal(histExec, 1, "second semantic duplicate in the same turn must not execute");
+  const results = toolResultsOf(batch.history);
+  assert.equal(results.length, 2);
+  assert.match(results[0], /CACHED_DIGEST_SAME_TURN/);
+  assert.match(results[1], /已拦截重复工具调用/);
+  assert.match(results[1], /上次结果摘要/);
+  assert.match(results[1], /CACHED_DIGEST_SAME_TURN/);
+  console.log("PASS same-turn batch semantic duplicate blocks the second call");
+}
+
+{
+  let histExec = 0;
+  let turns = 0;
+  const digest = "WIDE_SCOPE_DIGEST https://history.example/w";
+  const covered = await createAgentLoop({
+    maxTurns: 0,
+    systemPrompt: "test",
+    tools: [{
+      name: "search_history",
+      execute: async (args) => {
+        histExec += 1;
+        return historyHeader({
+          query: "w",
+          days: args.days ?? 7,
+          hitCount: 3,
+          cap: args.maxResults ?? 20,
+          digest,
+        });
+      },
+    }],
+    model: {
+      async runTurn({ tools }) {
+        turns += 1;
+        if (!tools.length) return { content: "narrower window already covered", toolCalls: [] };
+        if (turns === 1) {
+          return { content: "", toolCalls: [{ id: "wide-1", name: "search_history", arguments: JSON.stringify({ query: "w", days: 90, maxResults: 100 }) }] };
+        }
+        if (turns === 2) {
+          return { content: "", toolCalls: [{ id: "wide-2", name: "search_history", arguments: JSON.stringify({ query: "w", days: 7 }) }] };
+        }
+        return { content: "narrower window already covered", toolCalls: [] };
+      },
+    },
+  }).run("subsume narrower days");
+  assert.equal(histExec, 1, "days=7 is covered by a complete 90-day listing");
+  const blocked = toolResultsOf(covered.history).find((text) => /已拦截重复工具调用/.test(text));
+  assert.ok(blocked);
+  assert.match(blocked, /覆盖|已覆盖|范围/);
+  assert.match(blocked, /上次结果摘要/);
+  assert.match(blocked, /WIDE_SCOPE_DIGEST/);
+  console.log("PASS complete 90-day history listing subsumes a later 7-day query");
+}
+
+{
+  let histExec = 0;
+  let turns = 0;
+  const digest = "BROADENED_EMPTY_DIGEST 0 hits.";
+  const broadened = await createAgentLoop({
+    maxTurns: 0,
+    systemPrompt: "test",
+    tools: [{
+      name: "search_history",
+      execute: async () => {
+        histExec += 1;
+        return historyHeader({ query: "w", days: 90, hitCount: 0, cap: 20, truncated: false, broadened: true, digest });
+      },
+    }],
+    model: {
+      async runTurn({ tools }) {
+        turns += 1;
+        if (!tools.length) return { content: "broadened empty already covered", toolCalls: [] };
+        if (turns === 1) {
+          return { content: "", toolCalls: [{ id: "br-1", name: "search_history", arguments: JSON.stringify({ query: "w" }) }] };
+        }
+        if (turns === 2) {
+          return { content: "", toolCalls: [{ id: "br-2", name: "search_history", arguments: JSON.stringify({ query: "w", days: 90 }) }] };
+        }
+        return { content: "broadened empty already covered", toolCalls: [] };
+      },
+    },
+  }).run("subsume broadened empty");
+  assert.equal(histExec, 1, "broadened 90-day empty result already covers days=90");
+  const blocked = toolResultsOf(broadened.history).find((text) => /已拦截重复工具调用/.test(text));
+  assert.ok(blocked);
+  assert.match(blocked, /上次结果摘要/);
+  assert.match(blocked, /BROADENED_EMPTY_DIGEST|0 hits/);
+  console.log("PASS broadened empty history result subsumes a later 90-day retry");
+}
+
+{
+  let histExec = 0;
+  let turns = 0;
+  const widened = await createAgentLoop({
+    maxTurns: 0,
+    systemPrompt: "test",
+    tools: [{
+      name: "search_history",
+      execute: async (args) => {
+        histExec += 1;
+        const truncated = (args.days ?? 7) === 7;
+        return historyHeader({
+          query: "w",
+          days: args.days ?? 7,
+          hitCount: truncated ? 20 : 40,
+          cap: args.maxResults ?? 20,
+          truncated,
+          digest: truncated ? "TRUNCATED_NARROW_DIGEST" : "WIDENED_HISTORY_DIGEST https://history.example/w/wide",
+        });
+      },
+    }],
+    model: {
+      async runTurn({ tools }) {
+        turns += 1;
+        if (!tools.length) return { content: "widened after truncated listing", toolCalls: [] };
+        if (turns === 1) {
+          return { content: "", toolCalls: [{ id: "wid-1", name: "search_history", arguments: JSON.stringify({ query: "w", days: 7, maxResults: 20 }) }] };
+        }
+        if (turns === 2) {
+          return { content: "", toolCalls: [{ id: "wid-2", name: "search_history", arguments: JSON.stringify({ query: "w", days: 90, maxResults: 100 }) }] };
+        }
+        return { content: "widened after truncated listing", toolCalls: [] };
+      },
+    },
+  }).run("allow widened history");
+  assert.equal(histExec, 2, "truncated 7-day listing must not block a wider 90-day retry");
+  assert.equal(toolResultsOf(widened.history).filter((text) => /已拦截重复工具调用/.test(text)).length, 0);
+  assert.match(toolResultsOf(widened.history).at(-1), /WIDENED_HISTORY_DIGEST/);
+  console.log("PASS truncated history listing still allows a wider days/maxResults retry");
+}
+
+{
+  let histExec = 0;
+  let turns = 0;
+  const digest = "HOST_LISTING_DIGEST https://history.example/w/listing";
+  const listing = await createAgentLoop({
+    maxTurns: 0,
+    systemPrompt: "test",
+    tools: [{
+      name: "search_history",
+      execute: async (args) => {
+        histExec += 1;
+        return historyHeader({
+          query: args.query ?? "",
+          days: args.days ?? 90,
+          hostPrefix: args.hostPrefix ?? "w",
+          hitCount: 4,
+          cap: args.maxResults ?? 20,
+          digest,
+        });
+      },
+    }],
+    model: {
+      async runTurn({ tools }) {
+        turns += 1;
+        if (!tools.length) return { content: "listing already covered later query", toolCalls: [] };
+        if (turns === 1) {
+          return { content: "", toolCalls: [{ id: "list-1", name: "search_history", arguments: JSON.stringify({ query: "", hostPrefix: "w", days: 90, maxResults: 100 }) }] };
+        }
+        if (turns === 2) {
+          return { content: "", toolCalls: [{ id: "list-2", name: "search_history", arguments: JSON.stringify({ query: "multi", hostPrefix: "w", days: 90 }) }] };
+        }
+        return { content: "listing already covered later query", toolCalls: [] };
+      },
+    },
+  }).run("subsume complete host listing");
+  assert.equal(histExec, 1, "complete empty-query host listing covers a later query on that host");
+  const blocked = toolResultsOf(listing.history).find((text) => /已拦截重复工具调用/.test(text));
+  assert.ok(blocked);
+  assert.match(blocked, /完整历史列表|覆盖/);
+  assert.match(blocked, /上次结果摘要/);
+  assert.match(blocked, /HOST_LISTING_DIGEST/);
+  console.log("PASS complete host listing subsumes a later query on the same host");
+}
+
+{
+  let listExec = 0;
+  let openExec = 0;
+  let closeExec = 0;
+  let turns = 0;
+  const mutated = await createAgentLoop({
+    maxTurns: 0,
+    systemPrompt: "test",
+    tools: [
+      { name: "list_tabs", execute: async () => { listExec += 1; return `TABS_${listExec}`; } },
+      { name: "open_tab", execute: async () => { openExec += 1; return "opened https://a.test tabId=2"; } },
+      { name: "close_tab", execute: async () => { closeExec += 1; return "closed tab 2"; } },
+    ],
+    model: {
+      async runTurn({ tools }) {
+        turns += 1;
+        if (!tools.length) return { content: "tab mutations refreshed list_tabs", toolCalls: [] };
+        const plan = [
+          ["list_tabs", {}],
+          ["open_tab", { url: "https://a.test" }],
+          ["list_tabs", {}],
+          ["close_tab", { tabId: 2 }],
+          ["list_tabs", {}],
+        ];
+        if (turns <= plan.length) {
+          const [name, args] = plan[turns - 1];
+          return { content: "", toolCalls: [{ id: `tab-${turns}`, name, arguments: JSON.stringify(args) }] };
+        }
+        return { content: "tab mutations refreshed list_tabs", toolCalls: [] };
+      },
+    },
+  }).run("list_tabs after mutations");
+  assert.equal(listExec, 3, "each list_tabs after a real tab mutation must execute");
+  assert.equal(openExec, 1);
+  assert.equal(closeExec, 1);
+  assert.equal(toolResultsOf(mutated.history).filter((text) => /已拦截重复工具调用/.test(text)).length, 0);
+  console.log("PASS list_tabs re-executes after open_tab and close_tab");
+}
+
+{
+  let listExec = 0;
+  let turns = 0;
+  const stuckTabs = await createAgentLoop({
+    maxTurns: 0,
+    systemPrompt: "test",
+    tools: [{ name: "list_tabs", execute: async () => { listExec += 1; return "TABS_STABLE"; } }],
+    model: {
+      async runTurn({ tools }) {
+        turns += 1;
+        if (!tools.length) return { content: "stopped repeated list_tabs", toolCalls: [] };
+        if (turns <= 3) {
+          return { content: "", toolCalls: [{ id: `lt-${turns}`, name: "list_tabs", arguments: "{}" }] };
+        }
+        return { content: "stopped repeated list_tabs", toolCalls: [] };
+      },
+    },
+  }).run("list_tabs without mutations");
+  assert.equal(listExec, 2, "third identical list_tabs with no mutation must not execute");
+  assert.ok(toolResultsOf(stuckTabs.history).some((text) => /已拦截重复工具调用/.test(text)));
+  console.log("PASS three back-to-back list_tabs without mutations blocks the third");
+}
+
+{
+  let readExec = 0;
+  let shellExec = 0;
+  let turns = 0;
+  const fsEpoch = await createAgentLoop({
+    maxTurns: 0,
+    systemPrompt: "test",
+    tools: [
+      { name: "read_file", execute: async () => { readExec += 1; return `FILE_BODY_${readExec}`; } },
+      { name: "run_shell", execute: async () => { shellExec += 1; return "wrote a.js"; } },
+    ],
+    model: {
+      async runTurn({ tools }) {
+        turns += 1;
+        if (!tools.length) return { content: "reread after shell write", toolCalls: [] };
+        if (turns === 1) return { content: "", toolCalls: [{ id: "rf-1", name: "read_file", arguments: JSON.stringify({ path: "a.js" }) }] };
+        if (turns === 2) return { content: "", toolCalls: [{ id: "sh-1", name: "run_shell", arguments: JSON.stringify({ command: "echo x > a.js" }) }] };
+        if (turns === 3) return { content: "", toolCalls: [{ id: "rf-2", name: "read_file", arguments: JSON.stringify({ path: "a.js" }) }] };
+        return { content: "reread after shell write", toolCalls: [] };
+      },
+    },
+  }).run("read_file after fs mutation");
+  assert.equal(readExec, 2, "read_file must re-execute after a filesystem mutation");
+  assert.equal(shellExec, 1);
+  assert.equal(toolResultsOf(fsEpoch.history).filter((text) => /已拦截重复工具调用/.test(text)).length, 0);
+  console.log("PASS read_file is allowed again after run_shell mutates the file");
+}
+
+{
+  let extractExec = 0;
+  let clickExec = 0;
+  let turns = 0;
+  const isolated = await createAgentLoop({
+    maxTurns: 0,
+    systemPrompt: "test",
+    tools: [
+      { name: "extract_page", execute: async (args) => { extractExec += 1; return `PAGE_TAB_${args.tabId}_${extractExec}`; } },
+      { name: "click", execute: async (args) => { clickExec += 1; return `clicked ${args.selector} tab ${args.tabId}`; } },
+    ],
+    model: {
+      async runTurn({ tools }) {
+        turns += 1;
+        if (!tools.length) return { content: "tab-scoped extract isolation held", toolCalls: [] };
+        const plan = [
+          ["extract_page", { tabId: 5 }],
+          ["extract_page", { tabId: 5 }],
+          ["click", { tabId: 9, selector: "#other" }],
+          ["extract_page", { tabId: 5 }],
+          ["click", { tabId: 5, selector: "#btn" }],
+          ["extract_page", { tabId: 5 }],
+        ];
+        if (turns <= plan.length) {
+          const [name, args] = plan[turns - 1];
+          return { content: "", toolCalls: [{ id: `dom-${turns}`, name, arguments: JSON.stringify(args) }] };
+        }
+        return { content: "tab-scoped extract isolation held", toolCalls: [] };
+      },
+    },
+  }).run("tab-scoped DOM isolation");
+  assert.equal(extractExec, 3, "tab 5 extract stays blocked after an unrelated tab click, then runs after tab 5 mutates");
+  assert.equal(clickExec, 2);
+  const blocked = toolResultsOf(isolated.history).filter((text) => /已拦截重复工具调用/.test(text));
+  assert.equal(blocked.length, 1, "only the extract after the untouched tab-9 click is blocked");
+  console.log("PASS tab-scoped DOM epoch isolates extract_page across tab mutations");
+}
+
+{
+  let readExec = 0;
+  let turns = 0;
+  const retried = await createAgentLoop({
+    maxTurns: 0,
+    systemPrompt: "test",
+    tools: [{
+      name: "read_file",
+      execute: async () => {
+        readExec += 1;
+        if (readExec === 1) throw new Error("transient timeout");
+        return "FILE_AFTER_RETRY";
+      },
+    }],
+    model: {
+      async runTurn({ tools }) {
+        turns += 1;
+        if (!tools.length) return { content: "retry succeeded", toolCalls: [] };
+        if (turns <= 2) {
+          return { content: "", toolCalls: [{ id: `retry-${turns}`, name: "read_file", arguments: JSON.stringify({ path: "a.js" }) }] };
+        }
+        return { content: "retry succeeded", toolCalls: [] };
+      },
+    },
+  }).run("transient error retry");
+  assert.equal(readExec, 2, "a transient timeout must not consume the duplicate budget");
+  const results = toolResultsOf(retried.history);
+  assert.match(results[0], /transient timeout/);
+  assert.equal(results[1], "FILE_AFTER_RETRY");
+  assert.equal(results.filter((text) => /已拦截重复工具调用/.test(text)).length, 0);
+  console.log("PASS transient tool timeout can be retried with the same arguments");
+}
+
+{
+  let clickExec = 0;
+  let extractExec = 0;
+  let turns = 0;
+  const paged = await createAgentLoop({
+    maxTurns: 0,
+    systemPrompt: "test",
+    tools: [
+      {
+        name: "click",
+        execute: async (args) => {
+          clickExec += 1;
+          return `clicked ${args.selector} page ${clickExec}`;
+        },
+      },
+      {
+        name: "extract_page",
+        execute: async () => {
+          extractExec += 1;
+          return `PAGE ${extractExec}`;
+        },
+      },
+    ],
+    model: {
+      async runTurn({ tools }) {
+        turns += 1;
+        assert.ok(tools.length, "advancing pagination must keep tools open through 15 pages");
+        if (turns <= 15) {
+          return {
+            content: "",
+            toolCalls: [
+              { id: `adv-clk-${turns}`, name: "click", arguments: JSON.stringify({ selector: ".next-page" }) },
+              { id: `adv-ext-${turns}`, name: "extract_page", arguments: "{}" },
+            ],
+          };
+        }
+        return { content: "clicked through 15 pages", toolCalls: [] };
+      },
+    },
+  }).run("15 advancing pages");
+  assert.equal(paged.reason, "stop");
+  assert.equal(paged.text, "clicked through 15 pages");
+  assert.equal(clickExec, 15);
+  assert.equal(extractExec, 15);
+  assert.equal(paged.traceSteps.some((s) => s.forceAnswerReason), false);
+  assert.deepEqual(
+    toolResultsOf(paged.history).filter((text) => /^PAGE /.test(text)),
+    Array.from({ length: 15 }, (_, i) => `PAGE ${i + 1}`),
+  );
+  console.log("PASS 15 advancing click+extract pages succeed without an arbitrary 12 cap");
+}
+
+{
+  let clickExec = 0;
+  let extractExec = 0;
+  let turns = 0;
+  let sawClose = false;
+  const stuckCycle = await createAgentLoop({
+    maxTurns: 0,
+    systemPrompt: "test",
+    tools: [
+      {
+        name: "click",
+        execute: async () => {
+          clickExec += 1;
+          return "ok";
+        },
+      },
+      {
+        name: "extract_page",
+        execute: async () => {
+          extractExec += 1;
+          return "PAGE_LAST";
+        },
+      },
+    ],
+    model: {
+      async runTurn({ tools }) {
+        turns += 1;
+        assert.ok(turns <= 8, "stuck pagination cycle must close tools");
+        if (!tools.length) {
+          sawClose = true;
+          return { content: "stopped stuck pagination cycle", toolCalls: [] };
+        }
+        return {
+          content: `stuck cycle attempt ${turns}`,
+          toolCalls: [
+            { id: `cyc-clk-${turns}`, name: "click", arguments: JSON.stringify({ selector: ".next-page" }) },
+            { id: `cyc-ext-${turns}`, name: "extract_page", arguments: "{}" },
+          ],
+        };
+      },
+    },
+  }).run("stuck pagination cycle");
+  assert.equal(sawClose, true);
+  assert.equal(clickExec, 2, "identical PAGE_LAST cycles must stop before a third click");
+  assert.equal(extractExec, 2);
+  const blocked = toolResultsOf(stuckCycle.history).filter((text) => /已拦截重复工具调用/.test(text));
+  assert.ok(blocked.length >= 1);
+  assert.match(blocked[0], /将重复已执行两轮的 2 步操作/);
+  console.log("PASS identical PAGE_LAST pagination cycle is blocked as cycle_stuck and tools close");
+}

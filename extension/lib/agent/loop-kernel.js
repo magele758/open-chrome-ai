@@ -26,16 +26,15 @@ import {
   toOpenAITools,
 } from "./chrome-loop-codec.js";
 import {
+  assessChromeToolRepeat,
   createChromeToolGate,
+  ensureRepeatLedger,
   executeChromeToolCalls,
   formatGateDigestLedger,
-  repeatLimitForTool,
 } from "./chrome-loop-tools.js";
 import {
   canonicalToolSignature,
-  countCompletedToolRuns,
   isPaginationActionTool,
-  isPaginationProgressCall,
 } from "./shell-policy.js";
 import {
   createCjkFoldBudgeter,
@@ -302,19 +301,42 @@ async function runKernelLoop(host, userText, options) {
     traceSteps.push({ type: "turn_start", turn, timestamp: Date.now() });
   };
 
+  const isPaginationTurnAdvancing = (calls) => {
+    const pairedRead = calls.length === 2 && calls[1].name === "extract_page";
+    // A page read immediately after a pagination action observes the new page.
+    const actions = pairedRead ? calls.slice(0, 1) : calls;
+    if (!actions.every((call) => isPaginationActionTool(call.name))) return false;
+    const rawFolded = foldMessages();
+    const assessments = actions.map((call) =>
+      assessChromeToolRepeat(gate, { name: call.name, rawArgs: call.arguments, history: rawFolded }),
+    );
+    if (assessments.some((assessment) => assessment.decision !== "allow")) return false;
+    const ledger = ensureRepeatLedger(gate, rawFolded);
+    const historyEntries = ledger.actionHistory || [];
+    if (pairedRead) {
+      const readSig = canonicalToolSignature(calls[1].name, calls[1].arguments);
+      const matching = historyEntries.filter((entry) => entry.canonicalSig === readSig);
+      if (matching.length < 2) return false;
+      const last = matching[matching.length - 1];
+      const prev = matching[matching.length - 2];
+      return Boolean(last.outcomeHash && prev.outcomeHash && last.outcomeHash !== prev.outcomeHash);
+    }
+    return assessments.every((assessment) => {
+      const matching = historyEntries.filter((entry) => entry.canonicalSig === assessment.canonicalSig);
+      if (matching.length < 2) return false;
+      const last = matching[matching.length - 1];
+      const prev = matching[matching.length - 2];
+      if (last.outcomeHash && prev.outcomeHash && last.outcomeHash !== prev.outcomeHash) return true;
+      return calls.length === 1 && assessment.isPaginationNav && Boolean(last.blindAck) && !last.boundary;
+    });
+  };
+
   const noteTurnFingerprint = (rawContent, calls) => {
     const text = String(rawContent || "").replace(/\s+/g, " ").trim();
-    if (!text && calls?.length) {
-      // A page read immediately after a pagination action observes the new page.
-      const actions = calls.length === 2 && calls[1].name === "extract_page" ? calls.slice(0, 1) : calls;
-      if (actions.every((call) => isPaginationActionTool(call.name))) {
-        const foldedHistory = foldedToChromeHistory(foldMessages());
-        if (actions.every((call) => isPaginationProgressCall(foldedHistory, call.name, call.arguments))) {
-          consecutiveFingerprints = 0;
-          previousFingerprint = "";
-          return;
-        }
-      }
+    if (!text && calls?.length && isPaginationTurnAdvancing(calls)) {
+      consecutiveFingerprints = 0;
+      previousFingerprint = "";
+      return;
     }
     const signatures = (calls || []).map((call) => canonicalToolSignature(call.name, call.arguments)).sort();
     const fingerprint = text || signatures.length ? JSON.stringify([text, signatures]) : "";
@@ -375,10 +397,9 @@ async function runKernelLoop(host, userText, options) {
         }
         return { ...result, content, reasoning };
       }
-      const foldedHistory = foldedToChromeHistory(foldMessages());
+      const rawFolded = foldMessages();
       if (toolCalls.every((call) =>
-        countCompletedToolRuns(foldedHistory, call.name, call.arguments) >=
-          repeatLimitForTool(call.name, { history: foldedHistory, rawArgs: call.arguments })
+        assessChromeToolRepeat(gate, { name: call.name, rawArgs: call.arguments, history: rawFolded }).decision !== "allow"
       )) {
         gate.forceAnswer = true;
         gate.forceAnswerReason = "leaked_repeat_tool";
