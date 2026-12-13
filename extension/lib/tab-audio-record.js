@@ -186,10 +186,15 @@ export function assessVoiceQuality(samples, sampleRate = 44100) {
  * is never amplified into a "voice".
  */
 export function voiceSample(samples, sampleRate) {
+  const len = samples?.length || 0;
   let peak = 0;
-  for (let i = 0; i < (samples?.length || 0); i += 1) peak = Math.max(peak, Math.abs(samples[i]));
+  for (let i = 0; i < len; i += 1) peak = Math.max(peak, Math.abs(samples[i]));
   const gain = peak >= 0.02 ? Math.min(20, 0.9 / peak) : 1;
-  const normalized = gain > 1 ? Float32Array.from(samples, v => v * gain) : samples;
+  let normalized = samples;
+  if (gain > 1) {
+    normalized = new Float32Array(len);
+    for (let i = 0; i < len; i += 1) normalized[i] = samples[i] * gain;
+  }
   const assessment = assessVoiceQuality(normalized, sampleRate);
   return { ...assessment, gain, samples: assessment.ok ? normalized : null };
 }

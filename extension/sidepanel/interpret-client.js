@@ -26,6 +26,7 @@ export class RemoteInterpretController {
     this.currentTabId = null;
     this.listeners = new Set();
     this.captionHandlers = new Map();
+    this.eventSerial = 0;
     this.onMessage = (msg) => {
       if (msg?.type === INTERPRET_EVENT) void this.receive(msg);
       return false;
@@ -57,19 +58,23 @@ export class RemoteInterpretController {
   }
 
   async receive({ event, state, tasks }) {
+    const serial = ++this.eventSerial;
     if (event?.type === "captions_ready") {
       this.mirror(tasks);
       const handler = this.captionHandlers.get(event.tabId);
       try { handler?.(event.captions); } catch (err) { console.error("[interpret-client] captions", err); }
       return;
     }
+    this.mirror(tasks);
+    let nextEvent = event;
     if (event?.type === "archive_saved" && event.archive?.videoId) {
       const full = await this.loadArchive(event.archive.videoId).catch(() => null);
-      if (full) event = { ...event, archive: full };
+      if (serial !== this.eventSerial) return;
+      if (full) nextEvent = { ...event, archive: full };
     }
-    this.mirror(tasks);
-    if (event?.type === "idle" && event.tabId) this.captionHandlers.delete(event.tabId);
-    this.notify(event, state || this.getState(event?.tabId));
+    if (serial !== this.eventSerial) return;
+    if (nextEvent?.type === "idle" && nextEvent.tabId) this.captionHandlers.delete(nextEvent.tabId);
+    this.notify(nextEvent, state || this.getState(nextEvent?.tabId));
   }
 
   subscribe(listener) {
@@ -122,11 +127,16 @@ export class RemoteInterpretController {
     if (!tab?.id) throw new Error("没有可操作的标签页");
     this.currentTabId = tab.id;
     if (onCaptionsReady) this.captionHandlers.set(tab.id, onCaptionsReady);
-    await this.command("start", {
-      tab: { id: tab.id, url: tab.url || "", title: tab.title || "" },
-      settings,
-      generateFull,
-    });
+    try {
+      await this.command("start", {
+        tab: { id: tab.id, url: tab.url || "", title: tab.title || "" },
+        settings,
+        generateFull,
+      });
+    } catch (err) {
+      if (this.captionHandlers.get(tab.id) === onCaptionsReady) this.captionHandlers.delete(tab.id);
+      throw err;
+    }
   }
 
   async stop(tabId) {

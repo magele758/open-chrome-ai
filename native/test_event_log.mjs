@@ -265,6 +265,32 @@ try {
   assert.equal(fs.readFileSync(path.join(pruneViaAppend, "notes.txt"), "utf8"), "keep");
   assert.equal(readJsonl(appended.file)[0].event, "kept");
 
+  const firstScanDir = tempDir();
+  const secondScanDir = tempDir();
+  const beforeMidnight = Date.parse("2026-12-08T23:59:59.999Z");
+  const scans = [];
+  const originalReadDir = fs.readdirSync;
+  fs.readdirSync = (dir, ...args) => {
+    scans.push(dir);
+    return originalReadDir(dir, ...args);
+  };
+  try {
+    const req = { entries: [{ event: "host.tick" }] };
+    for (const opts of [
+      { dir: firstScanDir, now: pruneNow },
+      { dir: firstScanDir, now: beforeMidnight },
+      { dir: secondScanDir, now: beforeMidnight, prune: false },
+      { dir: secondScanDir, now: beforeMidnight },
+      { dir: firstScanDir, now: beforeMidnight + 1 },
+      { dir: firstScanDir, now: pruneNow },
+    ]) {
+      assert.equal(appendEventBatch(req, opts).written, 1);
+    }
+    assert.deepEqual(scans, [firstScanDir, secondScanDir, firstScanDir]);
+  } finally {
+    fs.readdirSync = originalReadDir;
+  }
+
   const noopDir = path.join(tempDir(), "does-not-exist");
   assert.deepEqual(appendEventBatch({ entries: [] }, { dir: noopDir }), { ok: true, written: 0 });
   assert.equal(fs.existsSync(noopDir), false);
@@ -342,4 +368,4 @@ try {
   }
 }
 
-console.log("PASS event log: jsonl sink, redaction, daily cap, retention, host op");
+console.log("PASS event log: jsonl sink, redaction, daily cap, once-daily retention scan, host op");

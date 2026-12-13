@@ -1,42 +1,79 @@
 let sharedAudioContext = null;
 let sharedKeepAliveSource = null;
+let sharedKeepAliveGain = null;
+let sharedKeepAliveUsers = 0;
+
+function stopSharedKeepAlive() {
+  if (sharedKeepAliveSource) {
+    try { sharedKeepAliveSource.stop(); } catch {}
+    try { sharedKeepAliveSource.disconnect(); } catch {}
+    sharedKeepAliveSource = null;
+  }
+  if (sharedKeepAliveGain) {
+    try { sharedKeepAliveGain.disconnect(); } catch {}
+    sharedKeepAliveGain = null;
+  }
+}
+
+function startSharedKeepAlive(ctx) {
+  if (!ctx || sharedKeepAliveSource || typeof ctx.createBuffer !== 'function' || typeof ctx.createBufferSource !== 'function') return;
+  try {
+    const sampleRate = ctx.sampleRate || 24000;
+    const silentBuffer = ctx.createBuffer(1, sampleRate, sampleRate);
+    const source = ctx.createBufferSource();
+    source.buffer = silentBuffer;
+    source.loop = true;
+    const silentGain = ctx.createGain();
+    silentGain.gain.setValueAtTime(0.00001, ctx.currentTime || 0);
+    source.connect(silentGain);
+    if (ctx.destination) silentGain.connect(ctx.destination);
+    source.start(0);
+    sharedKeepAliveSource = source;
+    sharedKeepAliveGain = silentGain;
+  } catch {
+    // ignore in tests or mock environments
+  }
+}
 
 export function getSharedAudioContext() {
-  if (typeof AudioContext === 'undefined') return null;
   if (!sharedAudioContext || sharedAudioContext.state === 'closed') {
+    if (typeof AudioContext === 'undefined') return null;
     try {
       sharedAudioContext = new AudioContext();
     } catch {
       return null;
     }
+    sharedKeepAliveUsers = 0;
+    stopSharedKeepAlive();
   }
-  if (sharedAudioContext && sharedAudioContext.state === 'suspended') {
-    sharedAudioContext.resume().catch(() => {});
-  }
-  if (sharedAudioContext && !sharedKeepAliveSource && typeof sharedAudioContext.createBufferSource === 'function') {
-    try {
-      const sampleRate = sharedAudioContext.sampleRate || 24000;
-      const silentBuffer = sharedAudioContext.createBuffer(1, sampleRate, sampleRate);
-      const source = sharedAudioContext.createBufferSource();
-      source.buffer = silentBuffer;
-      source.loop = true;
-      const silentGain = sharedAudioContext.createGain();
-      silentGain.gain.setValueAtTime(0.00001, sharedAudioContext.currentTime || 0);
-      source.connect(silentGain);
-      if (sharedAudioContext.destination) {
-        silentGain.connect(sharedAudioContext.destination);
-      }
-      source.start();
-      sharedKeepAliveSource = source;
-    } catch {
-      // ignore in tests or mock environments
-    }
+  if (sharedAudioContext.state === 'suspended') {
+    sharedAudioContext.resume?.().catch?.(() => {});
   }
   return sharedAudioContext;
 }
 
+// Silent loop is owned by active players, not by context creation.
+export function retainSharedAudioKeepAlive(ctx) {
+  if (!ctx || ctx !== sharedAudioContext || ctx.state === 'closed') return;
+  sharedKeepAliveUsers += 1;
+  if (ctx.state === 'suspended') ctx.resume?.().catch?.(() => {});
+  if (sharedKeepAliveUsers === 1) startSharedKeepAlive(ctx);
+}
+
+export async function releaseSharedAudioKeepAlive(ctx) {
+  if (!ctx || ctx !== sharedAudioContext || sharedKeepAliveUsers <= 0) return;
+  sharedKeepAliveUsers -= 1;
+  if (sharedKeepAliveUsers > 0) return;
+  stopSharedKeepAlive();
+  if (ctx.state === 'running') await ctx.suspend?.().catch?.(() => {});
+}
+
 export function setSharedAudioContext(ctx) {
-  sharedAudioContext = ctx;
+  if (ctx !== sharedAudioContext) {
+    stopSharedKeepAlive();
+    sharedKeepAliveUsers = 0;
+  }
+  sharedAudioContext = ctx || null;
 }
 
 export class StreamingAudioPlayer {
@@ -86,6 +123,7 @@ export class StreamingAudioPlayer {
     this.nextAudioUrl = null;
 
     this.timer = null;
+    this.keepAliveHeld = false;
     this.startedCount = 0;
     this.finishedCount = 0;
 
@@ -139,10 +177,37 @@ export class StreamingAudioPlayer {
     if (this.audioContext && this.audioContext.state === 'suspended' && !this.userPaused) {
       await this.audioContext.resume().catch(() => {});
     }
-    if (this.audioContext && this.audioContext.state === 'running') {
-      this.startKeepAlive();
-    }
     return this.audioContext;
+  }
+
+  acquireKeepAlive() {
+    if (this.keepAliveHeld || !this.audioContext) return;
+    if (this.audioContext === sharedAudioContext) {
+      retainSharedAudioKeepAlive(this.audioContext);
+      this.keepAliveHeld = true;
+      return;
+    }
+    this.startKeepAlive();
+    this.keepAliveHeld = Boolean(this.keepAliveNode);
+  }
+
+  async releaseKeepAlive() {
+    const ctx = this.audioContext;
+    if (ctx && ctx === sharedAudioContext) {
+      if (!this.keepAliveHeld) return;
+      this.keepAliveHeld = false;
+      await releaseSharedAudioKeepAlive(ctx);
+      return;
+    }
+    this.stopKeepAlive();
+    this.keepAliveHeld = false;
+  }
+
+  armTicker() {
+    if (this.state === 'paused' || this.state === 'stopped' || this.userPaused || !this.useWebAudio) return;
+    if (this.queue.length === 0 && this.scheduledItems.length === 0 && !this.activeAudio) return;
+    this.acquireKeepAlive();
+    this.startTicker();
   }
 
   startKeepAlive() {
@@ -196,7 +261,10 @@ export class StreamingAudioPlayer {
   }
 
   tick() {
-    if (this.state === 'paused' || this.state === 'stopped') return;
+    if (this.state === 'paused' || this.state === 'stopped') {
+      this.stopTicker();
+      return;
+    }
 
     if (this.useWebAudio && this.audioContext) {
       const cur = this.audioContext.currentTime;
@@ -241,6 +309,7 @@ export class StreamingAudioPlayer {
           this.setState('buffering');
           this.onBuffering(true);
         }
+        if (this.queue.length === 0 && !this.isDraining) this.stopTicker();
       }
     }
   }
@@ -272,6 +341,7 @@ export class StreamingAudioPlayer {
     this.queue.push(entry);
     this.history.push(entry);
     this.emitQueueUpdate();
+    this.armTicker();
 
     await this.drainQueue();
   }
@@ -288,7 +358,7 @@ export class StreamingAudioPlayer {
           return;
         }
 
-        this.startTicker();
+        this.armTicker();
 
         while (this.queue.length > 0 && this.state !== 'stopped' && this.state !== 'paused' && !this.userPaused) {
           if (!this.audioContext) break;
@@ -304,7 +374,7 @@ export class StreamingAudioPlayer {
               audioBuffer = await new Promise((resolve, reject) => {
                 if (!this.audioContext) return resolve(null);
                 const res = this.audioContext.decodeAudioData(
-                  arrayBuffer.slice(0),
+                  arrayBuffer,
                   buf => resolve(buf),
                   err => reject(err || new Error('音频解码失败'))
                 );
@@ -506,6 +576,7 @@ export class StreamingAudioPlayer {
     if (this.state === 'paused' || this.state === 'idle') {
       this.setState('playing');
     }
+    this.armTicker();
     if (!this.isDraining) {
       if (this.useWebAudio) {
         void this.drainQueue();
@@ -519,13 +590,15 @@ export class StreamingAudioPlayer {
     if (this.state === 'paused' || this.state === 'stopped') return;
     this.userPaused = true;
     this.setState('paused');
+    this.stopTicker();
     if (this.gainNode && typeof this.gainNode.gain?.setValueAtTime === 'function') {
       try { this.gainNode.gain.setValueAtTime(0, this.audioContext?.currentTime || 0); } catch {}
     }
     if (this.useWebAudio && this.audioContext) {
-      if (this.audioContext.state === 'running') {
-        await this.audioContext.suspend().catch(() => {});
-      }
+      const ctx = this.audioContext;
+      const shared = ctx === sharedAudioContext;
+      await this.releaseKeepAlive();
+      if (!shared && ctx.state === 'running') await ctx.suspend().catch(() => {});
     } else if (this.activeAudio && !this.activeAudio.paused) {
       try { this.activeAudio.pause(); } catch {}
     }
@@ -580,6 +653,7 @@ export class StreamingAudioPlayer {
     this.setState('idle');
     this.isBuffering = false;
     this.stopTicker();
+    void this.releaseKeepAlive();
     this.onEnded();
   }
 
@@ -587,6 +661,7 @@ export class StreamingAudioPlayer {
     this.userPaused = true;
     this.setState('stopped');
     this.stopTicker();
+    void this.releaseKeepAlive();
     this.isBuffering = false;
     this.queue = [];
 
@@ -620,19 +695,7 @@ export class StreamingAudioPlayer {
       this.audioContext = null;
     }
 
-    // Stop fallback audio
-    if (this.activeAudio) {
-      try {
-        this.activeAudio.pause();
-        this.activeAudio.src = "";
-        this.activeAudio.onended = this.activeAudio.onerror = null;
-      } catch {}
-      this.activeAudio = null;
-    }
-    if (this.activeAudioUrl) {
-      try { URL.revokeObjectURL(this.activeAudioUrl); } catch {}
-      this.activeAudioUrl = null;
-    }
+    this.releaseElementAudio();
 
     this.currentItem = null;
     this.emitQueueUpdate();
@@ -666,11 +729,7 @@ export class StreamingAudioPlayer {
     const total = this.getTotalDuration();
     const clamped = Math.max(0, Math.min(total, Number(targetSeconds) || 0));
 
-    if (this.activeAudio) {
-      this.activeAudio.onended = this.activeAudio.onerror = null;
-      try { this.activeAudio.pause(); } catch {}
-      this.activeAudio = null;
-    }
+    this.releaseElementAudio();
 
     for (const item of this.scheduledItems) {
       if (item.sourceNode) {
@@ -708,6 +767,7 @@ export class StreamingAudioPlayer {
     }
 
     this.emitQueueUpdate();
+    this.armTicker();
     if (!this.userPaused) {
       if (this.useWebAudio) {
         this.setState('playing');
@@ -717,6 +777,21 @@ export class StreamingAudioPlayer {
         this.setState('playing');
         await this.processQueueElement();
       }
+    }
+  }
+
+  releaseElementAudio() {
+    if (this.activeAudio) {
+      try {
+        this.activeAudio.onended = this.activeAudio.onerror = this.activeAudio.ontimeupdate = null;
+        this.activeAudio.pause();
+        this.activeAudio.src = "";
+      } catch {}
+      this.activeAudio = null;
+    }
+    if (this.activeAudioUrl) {
+      try { URL.revokeObjectURL(this.activeAudioUrl); } catch {}
+      this.activeAudioUrl = null;
     }
   }
 

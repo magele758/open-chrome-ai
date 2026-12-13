@@ -9,6 +9,9 @@ export const AUDIO_STORAGE_BITRATE = 32000;
 const OPUS_RATE = 48000;
 const OPUS_FRAME = 960; // 20 ms @ 48 kHz
 const DEFAULT_OPUS_PRESKIP = 312;
+const MAX_OPUS_ENCODE_QUEUE = 32;
+const OPUS_DEQUEUE_FALLBACK_MS = 16;
+const opusSupportByEncoder = new WeakMap();
 
 function toBytes(bytes) {
   if (!bytes) return null;
@@ -40,23 +43,25 @@ export function isValidAudioHeader(bytes) {
 }
 
 /**
- * Stricter container integrity check for full audio buffers before discarding fallbacks:
- * - WAV must contain an intact `data` chunk whose bytes actually fit within `view.byteLength`.
+ * Container integrity check before discarding fallbacks. Pass the original byte length when
+ * validating a prefix of an audio buffer.
+ * - WAV must contain a `data` chunk whose declared bytes fit within the original length.
  * - Ogg must contain a valid initial page header whose segment table + body fit in `view.byteLength`.
  * - WebM must carry EBML magic and > 44 bytes.
  */
-export function isPlayableAudioBuffer(bytes) {
+export function isPlayableAudioBuffer(bytes, fullByteLength) {
   const view = toBytes(bytes);
   if (!view || view.byteLength < 44) return false;
   if (isWavHeader(view)) {
     const dv = new DataView(view.buffer, view.byteOffset, view.byteLength);
+    const byteLength = fullByteLength ?? view.byteLength;
     let hasFmt = false;
     let dataSize = 0;
     for (let i = 12; i + 8 <= view.byteLength; ) {
       const tag = String.fromCharCode(view[i], view[i + 1], view[i + 2], view[i + 3]);
       const chunkSize = dv.getUint32(i + 4, true);
       const chunkEnd = i + 8 + chunkSize;
-      if (chunkEnd > view.byteLength) return false;
+      if (chunkEnd > byteLength) return false;
       if (tag === "fmt ") hasFmt = chunkSize >= 16;
       else if (tag === "data") dataSize = chunkSize;
       i = chunkEnd + (chunkSize % 2);
@@ -269,7 +274,42 @@ async function decodePcm(origBuffer) {
   }
 }
 
-async function encodeOpusPackets(samples, sampleRate, bitrate) {
+function opusEncoderConfig(bitrate) {
+  return { codec: "opus", sampleRate: OPUS_RATE, numberOfChannels: 1, bitrate, opus: { frameDuration: 20000 } };
+}
+
+function supportsOpus(AudioEncoder, bitrate) {
+  if (typeof AudioEncoder !== "function" || typeof globalThis.AudioData !== "function") return false;
+  let byBitrate = opusSupportByEncoder.get(AudioEncoder);
+  if (!byBitrate) {
+    byBitrate = new Map();
+    opusSupportByEncoder.set(AudioEncoder, byBitrate);
+  }
+  const probe = AudioEncoder.isConfigSupported;
+  let entry = byBitrate.get(bitrate);
+  if (!entry || entry.probe !== probe) {
+    const support = Promise.resolve()
+      .then(() => probe.call(AudioEncoder, opusEncoderConfig(bitrate)))
+      .then(result => Boolean(result?.supported), () => false);
+    entry = { probe, support };
+    byBitrate.set(bitrate, entry);
+  }
+  return entry.support;
+}
+
+function waitForEncoderDequeue(encoder) {
+  return new Promise(resolve => {
+    const resume = () => {
+      clearTimeout(timer);
+      encoder.removeEventListener?.("dequeue", resume);
+      resolve();
+    };
+    const timer = setTimeout(resume, OPUS_DEQUEUE_FALLBACK_MS);
+    encoder.addEventListener?.("dequeue", resume, { once: true });
+  });
+}
+
+async function encodeOpusPackets(samples, sampleRate, bitrate, AudioEncoder, AudioData) {
   const total48 = Math.max(1, Math.round(samples.length * OPUS_RATE / sampleRate));
   // Feed trailing silence >= Opus lookahead pre_skip so the last samples are flushed out
   // of the encoder before EOS and preSkip + total48 fits within packets.length * OPUS_FRAME.
@@ -278,7 +318,7 @@ async function encodeOpusPackets(samples, sampleRate, bitrate) {
   const packets = [];
   let failure = null;
   let preSkip;
-  const encoder = new globalThis.AudioEncoder({
+  const encoder = new AudioEncoder({
     output(chunk, meta) {
       const data = new Uint8Array(chunk.byteLength);
       chunk.copyTo(data);
@@ -292,7 +332,7 @@ async function encodeOpusPackets(samples, sampleRate, bitrate) {
     error(error) { failure = error; },
   });
   try {
-    encoder.configure({ codec: "opus", sampleRate: OPUS_RATE, numberOfChannels: 1, bitrate, opus: { frameDuration: 20000 } });
+    encoder.configure(opusEncoderConfig(bitrate));
     const frame = new Float32Array(OPUS_FRAME);
     for (let f = 0; f < frameCount && !failure; f += 1) {
       // Linear-interpolating resampler producing one 48 kHz frame at a time.
@@ -304,13 +344,18 @@ async function encodeOpusPackets(samples, sampleRate, bitrate) {
         const frac = pos - i0;
         frame[n] = samples[i0] * (1 - frac) + samples[i1] * frac;
       }
-      const data = new globalThis.AudioData({
+      const data = new AudioData({
         format: "f32", sampleRate: OPUS_RATE, numberOfFrames: OPUS_FRAME, numberOfChannels: 1,
         timestamp: f * 20000, data: frame,
       });
-      encoder.encode(data);
-      data.close();
-      if (encoder.encodeQueueSize > 32) await new Promise(resolve => setTimeout(resolve, 0));
+      try {
+        encoder.encode(data);
+      } finally {
+        data.close();
+      }
+      while (encoder.encodeQueueSize > MAX_OPUS_ENCODE_QUEUE && !failure && encoder.state !== "closed") {
+        await waitForEncoderDequeue(encoder);
+      }
     }
     await encoder.flush();
   } finally {
@@ -324,6 +369,31 @@ function sniffMime(view) {
   if (isOggHeader(view)) return "audio/ogg";
   if (isWebmHeader(view)) return "audio/webm";
   return "audio/wav";
+}
+
+/**
+ * Encodes mono float PCM directly to storage-ready Ogg/Opus, or returns null on failure.
+ * The caller can compare the encoded size against its source bytes.
+ * @returns {Promise<{ buffer: ArrayBuffer, mime: string, compressed: true }|null>}
+ */
+export async function encodePcmForStorage(samples, sampleRate, { bitrate = AUDIO_STORAGE_BITRATE } = {}) {
+  if (!samples?.length || !Number.isFinite(sampleRate) || sampleRate <= 0) return null;
+  try {
+    const { AudioEncoder, AudioData } = globalThis;
+    if (!await supportsOpus(AudioEncoder, bitrate)) return null;
+    const { packets, preSkip, total48 } = await encodeOpusPackets(samples, sampleRate, bitrate, AudioEncoder, AudioData);
+    if (!packets.length) return null;
+    const buffer = muxOpusPacketsToOgg(packets, {
+      sampleRate: OPUS_RATE, channels: 1, frameSamples: OPUS_FRAME, preSkip: preSkip ?? DEFAULT_OPUS_PRESKIP,
+      totalSamples: total48,
+    });
+    if (buffer.byteLength > 44 && isValidAudioHeader(buffer)) {
+      return { buffer, mime: "audio/ogg; codecs=opus", compressed: true };
+    }
+  } catch {
+    // Let the caller keep the original audio.
+  }
+  return null;
 }
 
 /**
@@ -345,21 +415,11 @@ export async function encodeAudioForStorage(blob, { bitrate = AUDIO_STORAGE_BITR
     if (isValidAudioHeader(head) && !isWavHeader(head)) {
       return { buffer: origBuffer, mime: declared || sniffMime(head), compressed: true };
     }
-    if (typeof globalThis.AudioEncoder !== "function" || typeof globalThis.AudioData !== "function") return fallback;
-    const support = await globalThis.AudioEncoder.isConfigSupported({
-      codec: "opus", sampleRate: OPUS_RATE, numberOfChannels: 1, bitrate, opus: { frameDuration: 20000 },
-    });
-    if (!support?.supported) return fallback;
+    if (!await supportsOpus(globalThis.AudioEncoder, bitrate)) return fallback;
     const pcm = await decodePcm(origBuffer);
-    if (!pcm?.samples?.length || !(pcm.sampleRate > 0)) return fallback;
-    const { packets, preSkip, total48 } = await encodeOpusPackets(pcm.samples, pcm.sampleRate, bitrate);
-    if (!packets.length) return fallback;
-    const buffer = muxOpusPacketsToOgg(packets, {
-      sampleRate: OPUS_RATE, channels: 1, frameSamples: OPUS_FRAME, preSkip: preSkip ?? 312, totalSamples: total48,
-    });
-    if (buffer.byteLength > 44 && buffer.byteLength < origBuffer.byteLength && isValidAudioHeader(buffer)) {
-      return { buffer, mime: "audio/ogg; codecs=opus", compressed: true };
-    }
+    if (!pcm) return fallback;
+    const encoded = await encodePcmForStorage(pcm.samples, pcm.sampleRate, { bitrate });
+    if (encoded && encoded.buffer.byteLength < origBuffer.byteLength) return encoded;
   } catch {
     // fall through to the uncompressed original
   }

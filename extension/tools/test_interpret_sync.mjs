@@ -9,10 +9,12 @@ import {
   chooseSettingsSyncAction,
   decodeRecordFromWire,
   encodeRecordForWire,
+  hasSyncableChange,
   installInterpretSync,
   isSyncableIdbKey,
   joinBase64Chunks,
   mergeSharedSettings,
+  notifySyncChange,
   splitUint8Chunks,
 } from "../lib/interpret-sync.js";
 
@@ -407,4 +409,39 @@ test("captions and voice reference sync; legacy audio, archive, and queue keys a
   assert.equal((await idbGet("pl.media.archive.yt:keep")).audio, "STAY");
   assert.equal((await idbGet("dub-v2:video:x:0")).audio, "STAY");
   assert.equal((await idbGet("dub-queue:yt:keep")).status, "queued");
+});
+
+test("local-only change notices exit before reading sync state or messaging", async () => {
+  assert.equal(hasSyncableChange({ kind: "idb", key: "dub-queue:yt:a" }), false);
+  assert.equal(hasSyncableChange({ kind: "idbBatch", keys: ["dub-queue:yt:a", "pl.media.archive.yt:a"] }), false);
+  assert.equal(hasSyncableChange({ kind: "idbDelete", keys: ["dub-queue:yt:a", "pl.media.info.yt:a"] }), false);
+  assert.equal(hasSyncableChange({ kind: "clearVideoDubCache", keys: ["x"] }), false);
+  assert.equal(hasSyncableChange({ kind: "idb", key: "pl.asr.item.cap" }), true);
+  assert.equal(hasSyncableChange({ kind: "idbDelete", keys: ["dub-queue:yt:a", "pl.asr.item.cap"] }), true);
+  assert.equal(hasSyncableChange({ kind: "ttsRef", updatedAt: 1 }), true);
+
+  const previous = globalThis.chrome;
+  const sent = [];
+  globalThis.chrome = { runtime: { sendMessage: async (msg) => { sent.push(msg); } } };
+  try {
+    notifySyncChange({ kind: "idb", key: "dub-queue:yt:a" });
+    notifySyncChange({ kind: "idbDelete", keys: ["dub-queue:yt:a", "pl.media.archive.yt:a"], deletedAt: 1 });
+    assert.deepEqual(sent, [], "queue and archive writes send no sync notice");
+    notifySyncChange({ kind: "idb", key: "pl.asr.item.cap" });
+    assert.deepEqual(sent.map((m) => m.key), ["pl.asr.item.cap"]);
+  } finally {
+    globalThis.chrome = previous;
+  }
+
+  installMemoryIndexedDB();
+  const bus = makeExtensionBus();
+  const pagelensChrome = bus.createChrome(PAGELENS_EXTENSION_ID, {});
+  installInterpretSync({ role: "pagelens", chromeApi: pagelensChrome });
+  const get = pagelensChrome.storage.local.get;
+  let reads = 0;
+  pagelensChrome.storage.local.get = async (keys) => { reads++; return get(keys); };
+  await pagelensChrome.runtime.sendMessage({ type: SYNC_NOTIFY_MSG, kind: "idb", key: "dub-queue:yt:a" });
+  await pagelensChrome.runtime.sendMessage({ type: SYNC_NOTIFY_MSG, kind: "idbBatch", keys: ["dub-queue:yt:a"] });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(reads, 0, "non-syncable notices skip readSyncState");
 });

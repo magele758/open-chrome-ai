@@ -49,6 +49,26 @@ compactController.setAudioProviders({
   }
 });
 
+let remoteRenderFrame = 0;
+
+function scheduleRemoteRender(event) {
+  const coalesce = typeof requestAnimationFrame === "function"
+    && (event?.type === "status" || event?.type === "generation_progress" || event?.type === "progress");
+  if (!coalesce) {
+    if (remoteRenderFrame && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(remoteRenderFrame);
+      remoteRenderFrame = 0;
+    }
+    renderContext();
+    return;
+  }
+  if (remoteRenderFrame) return;
+  remoteRenderFrame = requestAnimationFrame(() => {
+    remoteRenderFrame = 0;
+    renderContext();
+  });
+}
+
 function trackInterpretFeedback(event, taskState) {
   const tabId = event?.tabId ?? taskState?.tabId ?? state.mediaTab?.id ?? state.tab?.id;
   if (tabId == null) return;
@@ -73,7 +93,7 @@ function trackInterpretFeedback(event, taskState) {
 interpretController.subscribe((event, taskState) => {
   trackInterpretFeedback(event, taskState);
   if (taskState?.tabId && state.mediaTab?.id && taskState.tabId !== state.mediaTab.id) {
-    renderContext();
+    scheduleRemoteRender(event);
     return;
   }
   if (taskState?.tabId && !state.mediaTab) {
@@ -89,7 +109,7 @@ interpretController.subscribe((event, taskState) => {
     taskState.hint = `已复用 ${event.reused} 段 · 新生成 ${event.generated} 段`;
   }
   if (taskState?.status === "running") state.originalAudioOn = taskState.originalAudioOn;
-  renderContext();
+  scheduleRemoteRender(event);
 });
 
 compactController.subscribe((event, taskState) => {
@@ -162,6 +182,8 @@ compactController.subscribe((event, taskState) => {
 let dubPlayerAudio = null;
 let dubPlayerBlobUrl = null;
 let dubPlayerTimer = null;
+let dubPlayGeneration = 0;
+let dubSyncInFlight = false;
 
 let compactPlayerAudio = null;
 let compactPlayerBlobUrl = null;
@@ -451,8 +473,10 @@ async function startCompactArchivePlayback(audioBlob, archive) {
           const src = $("cp-src");
           if (live && zh && src) {
             live.classList.remove("hidden");
-            zh.textContent = activeCue.zh || "";
-            src.textContent = activeCue.src || "";
+            const nextZh = activeCue.zh || "";
+            const nextSrc = activeCue.src || "";
+            if (zh.textContent !== nextZh) zh.textContent = nextZh;
+            if (src.textContent !== nextSrc) src.textContent = nextSrc;
           }
         }
       }
@@ -721,7 +745,10 @@ async function generateFullCompactAudio() {
 }
 
 function stopDubPlayback() {
+  dubPlayGeneration += 1;
+  dubSyncInFlight = false;
   if (dubPlayerTimer) {
+    clearTimeout(dubPlayerTimer);
     clearInterval(dubPlayerTimer);
     dubPlayerTimer = null;
   }
@@ -800,19 +827,35 @@ async function toggleDubPlayback() {
       if (!mapped) stopDubPlayback();
     };
 
-    if (dubPlayerTimer) clearInterval(dubPlayerTimer);
-    dubPlayerTimer = setInterval(async () => {
-      if (!state.dubPlaying || !dubPlayerAudio) {
-        if (dubPlayerTimer) clearInterval(dubPlayerTimer);
-        dubPlayerTimer = null;
-        return;
-      }
+    if (dubPlayerTimer) {
+      clearTimeout(dubPlayerTimer);
+      clearInterval(dubPlayerTimer);
+      dubPlayerTimer = null;
+    }
+    const generation = dubPlayGeneration;
+    const scheduleDubPoll = (delay) => {
+      if (generation !== dubPlayGeneration) return;
+      dubPlayerTimer = setTimeout(() => { void pollDub(); }, delay);
+    };
+    const pollDub = async () => {
+      dubPlayerTimer = null;
+      if (generation !== dubPlayGeneration || !state.dubPlaying || !dubPlayerAudio) return;
+      if (dubSyncInFlight) return;
+      dubSyncInFlight = true;
+      let nextDelay = 500;
+      let keepGoing = true;
       try {
         const liveSt = await injectVideo(tabId, "state");
+        if (generation !== dubPlayGeneration || !state.dubPlaying || !dubPlayerAudio) {
+          keepGoing = false;
+          return;
+        }
         if (!liveSt?.ok || liveSt.ended) {
+          keepGoing = false;
           stopDubPlayback();
           return;
         }
+        nextDelay = liveSt.paused ? 1000 : 500;
         if (mapped) {
           const live = mapAt(Number(liveSt.currentTime) || 0);
           dubPlayerAudio.playbackRate = (Number(liveSt.playbackRate) || 1) * (live.speedScale || 1);
@@ -839,9 +882,16 @@ async function toggleDubPlayback() {
           dubPlayerAudio.currentTime = Number(liveSt.currentTime) || 0;
         }
       } catch {
-        stopDubPlayback();
+        keepGoing = false;
+        if (generation === dubPlayGeneration) stopDubPlayback();
+      } finally {
+        dubSyncInFlight = false;
+        if (keepGoing && generation === dubPlayGeneration && state.dubPlaying && dubPlayerAudio) {
+          scheduleDubPoll(nextDelay);
+        }
       }
-    }, 500);
+    };
+    scheduleDubPoll(500);
 
   } catch (err) {
     stopDubPlayback();

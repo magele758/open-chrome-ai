@@ -4,49 +4,16 @@
  * Protocol: 4-byte native-endian length + UTF-8 JSON. Logs go to stderr only.
  */
 
-import { writeLearningClip } from "./learn-clip.mjs";
-import { handleSavedTabGroups } from "./saved-tab-groups.mjs";
-import { appendEventBatch } from "./event-log.mjs";
-import { draftPort } from "./mx-draft-port.mjs";
-import { spawn } from "node:child_process";
-import crypto from "node:crypto";
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { MAX_PORT_MESSAGE_BYTES, SOCKET_PROTOCOL, connectGateway, createBroker, defaultSocketPath } from "./gateway.mjs";
-import { createBinResolver } from "./hubs/bin-resolver.mjs";
-import { assertWithinNativeFrame, createPayloadStore } from "./hubs/payload-store.mjs";
-import { createHubRegistry } from "./hubs/registry.mjs";
-import {
-  HUB_ERROR_CODES,
-  HUB_PROTOCOL,
-  HubError,
-  MAX_NATIVE_FRAME_BYTES,
-  isValidProfileMarker,
-  serializeHubError,
-  utf8ByteLength,
-} from "./hubs/types.mjs";
-import { shellPolicyBlock } from "../extension/lib/agent/shell-policy.js";
-import { loadProductDirectory, readProductSizeChartChunk } from "./product-directory.mjs";
-import { pickProductDirectory } from "./product-directory-picker.mjs";
-import {
-  detectImageMagic,
-  expandUserPath,
-  fileExt,
-  IMAGE_FILE_EXT,
-  isSkillFile,
-  looksAbsolutePath,
-  MAX_FS_IMAGE_BYTES,
-  MAX_FS_TEXT,
-  MAX_SKILL_COUNT,
-  MAX_SKILL_DEPTH,
-  parseSkillMeta,
-  SKILL_META_HEAD,
-  shouldSkipDir,
-  splitRelParts,
-  TEXT_FILE_EXT,
-} from "../extension/lib/fs-path.js";
+import { appendEventBatch } from "./event-log.mjs";
+
+// Node 22's synchronous ESM loader lets these public helpers load their dependencies on demand.
+const require = createRequire(import.meta.url);
+const MAX_NATIVE_FRAME_BYTES = 1024 * 1024;
 
 export const HOST_NAME = "com.pagelens.host";
 export const HOST_VERSION = "1.4.0";
@@ -105,22 +72,24 @@ function loginShell() {
   return { bin: sh, args: ["-lc"] };
 }
 
-export function execCommand({ command, cwd, timeoutMs } = {}) {
+export async function execCommand({ command, cwd, timeoutMs } = {}) {
   const cmd = String(command || "").trim();
-  if (!cmd) return Promise.resolve({ ok: false, error: "command 不能为空。" });
-  if (cmd.length > MAX_COMMAND) return Promise.resolve({ ok: false, error: "command 过长。" });
+  if (!cmd) return { ok: false, error: "command 不能为空。" };
+  if (cmd.length > MAX_COMMAND) return { ok: false, error: "command 过长。" };
+  const { shellPolicyBlock } = await import("../extension/lib/agent/shell-policy.js");
   const blocked = shellPolicyBlock(cmd);
-  if (blocked) return Promise.resolve({ ok: false, error: blocked });
+  if (blocked) return { ok: false, error: blocked };
 
   let workdir;
   try {
     workdir = resolveCwd(cwd);
   } catch (err) {
-    return Promise.resolve({ ok: false, error: err.message || String(err) });
+    return { ok: false, error: err.message || String(err) };
   }
 
   const timeout = resolveTimeout(timeoutMs);
   const shell = loginShell();
+  const { spawn } = await import("node:child_process");
   const started = Date.now();
 
   return new Promise((resolve) => {
@@ -185,6 +154,7 @@ export function execCommand({ command, cwd, timeoutMs } = {}) {
 }
 
 function resolveAbs(raw) {
+  const { expandUserPath, looksAbsolutePath } = require("../extension/lib/fs-path.js");
   const expanded = expandUserPath(raw, os.homedir());
   if (!expanded) throw new Error("路径不能为空。");
   if (expanded.includes("\0")) throw new Error("路径不合法。");
@@ -197,6 +167,7 @@ function resolveAbs(raw) {
 }
 
 export function safeJoinRoot(root, rel) {
+  const { splitRelParts } = require("../extension/lib/fs-path.js");
   const base = resolveAbs(root);
   const parts = String(rel || "").trim() ? splitRelParts(rel) : [];
   const abs = path.resolve(base, ...parts);
@@ -253,7 +224,7 @@ function sortEntries(entries) {
   return entries;
 }
 
-function readFileHead(filePath, max = SKILL_META_HEAD) {
+function readFileHead(filePath, max) {
   const fd = fs.openSync(filePath, "r");
   try {
     const buf = Buffer.alloc(max);
@@ -264,7 +235,8 @@ function readFileHead(filePath, max = SKILL_META_HEAD) {
   }
 }
 
-function scanSkillTreeFromPath(root, { maxSkills = MAX_SKILL_COUNT, maxDepth = MAX_SKILL_DEPTH } = {}) {
+function scanSkillTreeFromPath(root, { maxSkills, maxDepth }) {
+  const { isSkillFile, parseSkillMeta, SKILL_META_HEAD, shouldSkipDir } = require("../extension/lib/fs-path.js");
   const files = [];
   let truncated = false;
 
@@ -293,7 +265,7 @@ function scanSkillTreeFromPath(root, { maxSkills = MAX_SKILL_COUNT, maxDepth = M
       const rel = prefix ? `${prefix}/${name}` : name;
       let text = "";
       try {
-        text = readFileHead(path.join(dir, name));
+        text = readFileHead(path.join(dir, name), SKILL_META_HEAD);
       } catch {
         continue;
       }
@@ -310,12 +282,12 @@ function scanSkillTreeFromPath(root, { maxSkills = MAX_SKILL_COUNT, maxDepth = M
   return { files, truncated };
 }
 
-function decodeImageBase64(raw) {
+function decodeImageBase64(raw, maxBytes) {
   if (typeof raw !== "string") throw new Error("base64 必须是字符串。");
   const s = raw.trim();
   if (!s) throw new Error("base64 不能为空。");
-  const maxChars = Math.ceil(MAX_FS_IMAGE_BYTES / 3) * 4;
-  if (s.length > maxChars) throw new Error(`图片太大（>${MAX_FS_IMAGE_BYTES} 字节）。`);
+  const maxChars = Math.ceil(maxBytes / 3) * 4;
+  if (s.length > maxChars) throw new Error(`图片太大（>${maxBytes} 字节）。`);
   if (s.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(s)) throw new Error("base64 不合法。");
   const buf = Buffer.from(s, "base64");
   if (!buf.length || buf.toString("base64") !== s) throw new Error("base64 不合法。");
@@ -329,7 +301,7 @@ function imageMagicForExt(ext) {
 }
 
 function productDirectoryResponse(directory) {
-  if (Buffer.byteLength(JSON.stringify(directory), "utf8") > MAX_PORT_MESSAGE_BYTES) {
+  if (Buffer.byteLength(JSON.stringify(directory), "utf8") > MAX_NATIVE_FRAME_BYTES) {
     return { ok: false, error: "商品目录资料超过 Chrome 单次读取上限，请分成较小的目录读取。" };
   }
   return directory;
@@ -341,16 +313,22 @@ export function handleFs(req) {
   try {
     if (action === "loadProductDirectory") {
       if (agentScope) return { ok: false, op: "fs", action, error: "请在 PageLens 中手动选择商品目录。" };
+      const { loadProductDirectory } = require("./product-directory.mjs");
       return productDirectoryResponse(loadProductDirectory(resolveAbs(req.path)));
     }
     if (action === "readProductSizeChartChunk") {
       if (agentScope) return { ok: false, op: "fs", action, error: "请在 PageLens 中手动选择商品目录。" };
+      const { readProductSizeChartChunk } = require("./product-directory.mjs");
       const { folder, expectedPath, offset, revision, asset } = req;
       return readProductSizeChartChunk({ root: resolveAbs(req.root), folder, expectedPath, offset, revision, asset });
     }
     if (agentScope && ["writeText", "writeBytes", "deleteFile", "ensureDir", "claimInboxJob"].includes(action)) {
       return { ok: false, op: "fs", action, error: "已拦截：agent 不能通过此接口写文件。" };
     }
+    const {
+      detectImageMagic, fileExt, IMAGE_FILE_EXT, MAX_FS_IMAGE_BYTES, MAX_FS_TEXT,
+      MAX_SKILL_COUNT, MAX_SKILL_DEPTH, splitRelParts, TEXT_FILE_EXT,
+    } = require("../extension/lib/fs-path.js");
     if (action === "stat") {
       const abs = resolveAbs(req.path);
       if (!fs.existsSync(abs)) return { ok: false, op: "fs", action, error: `路径不存在：${abs}` };
@@ -471,7 +449,7 @@ export function handleFs(req) {
       }
       let buf;
       try {
-        buf = decodeImageBase64(req.base64);
+        buf = decodeImageBase64(req.base64, MAX_FS_IMAGE_BYTES);
       } catch (err) {
         return { ok: false, op: "fs", action, error: err.message || String(err) };
       }
@@ -540,15 +518,26 @@ export function handleFs(req) {
   }
 }
 
-let defaultHubRegistry = null;
+async function loadHubRegistry({ payloadStore, binResolver, tasksDir } = {}) {
+  const [{ createHubRegistry }, { createPayloadStore }, { createBinResolver }] = await Promise.all([
+    import("./hubs/registry.mjs"),
+    import("./hubs/payload-store.mjs"),
+    import("./hubs/bin-resolver.mjs"),
+  ]);
+  return createHubRegistry({
+    payloadStore: payloadStore || createPayloadStore(),
+    binResolver: binResolver || createBinResolver(),
+    tasksDir,
+  });
+}
+
+let defaultHubRegistry;
 
 function getDefaultHubRegistry() {
-  if (!defaultHubRegistry) {
-    defaultHubRegistry = createHubRegistry({
-      payloadStore: createPayloadStore(),
-      binResolver: createBinResolver(),
-    });
-  }
+  defaultHubRegistry ||= loadHubRegistry().catch((error) => {
+    defaultHubRegistry = null;
+    throw error;
+  });
   return defaultHubRegistry;
 }
 
@@ -558,16 +547,14 @@ function getDefaultHubRegistry() {
  * if still >= 1 MiB (or no store), returns a clean PAYLOAD_TOO_LARGE error frame.
  */
 export function prepareOutboundHubFrame(frame, payloadStore) {
-  try {
-    assertWithinNativeFrame(frame, MAX_NATIVE_FRAME_BYTES);
-    return frame;
-  } catch (err) {
-    if (!(err instanceof HubError) || err.code !== HUB_ERROR_CODES.PAYLOAD_TOO_LARGE) {
-      throw err;
-    }
-  }
+  const json = JSON.stringify(frame);
+  if (typeof json === "string" && Buffer.byteLength(json, "utf8") < MAX_NATIVE_FRAME_BYTES) return frame;
+
+  const { HUB_ERROR_CODES, HubError, serializeHubError, utf8ByteLength } = require("./hubs/types.mjs");
+  if (typeof json !== "string") throw new HubError(HUB_ERROR_CODES.BAD_ARGS, "Frame is not JSON-serializable");
 
   if (payloadStore && frame && typeof frame === "object") {
+    const { assertWithinNativeFrame } = require("./hubs/payload-store.mjs");
     try {
       if (frame.type === "hub.result" && frame.ok) {
         const payloadRef = payloadStore.put(JSON.stringify(frame.result), { mime: "application/json" });
@@ -655,19 +642,26 @@ export function prepareOutboundHubFrame(frame, payloadStore) {
   };
 }
 
-export async function handleRequest(req, { pickDirectory = pickProductDirectory, hubRegistry } = {}) {
+export async function handleRequest(req, { pickDirectory, hubRegistry } = {}) {
   const op = String(req?.op || "").trim();
-  if (op === "learn_clip") return writeLearningClip(req.clip);
-  if (op === "saved_tab_groups") return handleSavedTabGroups(req);
+  if (op === "learn_clip") {
+    const { writeLearningClip } = await import("./learn-clip.mjs");
+    return writeLearningClip(req.clip);
+  }
+  if (op === "saved_tab_groups") {
+    const { handleSavedTabGroups } = await import("./saved-tab-groups.mjs");
+    return handleSavedTabGroups(req);
+  }
   if (op === "events.append") return appendEventBatch(req);
   if (op === "hub") {
-    const registry = hubRegistry || getDefaultHubRegistry();
+    const { HUB_ERROR_CODES, HubError, serializeHubError } = await import("./hubs/types.mjs");
     const method = String(req.method || req.action || "").trim();
     const profileMarker = req.profileMarker || "default";
     try {
       if (!method) {
         throw new HubError(HUB_ERROR_CODES.BAD_ARGS, "hub method is required");
       }
+      const registry = hubRegistry || await getDefaultHubRegistry();
       const result =
         method === "reconcile" || method === "hub.reconcile"
           ? await registry.reconcile({ profileMarker, cursors: req.cursors || req.args?.cursors || {} })
@@ -702,11 +696,15 @@ export async function handleRequest(req, { pickDirectory = pickProductDirectory,
   if (op === "chooseProductDirectory") {
     if (req.scope === "agent") return { ok: false, error: "请在 PageLens 中手动选择商品目录。" };
     try {
-      const selected = await pickDirectory();
+      const pick = pickDirectory === undefined
+        ? (await import("./product-directory-picker.mjs")).pickProductDirectory
+        : pickDirectory;
+      const selected = await pick();
       if (selected === null) return { ok: true, cancelled: true };
       if (typeof selected !== "string" || !path.isAbsolute(selected) || /[\0\r\n]/u.test(selected)) {
         return { ok: false, error: "系统返回了无效的商品目录。" };
       }
+      const { loadProductDirectory } = await import("./product-directory.mjs");
       return productDirectoryResponse({ ...loadProductDirectory(selected), directoryName: path.basename(selected) });
     } catch (error) {
       return { ok: false, error: error?.code === "ENOENT" ? "所选目录已不存在，请重新选择。" : error.message };
@@ -1015,9 +1013,9 @@ export function eventNotifications(event, { logLevel = "info", custom = false } 
  */
 export function createGatewayMcpHandler({
   token,
-  socketPath = defaultSocketPath(),
+  socketPath,
   agentName = "",
-  connect = connectGateway,
+  connect,
   connectTimeoutMs = 5000,
   notify = () => {},
 } = {}) {
@@ -1033,7 +1031,16 @@ export function createGatewayMcpHandler({
 
   async function ensure() {
     if (client && !client.closed) return client;
-    connecting ||= connect({ socketPath, token, agentName: agentName || clientName || "mcp", timeoutMs: connectTimeoutMs, onEvent })
+    connecting ||= (async () => {
+      const { connectGateway, defaultSocketPath } = await import("./gateway.mjs");
+      return (connect === undefined ? connectGateway : connect)({
+        socketPath: socketPath === undefined ? defaultSocketPath() : socketPath,
+        token,
+        agentName: agentName || clientName || "mcp",
+        timeoutMs: connectTimeoutMs,
+        onEvent,
+      });
+    })()
       .then((c) => {
         client = c;
         return c;
@@ -1098,7 +1105,8 @@ export function createGatewayMcpHandler({
       }
       let res;
       try {
-        res = await c.call({ id: `mcp-${crypto.randomUUID()}`, tool: name, args });
+        const { randomUUID } = await import("node:crypto");
+        res = await c.call({ id: `mcp-${randomUUID()}`, tool: name, args });
       } catch (err) {
         return { jsonrpc: "2.0", id, result: mcpText(err?.message || String(err), true) };
       }
@@ -1115,6 +1123,7 @@ export function resolveMcpToken({ argv = process.argv, env = process.env, home =
   if (i >= 0) {
     const raw = String(argv[i + 1] || "").trim();
     if (!raw) throw new Error("--token-file 需要路径。");
+    const { expandUserPath } = require("../extension/lib/fs-path.js");
     const file = expandUserPath(raw, home);
     return { token: fs.readFileSync(file, "utf8").trim(), source: file };
   }
@@ -1164,8 +1173,8 @@ function writeReply(obj) {
  */
 export function createHostMessageHandler({
   write,
-  socketPath = defaultSocketPath(),
-  makeBroker = createBroker,
+  socketPath,
+  makeBroker,
   log = () => {},
   hubRegistry,
   payloadStore,
@@ -1175,23 +1184,24 @@ export function createHostMessageHandler({
   let broker = null;
   let starting = null;
   let registryInstance = hubRegistry || null;
+  let loadingRegistry;
   const ownsRegistry = !hubRegistry;
   const attachedProfiles = new Map();
   let activeProfileMarker = "default";
 
   function getHubRegistry() {
-    if (!registryInstance) {
-      const store = payloadStore || createPayloadStore();
-      const resolver = binResolver || createBinResolver();
-      registryInstance = createHubRegistry({ payloadStore: store, binResolver: resolver, tasksDir });
-    }
-    return registryInstance;
+    if (registryInstance) return registryInstance;
+    loadingRegistry ||= loadHubRegistry({ payloadStore, binResolver, tasksDir })
+      .then((registry) => { registryInstance = registry; return registry; })
+      .finally(() => { loadingRegistry = null; });
+    return loadingRegistry;
   }
 
   function safeWrite(obj) {
     if (obj?.type === "bridge.call") {
-      const bytes = utf8ByteLength(obj);
+      const bytes = Buffer.byteLength(JSON.stringify(obj), "utf8");
       if (bytes >= MAX_NATIVE_FRAME_BYTES) {
+        const { HUB_ERROR_CODES } = require("./hubs/types.mjs");
         broker?.handleExtensionMessage({
           type: "bridge.result",
           sessionId: obj.sessionId,
@@ -1219,14 +1229,20 @@ export function createHostMessageHandler({
     write(prepareOutboundHubFrame(obj, store));
   }
 
-  const draft = draftPort(safeWrite);
+  let draft;
+  let closed = false;
   let pendingRead;
   let inspecting = false;
 
   async function startBroker() {
     if (broker) return broker;
     starting ||= (async () => {
-      const b = makeBroker({ socketPath, post: safeWrite, log });
+      const { createBroker, defaultSocketPath } = await import("./gateway.mjs");
+      const b = (makeBroker === undefined ? createBroker : makeBroker)({
+        socketPath: socketPath === undefined ? defaultSocketPath() : socketPath,
+        post: safeWrite,
+        log,
+      });
       await b.start();
       broker = b;
       return b;
@@ -1239,11 +1255,15 @@ export function createHostMessageHandler({
   return {
     async onMessage(msg) {
       if (msg?.type === "mx.create" || msg?.type === "mx.repair" || msg?.type === "mx.seller") {
-        try { safeWrite({ type: "mx.done", ok: true, result: await draft.start(msg) }); }
-        catch (e) { safeWrite({ type: "mx.done", ok: false, error: e.message }); }
+        try {
+          const { draftPort } = await import("./mx-draft-port.mjs");
+          if (closed) throw Error("Draft port disconnected");
+          draft ||= draftPort(safeWrite);
+          safeWrite({ type: "mx.done", ok: true, result: await draft.start(msg) });
+        } catch (e) { safeWrite({ type: "mx.done", ok: false, error: e.message }); }
         return;
       }
-      if (msg?.type === "mx.tool_result") { draft.reply(msg); return; }
+      if (msg?.type === "mx.tool_result") { draft?.reply(msg); return; }
       if (msg?.type === "ptc.inspect_mx") {
         if (inspecting) return;
         inspecting = true;
@@ -1267,7 +1287,8 @@ export function createHostMessageHandler({
         return;
       }
       if (msg?.type === "hub.attach") {
-        const registry = getHubRegistry();
+        const { HUB_ERROR_CODES, HUB_PROTOCOL, HubError, isValidProfileMarker, serializeHubError } =
+          await import("./hubs/types.mjs");
         const protocol = msg.protocol ?? HUB_PROTOCOL;
         if (protocol !== HUB_PROTOCOL) {
           safeWrite({
@@ -1289,6 +1310,8 @@ export function createHostMessageHandler({
           });
           return;
         }
+        const registry = await getHubRegistry();
+        if (closed) return;
         const prevSink = attachedProfiles.get(marker);
         if (prevSink) {
           registry.detachTransport(marker, prevSink);
@@ -1327,24 +1350,15 @@ export function createHostMessageHandler({
         }
         return;
       }
-      if (msg?.type === "hub.reconcile") {
-        const registry = getHubRegistry();
+      if (msg?.type === "hub.reconcile" || msg?.type === "hub.call") {
+        const { serializeHubError } = await import("./hubs/types.mjs");
         const callId = msg.callId ?? null;
-        const marker = msg.profileMarker || activeProfileMarker || "default";
         try {
-          const result = await registry.reconcile({ profileMarker: marker, cursors: msg.cursors || {} });
-          safeWrite({ type: "hub.result", callId, ok: true, result });
-        } catch (err) {
-          safeWrite({ type: "hub.result", callId, ok: false, error: serializeHubError(err) });
-        }
-        return;
-      }
-      if (msg?.type === "hub.call") {
-        const registry = getHubRegistry();
-        const callId = msg.callId ?? null;
-        const marker = msg.profileMarker || activeProfileMarker || "default";
-        try {
-          const result = await registry.call(msg.method, msg.args || {}, { profileMarker: marker });
+          const registry = await getHubRegistry();
+          const marker = msg.profileMarker || activeProfileMarker || "default";
+          const result = msg.type === "hub.reconcile"
+            ? await registry.reconcile({ profileMarker: marker, cursors: msg.cursors || {} })
+            : await registry.call(msg.method, msg.args || {}, { profileMarker: marker });
           safeWrite({ type: "hub.result", callId, ok: true, result });
         } catch (err) {
           safeWrite({ type: "hub.result", callId, ok: false, error: serializeHubError(err) });
@@ -1353,7 +1367,7 @@ export function createHostMessageHandler({
       }
       if (msg?.type === "broker.start") {
         try {
-          const b = await startBroker();
+          const [b, { SOCKET_PROTOCOL }] = await Promise.all([startBroker(), import("./gateway.mjs")]);
           safeWrite({ type: "broker.ready", socketPath: b.socketPath, version: HOST_VERSION, protocol: SOCKET_PROTOCOL });
         } catch (err) {
           safeWrite({ type: "broker.error", error: err?.message || String(err) });
@@ -1362,8 +1376,9 @@ export function createHostMessageHandler({
       }
       if (typeof msg?.type === "string" && msg.type.startsWith("bridge.")) {
         if (msg.type === "bridge.result") {
-          const bytes = utf8ByteLength(msg);
+          const bytes = Buffer.byteLength(JSON.stringify(msg), "utf8");
           if (bytes >= MAX_NATIVE_FRAME_BYTES) {
+            const { HUB_ERROR_CODES } = await import("./hubs/types.mjs");
             broker?.handleExtensionMessage({
               type: "bridge.result",
               sessionId: msg.sessionId,
@@ -1389,15 +1404,17 @@ export function createHostMessageHandler({
         return;
       }
       try {
-        const opts = msg?.op === "hub" ? { hubRegistry: getHubRegistry() } : {};
+        const opts = msg?.op === "hub" ? { hubRegistry: await getHubRegistry() } : {};
         safeWrite(await handleRequest(msg, opts));
       } catch (err) {
         safeWrite({ ok: false, error: err.message || String(err) });
       }
     },
     async close() {
-      draft.close();
+      closed = true;
+      draft?.close();
       pendingRead?.reject(Error("Native port closed"));
+      await loadingRegistry?.catch(() => {});
       if (registryInstance) {
         for (const [marker, sink] of attachedProfiles.entries()) {
           try {

@@ -240,9 +240,23 @@ export function createUtilityDock({
       const showPause = mediaPlayback && !dub?.open;
       mediaPause.hidden = !showPause;
       mediaPause.classList.toggle("hidden", !showPause);
-      mediaPause.setAttribute("aria-label", mediaPaused ? "继续同传播放" : "暂停同传播放");
-      mediaPauseIcon?.setAttribute("href", mediaPaused ? "#i-play" : "#i-pause");
+      const pauseLabel = mediaPaused ? "继续同传播放" : "暂停同传播放";
+      const pauseHref = mediaPaused ? "#i-play" : "#i-pause";
+      if (mediaPause.getAttribute("aria-label") !== pauseLabel) mediaPause.setAttribute("aria-label", pauseLabel);
+      if (mediaPauseIcon && mediaPauseIcon.getAttribute("href") !== pauseHref) mediaPauseIcon.setAttribute("href", pauseHref);
     }
+  }
+
+  let dubSyncQueued = false;
+  function scheduleSyncDub() {
+    if (disposed || dubSyncQueued) return;
+    dubSyncQueued = true;
+    const flush = () => {
+      dubSyncQueued = false;
+      if (!disposed) syncDub();
+    };
+    if (typeof queueMicrotask === "function") queueMicrotask(flush);
+    else Promise.resolve().then(flush);
   }
 
   function syncMail() {
@@ -305,17 +319,17 @@ export function createUtilityDock({
 
   const textChanges = { childList: true, characterData: true, subtree: true };
   observe([savedGroups], syncSavedGroups, textChanges);
-  observe([queue], syncDub, {
+  observe([queue], scheduleSyncDub, {
     childList: true, subtree: true, attributes: true, attributeFilter: ["data-status"],
   });
-  observe([mediaZone], syncDub, {
+  observe([mediaZone], scheduleSyncDub, {
     attributes: true,
     attributeFilter: [
       "class", "data-media-available", "data-media-state", "data-media-active",
       "data-media-playback", "data-media-paused", "data-media-status-text", "data-video-article-status",
     ],
   });
-  observe([mediaTitle, mediaStatus], syncDub, textChanges);
+  observe([mediaTitle, mediaStatus], scheduleSyncDub, textChanges);
   observe([mailSummary, mailLog], syncMail, textChanges);
   observe([mail], syncMail, { attributes: true, attributeFilter: ["data-window-id"] });
   // Native toggle events are queued. Resolve competing open writes in DOM mutation order.

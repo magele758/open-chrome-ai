@@ -192,12 +192,12 @@ def probe(port, timeout=1.5):
         return False
 
 
-def run(job, args):
+def run(job, args, env=None):
     sanitize_tls_env()
     with LOCK:
         if job['cancel'].is_set():
             raise RuntimeError('已取消')
-        proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+        proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True, env=env)
         job['process'] = proc
     try:
         out, err = proc.communicate(timeout=3600)
@@ -751,7 +751,7 @@ def apply_extract_cache(job, target, root):
             and meta.get('part_seconds') == PART_SECONDS
             and all((target_cache_dir / f"part-{p['index']:05d}.wav").is_file() for p in cached_parts)
         ):
-            if not cached_subtitles:
+            if not cached_subtitles and meta.get('subtitles_checked_version') != SUBTITLE_VERSION:
                 try:
                     info = json.loads(run(job, downloader_args() + ['--skip-download', '--dump-single-json', '--', target]))
                     healed_subs = fetch_subtitles(job, target, info, root)
@@ -759,7 +759,8 @@ def apply_extract_cache(job, target, root):
                         cached_subtitles = healed_subs
                         meta['subtitles'] = healed_subs
                         meta['subtitles_version'] = SUBTITLE_VERSION
-                        meta_file.write_text(json.dumps(meta, ensure_ascii=False), encoding='utf-8')
+                    meta['subtitles_checked_version'] = SUBTITLE_VERSION
+                    meta_file.write_text(json.dumps(meta, ensure_ascii=False), encoding='utf-8')
                 except Exception:
                     pass
             for part in cached_parts:
@@ -866,7 +867,7 @@ def extract(job, url, media_url):
         if actual <= 0 or (expected and abs(actual - expected) > max(3, expected * .01)):
             raise RuntimeError('下载时长与完整视频不一致，已停止，未保存为完整文稿。')
         job['status'] = 'splitting'
-        run(job, [executable('ffmpeg'), '-nostdin', '-v', 'error', '-i', str(files[0]), '-vn', '-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le', '-f', 'segment', '-segment_time', str(PART_SECONDS), '-reset_timestamps', '1', str(root / 'part-%05d.wav')])
+        run(job, [executable('ffmpeg'), '-nostdin', '-v', 'error', '-threads', '1', '-i', str(files[0]), '-map', '0:a:0', '-vn', '-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le', '-f', 'segment', '-segment_time', str(PART_SECONDS), '-reset_timestamps', '1', str(root / 'part-%05d.wav')])
         parts, offset = [], 0
         for path in sorted(root.glob('part-*.wav')):
             length = duration(job, path)
@@ -893,6 +894,7 @@ def extract(job, url, media_url):
                 'cached_at': time.time(),
                 'subtitles': subtitles,
                 'subtitles_version': SUBTITLE_VERSION,
+                'subtitles_checked_version': SUBTITLE_VERSION,
             }
             (target_cache_dir / 'source.txt').write_text(f'{target}\n', encoding='utf-8')
             (target_cache_dir / 'meta.json').write_text(json.dumps(meta, ensure_ascii=False), encoding='utf-8')
@@ -1074,7 +1076,7 @@ def is_blank_image_file(path):
         return False
     try:
         proc = subprocess.run(
-            [binary, '-nostdin', '-v', 'error', '-i', str(path), '-vf', 'scale=32:18,format=gray', '-f', 'rawvideo', 'pipe:1'],
+            [binary, '-nostdin', '-v', 'error', '-threads', '1', '-i', str(path), '-frames:v', '1', '-vf', 'scale=32:18,format=gray', '-f', 'rawvideo', 'pipe:1'],
             check=False,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -1319,7 +1321,7 @@ def score_image_file(path):
         return None
     try:
         proc = subprocess.run(
-            [binary, '-nostdin', '-v', 'error', '-i', str(path), '-vf', 'scale=64:64,format=gray', '-f', 'rawvideo', 'pipe:1'],
+            [binary, '-nostdin', '-v', 'error', '-threads', '1', '-i', str(path), '-frames:v', '1', '-vf', 'scale=64:64,format=gray', '-f', 'rawvideo', 'pipe:1'],
             check=False,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -2211,7 +2213,11 @@ def analyze_job(job):
             if job['cancel'].is_set():
                 return
             output = Path(job['dir']) / 'analysis.json'
-            run(job, [sys.executable, str(Path(__file__).with_name('audio_analysis.py')), job['dir'], str(output)])
+            env = os.environ.copy()
+            thread_cap = os.environ.get('PAGELENS_ANALYSIS_THREADS', '2')
+            for key in ('OMP_NUM_THREADS', 'MKL_NUM_THREADS', 'OPENBLAS_NUM_THREADS', 'NUMEXPR_NUM_THREADS', 'VECLIB_MAXIMUM_THREADS'):
+                env.setdefault(key, thread_cap)
+            run(job, [sys.executable, str(Path(__file__).with_name('audio_analysis.py')), job['dir'], str(output)], env=env)
             job['analysis'] = json.loads(output.read_text(encoding='utf-8'))
             job['analysisStatus'] = 'ready'
     except Exception as exc:

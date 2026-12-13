@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { StreamingAudioPlayer } from '../lib/streaming-audio-player.js';
+import { StreamingAudioPlayer, getSharedAudioContext, setSharedAudioContext } from '../lib/streaming-audio-player.js';
 import { runPlannedInterpret } from '../lib/planned-interpret.js';
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -720,6 +720,113 @@ class MockAudioContext {
   assert.equal(player.state, 'stopped');
 
   console.log('  PASS: Pausing and stopping StreamingAudioPlayer ensures absolute silence and blocks background playback');
+}
+
+// TEST 10: Shared keepalive is refcounted and the 25ms ticker stops when idle
+{
+  class KeepAliveContext extends MockAudioContext {
+    constructor() {
+      super();
+      this.sampleRate = 8000;
+    }
+    createBuffer() {
+      return { duration: 1, sampleRate: this.sampleRate, numberOfChannels: 1 };
+    }
+  }
+  const liveLoops = (ctx) => ctx.sources.filter((src) => src.loop && src.stoppedAt < 0);
+
+  const ctx = new KeepAliveContext();
+  setSharedAudioContext(ctx);
+  assert.equal(getSharedAudioContext(), ctx);
+  assert.equal(liveLoops(ctx).length, 0, 'creating/resuming the shared context does not start a silent loop');
+
+  const player = new StreamingAudioPlayer({ AudioContextClass: function () { return new KeepAliveContext(); } });
+  await player.enqueue({ id: 'k1', blob: new Blob(['k1']), zh: '保活' });
+  assert.equal(player.audioContext, ctx);
+  assert.equal(liveLoops(ctx).length, 1, 'one silent loop while a player is active');
+  assert.equal(ctx.state, 'running');
+  assert.ok(player.timer, 'ticker is running while audio is scheduled');
+
+  const other = new KeepAliveContext();
+  const second = new StreamingAudioPlayer({ AudioContextClass: function () { return other; } });
+  await second.enqueue({ id: 'k2', blob: new Blob(['k2']), zh: '第二播放器' });
+  assert.equal(liveLoops(ctx).length, 1, 'two players share one silent loop');
+
+  await player.pause();
+  assert.equal(player.timer, null, 'ticker is cleared on pause');
+  assert.equal(ctx.state, 'running', 'shared context stays running while another player is active');
+  assert.equal(liveLoops(ctx).length, 1);
+
+  await second.pause();
+  assert.equal(second.timer, null);
+  assert.equal(liveLoops(ctx).length, 0, 'silent loop stops when every player pauses');
+  assert.equal(ctx.state, 'suspended', 'shared context suspends when every player pauses');
+
+  await player.play();
+  assert.ok(player.timer, 'ticker restarts on play');
+  assert.equal(ctx.state, 'running');
+  assert.equal(liveLoops(ctx).length, 1);
+
+  ctx.currentTime = 10;
+  player.tick();
+  assert.equal(player.timer, null, 'ticker is cleared when no segment remains scheduled');
+  assert.equal(player.scheduledItems.length, 0);
+  assert.equal(liveLoops(ctx).length, 1, 'waiting for the next segment still belongs to the active player');
+  await player.enqueue({ id: 'k3', blob: new Blob(['k3']), zh: '续播' });
+  assert.ok(player.timer, 'ticker restarts on enqueue');
+
+  player.closeStream();
+  ctx.currentTime = 30;
+  player.tick();
+  assert.equal(player.state, 'idle');
+  assert.equal(player.timer, null, 'ticker is cleared on finish');
+  assert.equal(liveLoops(ctx).length, 0, 'finish releases the silent loop');
+  assert.equal(ctx.state, 'suspended');
+
+  player.stop();
+  second.stop();
+  setSharedAudioContext(null);
+  console.log('  PASS: shared keepalive refcount and ticker lifecycle');
+}
+
+// TEST 11: HTMLAudio seek revokes the previous object URL
+{
+  const revoked = [];
+  const created = [];
+  const originalCreate = URL.createObjectURL;
+  const originalRevoke = URL.revokeObjectURL;
+  URL.createObjectURL = (blob) => {
+    const url = `blob:seek-${created.length}`;
+    created.push(blob);
+    return url;
+  };
+  URL.revokeObjectURL = (url) => { revoked.push(url); };
+  try {
+    const player = new StreamingAudioPlayer({
+      AudioContextClass: null,
+      createAudioElement: (url) => ({
+        url,
+        paused: true,
+        currentTime: 0,
+        playbackRate: 1,
+        volume: 1,
+        play() { this.paused = false; return Promise.resolve(); },
+        pause() { this.paused = true; },
+      }),
+    });
+    await player.enqueue({ id: 'html-1', blob: new Blob(['a']), zh: '甲' });
+    player.history.forEach((item) => { item.duration = 4; });
+    const firstUrl = player.activeAudioUrl;
+    assert.ok(firstUrl);
+    await player.seekToTime(1);
+    assert.ok(revoked.includes(firstUrl), 'seek revokes the previous HTMLAudio object URL');
+    player.stop();
+    assert.ok(revoked.includes(player.activeAudioUrl) || player.activeAudioUrl === null);
+  } finally {
+    URL.createObjectURL = originalCreate;
+    URL.revokeObjectURL = originalRevoke;
+  }
+  console.log('  PASS: HTMLAudio seek revokes the previous object URL');
 }
 
 console.log('All StreamingAudioPlayer tests passed successfully!');

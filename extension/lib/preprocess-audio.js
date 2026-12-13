@@ -1,10 +1,10 @@
-import { loadFullMediaArchive } from "./audio-composer.js";
+import { loadArchiveMeta } from "./audio-composer.js";
 import { dubArchiveVersion } from "./interpret-policy.js";
 import { runPlannedInterpret } from "./planned-interpret.js";
 import { isTtsReady } from "./storage.js";
 
 export async function preprocessAudio(row, settings, progress, signal) {
-  const archive = await loadFullMediaArchive(row.id);
+  const archive = await loadArchiveMeta(row.id);
   signal?.throwIfAborted();
   if (archive?.complete && archive.hasAudio && archive.hasCompactAudio &&
       archive.processingVersion === dubArchiveVersion(settings.asr)) return archive.expireAt;

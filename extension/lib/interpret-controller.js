@@ -88,10 +88,19 @@ export class InterpretController {
     this.isAudioActiveProvider = null;
 
     if (typeof chrome !== "undefined" && chrome.tabs?.onRemoved) {
-      chrome.tabs.onRemoved.addListener((removedTabId) => {
+      this.onTabRemoved = (removedTabId) => {
         this.handleTabRemoved(removedTabId).catch(() => {});
-      });
+      };
+      chrome.tabs.onRemoved.addListener(this.onTabRemoved);
     }
+  }
+
+  /** Detaches the tab-close listener; call when this controller is discarded. */
+  dispose() {
+    if (this.onTabRemoved && typeof chrome !== "undefined") {
+      chrome.tabs?.onRemoved?.removeListener?.(this.onTabRemoved);
+    }
+    this.onTabRemoved = null;
   }
 
   setAudioProviders({ getPlayhead, getScheduledTime, isActive } = {}) {
@@ -434,8 +443,9 @@ export class InterpretController {
     if (targetId) return;
 
     let stoppedCount = 0;
+    const stopping = [...this.tasks.entries()];
     // Stop all tasks if no specific tab given
-    for (const [id, t] of this.tasks.entries()) {
+    for (const [id, t] of stopping) {
       t.fsmState = InterpretState.STOPPING;
       t.abortController?.abort();
       const cap = t.currentCapture;
@@ -452,6 +462,9 @@ export class InterpretController {
       this.notify({ type: "stopped" });
     }
     abortRecording();
-    this.tasks.clear();
+    await Promise.allSettled(stopping.map(([, t]) => t.settled));
+    for (const [id, t] of stopping) {
+      if (this.tasks.get(id) === t) this.tasks.delete(id);
+    }
   }
 }

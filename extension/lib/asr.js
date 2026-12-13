@@ -237,17 +237,22 @@ async function postV1Transcribe(model, blob, filename, signal) {
   return parseJsonResponse(response);
 }
 
-/**
- * OpenAI `/audio/transcriptions` 或自建 `POST /v1/transcribe`。
- * @returns {Array<{start:number,end?:number,text:string}>}
- */
+function transcriptionResult(json) {
+  return {
+    segments: segmentsFromTranscription(json),
+    duration: Number.isFinite(json?.duration) ? json.duration : null,
+    language: typeof json?.language === "string" ? json.language : "",
+  };
+}
+
+/** OpenAI `/audio/transcriptions` 或自建 `POST /v1/transcribe`。 */
 async function transcribeAudioRequest(model, blob, { filename, signal, allowEmpty = false } = {}) {
   if (!blob || !blob.size) throw new Error("没有可转写的音频。");
   const name = filename || filenameForMime(blob.type);
   if (asrProtocol(model) === "v1-transcribe") {
     const json = await postV1Transcribe(model, blob, name, signal);
-    const segs = segmentsFromTranscription(json);
-    if (segs.length || allowEmpty) return segs;
+    const result = transcriptionResult(json);
+    if (result.segments.length || allowEmpty) return result;
     throw new Error("转写结果是空的。");
   }
   try {
@@ -258,16 +263,16 @@ async function transcribeAudioRequest(model, blob, { filename, signal, allowEmpt
       { response_format: "verbose_json", language: asrLanguageValue(model) },
       signal,
     );
-    const segs = segmentsFromTranscription(json);
-    if (segs.length || allowEmpty) return segs;
+    const result = transcriptionResult(json);
+    if (result.segments.length || allowEmpty) return result;
   } catch (err) {
     if (err?.name === "AbortError") throw err;
     // Format negotiation only: retrying network/auth/server failures here doubles
     // latency and hides them from the caller's bounded recovery policy.
     if (!/^(?:400|415|422)\b/.test(err?.message || '')) throw err;
     const json = await postTranscription(model, blob, name, { response_format: "json", language: asrLanguageValue(model) }, signal);
-    const segs = segmentsFromTranscription(json);
-    if (segs.length || allowEmpty) return segs;
+    const result = transcriptionResult(json);
+    if (result.segments.length || allowEmpty) return result;
     throw err;
   }
   throw new Error("转写结果是空的。");
@@ -276,11 +281,20 @@ async function transcribeAudioRequest(model, blob, { filename, signal, allowEmpt
 export async function transcribeAudio(model, blob, options = {}) {
   const trace = { requestId: debugId('asr'), ...options.trace };
   const started = Date.now();
+  const requestedLanguage = asrLanguageValue(model) || 'auto';
   debugLog('asr.request', { ...trace, protocol: asrProtocol(model), model: model?.model,
-    language: asrLanguageValue(model) || 'auto', bytes: blob?.size, mime: blob?.type });
+    language: requestedLanguage, bytes: blob?.size, mime: blob?.type });
   try {
-    const segments = await transcribeAudioRequest(model, blob, options);
-    debugLog('asr.result', { ...trace, elapsedMs: Date.now() - started, segmentCount: segments.length, segments });
+    const { segments, duration, language } = await transcribeAudioRequest(model, blob, options);
+    const elapsedMs = Date.now() - started;
+    let lastTimestamp = 0;
+    let textLength = 0;
+    for (const { start, end, text } of segments) {
+      lastTimestamp = Math.max(lastTimestamp, end ?? start);
+      textLength += text.length;
+    }
+    debugLog('asr.result', { ...trace, elapsedMs, segmentCount: segments.length,
+      duration: duration ?? (lastTimestamp || null), textLength, language: language || requestedLanguage });
     return segments;
   } catch (error) {
     debugLog('asr.error', { ...trace, elapsedMs: Date.now() - started, error,

@@ -24,6 +24,7 @@ import {
   interpretController,
   regenerateCurrentDubbing,
   seekCompactPlayback,
+  stopDubPlayback,
   toggleCompactPlayback,
   toggleDubPlayback,
 } from "./compact-player.js";
@@ -761,7 +762,6 @@ function wire() {
   bindStorageSettingsUi();
   utilityDock?.sync?.();
   $("btn-interpret")?.addEventListener("click", () => {
-    getSharedAudioContext();
     startInterpret();
   });
   $("btn-compact-player")?.addEventListener("click", () => {
@@ -804,21 +804,9 @@ function wire() {
   }
   $("btn-play-archive")?.addEventListener("click", () => toggleDubPlayback());
   $("btn-original-audio")?.addEventListener("click", () => toggleOriginalAudio());
-  const primeAudioContext = () => {
-    try {
-      const ctx = typeof getSharedAudioContext === 'function' ? getSharedAudioContext() : null;
-      if (ctx && ctx.state === 'suspended') {
-        ctx.resume().catch(() => {});
-      }
-    } catch {}
-  };
-  window.addEventListener("click", primeAudioContext, { capture: true, passive: true });
-  window.addEventListener("pointerdown", primeAudioContext, { capture: true, passive: true });
-  window.addEventListener("keydown", primeAudioContext, { capture: true, passive: true });
 
   $("btn-summarize-bar")?.addEventListener("click", () => startSummarizeVideo());
   $("btn-interpret-bar")?.addEventListener("click", () => {
-    getSharedAudioContext();
     startInterpret();
   });
   $("btn-video-switch")?.addEventListener("click", async () => {
@@ -1288,6 +1276,7 @@ function wire() {
     refreshTab().catch(() => {});
   });
   window.addEventListener("pagehide", () => {
+    if (typeof stopDubPlayback === "function") stopDubPlayback();
     for (const session of listOpenSessions()) stopVideoToArticle(session);
     revokeAllArticleObjectUrls();
     flushDebugLog();

@@ -14,9 +14,11 @@ import {
   isArchiveExpired,
   withArchiveLock,
 } from "./audio-composer.js";
-import { clearVideoDubAudioCache, pruneDubCache } from "./dub-cache.js";
+import { clearAllDubCache, clearVideoDubAudioCache, pruneDubCache } from "./dub-cache.js";
 import { idbDel, idbDeletePrefix, idbGet, idbIterate, idbListKeys, idbSet, idbSetAll } from "./idb-kv.js";
+import { INTERPRET_HOST } from "./interpret-messages.js";
 import { withTombstoneLock } from "./interpret-sync.js";
+import { createOffscreenDoc, offscreenDoc } from "./offscreen-doc.js";
 import { ACTIVE_KEY, ACTIVE_WINDOW_PREFIX, INDEX_KEY, ITEM_PREFIX, compactTraceLog, withSessionIndexLock } from "./sessions.js";
 import { V2A_ASSET_PREFIX, V2A_ROOT_PREFIX, pruneVideoArticleAssets } from "./video-article-assets.js";
 
@@ -37,10 +39,15 @@ const MAX_ESTIMATE_DEPTH = 32;
 const WAV_COMPRESS_MIN_BYTES = 256 * 1024;
 const MIGRATION_BOOT_DELAY_MS = 5000;
 const ORPHAN_ARTIFACT_GRACE_MS = 60 * 60 * 1000;
+const STORAGE_CLEANUP_RETRY_ALARM = `${STORAGE_CLEANUP_ALARM}-retry`;
+const RETRY_MINUTES = 15;
+const MIGRATION_RETRY_KEY = "pl.storage.migrationRetry";
+const MAX_MIGRATION_RETRY_MS = 24 * 60 * 60 * 1000;
 
 const alarmRegistries = new WeakSet();
 let migrationTimer = null;
 let inFlightMigration = null;
+let migrationRetryFallback = null;
 
 export function estimateValueBytes(value) {
   return bytesOf(value, new WeakSet(), 0);
@@ -181,6 +188,8 @@ function archiveInfoOf(record) {
     title: record.title || "",
     added: record.createdAt || 0,
     expireAt: record.expireAt,
+    complete: record.complete !== false,
+    processingVersion: record.processingVersion ?? null,
     status: "ready",
     playable: Boolean(playable && record.complete !== false),
     byteLength: audioSize + compactSize,
@@ -254,7 +263,7 @@ export async function inspectStorageUsage() {
 
 export async function clearDubCacheStorage() {
   const scanned = await sumPrefix(DUB_PREFIX);
-  const deletedKeys = await idbDeletePrefix(DUB_PREFIX);
+  const deletedKeys = await clearAllDubCache();
   return { deletedKeys, freedBytes: deletedKeys ? scanned.bytes : 0 };
 }
 
@@ -279,16 +288,19 @@ export async function pruneOversizedStorage({
   maxDubCacheBytes = STORAGE_LIMITS.maxDubCacheBytes,
   maxArchiveBytes = STORAGE_LIMITS.maxArchiveBytes,
   maxArticleAssetBytes = STORAGE_LIMITS.maxArticleAssetBytes,
+  measureFreed = true,
 } = {}) {
-  const before = await inspectStorageUsage();
+  const before = measureFreed ? await inspectStorageUsage() : null;
   const expired = await cleanExpiredMediaArchives();
   const dub = await pruneDubCache({ maxBytes: maxDubCacheBytes });
   const pruned = await enforceArchiveStorageBudget(maxArchiveBytes);
   const article = await pruneVideoArticleAssets({ maxBytes: maxArticleAssetBytes });
-  const after = await inspectStorageUsage();
-  const delta = Math.max(0,
-    (before.dubCacheBytes + before.archiveBytes + (before.articleAssetBytes || 0))
-      - (after.dubCacheBytes + after.archiveBytes + (after.articleAssetBytes || 0)));
+  let delta = 0;
+  if (before) {
+    const after = await inspectStorageUsage();
+    delta = before.dubCacheBytes + before.archiveBytes + before.articleAssetBytes
+      - after.dubCacheBytes - after.archiveBytes - after.articleAssetBytes;
+  }
   const prunedArticleAssets = (Number(article?.deletedExpired) || 0)
     + (Number(article?.deletedOrphans) || 0)
     + (Number(article?.deletedOverBudget) || 0);
@@ -313,17 +325,25 @@ function freshMigrationStats() {
   };
 }
 
-async function migrationApplied() {
-  const local = chromeLocal();
-  if (typeof local?.get !== "function") return false;
-  const data = await local.get(STORAGE_MIGRATION_KEY);
-  return Number(data?.[STORAGE_MIGRATION_KEY]) >= STORAGE_MIGRATION_VERSION;
-}
-
 async function stampMigration() {
   const local = chromeLocal();
   if (typeof local?.set !== "function") throw new Error("chrome.storage.local unavailable");
-  await local.set({ [STORAGE_MIGRATION_KEY]: STORAGE_MIGRATION_VERSION });
+  await local.set({ [STORAGE_MIGRATION_KEY]: STORAGE_MIGRATION_VERSION, [MIGRATION_RETRY_KEY]: null });
+  migrationRetryFallback = null;
+  await idbDel(MIGRATION_RETRY_KEY);
+}
+
+async function recordMigrationFailure(previous) {
+  const migrationFailedAttempts = Math.min((previous?.migrationFailedAttempts || 0) + 1, 8);
+  const delay = Math.min(RETRY_MINUTES * 60_000 * 2 ** (migrationFailedAttempts - 1), MAX_MIGRATION_RETRY_MS);
+  const retry = { version: STORAGE_MIGRATION_VERSION, migrationFailedAttempts, retryAt: Date.now() + delay };
+  const local = chromeLocal();
+  try {
+    if (typeof local?.set !== "function") throw new Error("chrome.storage.local unavailable");
+    await local.set({ [MIGRATION_RETRY_KEY]: retry });
+  } catch {
+    if (!await idbSet(MIGRATION_RETRY_KEY, retry)) migrationRetryFallback = retry;
+  }
 }
 
 async function slimDubAudio(stats) {
@@ -581,20 +601,34 @@ async function stripLegacyTombstones(stats) {
 }
 
 async function executeStorageMigration({ force = false, orphanGraceMs = ORPHAN_ARTIFACT_GRACE_MS } = {}) {
-  if (!force && await migrationApplied()) {
+  const state = await chromeLocal()?.get?.([STORAGE_MIGRATION_KEY, MIGRATION_RETRY_KEY]);
+  if (!force && Number(state?.[STORAGE_MIGRATION_KEY]) >= STORAGE_MIGRATION_VERSION) {
     return { skipped: true, version: STORAGE_MIGRATION_VERSION };
+  }
+  let retry;
+  for (const entry of [state?.[MIGRATION_RETRY_KEY], await idbGet(MIGRATION_RETRY_KEY), migrationRetryFallback]) {
+    if (entry?.version === STORAGE_MIGRATION_VERSION && (!retry || entry.retryAt > retry.retryAt)) retry = entry;
+  }
+  if (!force && retry?.retryAt > Date.now()) {
+    return { skipped: true, version: STORAGE_MIGRATION_VERSION, retryAt: retry.retryAt };
   }
   const stats = freshMigrationStats();
   const failureState = { failed: false };
-  await slimDubAudio(stats);
-  await slimArchives(stats, failureState);
-  await slimSessions(stats, failureState);
-  await deleteOrphanArtifacts(stats, { graceMs: orphanGraceMs });
-  await stripLegacyTombstones(stats);
+  try {
+    await slimDubAudio(stats);
+    await slimArchives(stats, failureState);
+    await slimSessions(stats, failureState);
+    await deleteOrphanArtifacts(stats, { graceMs: orphanGraceMs });
+    await stripLegacyTombstones(stats);
+    if (!failureState.failed) await stampMigration();
+  } catch (error) {
+    await recordMigrationFailure(retry);
+    throw error;
+  }
   if (failureState.failed) {
+    await recordMigrationFailure(retry);
     return { ...stats, incomplete: true };
   }
-  await stampMigration();
   return stats;
 }
 
@@ -613,9 +647,16 @@ export async function runStorageMigrationOnce({ force = false, orphanGraceMs = O
   return promise;
 }
 
-function onStorageAlarm(alarm) {
-  if (alarm?.name !== STORAGE_CLEANUP_ALARM) return;
-  void pruneOversizedStorage().catch(() => {});
+async function onStorageAlarm(chromeApi, host) {
+  if (await host.exists().catch(() => false)) {
+    const status = await Promise.resolve().then(() =>
+      chromeApi.runtime.sendMessage({ type: INTERPRET_HOST, op: "busy" })).catch(() => null);
+    if (!status?.ok || status.busy) {
+      await chromeApi.alarms.create(STORAGE_CLEANUP_RETRY_ALARM, { delayInMinutes: RETRY_MINUTES });
+      return;
+    }
+  }
+  await pruneOversizedStorage({ measureFreed: false });
 }
 
 async function readExistingAlarm(alarms, name) {
@@ -657,7 +698,13 @@ export function installStorageMaintenanceAlarm({ chromeApi = globalThis.chrome }
   }
   const registry = alarms?.onAlarm;
   if (registry && !alarmRegistries.has(registry) && typeof registry.addListener === "function") {
-    registry.addListener(onStorageAlarm);
+    const host = chromeApi === globalThis.chrome ? offscreenDoc : createOffscreenDoc({ chromeApi });
+    let cleaning = false;
+    registry.addListener(alarm => {
+      if (cleaning || (alarm?.name !== STORAGE_CLEANUP_ALARM && alarm?.name !== STORAGE_CLEANUP_RETRY_ALARM)) return;
+      cleaning = true;
+      void onStorageAlarm(chromeApi, host).catch(() => {}).finally(() => { cleaning = false; });
+    });
     alarmRegistries.add(registry);
   }
   if (!migrationTimer) {

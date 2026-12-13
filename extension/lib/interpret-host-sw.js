@@ -32,16 +32,102 @@ export async function clearLegacyDubDownloads(chromeApi = globalThis.chrome) {
   } catch { /* ignore */ }
 }
 
+/**
+ * One lazily opened `connectNative` port reused for event-log batches, so each
+ * flush no longer cold-starts a native host process. The host replies in order
+ * without request ids, so requests run one at a time; the port closes after
+ * `idleMs` without traffic. Any port failure falls back to `sendNativeMessage`.
+ */
+export function createNativeEventPort(chromeApi, { idleMs = 30000, timeoutMs = 15000 } = {}) {
+  let port = null;
+  let pending = null;
+  let idleTimer = null;
+  let chain = Promise.resolve();
+
+  const clearIdle = () => { if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; } };
+  function close() {
+    clearIdle();
+    const current = port;
+    port = null;
+    if (current) { try { current.disconnect(); } catch { /* already closed */ } }
+  }
+  function fail(err) {
+    const waiting = pending;
+    pending = null;
+    waiting?.reject(err);
+  }
+  function open() {
+    if (port) return port;
+    const next = chromeApi.runtime.connectNative(NATIVE_HOST_NAME);
+    next.onMessage.addListener(reply => {
+      if (port !== next) return;
+      const waiting = pending;
+      pending = null;
+      waiting?.resolve(reply);
+    });
+    next.onDisconnect.addListener(() => {
+      if (port !== next) return;
+      port = null;
+      clearIdle();
+      fail(new Error(chromeApi.runtime.lastError?.message || "Native port disconnected"));
+    });
+    port = next;
+    return next;
+  }
+  function once(message) {
+    return new Promise((resolve, reject) => {
+      clearIdle();
+      let timer;
+      const settle = fn => value => {
+        clearTimeout(timer);
+        if (port) idleTimer = setTimeout(close, idleMs);
+        fn(value);
+      };
+      pending = { resolve: settle(resolve), reject: settle(reject) };
+      timer = setTimeout(() => {
+        // A late reply would be matched to the next request; drop the port.
+        close();
+        fail(new Error("Native port timed out"));
+      }, timeoutMs);
+      try {
+        open().postMessage(message);
+      } catch (err) {
+        close();
+        fail(err);
+      }
+    });
+  }
+  function send(message) {
+    const run = chain.then(() => once(message));
+    chain = run.catch(() => {});
+    return run;
+  }
+  return { send, close, get connected() { return Boolean(port); } };
+}
+
 export function createInterpretRouter({
   chromeApi = globalThis.chrome,
   doc = offscreenDoc,
   video = injectVideo,
+  nativePortOptions,
 } = {}) {
+  // tabId -> videoIdentity(url) of live interpretation started through this worker.
+  const activeTabs = new Map();
+  let eventPort = null;
   const fromOffscreen = sender => {
     const url = String(sender?.url || sender?.documentUrl || "");
     return Boolean(url) && url.split("#")[0] === chromeApi.runtime.getURL(AUDIO_PAGE);
   };
   const forward = msg => doc.send({ ...msg, type: INTERPRET_HOST });
+
+  const trackStart = (tab, res) => {
+    const tabId = tab?.id;
+    if (res?.ok && tabId && tab?.url) {
+      if (res.stopped) activeTabs.delete(tabId);
+      else activeTabs.set(tabId, videoIdentity(tab.url));
+    }
+    return res;
+  };
 
   async function command(msg) {
     const queueLiveAudio = msg.op === "start" && isTtsReady(msg.settings?.tts) && /^https?:\/\//i.test(msg.tab?.url);
@@ -57,7 +143,8 @@ export function createInterpretRouter({
         }
       }
       await chromeApi.alarms.create("pl.queue.watch", { delayInMinutes: 1 });
-      return doc.withDocument(() => forward({ ...msg, job: { url, title, id: videoIdentity(url), media, poster } }));
+      const res = await doc.withDocument(() => forward({ ...msg, job: { url, title, id: videoIdentity(url), media, poster } }));
+      return queueLiveAudio ? trackStart(msg.tab, res) : res;
     }
     if (msg.op === "queueList") {
       const archives = await listDubArchives();
@@ -71,7 +158,10 @@ export function createInterpretRouter({
       return { ok: true, jobs: unifiedDubList(jobs.map(({ media, ...row }) => row), archives, []) };
     }
     if (["queueDelete", "queuePause", "queueContinue", "queueMove"].includes(msg.op)) return doc.withDocument(() => forward(msg));
-    if (msg.op === "start") return doc.withDocument(() => forward(msg));
+    if (msg.op === "start") {
+      return trackStart(msg.tab, await doc.withDocument(() => forward(msg)));
+    }
+    if (msg.op === "stop" && msg.tabId) activeTabs.delete(msg.tabId);
     if (!(await doc.exists())) {
       if (msg.op === "list") return { ok: true, tasks: [] };
       if (msg.op === "stop") return { ok: true };
@@ -89,6 +179,14 @@ export function createInterpretRouter({
         granted = false;
       }
       if (granted !== true) return { ok: true, result: { ok: false, error: "nativeMessaging_not_granted" } };
+    }
+    if (message?.op === "events.append" && typeof chromeApi?.runtime?.connectNative === "function") {
+      eventPort ||= createNativeEventPort(chromeApi, nativePortOptions);
+      try {
+        return { ok: true, result: await eventPort.send(message) };
+      } catch {
+        /* port unavailable: fall back to a one-shot native message */
+      }
     }
     const response = await chromeApi.runtime.sendNativeMessage(NATIVE_HOST_NAME, message);
     return { ok: true, result: response };
@@ -116,12 +214,23 @@ export function createInterpretRouter({
   function observe(msg) {
     if (msg?.type === "pl.queue.idle") { void doc.release().catch(() => {}); return; }
     if (msg?.type !== INTERPRET_EVENT || msg.event?.type !== "idle") return;
+    if (msg.event.tabId) activeTabs.delete(msg.event.tabId);
     if ((msg.tasks || []).some(isActiveState)) return;
     void doc.release().catch(() => {});
   }
 
   async function tabRemoved(tabId) {
+    activeTabs.delete(tabId);
     if (await doc.exists()) await forward({ op: "tabRemoved", tabId }).catch(() => {});
+  }
+
+  /** Stops live interpretation when its tab reloads or navigates to another video (SPA or full load). */
+  async function tabUpdated(tabId, changeInfo) {
+    if (!activeTabs.has(tabId)) return;
+    const navigated = changeInfo?.url && videoIdentity(changeInfo.url) !== activeTabs.get(tabId);
+    if (changeInfo?.status !== "loading" && !navigated) return;
+    activeTabs.delete(tabId);
+    if (await doc.exists()) await forward({ op: "stop", tabId }).catch(() => {});
   }
 
   async function resumePending() {
@@ -151,7 +260,11 @@ export function createInterpretRouter({
       return true;
     });
     chromeApi.tabs?.onRemoved?.addListener(tabId => { void tabRemoved(tabId); });
+    chromeApi.tabs?.onUpdated?.addListener((tabId, changeInfo) => {
+      if (!activeTabs.has(tabId)) return;
+      void tabUpdated(tabId, changeInfo);
+    });
   }
 
-  return { handle, observe, tabRemoved, install };
+  return { handle, observe, tabRemoved, tabUpdated, install, activeTabs };
 }

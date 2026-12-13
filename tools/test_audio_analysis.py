@@ -9,7 +9,10 @@ import unittest
 from unittest.mock import Mock, patch
 import wave
 
-from audio_analysis import align_speaker_labels, analyze, partition, _select_device, _write_json_atomic
+from audio_analysis import (
+    align_speaker_labels, analyze, partition, _analysis_max_threads, _cap_native_threads,
+    _configure_torch_threads, _read_part, _select_device, _write_json_atomic,
+)
 
 HAS_AUDIO_DEPS = all(importlib.util.find_spec(pkg) is not None for pkg in ('numpy', 'torch'))
 needs_audio_deps = unittest.skipUnless(HAS_AUDIO_DEPS, 'requires numpy and torch')
@@ -248,6 +251,78 @@ class AnalysisTest(unittest.TestCase):
         background.unlink()
         self.assertEqual(analyze(self.root), final)
         self.assertEqual(background.read_bytes(), data)
+
+    def test_thread_cap_falls_back_and_ignores_late_interop(self):
+        torch = Mock()
+        torch.set_num_interop_threads.side_effect = RuntimeError('already started')
+        cpu = os.cpu_count() or 1
+        with patch.dict(os.environ, {'PAGELENS_ANALYSIS_THREADS': 'nope'}):
+            self.assertEqual(_analysis_max_threads(), max(1, min(2, cpu)))
+            _configure_torch_threads(torch)
+        torch.set_num_threads.assert_called_once_with(max(1, min(2, cpu)))
+        torch.set_num_interop_threads.assert_called_once_with(1)
+        with patch.dict(os.environ, {'PAGELENS_ANALYSIS_THREADS': '99'}):
+            self.assertEqual(_analysis_max_threads(), cpu)
+        with patch.dict(os.environ, {'PAGELENS_ANALYSIS_THREADS': '0'}):
+            self.assertEqual(_analysis_max_threads(), 1)
+        with patch.dict(os.environ, {'PAGELENS_ANALYSIS_THREADS': ''}):
+            self.assertEqual(_analysis_max_threads(), max(1, min(2, cpu)))
+
+    @needs_audio_deps
+    def test_cold_analyze_configures_torch_threads(self):
+        import torch
+        with patch('audio_analysis._configure_torch_threads', wraps=_configure_torch_threads) as configure:
+            analyze(self.root, Mock(return_value=Mock(return_value=[])), Mock(return_value=self.fake_diarizer), partial_seconds=2)
+        configure.assert_called_once()
+        self.assertIs(configure.call_args.args[0], torch)
+
+    @needs_audio_deps
+    def test_warm_sidecar_skips_pcm_read_and_mismatch_rehashes(self):
+        keys = (
+            'OMP_NUM_THREADS', 'MKL_NUM_THREADS', 'OPENBLAS_NUM_THREADS',
+            'NUMEXPR_NUM_THREADS', 'VECLIB_MAXIMUM_THREADS',
+        )
+        saved = {key: os.environ.pop(key, None) for key in keys}
+        saved_cap = os.environ.get('PAGELENS_ANALYSIS_THREADS')
+        os.environ['PAGELENS_ANALYSIS_THREADS'] = '2'
+        try:
+            final = analyze(self.root, Mock(return_value=Mock(return_value=[])), Mock(return_value=self.fake_diarizer), partial_seconds=2)
+            for key in keys:
+                self.assertEqual(os.environ[key], '2')
+            _cap_native_threads()
+            os.environ['OMP_NUM_THREADS'] = '8'
+            _cap_native_threads()
+            self.assertEqual(os.environ['OMP_NUM_THREADS'], '8')
+
+            with patch('audio_analysis._read_part', side_effect=AssertionError('pcm read')):
+                cached = analyze(self.root, Mock(side_effect=AssertionError('classifier')), Mock(side_effect=AssertionError('diarizer')), self.progress, 2)
+            self.assertEqual(cached, final)
+            self.assertEqual(json.loads(self.progress.read_text()), final)
+
+            wav = self.root / 'part-00000.wav'
+            st = wav.stat()
+            os.utime(wav, ns=(st.st_atime_ns, st.st_mtime_ns + 1000))
+            reads = []
+
+            def wrapped(path, np, sf):
+                reads.append(Path(path))
+                return _read_part(path, np, sf)
+
+            with patch('audio_analysis._read_part', side_effect=wrapped):
+                again = analyze(self.root, Mock(side_effect=AssertionError('classifier')), Mock(side_effect=AssertionError('diarizer')), partial_seconds=2)
+            self.assertEqual([path.name for path in reads], ['part-00000.wav'])
+            self.assertEqual(again['fingerprint'], final['fingerprint'])
+            self.assertEqual(again, final)
+        finally:
+            if saved_cap is None:
+                os.environ.pop('PAGELENS_ANALYSIS_THREADS', None)
+            else:
+                os.environ['PAGELENS_ANALYSIS_THREADS'] = saved_cap
+            for key, value in saved.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
 
     def test_sanitize_tls_env_removes_missing_bundle_only(self):
         from audio_analysis import _sanitize_tls_env

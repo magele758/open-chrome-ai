@@ -7,7 +7,7 @@
 
 import { encodeMonoWav } from "./tts.js";
 import { idbGet, idbSet, idbSetAll, idbDel, idbListKeys, idbValuesWithPrefix } from "./idb-kv.js";
-import { encodeAudioForStorage, extractPcmSamplesFromWav } from "./audio-codec.js";
+import { encodeAudioForStorage, encodePcmForStorage, extractPcmSamplesFromWav } from "./audio-codec.js";
 
 export { extractPcmSamplesFromWav };
 
@@ -19,6 +19,8 @@ export const DEFAULT_ARCHIVE_MAX_BYTES = 500 * 1024 * 1024;
 const infoPrefix = "pl.media.info.";
 const legacyInfo = new Map();
 const archiveLocks = new Map();
+const compactPcmByBlob = new WeakMap();
+const compactIndexByLines = new WeakMap();
 
 /** Serializes concurrent reads/writes to the same videoId archive across SW & sidepanel. */
 export function withArchiveLock(videoId, action) {
@@ -45,6 +47,7 @@ function archiveInfo(record) {
   const playable = audioSize > 100 || compactSize > 100;
   return { id: record.videoId, url: record.url, title: record.title, added: record.createdAt || 0,
     expireAt: record.expireAt, status: "ready", playable: Boolean(playable && record.complete !== false),
+    complete: record.complete !== false, processingVersion: record.processingVersion ?? null,
     byteLength: audioSize + compactSize, timelineMode: record.timelineMode || "direct",
     hasAudio: record.hasAudio ?? audioSize > 100, hasCompactAudio: record.hasCompactAudio ?? compactSize > 100,
     audioMime: record.audioMime || null, compactAudioMime: record.compactAudioMime || null };
@@ -208,7 +211,7 @@ export async function composeFullDubTrack(segments = [], opts = {}) {
  * @param {object} [opts]
  * @param {number} [opts.sampleRate=24000]
  * @param {number} [opts.gapMs=250]
- * @returns {Promise<{ blob: Blob, duration: number, cues: Array }>}
+ * @returns {Promise<{ blob: Blob, duration: number, cues: Array, sampleRate: number }>}
  */
 export async function composeCompactDubTrack(segments = [], opts = {}) {
   const validSegments = (Array.isArray(segments) ? segments : []).filter(
@@ -218,28 +221,21 @@ export async function composeCompactDubTrack(segments = [], opts = {}) {
   const defaultRate = Number(opts.sampleRate) || 24000;
   const gapSec = Math.max(0, (Number(opts.gapMs) || 250) / 1000);
 
-  if (validSegments.length === 0) {
-    return {
-      blob: encodeMonoWav(new Float32Array(defaultRate), defaultRate),
-      duration: 0,
-      cues: [],
-    };
-  }
-
   let sampleRate = defaultRate;
   const decoded = [];
   let currentOffset = 0;
   const cues = [];
+  const AC = globalThis.AudioContext || globalThis.webkitAudioContext;
+  let decoder;
 
-  for (let i = 0; i < validSegments.length; i += 1) {
-    const seg = validSegments[i];
-    const ab = await seg.blob.arrayBuffer();
-    let pcm = extractPcmSamplesFromWav(ab);
-    if (!pcm) {
-      const AC = globalThis.AudioContext || globalThis.webkitAudioContext;
-      if (!AC) throw new Error(`第 ${i + 1} 段音频无法解码`);
-      const decoder = new AC();
-      try {
+  try {
+    for (let i = 0; i < validSegments.length; i += 1) {
+      const seg = validSegments[i];
+      const ab = await seg.blob.arrayBuffer();
+      let pcm = extractPcmSamplesFromWav(ab);
+      if (!pcm) {
+        if (!AC) throw new Error(`第 ${i + 1} 段音频无法解码`);
+        decoder ??= new AC();
         const audio = await decoder.decodeAudioData(ab.slice(0));
         const samples = new Float32Array(audio.length);
         for (let c = 0; c < audio.numberOfChannels; c++) {
@@ -247,10 +243,8 @@ export async function composeCompactDubTrack(segments = [], opts = {}) {
           for (let n = 0; n < samples.length; n++) samples[n] += channel[n] / audio.numberOfChannels;
         }
         pcm = { samples, sampleRate: audio.sampleRate };
-      } finally { await decoder.close(); }
-    }
-    if (!pcm.samples.length) throw new Error(`第 ${i + 1} 段音频为空`);
-    if (pcm && pcm.samples.length > 0) {
+      }
+      if (!pcm.samples.length) throw new Error(`第 ${i + 1} 段音频为空`);
       sampleRate = pcm.sampleRate || sampleRate;
       const segDuration = pcm.samples.length / pcm.sampleRate;
       const start = currentOffset;
@@ -259,7 +253,6 @@ export async function composeCompactDubTrack(segments = [], opts = {}) {
         samples: pcm.samples,
         rate: pcm.sampleRate,
         start,
-        duration: segDuration,
       });
       cues.push({
         id: seg.id || `cue:${i}`,
@@ -271,6 +264,8 @@ export async function composeCompactDubTrack(segments = [], opts = {}) {
       });
       currentOffset = end + (i < validSegments.length - 1 ? gapSec : 0);
     }
+  } finally {
+    try { await decoder?.close(); } catch { /* ignore */ }
   }
 
   const totalSamples = Math.ceil(currentOffset * sampleRate);
@@ -305,11 +300,21 @@ export async function composeCompactDubTrack(segments = [], opts = {}) {
   }
 
   const blob = encodeMonoWav(masterBuffer, sampleRate);
+  compactPcmByBlob.set(blob, { samples: masterBuffer, sampleRate });
   return {
     blob,
     duration: currentOffset,
     cues,
+    sampleRate,
   };
+}
+
+async function encodeCompactAudioForStorage(blob) {
+  const pcm = compactPcmByBlob.get(blob);
+  if (!pcm) return encodeAudioForStorage(blob);
+  const encoded = await encodePcmForStorage(pcm.samples, pcm.sampleRate);
+  if (encoded && encoded.buffer.byteLength < blob.size) return encoded;
+  return { buffer: await blob.arrayBuffer().catch(() => null), mime: blob.type };
 }
 
 /**
@@ -348,12 +353,8 @@ export async function saveFullMediaArchive({
   let compactAudioBuffer = null;
   let audioMime = null;
   let compactAudioMime = null;
-  if (singleTrack) {
-    ({ buffer: compactAudioBuffer, mime: compactAudioMime } = await encodeAudioForStorage(compactAudioBlob));
-  } else {
-    if (audioBlob) ({ buffer: audioBuffer, mime: audioMime } = await encodeAudioForStorage(audioBlob));
-    if (compactAudioBlob) ({ buffer: compactAudioBuffer, mime: compactAudioMime } = await encodeAudioForStorage(compactAudioBlob));
-  }
+  if (audioBlob && !singleTrack) ({ buffer: audioBuffer, mime: audioMime } = await encodeAudioForStorage(audioBlob));
+  if (compactAudioBlob) ({ buffer: compactAudioBuffer, mime: compactAudioMime } = await encodeCompactAudioForStorage(compactAudioBlob));
 
   const hasCompactAudio = Boolean(compactAudioBuffer && compactAudioBuffer.byteLength > 100);
   const mode = singleTrack ? 'compact-mapped' : 'direct';
@@ -489,22 +490,55 @@ export async function loadFullMediaArchive(videoId) {
   };
 }
 
+/** Reads archive status without loading audio. Older records are indexed on first use. */
+export async function loadArchiveMeta(videoId) {
+  if (!videoId) return null;
+  const key = infoPrefix + videoId;
+  const hasStatus = info => typeof info?.complete === "boolean" && Object.hasOwn(info, "processingVersion");
+  const info = await idbGet(key);
+  if (isArchiveExpired(info?.expireAt)) return null;
+  if (hasStatus(info)) return info;
+
+  return withArchiveLock(videoId, async () => {
+    const latest = await idbGet(key);
+    if (isArchiveExpired(latest?.expireAt)) return null;
+    if (hasStatus(latest)) return latest;
+    const archive = await loadFullMediaArchive(videoId);
+    if (!archive) return null;
+    const row = archiveInfo({ ...archive, videoId });
+    await idbSet(key, row);
+    return row;
+  });
+}
+
 /**
  * Automatically purges expired archives older than 7 days.
  */
 export async function cleanExpiredMediaArchives() {
-  const keys = await idbListKeys(ARCHIVE_PREFIX);
+  const [keys, infoRows] = await Promise.all([
+    idbListKeys(ARCHIVE_PREFIX),
+    idbValuesWithPrefix(infoPrefix).catch(() => []),
+  ]);
+  const info = new Map(infoRows.filter(row => row?.id).map(row => [row.id, row]));
   const deleted = [];
   const now = Date.now();
+  const needsRemoval = row => !row?.expireAt || now > Number(row.expireAt);
 
-  for (const key of keys || []) {
-    if (typeof key === "string" && key.startsWith(ARCHIVE_PREFIX)) {
-      const val = await idbGet(key);
-      if (!val?.expireAt || now > Number(val.expireAt)) {
-        await idbDel(archiveKeys(key.slice(ARCHIVE_PREFIX.length)));
-        deleted.push(key);
-      }
-    }
+  for (const key of keys) {
+    if (typeof key !== "string" || !key.startsWith(ARCHIVE_PREFIX)) continue;
+    const id = key.slice(ARCHIVE_PREFIX.length);
+    const row = info.get(id);
+    if (row && !needsRemoval(row)) continue;
+
+    const removed = await withArchiveLock(id, async () => {
+      // A fresh archive may have been saved since the scan started.
+      const indexed = await idbGet(infoPrefix + id);
+      const latest = indexed?.expireAt ? indexed : await idbGet(key);
+      if (!needsRemoval(latest) || !await idbDel(archiveKeys(id))) return false;
+      legacyInfo.delete(id);
+      return true;
+    });
+    if (removed) deleted.push(key);
   }
   return deleted;
 }
@@ -518,15 +552,7 @@ export async function deleteMediaArchive(videoId) {
   await idbDel(archiveKeys(videoId));
 }
 
-/**
- * Maps a video-timeline position onto the compact track. `active` is false in silent gaps between lines.
- */
-export function mapTimelineToCompact(lines, compactCues, videoTime) {
-  if (!Array.isArray(lines) || !Array.isArray(compactCues) || !lines.length || !compactCues.length) {
-    return { active: false };
-  }
-  const t = Number(videoTime);
-  if (!Number.isFinite(t) || t < 0) return { active: false };
+function buildCompactIndex(lines, compactCues) {
   const cueById = new Map();
   for (const cue of compactCues) {
     if (cue?.id != null) cueById.set(String(cue.id), cue);
@@ -545,30 +571,54 @@ export function mapTimelineToCompact(lines, compactCues, videoTime) {
     entries.push({ line, cue, start, cStart, cEnd, cDur });
   }
   entries.sort((a, b) => a.start - b.start);
+  let maxSlotEnd = -Infinity;
   for (let i = 0; i < entries.length; i += 1) {
     const item = entries[i];
     const nextStart = i + 1 < entries.length ? entries[i + 1].start : Infinity;
-    const rawEnd = Number.isFinite(Number(item.line.end)) && Number(item.line.end) > item.start
-      ? Math.max(Number(item.line.end), item.start + item.cDur)
+    const lineEnd = Number(item.line.end);
+    const rawEnd = Number.isFinite(lineEnd) && lineEnd > item.start
+      ? Math.max(lineEnd, item.start + item.cDur)
       : item.start + item.cDur;
     // Never let an overrun clip shadow the start of the following line.
     // When a clip is longer than its video slot, speedScale compresses it smoothly into the slot.
     const slotEnd = nextStart > item.start ? Math.min(rawEnd, nextStart) : rawEnd;
-    if (t >= item.start && t < slotEnd) {
-      const slotDur = slotEnd - item.start;
-      const speedScale = item.cDur > slotDur && slotDur > 0.05 ? Math.min(2.0, item.cDur / slotDur) : 1;
-      const offset = (t - item.start) * speedScale;
-      if (offset >= item.cDur) return { active: false, line: item.line, cue: item.cue };
-      return {
-        active: true,
-        line: item.line,
-        cue: item.cue,
-        speedScale,
-        compactTime: Math.min(item.cEnd, item.cStart + offset),
-      };
-    }
+    const slotDur = slotEnd - item.start;
+    item.speedScale = item.cDur > slotDur && slotDur > 0.05 ? Math.min(2.0, item.cDur / slotDur) : 1;
+    // Equal starts can produce overlapping slots. A prefix maximum preserves
+    // the original choice of the first matching slot in sorted order.
+    maxSlotEnd = Math.max(maxSlotEnd, slotEnd);
+    item.maxSlotEnd = maxSlotEnd;
   }
-  return { active: false };
+  return { compactCues, linesLength: lines.length, cuesLength: compactCues.length, entries };
+}
+
+/** Maps a video-timeline position onto an archive's stable line and cue arrays. */
+export function mapTimelineToCompact(lines, compactCues, videoTime) {
+  if (!Array.isArray(lines) || !Array.isArray(compactCues) || !lines.length || !compactCues.length) {
+    return { active: false };
+  }
+  const t = Number(videoTime);
+  if (!Number.isFinite(t) || t < 0) return { active: false };
+
+  let index = compactIndexByLines.get(lines);
+  if (!index || index.compactCues !== compactCues || index.linesLength !== lines.length || index.cuesLength !== compactCues.length) {
+    index = buildCompactIndex(lines, compactCues);
+    compactIndexByLines.set(lines, index);
+  }
+  const { entries } = index;
+  let low = 0;
+  let high = entries.length;
+  while (low < high) {
+    const mid = Math.floor((low + high) / 2);
+    if (entries[mid].maxSlotEnd <= t) low = mid + 1;
+    else high = mid;
+  }
+  const item = entries[low];
+  if (!item || t < item.start) return { active: false };
+  const { line, cue, speedScale } = item;
+  const offset = (t - item.start) * speedScale;
+  if (offset >= item.cDur) return { active: false, line, cue };
+  return { active: true, line, cue, speedScale, compactTime: Math.min(item.cEnd, item.cStart + offset) };
 }
 
 /**

@@ -1635,5 +1635,165 @@ class FrameTest(unittest.TestCase):
             self.assertEqual(len(override_seeks), 2)
 
 
+_THREAD_ENV_KEYS = (
+    'OMP_NUM_THREADS',
+    'MKL_NUM_THREADS',
+    'OPENBLAS_NUM_THREADS',
+    'NUMEXPR_NUM_THREADS',
+    'VECLIB_MAXIMUM_THREADS',
+)
+
+
+class CpuCapTest(unittest.TestCase):
+    def test_analyze_job_passes_thread_cap_env(self):
+        saved = {key: os.environ.get(key) for key in _THREAD_ENV_KEYS}
+        saved_cap = os.environ.get('PAGELENS_ANALYSIS_THREADS')
+        with tempfile.TemporaryDirectory() as root:
+            output = Path(root) / 'analysis.json'
+            job = {'id': 'job-cap', 'cancel': threading.Event(), 'dir': root, 'analysisStatus': 'running'}
+            try:
+                for key in _THREAD_ENV_KEYS:
+                    os.environ.pop(key, None)
+                os.environ['PAGELENS_ANALYSIS_THREADS'] = '2'
+                os.environ['MKL_NUM_THREADS'] = '7'
+                with patch.object(helper.subprocess, 'Popen') as popen:
+                    proc = popen.return_value
+                    proc.returncode = 0
+
+                    def communicate(timeout=None):
+                        output.write_text('{"spans":[]}', encoding='utf-8')
+                        return (b'', b'')
+
+                    proc.communicate.side_effect = communicate
+                    helper.analyze_job(job)
+                    env = popen.call_args.kwargs['env']
+                    argv = popen.call_args.args[0]
+                self.assertEqual(job['analysisStatus'], 'ready')
+                self.assertEqual(env['OMP_NUM_THREADS'], '2')
+                self.assertEqual(env['OPENBLAS_NUM_THREADS'], '2')
+                self.assertEqual(env['NUMEXPR_NUM_THREADS'], '2')
+                self.assertEqual(env['VECLIB_MAXIMUM_THREADS'], '2')
+                self.assertEqual(env['MKL_NUM_THREADS'], '7')
+                self.assertTrue(str(argv[1]).endswith('audio_analysis.py'))
+                self.assertIsNot(env, os.environ)
+            finally:
+                if saved_cap is None:
+                    os.environ.pop('PAGELENS_ANALYSIS_THREADS', None)
+                else:
+                    os.environ['PAGELENS_ANALYSIS_THREADS'] = saved_cap
+                for key, value in saved.items():
+                    if value is None:
+                        os.environ.pop(key, None)
+                    else:
+                        os.environ[key] = value
+
+    def test_extract_ffmpeg_is_single_threaded_and_maps_first_audio(self):
+        calls = []
+
+        def fake_download(job, target, root):
+            source = Path(root) / 'source.wav'
+            source.write_bytes(b'wav')
+            return source
+
+        def fake_run(job, args, env=None):
+            recorded = list(args)
+            calls.append(recorded)
+            tool = Path(recorded[0]).name
+            if tool == 'ffprobe':
+                return json.dumps({'format': {'duration': '1.0'}}).encode()
+            if tool == 'ffmpeg':
+                (Path(job['dir']) / 'part-00000.wav').write_bytes(b'RIFF')
+                return b''
+            raise AssertionError(recorded)
+
+        with tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as cache:
+            job = {'dir': root, 'cancel': threading.Event(), 'process': None, 'purpose': 'audio'}
+            with patch.object(helper, 'CACHE_DIR', Path(cache)), \
+                    patch.object(helper, 'probe_media', return_value={'duration': 1}), \
+                    patch.object(helper, 'fetch_subtitles', return_value=None), \
+                    patch.object(helper, 'download_source_file', side_effect=fake_download), \
+                    patch.object(helper, 'has_audio_stream', return_value=True), \
+                    patch.object(helper, 'run', side_effect=fake_run):
+                helper.extract(job, 'https://fixture.test/cpu-cap', None)
+            self.assertEqual(job['status'], 'ready', job.get('error'))
+            ffmpeg = [args for args in calls if Path(args[0]).name == 'ffmpeg']
+            self.assertEqual(len(ffmpeg), 1)
+            args = ffmpeg[0]
+            self.assertLess(args.index('-threads'), args.index('-i'))
+            self.assertEqual(args[args.index('-threads') + 1], '1')
+            self.assertGreater(args.index('-map'), args.index('-i'))
+            self.assertEqual(args[args.index('-map') + 1], '0:a:0')
+            self.assertIn('pcm_s16le', args)
+            self.assertNotIn('-ss', args)
+            meta_files = list(Path(cache).glob('*/meta.json'))
+            self.assertEqual(len(meta_files), 1)
+            meta = json.loads(meta_files[0].read_text(encoding='utf-8'))
+            self.assertEqual(meta['subtitles_checked_version'], helper.SUBTITLE_VERSION)
+
+    def test_cache_hit_skips_subtitle_probe_after_negative_check(self):
+        with tempfile.TemporaryDirectory() as cache, tempfile.TemporaryDirectory() as root, \
+                tempfile.TemporaryDirectory() as root2, tempfile.TemporaryDirectory() as root3:
+            with patch.object(helper, 'CACHE_DIR', Path(cache)):
+                target = 'https://fixture.test/no-subs'
+                entry = helper.cache_entry_dir(target)
+                entry.mkdir(parents=True)
+                (entry / 'part-00000.wav').write_bytes(b'RIFF')
+                meta = {
+                    'duration': 1.5,
+                    'parts': [{'index': 0, 'start': 0, 'duration': 1.5}],
+                    'part_seconds': helper.PART_SECONDS,
+                    'subtitles_checked_version': helper.SUBTITLE_VERSION,
+                }
+                meta_file = entry / 'meta.json'
+                meta_file.write_text(json.dumps(meta), encoding='utf-8')
+                job = {'dir': root, 'cancel': threading.Event(), 'purpose': 'audio'}
+                with patch.object(helper, 'run', side_effect=AssertionError('yt-dlp')), \
+                        patch.object(helper, 'fetch_subtitles', side_effect=AssertionError('fetch')):
+                    self.assertTrue(helper.apply_extract_cache(job, target, Path(root)))
+                self.assertEqual(job['status'], 'ready')
+                self.assertFalse(job.get('subtitles'))
+
+                meta.pop('subtitles_checked_version')
+                meta_file.write_text(json.dumps(meta), encoding='utf-8')
+                probed = {'calls': 0}
+
+                def fake_run(job, args, env=None):
+                    probed['calls'] += 1
+                    self.assertIn('--dump-single-json', args)
+                    return json.dumps({'id': 'none'}).encode()
+
+                job2 = {'dir': root2, 'cancel': threading.Event(), 'purpose': 'audio'}
+                with patch.object(helper, 'run', side_effect=fake_run), \
+                        patch.object(helper, 'fetch_subtitles', return_value=[]):
+                    self.assertTrue(helper.apply_extract_cache(job2, target, Path(root2)))
+                self.assertEqual(probed['calls'], 1)
+                saved = json.loads(meta_file.read_text(encoding='utf-8'))
+                self.assertEqual(saved['subtitles_checked_version'], helper.SUBTITLE_VERSION)
+                self.assertNotIn('subtitles', saved)
+
+                job3 = {'dir': root3, 'cancel': threading.Event(), 'purpose': 'audio'}
+                with patch.object(helper, 'run', side_effect=AssertionError('yt-dlp')), \
+                        patch.object(helper, 'fetch_subtitles', side_effect=AssertionError('fetch')):
+                    self.assertTrue(helper.apply_extract_cache(job3, target, Path(root3)))
+
+    def test_image_preview_ffmpeg_is_one_thread_and_one_frame(self):
+        with tempfile.TemporaryDirectory() as root:
+            image = Path(root) / 'frame.jpg'
+            image.write_bytes(b'\xff\xd8')
+            with patch.object(helper, 'find_executable', return_value='ffmpeg'), \
+                    patch.object(helper.subprocess, 'run') as run:
+                run.return_value.returncode = 1
+                run.return_value.stdout = b''
+                self.assertIsNone(helper.score_image_file(image))
+                self.assertFalse(helper.is_blank_image_file(image))
+            self.assertEqual(run.call_count, 2)
+            for call in run.call_args_list:
+                args = call.args[0]
+                self.assertLess(args.index('-threads'), args.index('-i'))
+                self.assertEqual(args[args.index('-threads') + 1], '1')
+                self.assertIn('-frames:v', args)
+                self.assertEqual(args[args.index('-frames:v') + 1], '1')
+
+
 if __name__ == '__main__':
     unittest.main()

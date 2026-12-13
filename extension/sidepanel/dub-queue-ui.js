@@ -59,7 +59,11 @@ function videoCover(row) {
 
 export function bindDubQueue(toggleDubPlayback) {
   const panel = $("dub-queue"), list = $("queue-items"), status = $("queue-status"), player = $("queue-player");
+  const queuePane = $("dub-pane-queue");
   let timer, signature, objectUrl, previewId, revision = 0;
+  let refreshFlight = null;
+  let refreshAgain = false;
+  let releasingPreview = false;
   const missing = new Set();
   const busy = new Set();
   const report = err => { status.textContent = err.message; };
@@ -84,6 +88,30 @@ export function bindDubQueue(toggleDubPlayback) {
     status.textContent = "已加入队列";
     await refresh();
   }
+  function releasePreview() {
+    if (releasingPreview) return;
+    releasingPreview = true;
+    try {
+      if (player) {
+        player.onended = null;
+        player.onerror = null;
+        try { player.pause(); } catch {}
+        try {
+          player.removeAttribute("src");
+          player.load();
+        } catch {}
+        player.hidden = true;
+      }
+      if (objectUrl) {
+        const url = objectUrl;
+        objectUrl = null;
+        try { URL.revokeObjectURL(url); } catch {}
+      }
+      previewId = null;
+    } finally {
+      releasingPreview = false;
+    }
+  }
   async function listen(row) {
     const archive = await loadFullMediaArchive(row.id);
     const audio = archive?.compactAudioBlob || archive?.audioBlob;
@@ -92,12 +120,18 @@ export function bindDubQueue(toggleDubPlayback) {
       await refresh();
       throw Error("音频缓存已清除或过期，请重新处理");
     }
-    player.pause();
-    if (objectUrl) URL.revokeObjectURL(objectUrl);
+    releasePreview();
     previewId = row.id;
     player.src = objectUrl = URL.createObjectURL(audio);
     player.hidden = false;
-    await player.play();
+    player.onended = () => releasePreview();
+    player.onerror = () => releasePreview();
+    try {
+      await player.play();
+    } catch (err) {
+      releasePreview();
+      throw err;
+    }
   }
   async function syncPlayback(row) {
     const tab = mediaActionTab();
@@ -115,21 +149,47 @@ export function bindDubQueue(toggleDubPlayback) {
   }
   async function remove(row) {
     await command("queueDelete", { id: row.id });
-    if (previewId === row.id) {
-      player.pause();
-      player.removeAttribute("src");
-      player.load();
-      player.hidden = true;
-      URL.revokeObjectURL(objectUrl);
-      objectUrl = previewId = null;
-    }
+    if (previewId === row.id) releasePreview();
     for (const pack of [state.pack, state.mediaPack]) {
       if (pack?.archive?.videoId === row.id) pack.archive = null;
     }
     missing.delete(row.id);
     status.textContent = "已删除";
   }
+  function queuePollingEnabled() {
+    return Boolean(panel?.open && queuePane && !queuePane.hidden && document.visibilityState !== "hidden");
+  }
+  function armPolling() {
+    clearInterval(timer);
+    timer = null;
+    if (!queuePollingEnabled()) return;
+    timer = setInterval(() => {
+      if (!queuePollingEnabled()) {
+        clearInterval(timer);
+        timer = null;
+        return;
+      }
+      void refresh().catch(report);
+    }, 2000);
+  }
   async function refresh() {
+    if (refreshFlight) {
+      refreshAgain = true;
+      return refreshFlight;
+    }
+    refreshFlight = (async () => {
+      try {
+        do {
+          refreshAgain = false;
+          await refreshOnce();
+        } while (refreshAgain);
+      } finally {
+        refreshFlight = null;
+      }
+    })();
+    return refreshFlight;
+  }
+  async function refreshOnce() {
     const request = ++revision;
     syncAddButton();
     const { jobs } = await command("queueList");
@@ -224,10 +284,20 @@ export function bindDubQueue(toggleDubPlayback) {
   syncAddButton();
   $("queue-add").onclick = () => add(state.tab).catch(report);
   panel.ontoggle = () => {
-    clearInterval(timer);
-    if (panel.open) {
-      void refresh().catch(report);
-      timer = setInterval(() => refresh().catch(report), 2000);
-    }
+    if (!panel.open) releasePreview();
+    if (queuePollingEnabled()) void refresh().catch(report);
+    armPolling();
   };
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible" && queuePollingEnabled()) void refresh().catch(report);
+    armPolling();
+  });
+  const PaneObserver = queuePane?.ownerDocument?.defaultView?.MutationObserver;
+  if (queuePane && typeof PaneObserver === "function") {
+    const paneObserver = new PaneObserver(() => {
+      if (queuePollingEnabled()) void refresh().catch(report);
+      armPolling();
+    });
+    paneObserver.observe(queuePane, { attributes: true, attributeFilter: ["hidden"] });
+  }
 }

@@ -161,36 +161,143 @@ def _classify(inputs, classifier_factory, device):
     return [classifier(item, top_k=None) for item in inputs]
 
 
+_NATIVE_THREAD_VARS = (
+    'OMP_NUM_THREADS',
+    'MKL_NUM_THREADS',
+    'OPENBLAS_NUM_THREADS',
+    'NUMEXPR_NUM_THREADS',
+    'VECLIB_MAXIMUM_THREADS',
+)
+
+
+def _cap_native_threads():
+    # OpenMP/BLAS pools initialize on the first numpy or torch import.
+    cap = os.environ.get('PAGELENS_ANALYSIS_THREADS', '2')
+    for key in _NATIVE_THREAD_VARS:
+        os.environ.setdefault(key, cap)
+
+
+def _analysis_max_threads():
+    raw = os.environ.get('PAGELENS_ANALYSIS_THREADS', '2') or '2'
+    try:
+        requested = int(raw)
+    except (TypeError, ValueError):
+        requested = 2
+    return max(1, min(requested, os.cpu_count() or 1))
+
+
+def _configure_torch_threads(torch):
+    torch.set_num_threads(_analysis_max_threads())
+    try:
+        torch.set_num_interop_threads(1)
+    except RuntimeError:
+        pass
+
+
+def _analysis_cache_dir():
+    return Path.home() / '.cache/pagelens-media/analysis'
+
+
+def _part_identity(files, model_name):
+    parts = []
+    for file in files:
+        st = file.stat()
+        parts.append({'name': str(file.resolve()), 'size': st.st_size, 'mtime_ns': st.st_mtime_ns})
+    return {'model_name': model_name, 'parts': parts}
+
+
+def _sidecar_path(identity):
+    raw = json.dumps(identity, sort_keys=True, separators=(',', ':')).encode()
+    digest = hashlib.sha256(raw).hexdigest()
+    return _analysis_cache_dir() / 'sidecars' / f'{digest}.json'
+
+
+def _cached_analysis(cache, file_count):
+    try:
+        if not cache.is_file() or time.time() - cache.stat().st_mtime >= 7 * 86400:
+            return None
+        cached = json.loads(cache.read_text(encoding='utf-8'))
+    except (OSError, json.JSONDecodeError, TypeError, ValueError):
+        return None
+    if not isinstance(cached, dict):
+        return None
+    if cached.get('background') and not all(cache.with_name(cache.stem + f'-bg-{i}.wav').is_file() for i in range(file_count)):
+        return None
+    return cached
+
+
+def _replay_cached(cached, cache, root, files, progress_path):
+    if cached.get('background'):
+        for i in range(len(files)):
+            shutil.copyfile(cache.with_name(cache.stem + f'-bg-{i}.wav'), root / f'background-{i:05d}.wav')
+    if progress_path is not None:
+        _write_json_atomic(progress_path, cached)
+    return cached
+
+
+def _load_warm_cache(files, model_name):
+    """Skip PCM reads when part size/mtime still point at a fresh analysis JSON."""
+    try:
+        identity = _part_identity(files, model_name)
+        sidecar = _sidecar_path(identity)
+        if not sidecar.is_file():
+            return None
+        record = json.loads(sidecar.read_text(encoding='utf-8'))
+        if record.get('identity') != identity:
+            return None
+        cache_name = record.get('cache_name')
+        if not isinstance(cache_name, str) or not cache_name:
+            return None
+        cache = _analysis_cache_dir() / f'{cache_name}.json'
+        cached = _cached_analysis(cache, len(files))
+        if cached is None:
+            return None
+        return cached, cache
+    except (OSError, json.JSONDecodeError, TypeError, ValueError):
+        return None
+
+
+def _write_part_sidecar(files, model_name, cache_name):
+    try:
+        identity = _part_identity(files, model_name)
+        sidecar = _sidecar_path(identity)
+        sidecar.parent.mkdir(parents=True, exist_ok=True)
+        _write_json_atomic(sidecar, {'identity': identity, 'cache_name': cache_name})
+    except (OSError, TypeError, ValueError):
+        return
+
+
 def analyze(root, classifier_factory=None, diarizer_factory=None, progress_path=None, partial_seconds=None):
     _sanitize_tls_env()
+    _cap_native_threads()
+    root = Path(root)
+    files = sorted(root.glob('part-*.wav'))
+    model_name = os.environ.get('PAGELENS_DIARIZATION_MODEL', 'pyannote/speaker-diarization-community-1')
+    warm = _load_warm_cache(files, model_name)
+    if warm is not None:
+        cached, cache = warm
+        return _replay_cached(cached, cache, root, files, progress_path)
+
     import numpy as np
     try:
         import soundfile as sf
     except ImportError:
         sf = None
 
-    root = Path(root)
-    files = sorted(root.glob('part-*.wav'))
     chunks = [_read_part(file, np, sf) for file in files]
     part_lengths = [len(chunk) for chunk in chunks]
     audio = np.concatenate(chunks)
     del chunks
     fingerprint = hashlib.sha256(audio.tobytes()).hexdigest()
-    model_name = os.environ.get('PAGELENS_DIARIZATION_MODEL', 'pyannote/speaker-diarization-community-1')
     cache_name = hashlib.sha256((fingerprint + model_name + ':2').encode()).hexdigest()
-    cache = Path.home() / '.cache/pagelens-media/analysis' / (cache_name + '.json')
-    if cache.is_file() and time.time() - cache.stat().st_mtime < 7 * 86400:
-        cached = json.loads(cache.read_text(encoding='utf-8'))
-        if not cached.get('background') or all(cache.with_name(cache.stem + f'-bg-{i}.wav').is_file() for i in range(len(files))):
-            if cached.get('background'):
-                for i in range(len(files)):
-                    shutil.copyfile(cache.with_name(cache.stem + f'-bg-{i}.wav'), root / f'background-{i:05d}.wav')
-            if progress_path is not None:
-                _write_json_atomic(progress_path, cached)
-            return cached
+    cache = _analysis_cache_dir() / (cache_name + '.json')
+    cached = _cached_analysis(cache, len(files))
+    if cached is not None:
+        _write_part_sidecar(files, model_name, cache_name)
+        return _replay_cached(cached, cache, root, files, progress_path)
 
     import torch
-    torch.set_num_threads(min(4, os.cpu_count() or 1))
+    _configure_torch_threads(torch)
     device = _select_device(torch)
     if diarizer_factory is None:
         os.environ.setdefault('PYANNOTE_METRICS_ENABLED', '0')
@@ -320,6 +427,7 @@ def analyze(root, classifier_factory=None, diarizer_factory=None, progress_path=
     payload = milestone('complete', 3, result, background=bool(mixed))
     cache.parent.mkdir(parents=True, exist_ok=True)
     _write_json_atomic(cache, payload)
+    _write_part_sidecar(files, model_name, cache_name)
     if progress_path is not None:
         _write_json_atomic(progress_path, payload)
     return payload

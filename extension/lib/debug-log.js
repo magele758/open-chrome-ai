@@ -3,6 +3,7 @@
 
 export const DEBUG_BUILD = "agent-debug-v1";
 export const DEBUG_LIMIT = 1200;
+const EVICTION_BATCH = 100;
 const STORAGE_KEY = "pl.debug.log";
 const MEDIA_EVENT = /^(translation\.|audio\.|playback\.|tts\.|asr\.|transcript\.|interpret\.|semantic\.)/;
 const CONTEXT_KEYS = ["surfaceMode", "windowId", "release", "source"];
@@ -21,10 +22,11 @@ const session = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2
 const defaultContext = {};
 
 let sinkFn = null;
-let sinkOptions = { flushMs: 1500, batchSize: 40, backoffMs: 60000 };
+let sinkOptions;
 let sinkQueue = [];
 let sinkTimer = null;
 let backoffUntil = 0;
+let lastSinkFlush = -Infinity;
 
 export function debugId(prefix = "job") {
   return `${session}:${prefix}:${++sequence}`;
@@ -45,8 +47,7 @@ function safe(value, key = "", depth = 0) {
   if (SECRET_KEY.test(key)) return "[redacted]";
   if (depth > 5) return "[depth limit]";
   if (typeof value === "string") {
-    const text = redactInline(value);
-    const cleaned = redactInline(text.replace(/(?:https?|wss?):\/\/[^\s"<>]+/gi, (raw) => {
+    const cleaned = redactInline(value.replace(/(?:https?|wss?):\/\/[^\s"<>]+/gi, (raw) => {
       try {
         const url = new URL(raw);
         const video = /(^|\.)youtube\.com$/.test(url.hostname) ? url.searchParams.get("v") : null;
@@ -82,24 +83,34 @@ function category(event) {
   return "app";
 }
 
-function isPriorityEvent(e) {
-  return e.level === "error" || e.level === "warn" || Boolean(e.errorCode);
+function evictionPriority(entry) {
+  if (entry.level === "error" || entry.level === "warn" || entry.errorCode) return 2;
+  if (entry.cat === "media" || MEDIA_EVENT.test(entry.event)) return 0;
+  return 1;
 }
 
 function evict() {
-  while (entries.length > DEBUG_LIMIT) {
-    const media = entries.findIndex((e) => !isPriorityEvent(e) && (e.cat === "media" || MEDIA_EVENT.test(e.event)));
-    if (media >= 0) {
-      entries.splice(media, 1);
-      continue;
-    }
-    const plain = entries.findIndex((e) => !isPriorityEvent(e));
-    if (plain >= 0) {
-      entries.splice(plain, 1);
-      continue;
-    }
-    entries.shift();
+  let excess = entries.length - DEBUG_LIMIT;
+  if (excess <= 0) return;
+
+  const discard = [0, 0, 0];
+  for (const entry of entries) discard[evictionPriority(entry)]++;
+  for (let priority = 0; priority < discard.length; priority++) {
+    discard[priority] = Math.min(discard[priority], excess);
+    excess -= discard[priority];
   }
+
+  // Compact in chronological order, dropping the oldest entries of each tier.
+  let retained = 0;
+  for (const entry of entries) {
+    const priority = evictionPriority(entry);
+    if (discard[priority] > 0) {
+      discard[priority]--;
+      continue;
+    }
+    entries[retained++] = entry;
+  }
+  entries.length = retained;
 }
 
 function withContext(detail) {
@@ -123,6 +134,7 @@ export function setDebugLogContext(patch) {
 }
 
 function snapshot() {
+  evict();
   const counts = {};
   for (const e of entries) counts[e.event] = (counts[e.event] || 0) + 1;
   return JSON.stringify({
@@ -175,12 +187,13 @@ export async function hydrateDebugLog() {
 async function persistNow() {
   if (!canStore()) return;
   try {
+    evict();
     await chrome.storage.session.set({
       [STORAGE_KEY]: {
         build: DEBUG_BUILD,
         session,
         updatedAt: new Date().toISOString(),
-        entries: entries.slice(-DEBUG_LIMIT),
+        entries: entries.slice(),
       },
     });
   } catch {
@@ -193,7 +206,7 @@ function schedulePersist() {
   persistTimer = setTimeout(() => {
     persistTimer = 0;
     persistNow();
-  }, 400);
+  }, 4000);
   persistTimer.unref?.();
 }
 
@@ -222,7 +235,8 @@ function scheduleBackoffFlush() {
   armSinkTimer(Math.max(0, backoffUntil - Date.now()));
 }
 
-function failSink(batch) {
+function failSink(sink, batch) {
+  if (sinkFn !== sink) return;
   backoffUntil = Date.now() + sinkOptions.backoffMs;
   if (Array.isArray(batch) && batch.length) sinkQueue = batch.concat(sinkQueue);
   capSinkQueue();
@@ -230,29 +244,25 @@ function failSink(batch) {
   scheduleBackoffFlush();
 }
 
-function settleSink(result, batch) {
+function settleSink(sink, result, batch) {
   if (result && typeof result.then === "function") {
     void (async () => {
       try {
         const res = await result;
-        if (res && typeof res === "object" && res.ok === false) failSink(batch);
+        if (res && typeof res === "object" && res.ok === false) failSink(sink, batch);
       } catch {
-        failSink(batch);
+        failSink(sink, batch);
       }
     })();
     return;
   }
-  if (result && typeof result === "object" && result.ok === false) failSink(batch);
-}
-
-function scheduleSinkFlush() {
-  if (!sinkFn || sinkTimer || Date.now() < backoffUntil) return;
-  armSinkTimer(sinkOptions.flushMs);
+  if (result && typeof result === "object" && result.ok === false) failSink(sink, batch);
 }
 
 export function setDebugLogSink(fn, options = {}) {
   clearSinkTimer();
   backoffUntil = 0;
+  lastSinkFlush = -Infinity;
   sinkQueue = [];
   if (typeof fn !== "function") {
     sinkFn = null;
@@ -262,10 +272,13 @@ export function setDebugLogSink(fn, options = {}) {
   const flushMs = Number(opts.flushMs);
   const batchSize = Number(opts.batchSize);
   const backoffMs = Number(opts.backoffMs);
+  const errorFlushCooldownMs = Number(opts.errorFlushCooldownMs);
   sinkOptions = {
-    flushMs: Number.isFinite(flushMs) && flushMs >= 0 ? flushMs : 1500,
+    flushMs: Number.isFinite(flushMs) && flushMs >= 0 ? flushMs : 15000,
     batchSize: Number.isFinite(batchSize) && batchSize > 0 ? Math.floor(batchSize) : 40,
     backoffMs: Number.isFinite(backoffMs) && backoffMs >= 0 ? backoffMs : 60000,
+    errorFlushCooldownMs: Number.isFinite(errorFlushCooldownMs) && errorFlushCooldownMs >= 0 ? errorFlushCooldownMs : 0,
+    includeMetrics: opts.includeMetrics !== false,
   };
   sinkFn = fn;
 }
@@ -274,21 +287,24 @@ export function flushDebugLog() {
   try {
     if (!sinkFn) return;
     clearSinkTimer();
-    if (Date.now() < backoffUntil) {
+    const now = Date.now();
+    if (now < backoffUntil) {
       capSinkQueue();
       scheduleBackoffFlush();
       return;
     }
     if (!sinkQueue.length) return;
     const batch = sinkQueue.splice(0, sinkQueue.length);
+    const sink = sinkFn;
+    lastSinkFlush = now;
     let result;
     try {
-      result = sinkFn(batch);
+      result = sink(batch);
     } catch {
-      failSink(batch);
+      failSink(sink, batch);
       return;
     }
-    settleSink(result, batch);
+    settleSink(sink, result, batch);
   } catch {
     /* diagnostics must never throw */
   }
@@ -296,23 +312,30 @@ export function flushDebugLog() {
 
 function enqueueSink(entry) {
   if (!sinkFn) return;
+  if (!sinkOptions.includeMetrics && entry.event === "interpret.metric" && entry.level !== "warn" && entry.level !== "error") return;
   sinkQueue.push(entry);
   capSinkQueue();
-  if (Date.now() < backoffUntil) {
+  const now = Date.now();
+  if (now < backoffUntil) {
     scheduleBackoffFlush();
     return;
   }
-  if (sinkQueue.length >= sinkOptions.batchSize || entry.level === "error") {
+  // An error burst can also fill a batch, so both immediate paths share the cooldown.
+  const batchReady = sinkQueue.length >= sinkOptions.batchSize || entry.level === "error";
+  if (batchReady && now - lastSinkFlush >= sinkOptions.errorFlushCooldownMs) {
     flushDebugLog();
     return;
   }
-  scheduleSinkFlush();
+  armSinkTimer(sinkOptions.flushMs);
 }
 
 export function installNativeDebugLogSink({
   source = "pagelens",
   chromeApi = globalThis.chrome,
   hostName = "com.pagelens.host",
+  errorFlushCooldownMs = 5000,
+  includeMetrics = false,
+  ...options
 } = {}) {
   if (!chromeApi?.runtime) return () => {};
   let disposed = false;
@@ -343,7 +366,7 @@ export function installNativeDebugLogSink({
       return { ok: false };
     }
   }
-  setDebugLogSink(sink);
+  setDebugLogSink(sink, { ...options, errorFlushCooldownMs, includeMetrics: includeMetrics === true });
   return () => {
     disposed = true;
     if (sinkFn === sink) setDebugLogSink(null);
@@ -360,7 +383,7 @@ export function debugLog(event, detail = {}) {
       ...safe(withContext(detail)),
     };
     entries.push(entry);
-    evict();
+    if (entries.length >= DEBUG_LIMIT + EVICTION_BATCH) evict();
     console.info("[PageLens debug]", JSON.stringify(entry));
     enqueueSink(entry);
     hydrateDebugLog();

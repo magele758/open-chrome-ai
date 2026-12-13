@@ -88,9 +88,37 @@ export function createInterpretHost({
   // The controller drops a finished task right after its final notify; reading
   // the task list a microtask later keeps mirrors from holding stale tasks.
   ctrl.subscribe((event, state) => {
-    const payload = { event: toMessage(event), state: toMessage(state) };
+    const remote = remoteEvent(event);
+    if (!remote) return;
+    const payload = { event: toMessage(remote), state: toMessage(state) };
     queueMicrotask(() => broadcast({ type: INTERPRET_EVENT, ...payload, tasks: snapshot() }));
   });
+
+  /**
+   * Panels mirror state and reload archives from IndexedDB, so bulky payloads
+   * (dub segments, full line/cue arrays, results) never cross the runtime bus.
+   */
+  function remoteEvent(event) {
+    switch (event?.type) {
+      case "dub_segment":
+        return null;
+      case "archive_saved": {
+        const archive = event.archive;
+        if (archive?.complete === true && archive.videoId) {
+          void queue.markReady(archive.videoId, archive.expireAt).catch(err => console.error("[dub-queue]", err));
+        }
+        return {
+          type: "archive_saved",
+          tabId: event.tabId,
+          archive: archive ? { videoId: archive.videoId, complete: archive.complete, expireAt: archive.expireAt } : null,
+        };
+      }
+      case "stopped":
+        return { type: "stopped", tabId: event.tabId, complete: event.result?.complete };
+      default:
+        return event;
+    }
+  }
 
   function resumeQueue() {
     void queue.drain().then(() => broadcast({ type: "pl.queue.idle" }))
@@ -145,7 +173,7 @@ export function createInterpretHost({
         if (!tab?.id) throw new Error("没有可操作的标签页");
         if (ctrl.isRunning(tab.id)) {
           await ctrl.stop(tab.id);
-          return { ok: true };
+          return { ok: true, stopped: true };
         }
         if (msg.job) {
           await queue.claimLive(msg.job.id);

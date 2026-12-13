@@ -438,6 +438,54 @@ test("queue add stays disabled on ordinary pages even when queueList fails", asy
   } finally { ctx.close(); }
 });
 
+test("hidden queue pane does not poll while the live dub tab is showing", async () => {
+  const ctx = await mount();
+  try {
+    const { host, $, click } = ctx;
+    await waitForTab(ctx, 17);
+    const before = host.ops("queueList").length;
+    click("btn-dock-dub-queue");
+    await delay(2200);
+    assert.equal($("dub-pane-queue").hidden, true);
+    assert.equal(host.ops("queueList").length, before, "viewing #dub-pane-live must not poll queueList");
+    click("btn-dub-tab-queue");
+    await until(() => host.ops("queueList").length > before, "switching to the queue pane refreshes once");
+    const visible = host.ops("queueList").length;
+    await delay(2200);
+    assert.ok(host.ops("queueList").length > visible, "a visible queue pane keeps the 2s refresh");
+  } finally { ctx.close(); }
+});
+
+test("identical status broadcasts do not rebuild unchanged buttons or background rows", async () => {
+  const ctx = await mount();
+  try {
+    const { host, $, document } = ctx;
+    await waitForTab(ctx, 17);
+    const running = taskFor(VIDEO_A, { zh: "同一句" });
+    const other = taskFor(VIDEO_B, { zh: "后台" });
+    await host.emit({ type: "started", tabId: 17 }, running, [running, other]);
+    const button = $("btn-interpret");
+    const tasks = $("ctx-bg-tasks");
+    const buttonNode = button.firstChild;
+    const row = tasks.firstChild;
+    const html = button.innerHTML;
+    assert.ok(buttonNode);
+    assert.ok(row);
+    await host.emit({ type: "status", status: { message: "缓冲" } }, running, [running, other]);
+    await host.emit({ type: "status", status: { message: "缓冲" } }, running, [running, other]);
+    await new Promise((resolve) => {
+      const frame = document.defaultView.requestAnimationFrame;
+      if (typeof frame === "function") frame.call(document.defaultView, () => frame.call(document.defaultView, resolve));
+      else resolve();
+    });
+    await host.emit({ type: "sync" }, running, [running, other]);
+    assert.equal(button.innerHTML, html);
+    assert.equal(button.firstChild, buttonNode, "button markup is not rebuilt");
+    assert.equal(tasks.firstChild, row, "background task row is not rebuilt");
+    assert.equal(tasks.childNodes.length, 1);
+  } finally { ctx.close(); }
+});
+
 test("queue add on a video page still works", async () => {
   const ctx = await mount();
   try {

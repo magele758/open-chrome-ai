@@ -19,9 +19,23 @@ import { state } from "./state.js";
 import { clearPinnedTab, isMediaPlaybackActive, isVideoUrl, packForMedia, refreshTab, snapshotTab } from "./tab-context.js";
 import { applyCaptions, canStartInterpret, readArticleSource, startInterpret } from "./video-actions.js";
 import { formatTime } from "../lib/prompts.js";
-import { getSharedAudioContext } from "../lib/streaming-audio-player.js";
 import { wrapUntrusted } from "../lib/untrusted.js";
 import { ARTICLE_DENSITIES, ARTICLE_STYLES } from "../lib/video-article-planner.js";
+
+const renderedHtml = new WeakMap();
+const renderedTasks = new WeakMap();
+
+function setNodeHtml(el, html) {
+  if (!el || renderedHtml.get(el) === html) return;
+  renderedHtml.set(el, html);
+  el.innerHTML = html;
+}
+
+function setNodeText(el, text) {
+  if (!el || el.textContent === text) return;
+  renderedHtml.set(el, null);
+  el.textContent = text;
+}
 
 function currentMediaTitle() {
   if (state.mediaTab) {
@@ -137,11 +151,11 @@ function applyMediaLayout() {
     toggle.removeAttribute("title");
   }
   const ico = $("media-toggle-ico");
-  if (ico) ico.innerHTML = `<use href="${state.mediaExpanded ? "#i-chevron-up" : "#i-chevron"}"/>`;
+  setNodeHtml(ico, `<use href="${state.mediaExpanded ? "#i-chevron-up" : "#i-chevron"}"/>`);
   const toolsBtn = $("btn-media-tools");
   if (toolsBtn) {
     toolsBtn.setAttribute("aria-expanded", String(state.toolsExpanded));
-    toolsBtn.innerHTML = `${state.toolsExpanded ? "收起工具" : "文稿与工具"} <svg class="ico tiny"><use href="${state.toolsExpanded ? "#i-chevron-up" : "#i-chevron"}"/></svg>`;
+    setNodeHtml(toolsBtn, `${state.toolsExpanded ? "收起工具" : "文稿与工具"} <svg class="ico tiny"><use href="${state.toolsExpanded ? "#i-chevron-up" : "#i-chevron"}"/></svg>`);
   }
   $("btn-tasks-toggle")?.setAttribute("aria-expanded", String(state.tasksExpanded));
   const bar = $("compact-player-bar");
@@ -174,10 +188,10 @@ function paintVideoSummary() {
 
 function setChipAction(el, label, tooltip) {
   if (!el) return;
-  el.textContent = label;
+  setNodeText(el, label);
   el.classList.remove("hidden");
-  el.setAttribute("aria-label", tooltip);
-  el.setAttribute("data-tooltip", tooltip);
+  if (el.getAttribute("aria-label") !== tooltip) el.setAttribute("aria-label", tooltip);
+  if (el.getAttribute("data-tooltip") !== tooltip) el.setAttribute("data-tooltip", tooltip);
 }
 
 function pageContextBits() {
@@ -249,7 +263,7 @@ function renderMediaProgress() {
   const el = $("media-progress");
   const bits = videoContextBits();
   if (el) {
-    el.textContent = bits.join(" · ");
+    setNodeText(el, bits.join(" · "));
     el.hidden = !bits.length;
   }
 }
@@ -368,13 +382,15 @@ function renderMediaChrome() {
   renderVideoArticleChrome();
   renderComposerChip();
   const title = currentMediaTitle();
-  if ($("media-active-title")) {
-    $("media-active-title").textContent = title;
-    $("media-active-title").title = title;
+  const activeTitle = $("media-active-title");
+  if (activeTitle) {
+    setNodeText(activeTitle, title);
+    if (activeTitle.title !== title) activeTitle.title = title;
   }
-  if ($("media-collapsed-title")) {
-    $("media-collapsed-title").textContent = title;
-    $("media-collapsed-title").title = title;
+  const collapsedTitle = $("media-collapsed-title");
+  if (collapsedTitle) {
+    setNodeText(collapsedTitle, title);
+    if (collapsedTitle.title !== title) collapsedTitle.title = title;
   }
   const { mediaId, interpreting, error: interpretError, pending: interpretPending } = interpretFeedback();
   const compactActive = Boolean(compactPlaying || compactPendingAutoplay);
@@ -409,17 +425,23 @@ function renderMediaChrome() {
                   : "idle";
     const playbackOpen = Boolean(interpreting || compactActive || compactSessionOpen);
     const paused = Boolean(!interpreting && !compactActive && compactSessionOpen);
-    zone.dataset.mediaAvailable = show ? "true" : "false";
-    zone.dataset.mediaState = mediaState;
-    zone.dataset.mediaActive = (interpreting || compactActive || running.length > 0) ? "true" : "false";
-    zone.dataset.mediaPlayback = playbackOpen ? "true" : "false";
-    zone.dataset.mediaPaused = paused ? "true" : "false";
-    zone.dataset.mediaStatusText = show ? status : "";
+    const dataValues = {
+      mediaAvailable: show ? "true" : "false",
+      mediaState,
+      mediaActive: (interpreting || compactActive || running.length > 0) ? "true" : "false",
+      mediaPlayback: playbackOpen ? "true" : "false",
+      mediaPaused: paused ? "true" : "false",
+      mediaStatusText: show ? status : "",
+    };
+    for (const [key, value] of Object.entries(dataValues)) {
+      if (zone.dataset[key] !== value) zone.dataset[key] = value;
+    }
   }
-  if ($("media-status-label")) {
-    $("media-status-label").textContent = !state.mediaExpanded && progress.length
+  const statusLabel = $("media-status-label");
+  if (statusLabel) {
+    setNodeText(statusLabel, !state.mediaExpanded && progress.length
       ? `${status} · ${progress.slice(0, 2).join(" · ")}`
-      : status;
+      : status);
   }
   renderMediaProgress();
   const note = $("media-note");
@@ -486,7 +508,6 @@ function toggleMiniPlayback() {
     void interpretController.stop(mediaId);
     return;
   }
-  getSharedAudioContext();
   startInterpret();
 }
 
@@ -577,13 +598,23 @@ function formatStatusError(err) {
 function renderContext() {
   renderAllowCurrentSite($("btn-allow-current-site"), state.tab, state.settings);
   renderTranscribeAction();
-  renderComposerChip();
-  renderMediaProgress();
 }
 
 const isTranscribing = () => ["extracting", "recording", "uploading"].includes(state.transcribe?.status);
 
 function renderTranscribeAction() {
+  const htmlCache = renderTranscribeAction.htmlCache || (renderTranscribeAction.htmlCache = new WeakMap());
+  const taskCache = renderTranscribeAction.taskCache || (renderTranscribeAction.taskCache = new WeakMap());
+  const setNodeHtml = (el, html) => {
+    if (!el || htmlCache.get(el) === html) return;
+    htmlCache.set(el, html);
+    el.innerHTML = html;
+  };
+  const setNodeText = (el, text) => {
+    if (!el || el.textContent === text) return;
+    htmlCache.set(el, null);
+    el.textContent = text;
+  };
   const actions = $("ctx-actions");
   const btn = $("btn-transcribe");
   const sum = $("btn-summarize-video");
@@ -613,20 +644,20 @@ function renderTranscribeAction() {
     btn.disabled = isolatedRecording || (!hasPlayer && !canShare && !recording);
   }
   if (sum) {
-    sum.innerHTML = recording
+    setNodeHtml(sum, recording
       ? "提取中…"
-      : '<svg class="ico"><use href="#i-spark"/></svg>一键总结视频';
+      : '<svg class="ico"><use href="#i-spark"/></svg>一键总结视频');
     sum.disabled = recording || state.busy || (!hasPlayer && !canShare);
   }
   $("btn-generate-full")?.classList.toggle("hidden", !hasPlayer);
   $("btn-clear-dub-cache")?.classList.toggle("hidden", !hasPlayer);
   const interpretStarting = Boolean(mediaId && state.interpretPending?.[mediaId]) && !interpreting;
   if (siBtn) {
-    siBtn.innerHTML = interpreting
+    setNodeHtml(siBtn, interpreting
       ? "停止同传"
       : interpretStarting
         ? "启动中…"
-        : '<svg class="ico"><use href="#i-lang"/></svg>同声传译';
+        : '<svg class="ico"><use href="#i-lang"/></svg>同声传译');
     siBtn.title = interpreting ? "停止同传" : "按声音识别并翻译，可与一键总结同时进行。";
     siBtn.classList.toggle("busy", Boolean(interpreting || interpretStarting));
     siBtn.disabled = interpretStarting || (!hasPlayer && !canShare && !interpreting);
@@ -640,22 +671,22 @@ function renderTranscribeAction() {
   if (compactBtn) {
     compactBtn.classList.toggle("hidden", !hasPlayer && !(typeof mediaShouldShow === "function" && mediaShouldShow()));
     if (isCompactActive) {
-      compactBtn.textContent = isPendingAuto ? "取消准备" : "⏸ 暂停纯享";
+      setNodeText(compactBtn, isPendingAuto ? "取消准备" : "⏸ 暂停纯享");
       compactBtn.classList.add("busy");
     } else if (compactStreamPlayer || compactPlayerAudio) {
-      compactBtn.innerHTML = '<svg class="ico"><use href="#i-play"/></svg>继续纯享';
+      setNodeHtml(compactBtn, '<svg class="ico"><use href="#i-play"/></svg>继续纯享');
       compactBtn.title = "从暂停位置继续播放";
       compactBtn.classList.remove("busy");
     } else if (hasCompact) {
-      compactBtn.innerHTML = '<svg class="ico"><use href="#i-headphone"/></svg>纯享音频';
+      setNodeHtml(compactBtn, '<svg class="ico"><use href="#i-headphone"/></svg>纯享音频');
       compactBtn.title = "无缝连续播放中文配音（像听播客一样，无原视频静音等待）";
       compactBtn.classList.remove("busy");
     } else if (interpreting) {
-      compactBtn.innerHTML = '<svg class="ico"><use href="#i-headphone"/></svg>开启纯享';
+      setNodeHtml(compactBtn, '<svg class="ico"><use href="#i-headphone"/></svg>开启纯享');
       compactBtn.title = "切换到纯享音频，暂停视频并连续收听中文配音";
       compactBtn.classList.remove("busy");
     } else {
-      compactBtn.innerHTML = '<svg class="ico"><use href="#i-headphone"/></svg>纯享音频';
+      setNodeHtml(compactBtn, '<svg class="ico"><use href="#i-headphone"/></svg>纯享音频');
       compactBtn.title = "独立生成并连续收听中文配音";
       compactBtn.classList.remove("busy");
     }
@@ -694,9 +725,9 @@ function renderTranscribeAction() {
   if (audioBtn) {
     const on = state.originalAudioOn !== false;
     audioBtn.classList.toggle("hidden", (!hasPlayer && !(typeof mediaShouldShow === "function" && mediaShouldShow())) || (!canShare && !interpreting));
-    audioBtn.innerHTML = on
+    setNodeHtml(audioBtn, on
       ? '<svg class="ico"><use href="#i-volume"/></svg>原音：开'
-      : '<svg class="ico"><use href="#i-mute"/></svg>原音：关';
+      : '<svg class="ico"><use href="#i-mute"/></svg>原音：关');
     audioBtn.title = on ? "关闭原视频声音" : "开启原视频声音";
     audioBtn.setAttribute?.("aria-pressed", String(on));
     audioBtn.classList.toggle("busy", !on);
@@ -714,6 +745,9 @@ function renderTranscribeAction() {
     const runningTasks = interpretController.getRunningTasks();
     const otherTasks = runningTasks.filter((t) => t.tabId !== mediaId);
     bgTasksEl.classList.toggle("hidden", otherTasks.length === 0);
+    const taskSignature = otherTasks.map((t) => [t.tabId, t.title || "", t.url || ""].join("\u0001")).join("\n");
+    if (taskCache.get(bgTasksEl) !== taskSignature) {
+    taskCache.set(bgTasksEl, taskSignature);
     bgTasksEl.innerHTML = "";
     for (const t of otherTasks) {
       const row = document.createElement("div");
@@ -744,12 +778,16 @@ function renderTranscribeAction() {
       row.append(tag, title, switchBtn, stopBtn);
       bgTasksEl.appendChild(row);
     }
+    }
   }
 
   if (live) {
     live.classList.toggle("hidden", !interpreting && !si?.zh);
-    if (si?.zh) $("si-zh").textContent = si.zh;
-    if (si?.src) $("si-src").textContent = (si.speaker && !/^(asr|unassigned):/.test(si.speaker) ? `${si.speaker.replace(/^SPEAKER_(\d+)$/, (_, n) => '说话人 ' + (Number(n) + 1))} · ` : '') + si.src;
+    if (si?.zh) setNodeText($("si-zh"), si.zh);
+    if (si?.src) {
+      const srcText = (si.speaker && !/^(asr|unassigned):/.test(si.speaker) ? `${si.speaker.replace(/^SPEAKER_(\d+)$/, (_, n) => '说话人 ' + (Number(n) + 1))} · ` : '') + si.src;
+      setNodeText($("si-src"), srcText);
+    }
     const edit = $('btn-si-edit');
     if (edit) {
       edit.classList.toggle('hidden', !interpreting || !si?.lineId);
@@ -761,8 +799,8 @@ function renderTranscribeAction() {
       };
     }
     if (interpreting && !si?.zh) {
-      $("si-zh").textContent = si?.message || "同传已开始…";
-      $("si-src").textContent = si?.hint || "";
+      setNodeText($("si-zh"), si?.message || "同传已开始…");
+      setNodeText($("si-src"), si?.hint || "");
     }
   }
   if (typeof renderMediaChrome === "function") renderMediaChrome();
