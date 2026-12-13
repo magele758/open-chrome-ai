@@ -4,6 +4,35 @@
 
 import { safeJsonStringify } from "./tool-repeat-guard.js";
 
+const MAX_TOOL_ARG_DEPTH = 32;
+
+function boundJsonDepth(value, depth = 0) {
+  if (value === null || typeof value !== "object") return value;
+  if (depth >= MAX_TOOL_ARG_DEPTH) return "[MaxDepth]";
+  if (Array.isArray(value)) {
+    let changed = false;
+    const out = new Array(value.length);
+    for (let i = 0; i < value.length; i += 1) {
+      const item = boundJsonDepth(value[i], depth + 1);
+      if (item !== value[i]) changed = true;
+      out[i] = item;
+    }
+    return changed ? out : value;
+  }
+  let changed = false;
+  const out = {};
+  for (const key of Object.keys(value)) {
+    const prop = boundJsonDepth(value[key], depth + 1);
+    if (prop !== value[key]) changed = true;
+    if (key === "__proto__") {
+      Object.defineProperty(out, key, { value: prop, enumerable: true, writable: true, configurable: true });
+    } else {
+      out[key] = prop;
+    }
+  }
+  return changed ? out : value;
+}
+
 function serializeToolInput(input) {
   try {
     return JSON.stringify(input ?? {}) ?? "{}";
@@ -14,7 +43,7 @@ function serializeToolInput(input) {
 
 export function parseToolArgs(raw) {
   try {
-    const parsed = JSON.parse(String(raw || "{}"));
+    const parsed = boundJsonDepth(JSON.parse(String(raw || "{}")));
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
     return { _nonObject: parsed };
   } catch {
@@ -129,7 +158,7 @@ function parseQwenParameter(raw) {
   }
   if (value.startsWith("{") || value.startsWith("[")) {
     try {
-      return JSON.parse(value);
+      return boundJsonDepth(JSON.parse(value));
     } catch {
       // Some string arguments begin with a brace or bracket.
     }
@@ -151,7 +180,7 @@ function parseQwenBlock(body) {
     entries.push([match[1], parseQwenParameter(match[2])]);
     offset = parameter.lastIndex;
   }
-  return { name, arguments: JSON.stringify(Object.fromEntries(entries)) };
+  return { name, arguments: serializeToolInput(Object.fromEntries(entries)) };
 }
 
 export function salvageQwenToolCalls(content, reasoning, activeToolNames = []) {

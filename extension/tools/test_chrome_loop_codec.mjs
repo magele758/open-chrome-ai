@@ -354,3 +354,37 @@ test("foldedToChromeHistory and toOpenAIMessages safely serialize cyclic and dee
   assert.doesNotThrow(() => toOpenAIMessages("You are PageLens.", messages));
   assert.doesNotThrow(() => parseToolArgs(Object.create(null)));
 });
+
+test("parseToolArgs and salvageQwenToolCalls bound deeply nested JSON arguments for Node 22 recursive JSON.stringify", () => {
+  const maxDepth = (root) => {
+    let deepest = 0;
+    const stack = [[root, 0]];
+    while (stack.length) {
+      const [val, depth] = stack.pop();
+      if (depth > deepest) deepest = depth;
+      if (!val || typeof val !== "object") continue;
+      for (const child of Array.isArray(val) ? val : Object.values(val)) {
+        stack.push([child, depth + 1]);
+      }
+    }
+    return deepest;
+  };
+
+  const deepJson = "[".repeat(6000) + "]".repeat(6000);
+  const parsedNonObject = parseToolArgs(deepJson);
+  assert.ok(maxDepth(parsedNonObject) <= 34, `expected bounded depth, got ${maxDepth(parsedNonObject)}`);
+  assert.doesNotThrow(() => JSON.stringify(parsedNonObject));
+
+  const parsedObject = parseToolArgs(`{"ok":true,"nested":${deepJson}}`);
+  assert.equal(parsedObject.ok, true);
+  assert.ok(maxDepth(parsedObject) <= 34, `expected bounded object depth, got ${maxDepth(parsedObject)}`);
+  assert.doesNotThrow(() => JSON.stringify(parsedObject));
+
+  const qwenDeep = `<tool_call><function=search_history><parameter=query>abc</parameter><parameter=nested>${deepJson}</parameter></function></tool_call>`;
+  const salvaged = salvageQwenToolCalls(qwenDeep, "", ["search_history"]);
+  assert.equal(salvaged.salvaged, true);
+  assert.equal(salvaged.toolCalls.length, 1);
+  const salvagedParsed = JSON.parse(salvaged.toolCalls[0].arguments);
+  assert.equal(salvagedParsed.query, "abc");
+  assert.ok(maxDepth(salvagedParsed) <= 34, `expected bounded Qwen depth, got ${maxDepth(salvagedParsed)}`);
+});
