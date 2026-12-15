@@ -609,6 +609,9 @@ async function executeLoop({
           const grantLibraryOverwrite = () => {
             if (tool.name === "write_library" && overwrite) authorizeLibraryOverwrite(args);
           };
+          const grantConfirmedLibraryWrite = () => {
+            if (tool.name === "write_library" && (overwrite || libraryUncertain)) authorizeLibraryOverwrite(args);
+          };
           const req = checkHitlRequirement({
             toolName: tool.name,
             args,
@@ -653,7 +656,7 @@ async function executeLoop({
             const approved = await approvalQueue.consumeApproved(tool.name, args, { principal: `panel:${windowId}:${session.id}` }).catch(() => null);
             if (approved) {
               debugLog("hitl.queue.consume", { tool: tool.name, pendingId: approved.id });
-              grantLibraryOverwrite();
+              grantConfirmedLibraryWrite();
               return { allow: true };
             }
           }
@@ -712,7 +715,7 @@ async function executeLoop({
                   allow: Boolean(decision?.allow),
                   reason: decision?.reason || req.reason || "",
                 });
-                if (decision?.allow) grantLibraryOverwrite();
+                if (decision?.allow) grantConfirmedLibraryWrite();
                 if (decision?.allow && req.approveOrigin) session.hitlApprovedOrigins.add(req.approveOrigin);
                 if (!decision?.allow && decision?.timedOut && req.irreversible) {
                   const entry = await approvalQueue
