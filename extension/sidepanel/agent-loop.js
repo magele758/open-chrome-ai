@@ -40,7 +40,7 @@ import { resolveClickElementText } from "../lib/agent/click-label.js";
 import { createArticleSummaryLoop } from "./article-summary-loop.js";
 import { isCurrentPageSummary, isResumableRun } from "../lib/agent/context.js";
 import { buildEgressPolicy } from "../lib/agent/egress.js";
-import { auditConfirmReason, auditToolCall } from "../lib/agent/guardrail.js";
+import { auditAutoAllowNote, auditConfirmReason, auditToolCall, canAutoAllowByAudit } from "../lib/agent/guardrail.js";
 import { createHubAgentTools } from "../lib/agent/hub-tools.js";
 import { LOOP_ENGINE_ID, createKernelAgentLoop } from "../lib/agent/loop-kernel.js";
 import { RESEARCH_MODES, classifyResearchIntent, isKeepResearchRequested } from "../lib/agent/research-intent.js";
@@ -60,6 +60,7 @@ import { formatTrustDenial } from "../lib/agent/trust/decide.js";
 import { normalizeIrreversibleActions } from "../lib/agent/trust/irreversible.js";
 import { inject, injectFrames } from "../lib/chrome.js";
 import { debugLog } from "../lib/debug-log.js";
+import { libraryFileExists } from "../lib/library.js";
 import { mergePage } from "../lib/sessions.js";
 import { splitThinking } from "../lib/markdown.js";
 import { multimodalUserContent, streamTurn } from "../lib/openai.js";
@@ -595,6 +596,9 @@ async function executeLoop({
             inject,
             injectFrames,
           });
+          const overwrite = tool.name === "write_library"
+            ? await libraryFileExists(String(args?.path || "")).catch(() => false)
+            : false;
           const req = checkHitlRequirement({
             toolName: tool.name,
             args,
@@ -611,6 +615,7 @@ async function executeLoop({
             delegationDepth: 0,
             settings: state.settings,
             elementText,
+            ...(tool.name === "write_library" ? { overwrite } : {}),
             ...(researchClient ? { ownedResearchTab: tool.name === "close_tab" && ownedResearchTab } : {}),
           });
           debugLog("trust.decision", {
@@ -650,8 +655,28 @@ async function executeLoop({
               model: resolveModel(state.settings, "text"),
               signal: callSignal,
             });
+            const autoAllowed = canAutoAllowByAudit(req, audit);
+            debugLog("hitl.audit", {
+              tool: tool.name,
+              command: args?.command || "",
+              verdict: audit.verdict,
+              risk: audit.risk,
+              reason: audit.reason,
+              autoAllowed,
+            });
+            if (autoAllowed) {
+              if (req.approveOrigin) session.hitlApprovedOrigins.add(req.approveOrigin);
+              if (botMsg) {
+                pushTraceItem(botMsg, { kind: "meta", name: auditAutoAllowNote(tool.name, audit), ok: true });
+                try {
+                  paintBot(botMsg, { session });
+                } catch (err) {
+                  console.warn("[pagelens] paintBot", err);
+                }
+              }
+              return { allow: true };
+            }
             req.reason = auditConfirmReason(audit, req.reason);
-            debugLog("hitl.audit", { tool: tool.name, command: args?.command || "", verdict: audit.verdict, risk: audit.risk, reason: audit.reason });
           }
 
           return new Promise((resolve) => {
