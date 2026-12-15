@@ -14,6 +14,7 @@
 import { resolveModelContext } from "../model-context.js";
 import { withWindowTask } from "../window-scope.js";
 import { createKernelAgentLoop } from "./loop-kernel.js";
+import { authorizeLibraryOverwrite, libraryFileExists } from "../library.js";
 import { resolveHitlTargetUrl, resolveHitlTargetUrls } from "./tools.js";
 import { describeCapsule, extractCapsule, normalizeCapsule, normalizeDomain } from "./trust/capsule.js";
 import { CONFIRMATION_REQUIRED, NEEDS_WIDER_AUTHORIZATION, decideToolCall, formatTrustDenial } from "./trust/decide.js";
@@ -404,6 +405,16 @@ export function createDelegateManager({
           sourceTabUrl = "";
         }
       }
+      let overwrite = false;
+      let libraryUncertain = false;
+      if (toolName === "write_library" && args && typeof args === "object") {
+        delete args.__libraryOverwrite;
+        try {
+          overwrite = await libraryFileExists(String(args.path || "")) === true;
+        } catch {
+          libraryUncertain = true;
+        }
+      }
       const d = decideToolCall({
         toolName,
         args,
@@ -418,6 +429,7 @@ export function createDelegateManager({
         tokenEgress: Array.isArray(session?.egress) ? session.egress : [],
         skipIrreversible: session?.skipIrreversible === true,
         elementText,
+        ...(toolName === "write_library" ? { overwrite, libraryUncertain } : {}),
       });
       if (d.decision === "allow") return { allow: true };
 
@@ -426,6 +438,7 @@ export function createDelegateManager({
         const principal = session?.tokenId ? `token:${session.tokenId}` : `agent:${task.agentName || "external"}`;
         const approved = await approvals?.consumeApproved?.(toolName, args, { principal }).catch(() => null);
         if (approved) {
+          if (toolName === "write_library" && overwrite) authorizeLibraryOverwrite(args);
           addStep(task, { kind: "note", name: toolName, summary: `使用用户已批准的待办 ${approved.id}` });
           return { allow: true };
         }

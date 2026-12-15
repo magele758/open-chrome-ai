@@ -694,6 +694,7 @@ export async function handleRequest(req, { pickDirectory, hubRegistry } = {}) {
       op: "ping",
       name: HOST_NAME,
       version: HOST_VERSION,
+      capabilities: { fsCreateOnly: true },
       shell: process.env.SHELL || "",
       platform: process.platform,
       repoRoot: path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."),

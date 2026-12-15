@@ -29,6 +29,16 @@ export function escapeForPrompt(value) {
     .replace(/&/g, "\\u0026");
 }
 
+function plainAuditToken(value) {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+/** 单元素数组经 String() 会变成 "SAFE" / "low"。只有真正的字符串才算明确结论。 */
+function isExplicitSafeLow(audit) {
+  return plainAuditToken(audit?.verdict).toUpperCase() === "SAFE"
+    && plainAuditToken(audit?.risk).toLowerCase() === "low";
+}
+
 function randomTag() {
   const bytes = new Uint8Array(6);
   globalThis.crypto.getRandomValues(bytes);
@@ -46,8 +56,7 @@ export function canAutoAllowByAudit(req, audit) {
     && !req?.irreversible
     && !req?.egress
     && req?.taint !== "high"
-    && String(audit?.verdict || "").toUpperCase() === "SAFE"
-    && String(audit?.risk || "").toLowerCase() === "low";
+    && isExplicitSafeLow(audit);
 }
 
 /** 低风险审查自动放行的轨迹提示；reason 为空时不带括号 */
@@ -58,8 +67,8 @@ export function auditAutoAllowNote(toolName, audit) {
 
 /** AI 审查只能给人工确认补充风险提示，不能代替确认 */
 export function auditConfirmReason(audit, baseReason = "") {
-  const risk = String(audit?.risk || "high").toUpperCase();
-  const head = audit?.verdict === "SAFE"
+  const risk = (plainAuditToken(audit?.risk) || "high").toUpperCase();
+  const head = plainAuditToken(audit?.verdict).toUpperCase() === "SAFE"
     ? `🛡️ AI 审查未发现明显风险 [${risk}]：${audit?.reason || ""}`
     : `⚠️ AI 审查预警 [${risk}]：${audit?.reason || ""}`;
   return [head, baseReason, "请人工核查后决定是否执行。"].filter(Boolean).join(" ");
@@ -114,13 +123,14 @@ ${escapeForPrompt({ tool: String(toolName || ""), args: args ?? {} })}
       .trim();
     const parsed = JSON.parse(clean);
 
-    const verdict = String(parsed.verdict || "").toUpperCase() === "SAFE" ? "SAFE" : "UNSAFE";
-    // 只有模型明确给出 low/medium/high 才采用。缺省或非法 risk 不能补成 low，否则会跳过人工确认。
-    const rawRisk = String(parsed.risk ?? "").trim().toLowerCase();
+    const verdictToken = plainAuditToken(parsed.verdict).toUpperCase();
+    const verdict = verdictToken === "SAFE" ? "SAFE" : "UNSAFE";
+    // 只有模型明确给出字符串 low/medium/high 才采用。数组、缺省或非法 risk 不能补成 low。
+    const rawRisk = plainAuditToken(parsed.risk).toLowerCase();
     const risk = rawRisk === "low" || rawRisk === "medium" || rawRisk === "high"
       ? rawRisk
       : (verdict === "SAFE" ? "medium" : "high");
-    const reason = String(parsed.reason || "").trim() ||
+    const reason = plainAuditToken(parsed.reason) ||
       (verdict === "SAFE" ? "操作符合用户意图" : "检测到潜在安全风险");
 
     return {

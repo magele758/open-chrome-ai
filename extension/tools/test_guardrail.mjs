@@ -132,6 +132,22 @@ const explicitLow = await auditToolCall({
 assert.equal(explicitLow.risk, "low", "explicit LOW is still low");
 assert.equal(canAutoAllowByAudit(autoAllowReq(), explicitLow), true, "explicit low can auto-allow");
 
+assert.equal(
+  canAutoAllowByAudit(autoAllowReq(), { verdict: ["SAFE"], risk: ["low"] }),
+  false,
+  "array verdict and risk are not SAFE low",
+);
+const arrayAudit = await auditToolCall({
+  toolName: "run_shell",
+  args: { command: "npm test" },
+  userText: "跑一下当前测试",
+  model: { baseUrl: "http://mock" },
+  complete: async () => JSON.stringify({ verdict: ["SAFE"], risk: ["low"], reason: ["数组"] }),
+});
+assert.notEqual(arrayAudit.verdict, "SAFE", "array verdict is not parsed as SAFE");
+assert.notEqual(arrayAudit.risk, "low", "array risk is not parsed as low");
+assert.equal(canAutoAllowByAudit(autoAllowReq(), arrayAudit), false, "parsed array audit stays manual");
+
 const autoNote = auditAutoAllowNote("run_shell", { reason: "常规构建" });
 assert.match(autoNote, /AI 审查自动放行 \[LOW\]/, "auto-allow trace names the LOW audit");
 assert.match(autoNote, /常规构建/, "auto-allow trace keeps the audit reason");

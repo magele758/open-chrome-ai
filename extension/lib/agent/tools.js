@@ -7,6 +7,7 @@ import { isTtsReady, loadSettings } from "../storage.js";
 import { captureVoiceRefFromTab, synthesizeTts } from "../tts.js";
 import {
   libraryStatus,
+  libraryWriteCreateOnly,
   listLibrary,
   readLibraryText,
   writeLibraryText,
@@ -2007,7 +2008,7 @@ export function createAgentTools(ctx) {
       async execute(args) {
         try {
           return toToolText(await writeLibraryText(String(args.path || ""), String(args.text || ""), {
-            createOnly: args?.__libraryOverwrite !== true,
+            createOnly: libraryWriteCreateOnly(args),
           }));
         } catch (err) {
           return `无法写入：${err?.message || err}`;

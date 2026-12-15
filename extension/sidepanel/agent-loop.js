@@ -60,7 +60,7 @@ import { formatTrustDenial } from "../lib/agent/trust/decide.js";
 import { normalizeIrreversibleActions } from "../lib/agent/trust/irreversible.js";
 import { inject, injectFrames } from "../lib/chrome.js";
 import { debugLog } from "../lib/debug-log.js";
-import { libraryFileExists } from "../lib/library.js";
+import { authorizeLibraryOverwrite, libraryFileExists } from "../lib/library.js";
 import { mergePage } from "../lib/sessions.js";
 import { splitThinking } from "../lib/markdown.js";
 import { multimodalUserContent, streamTurn } from "../lib/openai.js";
@@ -607,9 +607,7 @@ async function executeLoop({
             }
           }
           const grantLibraryOverwrite = () => {
-            if (tool.name === "write_library" && overwrite && args && typeof args === "object") {
-              args.__libraryOverwrite = true;
-            }
+            if (tool.name === "write_library" && overwrite) authorizeLibraryOverwrite(args);
           };
           const req = checkHitlRequirement({
             toolName: tool.name,
@@ -679,6 +677,7 @@ async function executeLoop({
               autoAllowed,
             });
             if (autoAllowed) {
+              grantLibraryOverwrite();
               if (botMsg) {
                 pushTraceItem(botMsg, { kind: "meta", name: auditAutoAllowNote(tool.name, audit), ok: true });
                 try {

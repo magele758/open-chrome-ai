@@ -1,4 +1,8 @@
 import {
+  authorizeLibraryOverwrite,
+  libraryWriteCreateOnly,
+  nativeHostSupportsFsCreateOnly,
+  writeNewDirectoryFile,
   videoIdentity,
   folderNameFor,
   splitRelPath,
@@ -67,5 +71,90 @@ const md = cuesToMarkdown({ identity: "yt:x", title: "Demo: 1", url: "https://yo
 assert(md.includes("title: "), "frontmatter");
 assert(md.includes("hello") && md.includes("你好"), "bilingual md");
 assert(md.includes("## 0:01") || md.includes("## 0:01"), "heading time");
+
+const forged = { path: "notes/a.md", __libraryOverwrite: true };
+assert(libraryWriteCreateOnly(forged) === true, "model overwrite flag is ignored");
+authorizeLibraryOverwrite(forged);
+assert(libraryWriteCreateOnly(forged) === false, "trusted overwrite auth is honored");
+assert(nativeHostSupportsFsCreateOnly({ ok: true, version: "1.4.0" }) === false, "old host ping cannot create only");
+assert(nativeHostSupportsFsCreateOnly({ ok: true, capabilities: { fsCreateOnly: true } }) === true, "new host advertises create only");
+assert(nativeHostSupportsFsCreateOnly({ ok: false, capabilities: { fsCreateOnly: true } }) === false, "failed ping is not capable");
+
+function notFound() {
+  const err = new Error("missing");
+  err.name = "NotFoundError";
+  return err;
+}
+
+function handle({ size = 0, move } = {}) {
+  const writes = [];
+  return {
+    writes,
+    async getFile() {
+      return { size };
+    },
+    async createWritable() {
+      const rec = { closed: false, aborted: false, body: "" };
+      writes.push(rec);
+      return {
+        async write(body) { rec.body = body; },
+        async close() { rec.closed = true; },
+        async abort() { rec.aborted = true; },
+      };
+    },
+    move,
+  };
+}
+
+{
+  let destExists = false;
+  let destOpened = 0;
+  const dir = {
+    name: "Notes",
+    async getFileHandle(entryName) {
+      if (entryName === "a.md") {
+        if (!destExists) throw notFound();
+        return {
+          async getFile() { return { size: 11 }; },
+          async createWritable() { destOpened += 1; throw new Error("opened dest"); },
+        };
+      }
+      return handle({
+        async move() {
+          destExists = true;
+          const err = new Error("exists");
+          err.name = "InvalidModificationError";
+          throw err;
+        },
+      });
+    },
+    async removeEntry() {},
+  };
+  let rejected = false;
+  try {
+    await writeNewDirectoryFile(dir, "a.md", "new note");
+  } catch (err) {
+    rejected = /已存在/.test(err.message);
+  }
+  assert(rejected, "picker create-only refuses a file created before commit");
+  assert(destOpened === 0, "existing note is not opened for write");
+}
+
+{
+  let moved = false;
+  const dir = {
+    async getFileHandle(entryName) {
+      if (entryName === "b.md") throw notFound();
+      return handle({
+        async move(target) {
+          moved = target === "b.md";
+        },
+      });
+    },
+    async removeEntry() { throw new Error("successful move must keep the temp name renamed"); },
+  };
+  await writeNewDirectoryFile(dir, "b.md", "fresh");
+  assert(moved, "missing note is published by a non-overwriting move");
+}
 
 console.log("PASS library");

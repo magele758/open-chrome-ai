@@ -5,7 +5,7 @@
 
 import { formatTranscript } from "./asr.js";
 import { detectImageMagic, fileExt, IMAGE_FILE_EXT, MAX_FS_IMAGE_BYTES, MAX_FS_TEXT, pathBasename, splitRelParts, TEXT_FILE_EXT } from "./fs-path.js";
-import { nativeFs, nativeFsWriteBytes } from "./native-host.js";
+import { nativeFs, nativeFsWriteBytes, pingNativeHost } from "./native-host.js";
 import { formatTime } from "./prompts.js";
 import { sessionNoteRelPath, sessionToObsidianMarkdown } from "./sessions.js";
 
@@ -459,6 +459,21 @@ function requireLibraryRoot(root) {
   return root;
 }
 
+/** 旧宿主的 writeText 会忽略未知字段。只有 ping 明确声明该能力时，才发送仅新建写入。 */
+export function nativeHostSupportsFsCreateOnly(ping) {
+  return ping?.ok === true && ping?.capabilities?.fsCreateOnly === true;
+}
+
+const CREATE_ONLY_HOST_ERROR = "当前 Native Host 不支持仅新建写入，已拒绝，避免覆盖已有文稿。请更新本机 Native Host 后重试。";
+let fsCreateOnlyReady = false;
+
+async function assertFsCreateOnlyHost() {
+  if (fsCreateOnlyReady) return;
+  const ping = await pingNativeHost();
+  if (!nativeHostSupportsFsCreateOnly(ping)) throw new Error(CREATE_ONLY_HOST_ERROR);
+  fsCreateOnlyReady = true;
+}
+
 async function writeNativeText(rootPath, rel, text, { createOnly = false } = {}) {
   const parts = splitRelPath(rel);
   const name = parts[parts.length - 1];
@@ -467,6 +482,7 @@ async function writeNativeText(rootPath, rel, text, { createOnly = false } = {})
   }
   const body = String(text ?? "");
   if (body.length > MAX_TEXT) throw new Error(`文件太大（>${MAX_TEXT} 字）。`);
+  if (createOnly) await assertFsCreateOnlyHost();
   const res = await nativeFs({
     action: "writeText",
     root: rootPath,
@@ -497,6 +513,96 @@ export async function readCacheText(rel) {
   return readNativeText(root.path, rel);
 }
 
+const LIBRARY_EXISTS = "文稿已存在，未覆盖。";
+
+/** 模型参数里的同名标志无效。只有信任边界调用 authorizeLibraryOverwrite 才能覆盖。 */
+export const libraryOverwriteAuth = Symbol("pagelens.libraryOverwrite");
+
+export function authorizeLibraryOverwrite(args) {
+  if (args && typeof args === "object") args[libraryOverwriteAuth] = true;
+}
+
+export function libraryWriteCreateOnly(args) {
+  return args?.[libraryOverwriteAuth] !== true;
+}
+
+function libraryCreateLock(dir, name, fn) {
+  const locks = globalThis.navigator?.locks;
+  if (typeof locks?.request !== "function") return fn();
+  return locks.request(`pagelens-library-create:${String(dir?.name || "dir")}/${name}`, fn);
+}
+
+async function directoryFileExists(dir, name) {
+  try {
+    await dir.getFileHandle(name);
+    return true;
+  } catch (err) {
+    if (err?.name === "NotFoundError") return false;
+    throw err;
+  }
+}
+
+/** 先写入临时文件，再用不会覆盖目标的 move 换成正式名字。move 不可用时，提交前再次确认目标仍是空文件。 */
+export async function writeNewDirectoryFile(dir, name, body) {
+  return libraryCreateLock(dir, name, () => writeNewDirectoryFileUnlocked(dir, name, body));
+}
+
+async function writeNewDirectoryFileUnlocked(dir, name, body) {
+  if (await directoryFileExists(dir, name)) throw new Error(LIBRARY_EXISTS);
+  const tempName = `.pagelens-new-${globalThis.crypto?.randomUUID?.() || Math.random().toString(36).slice(2)}.md`;
+  const temp = await dir.getFileHandle(tempName, { create: true });
+  const staging = await temp.createWritable();
+  await staging.write(body);
+  await staging.close();
+  if (typeof temp.move === "function") {
+    try {
+      await temp.move(name);
+      return;
+    } catch (err) {
+      let existsNow;
+      try {
+        existsNow = await directoryFileExists(dir, name);
+      } catch (probeErr) {
+        await dir.removeEntry?.(tempName).catch(() => {});
+        throw probeErr;
+      }
+      await dir.removeEntry?.(tempName).catch(() => {});
+      if (existsNow) throw new Error(LIBRARY_EXISTS);
+      const moveUnsupported = err?.name === "InvalidModificationError"
+        || err?.name === "NoModificationAllowedError"
+        || err?.name === "TypeError";
+      if (!moveUnsupported) throw err;
+    }
+  } else {
+    await dir.removeEntry?.(tempName).catch(() => {});
+  }
+  if (await directoryFileExists(dir, name)) throw new Error(LIBRARY_EXISTS);
+  const handle = await dir.getFileHandle(name, { create: true });
+  const snapshot = await handle.getFile();
+  if (snapshot.size > 0) throw new Error(LIBRARY_EXISTS);
+  const writable = await handle.createWritable();
+  let committed = false;
+  try {
+    const raced = await handle.getFile();
+    if (raced.size > 0) throw new Error(LIBRARY_EXISTS);
+    await writable.write(body);
+    const beforeCommit = await handle.getFile();
+    if (beforeCommit.size > 0) throw new Error(LIBRARY_EXISTS);
+    await writable.close();
+    committed = true;
+  } finally {
+    if (!committed) {
+      await writable.abort?.().catch(() => {});
+      try {
+        const leftover = await handle.getFile();
+        if (!leftover.size) await dir.removeEntry?.(name);
+      } catch {
+        /* 目标已有内容时保留，不能删掉别人刚写下的笔记。 */
+      }
+    }
+  }
+}
+
 export async function writeLibraryText(rel, text, { request = false, createOnly = false } = {}) {
   const root = requireLibraryRoot(await getLibraryRoot({ request }));
   const parts = splitRelPath(rel);
@@ -511,14 +617,8 @@ export async function writeLibraryText(rel, text, { request = false, createOnly 
   }
   const dir = await walkDir(root.handle, parts.slice(0, -1), true);
   if (createOnly) {
-    let exists = false;
-    try {
-      await dir.getFileHandle(name, { create: false });
-      exists = true;
-    } catch (err) {
-      if (err?.name !== "NotFoundError") throw err;
-    }
-    if (exists) throw new Error("文稿已存在，未覆盖。");
+    await writeNewDirectoryFile(dir, name, body);
+    return { ok: true, path: parts.join("/"), bytes: body.length };
   }
   const file = await dir.getFileHandle(name, { create: true });
   const writable = await file.createWritable();

@@ -234,7 +234,16 @@ assert.equal(
   const autoStart = app.indexOf("if (autoAllowed)");
   const autoBlock = app.slice(autoStart, app.indexOf("req.reason = auditConfirmReason", autoStart));
   assert.doesNotMatch(autoBlock, /hitlApprovedOrigins/, "AI auto-allow does not remember the origin");
+  assert.match(autoBlock, /grantLibraryOverwrite\(\)/, "SAFE low auto-allow grants overwrite when the file already exists");
   assert.match(app, /if \(decision\?\.allow && req\.approveOrigin\) session\.hitlApprovedOrigins\.add\(req\.approveOrigin\)/, "manual allow still remembers the origin");
+  const delegate = await readFile(new URL("../lib/agent/delegate.js", import.meta.url), "utf8");
+  const toolsSrc = await readFile(new URL("../lib/agent/tools.js", import.meta.url), "utf8");
+  assert.match(delegate, /libraryFileExists/, "delegate probes library existence");
+  assert.match(delegate, /libraryUncertain/, "delegate does not treat a failed probe as a new file");
+  const delegateAllow = delegate.slice(delegate.indexOf('if (d.decision === "allow")'), delegate.indexOf('if (d.decision === "queue")'));
+  assert.doesNotMatch(delegateAllow, /authorizeLibraryOverwrite/, "an ordinary delegate allow cannot grant overwrite");
+  assert.match(delegate, /if \(toolName === "write_library" && overwrite\) authorizeLibraryOverwrite\(args\)/, "only an approved overwrite grants the write");
+  assert.doesNotMatch(toolsSrc, /__libraryOverwrite/, "write_library does not honor a model-supplied overwrite flag");
 
   const css = await readFile(new URL("../sidepanel/styles.css", import.meta.url), "utf8");
   const rootBlock = css.slice(css.indexOf(":root {"), css.indexOf("}", css.indexOf(":root {")));
