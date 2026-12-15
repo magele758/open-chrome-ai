@@ -393,7 +393,7 @@ python3 extension/tools/mock_llm.py
 1. **高层语义工具**：抽页、截图、点击填写、列/开/关标签、任务分组、书签、历史、音频转写视频、文稿文件夹、Automa / COSE、`run_shell`（需 Native Host）等
 2. **`chrome_call` 白名单**：tabs / windows / bookmarks / history / notifications / tts / tabGroups 等已授权 API
 
-`chrome_call` 不开放：cookies、debugger、downloads、proxy、裸读 `chrome.storage`（密钥在里面）。调试器、下载和 cookie 只经由结构化工具使用（如 `trusted_click`、`download_file`、`get_cookies` / `set_cookie` / `remove_cookie`）：调试器可在设置里关闭。智能审查（`balanced`）直接放行只读、同源、并行调研、干净跨源浏览、新建本地笔记（非覆盖）和侧栏平台账号查询；其余常规待审操作（含 `download_file`）在 AI 审查为 `SAFE [LOW]` 时自动放行并记入执行轨迹。`upload_file` 与 cookie 读写不走该自动放行。不可逆清单、出站守卫、敏感路径、疑似提示词注入高污染及中高风险仍弹窗确认。外部 Agent 读写 cookie 还需要单独的 `cookies` scope。
+`chrome_call` 不开放：cookies、debugger、downloads、proxy、裸读 `chrome.storage`（密钥在里面）。调试器、下载和 cookie 只经由结构化工具使用（如 `trusted_click`、`download_file`、`get_cookies` / `set_cookie` / `remove_cookie`）：调试器可在设置里关闭。智能审查（`balanced`）直接放行只读、同源、并行调研、干净跨源浏览和侧栏平台账号查询。自动新建本地笔记要求使用支持原子仅新建的 Native Host 路径模式，并确认目标文件不存在。使用目录选择器、宿主缺少该能力或目标文件状态不明时，仍需人工确认。其余常规待审操作（含 `download_file`）在 AI 审查为 `SAFE [LOW]` 时自动放行并记入执行轨迹。`upload_file` 与 cookie 读写不走该自动放行。不可逆清单、出站守卫、敏感路径、疑似提示词注入高污染及中高风险仍弹窗确认。外部 Agent 读写 cookie 还需要单独的 `cookies` scope。
 
 密钥、对话、笔记在 `chrome.storage.local` 和 IndexedDB。视频文稿在你选择的本机文件夹里。仓库里没有真实 key。问页时正文发往你配置的模型地址，不经过本项目的后端。
 
