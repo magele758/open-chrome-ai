@@ -465,16 +465,21 @@ export function nativeHostSupportsFsCreateOnly(ping) {
 }
 
 const CREATE_ONLY_HOST_ERROR = "当前 Native Host 不支持仅新建写入，已拒绝，避免覆盖已有文稿。请更新本机 Native Host 后重试。";
+const PICKER_CREATE_ONLY_ERROR = "目录选择器模式不支持原子仅新建写入，已拒绝，避免覆盖已有文稿。请确认覆盖或改用 Native Host 绝对路径文库。";
 let fsCreateOnlyReady = false;
 
-async function assertFsCreateOnlyHost() {
-  if (fsCreateOnlyReady) return;
-  const ping = await pingNativeHost();
-  if (!nativeHostSupportsFsCreateOnly(ping)) throw new Error(CREATE_ONLY_HOST_ERROR);
-  fsCreateOnlyReady = true;
+async function hasFsCreateOnlyHost(ping) {
+  return nativeHostSupportsFsCreateOnly(await ping());
 }
 
-async function writeNativeText(rootPath, rel, text, { createOnly = false } = {}) {
+async function assertFsCreateOnlyHost(ping = pingNativeHost) {
+  const cacheable = ping === pingNativeHost;
+  if (cacheable && fsCreateOnlyReady) return;
+  if (!(await hasFsCreateOnlyHost(ping))) throw new Error(CREATE_ONLY_HOST_ERROR);
+  if (cacheable) fsCreateOnlyReady = true;
+}
+
+async function writeNativeText(rootPath, rel, text, { createOnly = false, fs = nativeFs, ping = pingNativeHost } = {}) {
   const parts = splitRelPath(rel);
   const name = parts[parts.length - 1];
   if (!TEXT_EXT.has(extOf(name))) {
@@ -482,8 +487,8 @@ async function writeNativeText(rootPath, rel, text, { createOnly = false } = {})
   }
   const body = String(text ?? "");
   if (body.length > MAX_TEXT) throw new Error(`文件太大（>${MAX_TEXT} 字）。`);
-  if (createOnly) await assertFsCreateOnlyHost();
-  const res = await nativeFs({
+  if (createOnly) await assertFsCreateOnlyHost(ping);
+  const res = await fs({
     action: "writeText",
     root: rootPath,
     rel: parts.join("/"),
@@ -513,8 +518,6 @@ export async function readCacheText(rel) {
   return readNativeText(root.path, rel);
 }
 
-const LIBRARY_EXISTS = "文稿已存在，未覆盖。";
-
 /** 模型参数里的同名标志无效。只有信任边界调用 authorizeLibraryOverwrite 才能覆盖。 */
 export const libraryOverwriteAuth = Symbol("pagelens.libraryOverwrite");
 
@@ -526,85 +529,14 @@ export function libraryWriteCreateOnly(args) {
   return args?.[libraryOverwriteAuth] !== true;
 }
 
-function libraryCreateLock(dir, name, fn) {
-  const locks = globalThis.navigator?.locks;
-  if (typeof locks?.request !== "function") return fn();
-  return locks.request(`pagelens-library-create:${String(dir?.name || "dir")}/${name}`, fn);
-}
-
-async function directoryFileExists(dir, name) {
-  try {
-    await dir.getFileHandle(name);
-    return true;
-  } catch (err) {
-    if (err?.name === "NotFoundError") return false;
-    throw err;
-  }
-}
-
-/** 先写入临时文件，再用不会覆盖目标的 move 换成正式名字。move 不可用时，提交前再次确认目标仍是空文件。 */
-export async function writeNewDirectoryFile(dir, name, body) {
-  return libraryCreateLock(dir, name, () => writeNewDirectoryFileUnlocked(dir, name, body));
-}
-
-async function writeNewDirectoryFileUnlocked(dir, name, body) {
-  if (await directoryFileExists(dir, name)) throw new Error(LIBRARY_EXISTS);
-  const tempName = `.pagelens-new-${globalThis.crypto?.randomUUID?.() || Math.random().toString(36).slice(2)}.md`;
-  const temp = await dir.getFileHandle(tempName, { create: true });
-  const staging = await temp.createWritable();
-  await staging.write(body);
-  await staging.close();
-  if (typeof temp.move === "function") {
-    try {
-      await temp.move(name);
-      return;
-    } catch (err) {
-      let existsNow;
-      try {
-        existsNow = await directoryFileExists(dir, name);
-      } catch (probeErr) {
-        await dir.removeEntry?.(tempName).catch(() => {});
-        throw probeErr;
-      }
-      await dir.removeEntry?.(tempName).catch(() => {});
-      if (existsNow) throw new Error(LIBRARY_EXISTS);
-      const moveUnsupported = err?.name === "InvalidModificationError"
-        || err?.name === "NoModificationAllowedError"
-        || err?.name === "TypeError";
-      if (!moveUnsupported) throw err;
-    }
-  } else {
-    await dir.removeEntry?.(tempName).catch(() => {});
-  }
-  if (await directoryFileExists(dir, name)) throw new Error(LIBRARY_EXISTS);
-  const handle = await dir.getFileHandle(name, { create: true });
-  const snapshot = await handle.getFile();
-  if (snapshot.size > 0) throw new Error(LIBRARY_EXISTS);
-  const writable = await handle.createWritable();
-  let committed = false;
-  try {
-    const raced = await handle.getFile();
-    if (raced.size > 0) throw new Error(LIBRARY_EXISTS);
-    await writable.write(body);
-    const beforeCommit = await handle.getFile();
-    if (beforeCommit.size > 0) throw new Error(LIBRARY_EXISTS);
-    await writable.close();
-    committed = true;
-  } finally {
-    if (!committed) {
-      await writable.abort?.().catch(() => {});
-      try {
-        const leftover = await handle.getFile();
-        if (!leftover.size) await dir.removeEntry?.(name);
-      } catch {
-        /* 目标已有内容时保留，不能删掉别人刚写下的笔记。 */
-      }
-    }
-  }
-}
-
-export async function writeLibraryText(rel, text, { request = false, createOnly = false } = {}) {
-  const root = requireLibraryRoot(await getLibraryRoot({ request }));
+export async function writeLibraryText(rel, text, {
+  request = false,
+  createOnly = false,
+  root: injectedRoot,
+  fs = nativeFs,
+  ping = pingNativeHost,
+} = {}) {
+  const root = requireLibraryRoot(injectedRoot ?? await getLibraryRoot({ request }));
   const parts = splitRelPath(rel);
   const name = parts[parts.length - 1];
   if (!TEXT_EXT.has(extOf(name))) {
@@ -613,13 +545,10 @@ export async function writeLibraryText(rel, text, { request = false, createOnly 
   const body = String(text ?? "");
   if (body.length > MAX_TEXT) throw new Error(`文件太大（>${MAX_TEXT} 字）。`);
   if (root.mode === "path") {
-    return writeNativeText(root.path, parts.join("/"), body, { createOnly });
+    return writeNativeText(root.path, parts.join("/"), body, { createOnly, fs, ping });
   }
+  if (createOnly) throw new Error(PICKER_CREATE_ONLY_ERROR);
   const dir = await walkDir(root.handle, parts.slice(0, -1), true);
-  if (createOnly) {
-    await writeNewDirectoryFile(dir, name, body);
-    return { ok: true, path: parts.join("/"), bytes: body.length };
-  }
   const file = await dir.getFileHandle(name, { create: true });
   const writable = await file.createWritable();
   await writable.write(body);
@@ -643,21 +572,24 @@ export async function readLibraryText(rel, { request = false } = {}) {
   return { ok: true, path: parts.join("/"), text: body, bytes: body.length };
 }
 
-function statMeansMissing(res) {
-  return res?.code === "ENOENT" || /不存在/.test(String(res?.error || ""));
-}
-
-/** 目标是文件或目录时返回 true，确认不存在时返回 false。探测失败抛错，不能当成不存在。 */
-export async function libraryFileExists(rel) {
-  const root = await getLibraryRoot({ request: false });
+/** 仅在宿主确认目标不存在且支持原子仅新建时返回 false。 */
+export async function libraryFileExists(rel, {
+  root: injectedRoot,
+  fs = nativeFs,
+  ping = pingNativeHost,
+} = {}) {
+  const root = injectedRoot ?? await getLibraryRoot({ request: false });
   if (!root?.granted) throw new Error(root?.error || "无法确认文稿是否已存在。");
   const parts = splitRelPath(rel);
   if (root.mode === "path") {
     const separator = root.path.includes("\\") ? "\\" : "/";
     const fullPath = [root.path.replace(/[/\\]+$/, ""), ...parts].join(separator);
-    const res = await nativeFs({ action: "stat", path: fullPath });
+    const res = await fs({ action: "stat", path: fullPath });
     if (res?.ok && (res.kind === "file" || res.kind === "directory")) return true;
-    if (!res?.ok && statMeansMissing(res)) return false;
+    if (!res?.ok && res?.code === "ENOENT") {
+      if (await hasFsCreateOnlyHost(ping)) return false;
+      throw new Error(CREATE_ONLY_HOST_ERROR);
+    }
     throw new Error(res?.error || "无法确认文稿是否已存在。");
   }
   if (root.mode !== "picker") throw new Error("无法确认文稿是否已存在。");
@@ -666,9 +598,8 @@ export async function libraryFileExists(rel) {
     const dir = await walkDir(root.handle, parts.slice(0, -1), false);
     await dir.getFileHandle(name, { create: false });
     return true;
-  } catch (err) {
-    if (err?.name === "NotFoundError") return false;
-    throw new Error("无法确认文稿是否已存在。");
+  } catch {
+    throw new Error(PICKER_CREATE_ONLY_ERROR);
   }
 }
 
