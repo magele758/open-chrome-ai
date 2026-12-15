@@ -1,8 +1,10 @@
+import assert from "node:assert/strict";
 import {
   authorizeLibraryOverwrite,
+  libraryFileExists,
   libraryWriteCreateOnly,
   nativeHostSupportsFsCreateOnly,
-  writeNewDirectoryFile,
+  writeLibraryText,
   videoIdentity,
   folderNameFor,
   splitRelPath,
@@ -15,10 +17,6 @@ import {
   mergeZhCues,
   TRANSCRIPT_CACHE_PATH,
 } from "../lib/library.js";
-
-function assert(cond, msg) {
-  if (!cond) throw new Error(msg);
-}
 
 assert(videoIdentity("https://www.youtube.com/watch?v=dQw4w9wgGcQ&t=12") === "yt:dQw4w9wgGcQ", "yt");
 assert(videoIdentity("https://www.youtube.com/shorts/dQw4w9wgGcQ") === "yt:dQw4w9wgGcQ", "yt shorts");
@@ -80,81 +78,144 @@ assert(nativeHostSupportsFsCreateOnly({ ok: true, version: "1.4.0" }) === false,
 assert(nativeHostSupportsFsCreateOnly({ ok: true, capabilities: { fsCreateOnly: true } }) === true, "new host advertises create only");
 assert(nativeHostSupportsFsCreateOnly({ ok: false, capabilities: { fsCreateOnly: true } }) === false, "failed ping is not capable");
 
-function notFound() {
-  const err = new Error("missing");
-  err.name = "NotFoundError";
-  return err;
-}
+const pickerCreateOnlyError = {
+  message: "目录选择器模式不支持原子仅新建写入，已拒绝，避免覆盖已有文稿。请确认覆盖或改用 Native Host 绝对路径文库。",
+};
+const hostCreateOnlyError = {
+  message: "当前 Native Host 不支持仅新建写入，已拒绝，避免覆盖已有文稿。请更新本机 Native Host 后重试。",
+};
+const uncertainError = { message: "无法确认文稿是否已存在。" };
+const notePath = "notes/a.md";
+const noteText = "new note";
+const pathRoot = { mode: "path", granted: true, path: "/library/" };
+const newHost = { ok: true, capabilities: { fsCreateOnly: true } };
+const oldHost = { ok: true, version: "1.4.0" };
+const missingStat = { ok: false, code: "ENOENT" };
 
-function handle({ size = 0, move } = {}) {
-  const writes = [];
-  return {
-    writes,
-    async getFile() {
-      return { size };
-    },
+{
+  const calls = [];
+  const file = {
     async createWritable() {
-      const rec = { closed: false, aborted: false, body: "" };
-      writes.push(rec);
+      calls.push(["createWritable"]);
       return {
-        async write(body) { rec.body = body; },
-        async close() { rec.closed = true; },
-        async abort() { rec.aborted = true; },
+        async write(body) { calls.push(["write", body]); },
+        async close() { calls.push(["close"]); },
       };
     },
-    move,
   };
-}
-
-{
-  let destExists = false;
-  let destOpened = 0;
-  const dir = {
-    name: "Notes",
-    async getFileHandle(entryName) {
-      if (entryName === "a.md") {
-        if (!destExists) throw notFound();
+  const root = {
+    mode: "picker",
+    granted: true,
+    handle: {
+      async getDirectoryHandle(name, options) {
+        calls.push(["getDirectoryHandle", name, options]);
         return {
-          async getFile() { return { size: 11 }; },
-          async createWritable() { destOpened += 1; throw new Error("opened dest"); },
+          async getFileHandle(filename, fileOptions) {
+            calls.push(["getFileHandle", filename, fileOptions]);
+            return file;
+          },
         };
-      }
-      return handle({
-        async move() {
-          destExists = true;
-          const err = new Error("exists");
-          err.name = "InvalidModificationError";
-          throw err;
-        },
-      });
+      },
     },
-    async removeEntry() {},
   };
-  let rejected = false;
-  try {
-    await writeNewDirectoryFile(dir, "a.md", "new note");
-  } catch (err) {
-    rejected = /已存在/.test(err.message);
-  }
-  assert(rejected, "picker create-only refuses a file created before commit");
-  assert(destOpened === 0, "existing note is not opened for write");
+
+  await assert.rejects(writeLibraryText(notePath, noteText, { root, createOnly: true }), pickerCreateOnlyError);
+  assert.deepEqual(calls, [], "picker create-only must not touch directory or file handles");
+
+  assert.equal(await libraryFileExists(notePath, { root }), true);
+  assert.deepEqual(calls.splice(0), [
+    ["getDirectoryHandle", "notes", { create: false }],
+    ["getFileHandle", "a.md", { create: false }],
+  ]);
+
+  assert.deepEqual(await writeLibraryText(notePath, noteText, { root, createOnly: false }), {
+    ok: true,
+    path: notePath,
+    bytes: noteText.length,
+  });
+  assert.deepEqual(calls, [
+    ["getDirectoryHandle", "notes", { create: true }],
+    ["getFileHandle", "a.md", { create: true }],
+    ["createWritable"],
+    ["write", noteText],
+    ["close"],
+  ]);
+}
+
+for (const errorName of ["NotFoundError", "NotAllowedError"]) {
+  const root = {
+    mode: "picker",
+    granted: true,
+    handle: {
+      async getFileHandle() {
+        throw new DOMException("Cannot open note", errorName);
+      },
+    },
+  };
+  await assert.rejects(libraryFileExists("a.md", { root }), pickerCreateOnlyError);
 }
 
 {
-  let moved = false;
-  const dir = {
-    async getFileHandle(entryName) {
-      if (entryName === "b.md") throw notFound();
-      return handle({
-        async move(target) {
-          moved = target === "b.md";
-        },
-      });
+  const calls = [];
+  let host = newHost;
+  const options = {
+    root: pathRoot,
+    createOnly: true,
+    async ping() {
+      calls.push("ping");
+      return host;
     },
-    async removeEntry() { throw new Error("successful move must keep the temp name renamed"); },
+    async fs(request) {
+      calls.push(request);
+      return { ok: true };
+    },
   };
-  await writeNewDirectoryFile(dir, "b.md", "fresh");
-  assert(moved, "missing note is published by a non-overwriting move");
+  assert.deepEqual(await writeLibraryText(notePath, noteText, options), {
+    ok: true,
+    path: notePath,
+    bytes: noteText.length,
+  });
+  assert.deepEqual(calls.splice(0), ["ping", {
+    action: "writeText",
+    root: pathRoot.path,
+    rel: notePath,
+    text: noteText,
+    createOnly: true,
+  }]);
+
+  host = oldHost;
+  await assert.rejects(writeLibraryText(notePath, noteText, options), hostCreateOnlyError);
+  assert.deepEqual(calls, ["ping"], "injected ping must be rechecked and an old host must not receive a write");
 }
+
+function pathExistsWith(stat, ping = async () => assert.fail("unexpected capability ping")) {
+  return libraryFileExists(notePath, {
+    root: pathRoot,
+    async fs(request) {
+      assert.deepEqual(request, { action: "stat", path: "/library/notes/a.md" });
+      return stat;
+    },
+    ping,
+  });
+}
+
+assert.equal(await pathExistsWith({ ok: true, kind: "file" }), true);
+assert.equal(await pathExistsWith({ ok: true, kind: "directory" }), true);
+assert.equal(await pathExistsWith(missingStat, async () => newHost), false);
+await assert.rejects(pathExistsWith(missingStat, async () => oldHost), hostCreateOnlyError);
+await assert.rejects(pathExistsWith({ ok: false, error: "文稿不存在。" }), { message: "文稿不存在。" });
+await assert.rejects(pathExistsWith({ ok: false, code: "EACCES", error: "访问被拒绝。" }), { message: "访问被拒绝。" });
+await assert.rejects(pathExistsWith({ ok: true, kind: "unknown", code: "ENOENT" }), uncertainError);
+
+await assert.rejects(libraryFileExists(notePath, {
+  root: { ...pathRoot, granted: false, error: "文库未授权。" },
+  async fs() { assert.fail("ungranted root must not be probed"); },
+}), { message: "文库未授权。" });
+await assert.rejects(libraryFileExists(notePath, { root: { mode: "unknown", granted: true } }), uncertainError);
+await assert.rejects(pathExistsWith(missingStat, async () => { throw new Error("ping failed"); }), { message: "ping failed" });
+await assert.rejects(libraryFileExists(notePath, {
+  root: pathRoot,
+  async fs() { throw new Error("stat failed"); },
+}), { message: "stat failed" });
 
 console.log("PASS library");
