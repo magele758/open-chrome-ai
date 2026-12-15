@@ -527,6 +527,27 @@ export async function readLibraryText(rel, { request = false } = {}) {
   return { ok: true, path: parts.join("/"), text: body, bytes: body.length };
 }
 
+export async function libraryFileExists(rel) {
+  try {
+    const root = await getLibraryRoot({ request: false });
+    if (!root || !root.granted) return false;
+    const parts = splitRelPath(rel);
+    if (root.mode === "path") {
+      const separator = root.path.includes("\\") ? "\\" : "/";
+      const fullPath = [root.path.replace(/[/\\]+$/, ""), ...parts].join(separator);
+      const res = await nativeFs({ action: "stat", path: fullPath });
+      return Boolean(res?.ok && res?.kind === "file");
+    }
+    if (root.mode !== "picker") return false;
+    const name = parts[parts.length - 1];
+    const dir = await walkDir(root.handle, parts.slice(0, -1), false);
+    await dir.getFileHandle(name, { create: false });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function deleteLibraryFile(rel, { request = false } = {}) {
   const root = requireLibraryRoot(await getLibraryRoot({ request }));
   const parts = splitRelPath(rel);

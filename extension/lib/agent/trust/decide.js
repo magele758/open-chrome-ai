@@ -4,6 +4,7 @@
  * 顺序：
  *  1. 敏感文件上传 → 硬拒绝
  *  2. 出站守卫 / 敏感本机路径 / 不可逆清单 → 必须确认（全自动、本场免确认、胶囊都跳不过）；
+ *     有人值守的智能审查模式下，非高污染的内置平台账号检查可免该项出站确认
  *     无人值守：出站 EGRESS_NOT_ALLOWED、敏感路径 SENSITIVE_PATH、不可逆 CONFIRMATION_REQUIRED（进待批准队列）
  *     宿主已验明归属的单个研究标签 → close_tab 可直接放行
  *  3. 本场免确认 → 放行
@@ -11,8 +12,9 @@
  *  5. 只读 → 放行
  *  6. 高污染（命中注入特征）且胶囊外有副作用 → 确认（含全自动）；无人值守 NEEDS_WIDER_AUTHORIZATION
  *  7. 无人值守且已读入数据、胶囊外有副作用 → NEEDS_WIDER_AUTHORIZATION
- *  8. 其余按确认模式（严格 / 智能审查 / 全自动）与跨源规则；智能审查下 run_shell 用白名单分类
- * AI 审查只给确认框补充风险提示，不能放行。
+ *  8. 其余按确认模式与跨源规则；有人值守的智能审查放行并行调研、无载荷的 HTTP(S) 导航、
+ *     文库新建和内置平台账号检查。run_shell 仍按白名单分类。
+ * 只有第 8 步符合资格的智能审查确认可由低风险 AI 审查结果自动放行。
  */
 import { capsuleCovers } from "./capsule.js";
 import { matchIrreversible } from "./irreversible.js";
@@ -22,11 +24,12 @@ import {
   ORIGIN_SCOPED_NAV_TOOLS,
   ORIGIN_SCOPED_TAB_TOOLS,
   READ_ONLY_TOOLS,
+  RUN_JS_SENSITIVE_RE,
   crossOriginTarget,
   isToolPrivileged,
   urlOrigin,
 } from "./tool-classes.js";
-import { buildEgressPolicy, checkEgress, checkSensitivePaths } from "../egress.js";
+import { buildEgressPolicy, checkEgress, checkSensitivePaths, urlCarriesPayload } from "../egress.js";
 import { isShellCommandWhitelisted } from "../shell-policy.js";
 import { CONFIRMATION_REQUIRED } from "./approval-queue.js";
 
@@ -72,6 +75,7 @@ function injectionReason(injection, toolName) {
  * @param {string[]} [p.tokenEgress] token 出站白名单（P1）
  * @param {boolean} [p.skipIrreversible] token 显式免清单确认（P1）
  * @param {string} [p.elementText] 按编号点击时控件文字
+ * @param {boolean} [p.overwrite] 宿主检测到文库目标文件已存在
  * @param {boolean} [p.ownedResearchTab] 仅由宿主根据本轮研究标签所有权集合设置，禁止从模型参数读取
  * @param {number} [p.delegationDepth] 当前委派深度（>=1 时禁止再次出站委派外部 Agent）
  */
@@ -92,6 +96,7 @@ export function decideToolCall({
   tokenEgress = [],
   skipIrreversible = false,
   elementText = "",
+  overwrite = false,
   ownedResearchTab = false,
   delegationDepth = 0,
 } = {}) {
@@ -116,7 +121,7 @@ export function decideToolCall({
   // 2. 出站 / 敏感路径 / 不可逆清单
   const policy = buildEgressPolicy({ capsule, tokenEgress, sourceUrl: userUrl, approvedOrigins, taint: level });
   const egress = checkEgress(toolName, args, { targetUrl, sourceTabUrl, policy });
-  const irreversible = skipIrreversible ? null : matchIrreversible(toolName, args, settings, { elementText, targetUrl });
+  const irreversible = skipIrreversible ? null : matchIrreversible(toolName, args, settings, { elementText, targetUrl, overwrite: Boolean(overwrite) });
   const coverage = capsuleCovers(capsule, { toolName, args, targetUrl, sourceUrl: userUrl });
   Object.assign(base, { egress: egress.ok ? null : egress, irreversible, inCapsule: coverage.covered });
 
@@ -130,16 +135,20 @@ export function decideToolCall({
       return { ...base, decision: "queue", needsConfirmation: false, code: CONFIRMATION_REQUIRED, reason: `不可逆操作需用户批准：${irreversible.reason}` };
     }
   } else {
+    const accountStatusExemption = toolName === "article_platform_accounts" && hitlMode === "balanced" &&
+      level !== TAINT_HIGH && egress.channel === "article_status";
+    const blockedEgress = !egress.ok && !accountStatusExemption;
     const reasons = [];
-    if (!egress.ok) reasons.push(`出站拦截：${egress.reason}`);
+    if (blockedEgress) reasons.push(`出站拦截：${egress.reason}`);
     if (!sensitive.ok) reasons.push(`敏感路径：${sensitive.reason}`);
     if (irreversible && !SELF_CONFIRMING_TOOLS.has(toolName)) reasons.push(`不可逆操作：${irreversible.reason}（在你的确认清单里）`);
     if (reasons.length) {
       return confirm(`${reasons.join("；")}。[${toolName}]`, {
         ...base,
         needsAudit: hitlMode !== "strict",
+        autoAllowOnSafeAudit: false,
         allowRemember: false,
-        approveOrigin: !egress.ok && egress.origin ? egress.origin : undefined,
+        approveOrigin: blockedEgress && egress.origin ? egress.origin : undefined,
       });
     }
   }
@@ -158,7 +167,7 @@ export function decideToolCall({
   // 4. 胶囊内
   if (coverage.covered) {
     if (hitlMode === "strict" && privileged && attended) {
-      return confirm(`严格模式：特权操作 [${toolName}] 需手动授权（已在你的授权范围内）`, { ...base, needsAudit: false });
+      return confirm(`严格模式：特权操作 [${toolName}] 需手动授权（已在你的授权范围内）`, { ...base, needsAudit: false, autoAllowOnSafeAudit: false });
     }
     return allow({ ...base, why: coverage.why });
   }
@@ -169,7 +178,7 @@ export function decideToolCall({
   // 6. 高污染
   if (level === TAINT_HIGH) {
     if (!attended) return deny(NEEDS_WIDER_AUTHORIZATION, injectionReason(injection, toolName), base);
-    return confirm(injectionReason(injection, toolName), { ...base, needsAudit: auditable });
+    return confirm(injectionReason(injection, toolName), { ...base, needsAudit: auditable, autoAllowOnSafeAudit: false });
   }
 
   // 7. 无人值守且已读入数据
@@ -178,18 +187,35 @@ export function decideToolCall({
   }
 
   // 8. 确认模式
-  const legacy = legacyModeDecision({ toolName, args, hitlMode, privileged, crossOpts, base });
+  const legacy = legacyModeDecision({ toolName, args, hitlMode, attended, privileged, crossOpts, overwrite, base });
   if (legacy.decision === "confirm" && !attended) {
     return deny(NEEDS_WIDER_AUTHORIZATION, `${legacy.reason}；无人值守，需要委托人扩大授权`, base);
   }
   return legacy;
 }
 
-function legacyModeDecision({ toolName, args, hitlMode, privileged, crossOpts, base }) {
+function isAiAutoAllowEligible({ toolName, args, hitlMode, attended, crossOrigin }) {
+  if (!attended || hitlMode !== "balanced" || crossOrigin === "") return false;
+  if (toolName === "run_js" && RUN_JS_SENSITIVE_RE.test(String(args?.code || ""))) return false;
+  if (["get_cookies", "set_cookie", "remove_cookie", "upload_file"].includes(toolName)) return false;
+  return !String(toolName || "").startsWith("hub_");
+}
+
+function legacyModeDecision({ toolName, args, hitlMode, attended, privileged, crossOpts, overwrite, base }) {
   if (hitlMode === "autonomous") return allow(base);
+  if (attended && hitlMode === "balanced") {
+    if (toolName === "run_parallel_tasks") return allow({ ...base, why: "balanced_parallel_research" });
+    if (ORIGIN_SCOPED_NAV_TOOLS.has(toolName)) {
+      const navUrl = String(crossOpts.targetUrl || args?.url || "").trim();
+      if (urlOrigin(navUrl) && !urlCarriesPayload(navUrl)) return allow({ ...base, why: "balanced_clean_navigation" });
+    }
+    if (toolName === "write_library" && !overwrite) return allow({ ...base, why: "balanced_library_create" });
+    if (toolName === "article_platform_accounts") return allow({ ...base, why: "balanced_platform_accounts" });
+  }
   if (!privileged) return allow(base);
   const isOriginTool = ORIGIN_SCOPED_TAB_TOOLS.has(toolName) || ORIGIN_SCOPED_NAV_TOOLS.has(toolName);
   const crossOrigin = isOriginTool ? crossOriginTarget(crossOpts) : null;
+  const autoAllowOnSafeAudit = isAiAutoAllowEligible({ toolName, args, hitlMode, attended, crossOrigin });
   if (crossOrigin !== null) {
     const where = crossOrigin || "未知来源";
     return confirm(
@@ -197,20 +223,21 @@ function legacyModeDecision({ toolName, args, hitlMode, privileged, crossOpts, b
       {
         ...base,
         needsAudit: hitlMode !== "strict",
+        autoAllowOnSafeAudit,
         // 只有明确的 http(s) origin 才能记入“本会话已放行”
         approveOrigin: crossOrigin || undefined,
       },
     );
   }
   if (hitlMode === "strict") {
-    return confirm(`严格模式：特权操作 [${toolName}] 需手动授权`, { ...base, needsAudit: false });
+    return confirm(`严格模式：特权操作 [${toolName}] 需手动授权`, { ...base, needsAudit: false, autoAllowOnSafeAudit });
   }
   if (toolName === "run_shell") {
     const cmd = args?.command;
     if (isShellCommandWhitelisted(cmd, { cwd: args?.cwd })) return allow(base);
-    return confirm(`智能审查模式：非白名单命令待安全审核 [${cmd || ""}]`, { ...base, needsAudit: true });
+    return confirm(`智能审查模式：非白名单命令待安全审核 [${cmd || ""}]`, { ...base, needsAudit: true, autoAllowOnSafeAudit });
   }
-  return confirm(`智能审查模式：特权操作 [${toolName}] 待安全审核`, { ...base, needsAudit: true });
+  return confirm(`智能审查模式：特权操作 [${toolName}] 待安全审核`, { ...base, needsAudit: true, autoAllowOnSafeAudit });
 }
 
 /** 给 LLM / 外部委托人的结构化拒绝结果 */

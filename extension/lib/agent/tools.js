@@ -2676,7 +2676,11 @@ export async function resolveHitlTargetUrls(toolName, args = {}, opts = {}) {
 
 /** HITL 判定：按来源授权（胶囊 / 污点 / 出站 / 不可逆清单），见 trust/decide.js */
 export function checkHitlRequirement(opts = {}) {
-  const decision = decideToolCall({ ...opts, ownedResearchTab: Boolean(opts.ownedResearchTab) });
+  const decision = decideToolCall({
+    ...opts,
+    ownedResearchTab: Boolean(opts.ownedResearchTab),
+    overwrite: Boolean(opts.overwrite),
+  });
   if (decision.why === "owned_research_tab" && opts.args?.tabId != null) {
     approvedResearchCloses.set(opts.args, Number(opts.args.tabId));
   }
