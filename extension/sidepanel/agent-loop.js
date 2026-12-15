@@ -596,9 +596,21 @@ async function executeLoop({
             inject,
             injectFrames,
           });
-          const overwrite = tool.name === "write_library"
-            ? await libraryFileExists(String(args?.path || "")).catch(() => false)
-            : false;
+          let overwrite = false;
+          let libraryUncertain = false;
+          if (tool.name === "write_library" && args && typeof args === "object") {
+            delete args.__libraryOverwrite;
+            try {
+              overwrite = await libraryFileExists(String(args.path || "")) === true;
+            } catch {
+              libraryUncertain = true;
+            }
+          }
+          const grantLibraryOverwrite = () => {
+            if (tool.name === "write_library" && overwrite && args && typeof args === "object") {
+              args.__libraryOverwrite = true;
+            }
+          };
           const req = checkHitlRequirement({
             toolName: tool.name,
             args,
@@ -615,7 +627,7 @@ async function executeLoop({
             delegationDepth: 0,
             settings: state.settings,
             elementText,
-            ...(tool.name === "write_library" ? { overwrite } : {}),
+            ...(tool.name === "write_library" ? { overwrite, libraryUncertain } : {}),
             ...(researchClient ? { ownedResearchTab: tool.name === "close_tab" && ownedResearchTab } : {}),
           });
           debugLog("trust.decision", {
@@ -634,6 +646,7 @@ async function executeLoop({
             if (tool.name === "run_shell") {
               debugLog("hitl.skip", { tool: tool.name, command: args?.command || "", hitlMode, inCapsule: Boolean(req.inCapsule) });
             }
+            grantLibraryOverwrite();
             return { allow: true };
           }
 
@@ -642,6 +655,7 @@ async function executeLoop({
             const approved = await approvalQueue.consumeApproved(tool.name, args, { principal: `panel:${windowId}:${session.id}` }).catch(() => null);
             if (approved) {
               debugLog("hitl.queue.consume", { tool: tool.name, pendingId: approved.id });
+              grantLibraryOverwrite();
               return { allow: true };
             }
           }
@@ -665,7 +679,6 @@ async function executeLoop({
               autoAllowed,
             });
             if (autoAllowed) {
-              if (req.approveOrigin) session.hitlApprovedOrigins.add(req.approveOrigin);
               if (botMsg) {
                 pushTraceItem(botMsg, { kind: "meta", name: auditAutoAllowNote(tool.name, audit), ok: true });
                 try {
@@ -700,6 +713,7 @@ async function executeLoop({
                   allow: Boolean(decision?.allow),
                   reason: decision?.reason || req.reason || "",
                 });
+                if (decision?.allow) grantLibraryOverwrite();
                 if (decision?.allow && req.approveOrigin) session.hitlApprovedOrigins.add(req.approveOrigin);
                 if (!decision?.allow && decision?.timedOut && req.irreversible) {
                   const entry = await approvalQueue

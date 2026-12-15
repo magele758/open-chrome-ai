@@ -2006,7 +2006,9 @@ export function createAgentTools(ctx) {
       ),
       async execute(args) {
         try {
-          return toToolText(await writeLibraryText(String(args.path || ""), String(args.text || "")));
+          return toToolText(await writeLibraryText(String(args.path || ""), String(args.text || ""), {
+            createOnly: args?.__libraryOverwrite !== true,
+          }));
         } catch (err) {
           return `无法写入：${err?.message || err}`;
         }
@@ -2680,6 +2682,7 @@ export function checkHitlRequirement(opts = {}) {
     ...opts,
     ownedResearchTab: Boolean(opts.ownedResearchTab),
     overwrite: Boolean(opts.overwrite),
+    libraryUncertain: Boolean(opts.libraryUncertain),
   });
   if (decision.why === "owned_research_tab" && opts.args?.tabId != null) {
     approvedResearchCloses.set(opts.args, Number(opts.args.tabId));

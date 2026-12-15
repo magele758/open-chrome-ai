@@ -115,9 +115,11 @@ ${escapeForPrompt({ tool: String(toolName || ""), args: args ?? {} })}
     const parsed = JSON.parse(clean);
 
     const verdict = String(parsed.verdict || "").toUpperCase() === "SAFE" ? "SAFE" : "UNSAFE";
-    const risk = ["low", "medium", "high"].includes(parsed.risk)
-      ? parsed.risk
-      : (verdict === "SAFE" ? "low" : "high");
+    // 只有模型明确给出 low/medium/high 才采用。缺省或非法 risk 不能补成 low，否则会跳过人工确认。
+    const rawRisk = String(parsed.risk ?? "").trim().toLowerCase();
+    const risk = rawRisk === "low" || rawRisk === "medium" || rawRisk === "high"
+      ? rawRisk
+      : (verdict === "SAFE" ? "medium" : "high");
     const reason = String(parsed.reason || "").trim() ||
       (verdict === "SAFE" ? "操作符合用户意图" : "检测到潜在安全风险");
 

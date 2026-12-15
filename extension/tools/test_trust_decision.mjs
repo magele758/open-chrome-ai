@@ -229,6 +229,12 @@ assert.equal(
   assert.match(app, /canAutoAllowByAudit/, "agent loop gates auto-allow on the audit helper");
   assert.match(app, /auditAutoAllowNote/, "agent loop records the auto-allow trace note");
   assert.match(app, /libraryFileExists/, "agent loop probes library overwrite before HITL");
+  assert.doesNotMatch(app, /libraryFileExists\([\s\S]{0,120}\)\.catch\(\s*\(\)\s*=>\s*false\s*\)/, "probe failure is not treated as a missing file");
+  assert.match(app, /libraryUncertain/, "probe failure stays uncertain");
+  const autoStart = app.indexOf("if (autoAllowed)");
+  const autoBlock = app.slice(autoStart, app.indexOf("req.reason = auditConfirmReason", autoStart));
+  assert.doesNotMatch(autoBlock, /hitlApprovedOrigins/, "AI auto-allow does not remember the origin");
+  assert.match(app, /if \(decision\?\.allow && req\.approveOrigin\) session\.hitlApprovedOrigins\.add\(req\.approveOrigin\)/, "manual allow still remembers the origin");
 
   const css = await readFile(new URL("../sidepanel/styles.css", import.meta.url), "utf8");
   const rootBlock = css.slice(css.indexOf(":root {"), css.indexOf("}", css.indexOf(":root {")));
@@ -274,6 +280,7 @@ assert.equal(
     userUrl: "https://a.example/post",
   });
   assert.equal(crossRestore.needsConfirmation, true, "cross-origin restore still confirms");
+  assert.equal(crossRestore.autoAllowOnSafeAudit, false, "cross-origin restore cannot skip the dialog via SAFE low");
   assert.match(crossRestore.reason, /跨源/);
   assert.equal(
     d({ toolName: "restore_closed_tab", args: { url: `${new URL(SRC).origin}/old` } }).needsConfirmation,
@@ -303,6 +310,10 @@ assert.equal(
   assert.equal(d({ toolName: "write_library", args: { path: "notes/a.md" }, overwrite: false, hitlMode: "strict" }).autoAllowOnSafeAudit, false);
   assert.equal(d({ toolName: "write_library", args: { path: "notes/a.md" }, overwrite: false, taint: "high" }).decision, "confirm");
   assert.equal(d({ toolName: "write_library", args: { path: "notes/a.md" }, overwrite: false, taint: "high" }).autoAllowOnSafeAudit, false);
+  const libraryUncertain = d({ toolName: "write_library", args: { path: "notes/a.md" }, libraryUncertain: true });
+  assert.equal(libraryUncertain.needsConfirmation, true, "uncertain library probe still confirms");
+  assert.equal(libraryUncertain.autoAllowOnSafeAudit, false, "uncertain library probe is not AI-auto-allowable");
+  assert.notEqual(libraryUncertain.why, "balanced_library_create");
   assert.equal(d({ toolName: "write_library", args: { path: "notes/a.md" }, overwrite: false, attended: false }).decision, "deny");
   assert.notEqual(d({ toolName: "write_library", args: { path: "notes/a.md" }, overwrite: true, attended: false }).decision, "allow");
 

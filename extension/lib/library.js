@@ -459,7 +459,7 @@ function requireLibraryRoot(root) {
   return root;
 }
 
-async function writeNativeText(rootPath, rel, text) {
+async function writeNativeText(rootPath, rel, text, { createOnly = false } = {}) {
   const parts = splitRelPath(rel);
   const name = parts[parts.length - 1];
   if (!TEXT_EXT.has(extOf(name))) {
@@ -467,7 +467,13 @@ async function writeNativeText(rootPath, rel, text) {
   }
   const body = String(text ?? "");
   if (body.length > MAX_TEXT) throw new Error(`文件太大（>${MAX_TEXT} 字）。`);
-  const res = await nativeFs({ action: "writeText", root: rootPath, rel: parts.join("/"), text: body });
+  const res = await nativeFs({
+    action: "writeText",
+    root: rootPath,
+    rel: parts.join("/"),
+    text: body,
+    createOnly: createOnly === true,
+  });
   if (!res.ok) throw new Error(res.error || "写入失败。");
   return { ok: true, path: parts.join("/"), bytes: body.length };
 }
@@ -491,7 +497,7 @@ export async function readCacheText(rel) {
   return readNativeText(root.path, rel);
 }
 
-export async function writeLibraryText(rel, text, { request = false } = {}) {
+export async function writeLibraryText(rel, text, { request = false, createOnly = false } = {}) {
   const root = requireLibraryRoot(await getLibraryRoot({ request }));
   const parts = splitRelPath(rel);
   const name = parts[parts.length - 1];
@@ -501,9 +507,19 @@ export async function writeLibraryText(rel, text, { request = false } = {}) {
   const body = String(text ?? "");
   if (body.length > MAX_TEXT) throw new Error(`文件太大（>${MAX_TEXT} 字）。`);
   if (root.mode === "path") {
-    return writeNativeText(root.path, parts.join("/"), body);
+    return writeNativeText(root.path, parts.join("/"), body, { createOnly });
   }
   const dir = await walkDir(root.handle, parts.slice(0, -1), true);
+  if (createOnly) {
+    let exists = false;
+    try {
+      await dir.getFileHandle(name, { create: false });
+      exists = true;
+    } catch (err) {
+      if (err?.name !== "NotFoundError") throw err;
+    }
+    if (exists) throw new Error("文稿已存在，未覆盖。");
+  }
   const file = await dir.getFileHandle(name, { create: true });
   const writable = await file.createWritable();
   await writable.write(body);
@@ -527,24 +543,32 @@ export async function readLibraryText(rel, { request = false } = {}) {
   return { ok: true, path: parts.join("/"), text: body, bytes: body.length };
 }
 
+function statMeansMissing(res) {
+  return res?.code === "ENOENT" || /不存在/.test(String(res?.error || ""));
+}
+
+/** 目标是文件或目录时返回 true，确认不存在时返回 false。探测失败抛错，不能当成不存在。 */
 export async function libraryFileExists(rel) {
+  const root = await getLibraryRoot({ request: false });
+  if (!root?.granted) throw new Error(root?.error || "无法确认文稿是否已存在。");
+  const parts = splitRelPath(rel);
+  if (root.mode === "path") {
+    const separator = root.path.includes("\\") ? "\\" : "/";
+    const fullPath = [root.path.replace(/[/\\]+$/, ""), ...parts].join(separator);
+    const res = await nativeFs({ action: "stat", path: fullPath });
+    if (res?.ok && (res.kind === "file" || res.kind === "directory")) return true;
+    if (!res?.ok && statMeansMissing(res)) return false;
+    throw new Error(res?.error || "无法确认文稿是否已存在。");
+  }
+  if (root.mode !== "picker") throw new Error("无法确认文稿是否已存在。");
+  const name = parts[parts.length - 1];
   try {
-    const root = await getLibraryRoot({ request: false });
-    if (!root || !root.granted) return false;
-    const parts = splitRelPath(rel);
-    if (root.mode === "path") {
-      const separator = root.path.includes("\\") ? "\\" : "/";
-      const fullPath = [root.path.replace(/[/\\]+$/, ""), ...parts].join(separator);
-      const res = await nativeFs({ action: "stat", path: fullPath });
-      return Boolean(res?.ok && res?.kind === "file");
-    }
-    if (root.mode !== "picker") return false;
-    const name = parts[parts.length - 1];
     const dir = await walkDir(root.handle, parts.slice(0, -1), false);
     await dir.getFileHandle(name, { create: false });
     return true;
-  } catch {
-    return false;
+  } catch (err) {
+    if (err?.name === "NotFoundError") return false;
+    throw new Error("无法确认文稿是否已存在。");
   }
 }
 

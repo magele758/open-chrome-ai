@@ -83,7 +83,7 @@ try {
   assert(rel.ok === false && /绝对路径/.test(rel.error), "fs relative");
 
   const missing = await handleRequest({ op: "fs", action: "stat", path: path.join(tmp, "nope") });
-  assert(missing.ok === false && /不存在/.test(missing.error), "fs missing");
+  assert(missing.ok === false && missing.code === "ENOENT" && /不存在/.test(missing.error), "fs missing");
 
   const st = await handleRequest({ op: "fs", action: "stat", path: tmp });
   assert(st.ok && st.kind === "directory" && st.path === path.resolve(tmp), "fs stat dir");
@@ -94,6 +94,13 @@ try {
 
   const wrote = await handleFs({ action: "writeText", root: tmp, rel: "yt-x/meta.json", text: '{"ok":1}\n' });
   assert(wrote.ok && wrote.path === "yt-x/meta.json", "fs write");
+  const created = await handleFs({ action: "writeText", root: tmp, rel: "notes/new.md", text: "fresh", createOnly: true });
+  assert(created.ok && created.created === true, "fs createOnly creates");
+  const clash = await handleFs({ action: "writeText", root: tmp, rel: "notes/new.md", text: "replaced", createOnly: true });
+  assert(clash.ok === false && clash.code === "EEXIST", "fs createOnly does not overwrite: " + clash.error);
+  assert(fs.readFileSync(path.join(tmp, "notes/new.md"), "utf8") === "fresh", "createOnly leaves the existing file");
+  const replaced = await handleFs({ action: "writeText", root: tmp, rel: "notes/new.md", text: "replaced" });
+  assert(replaced.ok && fs.readFileSync(path.join(tmp, "notes/new.md"), "utf8") === "replaced", "plain write still overwrites");
   const read = await handleFs({ action: "readText", root: tmp, rel: "yt-x/meta.json" });
   assert(read.ok && read.text.includes('"ok":1'), "fs read");
 

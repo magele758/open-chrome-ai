@@ -101,6 +101,37 @@ for (const extra of [
   );
 }
 
+const missingRisk = await auditToolCall({
+  toolName: "run_shell",
+  args: { command: "npm test" },
+  userText: "跑一下当前测试",
+  model: { baseUrl: "http://mock" },
+  complete: async () => JSON.stringify({ verdict: "SAFE", reason: "未给风险等级" }),
+});
+assert.equal(missingRisk.verdict, "SAFE", "missing risk keeps SAFE");
+assert.notEqual(missingRisk.risk, "low", "missing risk is not filled in as low");
+assert.equal(canAutoAllowByAudit(autoAllowReq(), missingRisk), false, "SAFE without risk stays manual");
+
+const illegalRisk = await auditToolCall({
+  toolName: "run_shell",
+  args: { command: "npm test" },
+  userText: "跑一下当前测试",
+  model: { baseUrl: "http://mock" },
+  complete: async () => JSON.stringify({ verdict: "SAFE", risk: "none", reason: "非法风险" }),
+});
+assert.notEqual(illegalRisk.risk, "low", "illegal risk is not filled in as low");
+assert.equal(canAutoAllowByAudit(autoAllowReq(), illegalRisk), false, "SAFE with illegal risk stays manual");
+
+const explicitLow = await auditToolCall({
+  toolName: "run_shell",
+  args: { command: "npm test" },
+  userText: "跑一下当前测试",
+  model: { baseUrl: "http://mock" },
+  complete: async () => JSON.stringify({ verdict: "SAFE", risk: "LOW", reason: "明确低风险" }),
+});
+assert.equal(explicitLow.risk, "low", "explicit LOW is still low");
+assert.equal(canAutoAllowByAudit(autoAllowReq(), explicitLow), true, "explicit low can auto-allow");
+
 const autoNote = auditAutoAllowNote("run_shell", { reason: "常规构建" });
 assert.match(autoNote, /AI 审查自动放行 \[LOW\]/, "auto-allow trace names the LOW audit");
 assert.match(autoNote, /常规构建/, "auto-allow trace keeps the audit reason");
