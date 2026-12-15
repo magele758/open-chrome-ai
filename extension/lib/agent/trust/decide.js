@@ -3,9 +3,9 @@
  *
  * 顺序：
  *  1. 敏感文件上传 → 硬拒绝
- *  2. 出站守卫 / 敏感本机路径 / 不可逆清单 → 必须确认（全自动、本场免确认、胶囊都跳不过）；
+ *  2. 出站守卫 / 敏感本机路径 / 不可逆清单 / 文库覆盖状态不明 → 必须确认（全自动、本场免确认、胶囊都跳不过）；
  *     有人值守的智能审查模式下，非高污染的内置平台账号检查可免该项出站确认
- *     无人值守：出站 EGRESS_NOT_ALLOWED、敏感路径 SENSITIVE_PATH、不可逆 CONFIRMATION_REQUIRED（进待批准队列）
+ *     无人值守：出站 EGRESS_NOT_ALLOWED、敏感路径 SENSITIVE_PATH、不可逆与文库覆盖状态不明 CONFIRMATION_REQUIRED（进待批准队列）
  *     宿主已验明归属的单个研究标签 → close_tab 可直接放行
  *  3. 本场免确认 → 放行
  *  4. 胶囊内 → 放行（严格模式下特权操作仍确认）
@@ -14,7 +14,7 @@
  *  7. 无人值守且已读入数据、胶囊外有副作用 → NEEDS_WIDER_AUTHORIZATION
  *  8. 其余按确认模式与跨源规则；有人值守的智能审查放行并行调研、无载荷的 HTTP(S)
  *     浏览（open_tab / navigate_tab / create_window）、文库新建和内置平台账号检查。
- *     恢复已关闭标签不走这条浏览放行，也不能凭 SAFE+low 跳过人工确认：同源免确认，跨源必须弹窗。
+ *     恢复已关闭标签不走这条浏览直放：同源免确认，干净 HTTP(S) 跨源走待审确认（可由 SAFE+low 自动放行）；非 HTTP(S)、带载荷、结账页、高污染与严格模式仍禁止自动放行。
  *     run_shell 仍按白名单分类。
  * 只有第 8 步符合资格的智能审查确认可由低风险 AI 审查结果自动放行。
  */
@@ -78,6 +78,7 @@ function injectionReason(injection, toolName) {
  * @param {boolean} [p.skipIrreversible] token 显式免清单确认（P1）
  * @param {string} [p.elementText] 按编号点击时控件文字
  * @param {boolean} [p.overwrite] 宿主检测到文库目标文件已存在
+ * @param {boolean} [p.libraryUncertain] 无法确认目标文稿是否已存在或不支持原子仅新建
  * @param {boolean} [p.ownedResearchTab] 仅由宿主根据本轮研究标签所有权集合设置，禁止从模型参数读取
  * @param {number} [p.delegationDepth] 当前委派深度（>=1 时禁止再次出站委派外部 Agent）
  */
@@ -126,6 +127,7 @@ export function decideToolCall({
   const egress = checkEgress(toolName, args, { targetUrl, sourceTabUrl, policy });
   const irreversible = skipIrreversible ? null : matchIrreversible(toolName, args, settings, { elementText, targetUrl, overwrite: Boolean(overwrite) });
   const coverage = capsuleCovers(capsule, { toolName, args, targetUrl, sourceUrl: userUrl });
+  const uncertainLibrary = toolName === "write_library" && Boolean(libraryUncertain) && !overwrite;
   Object.assign(base, { egress: egress.ok ? null : egress, irreversible, inCapsule: coverage.covered });
 
   if (!attended) {
@@ -137,6 +139,15 @@ export function decideToolCall({
       }
       return { ...base, decision: "queue", needsConfirmation: false, code: CONFIRMATION_REQUIRED, reason: `不可逆操作需用户批准：${irreversible.reason}` };
     }
+    if (uncertainLibrary) {
+      return {
+        ...base,
+        decision: "queue",
+        needsConfirmation: false,
+        code: CONFIRMATION_REQUIRED,
+        reason: "无法确认目标文稿是否已存在或不支持原子仅新建，需用户批准写入。[write_library]",
+      };
+    }
   } else {
     const accountStatusExemption = toolName === "article_platform_accounts" && hitlMode === "balanced" &&
       level !== TAINT_HIGH && egress.channel === "article_status";
@@ -145,10 +156,11 @@ export function decideToolCall({
     if (blockedEgress) reasons.push(`出站拦截：${egress.reason}`);
     if (!sensitive.ok) reasons.push(`敏感路径：${sensitive.reason}`);
     if (irreversible && !SELF_CONFIRMING_TOOLS.has(toolName)) reasons.push(`不可逆操作：${irreversible.reason}（在你的确认清单里）`);
+    if (uncertainLibrary) reasons.push("无法确认目标文稿是否已存在或不支持原子仅新建，不能按新建放行");
     if (reasons.length) {
       return confirm(`${reasons.join("；")}。[${toolName}]`, {
         ...base,
-        needsAudit: hitlMode !== "strict",
+        needsAudit: uncertainLibrary ? false : hitlMode !== "strict",
         autoAllowOnSafeAudit: false,
         allowRemember: false,
         approveOrigin: blockedEgress && egress.origin ? egress.origin : undefined,
@@ -209,7 +221,6 @@ export function decideToolCall({
 
 function isAiAutoAllowEligible({ toolName, args, hitlMode, attended, crossOrigin }) {
   if (!attended || hitlMode !== "balanced" || crossOrigin === "") return false;
-  if (toolName === "restore_closed_tab") return false;
   if (toolName === "run_js" && RUN_JS_SENSITIVE_RE.test(String(args?.code || ""))) return false;
   if (["get_cookies", "set_cookie", "remove_cookie", "upload_file"].includes(toolName)) return false;
   return !String(toolName || "").startsWith("hub_");
