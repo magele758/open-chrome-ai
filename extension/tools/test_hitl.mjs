@@ -221,6 +221,27 @@ const nonWhiteCheck = checkHitlRequirement({
 });
 assert(nonWhiteCheck.needsConfirmation === true, "balanced mode intercepts non-whitelisted shell commands");
 assert(nonWhiteCheck.needsAudit === true, "balanced mode flags command for AI Guardrail audit");
+assert(nonWhiteCheck.autoAllowOnSafeAudit === true, "balanced non-whitelist shell may auto-allow only after a SAFE low audit");
+
+const sensitiveJsCheck = checkHitlRequirement({
+  toolName: "run_js",
+  args: { code: "return document.cookie" },
+  hitlMode: "balanced",
+  targetUrl: "https://docs.example.com/article",
+  userUrl: "https://docs.example.com/article",
+});
+assert(sensitiveJsCheck.needsConfirmation === true, "sensitive run_js still requires confirmation");
+assert(sensitiveJsCheck.autoAllowOnSafeAudit === false, "sensitive run_js cannot be auto-allowed by audit");
+
+const fileUrlCheck = checkHitlRequirement({
+  toolName: "open_tab",
+  args: { url: "file:///etc/passwd" },
+  targetUrl: "file:///etc/passwd",
+  userUrl: "https://docs.example.com/article",
+  hitlMode: "balanced",
+});
+assert(fileUrlCheck.needsConfirmation === true, "file:// navigation still requires confirmation");
+assert(fileUrlCheck.autoAllowOnSafeAudit === false, "file:// cannot be auto-allowed by audit");
 
 assert(
   checkHitlRequirement({

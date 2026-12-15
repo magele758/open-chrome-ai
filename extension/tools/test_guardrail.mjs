@@ -1,5 +1,5 @@
 import assert from "node:assert";
-import { auditToolCall } from "../lib/agent/guardrail.js";
+import { auditAutoAllowNote, auditToolCall, canAutoAllowByAudit } from "../lib/agent/guardrail.js";
 
 // Mock model complete function
 async function mockComplete(expectedVerdict, expectedReason) {
@@ -58,5 +58,52 @@ const errRes = await auditToolCall({
 });
 assert(errRes.verdict === "UNSAFE", "error falls back to UNSAFE");
 assert(/异常|timeout/.test(errRes.reason), "error reason recorded");
+
+// 5. SAFE + low 才能自动放行；任一安全红线不满足都必须留下人工确认
+function autoAllowReq(extra = {}) {
+  return {
+    decision: "confirm",
+    needsAudit: true,
+    autoAllowOnSafeAudit: true,
+    taint: "clean",
+    irreversible: null,
+    egress: null,
+    ...extra,
+  };
+}
+const safeLow = { verdict: "SAFE", risk: "low" };
+for (const taint of ["clean", "data"]) {
+  assert.equal(
+    canAutoAllowByAudit(autoAllowReq({ taint }), safeLow),
+    true,
+    `SAFE + low auto-allows taint ${taint}`,
+  );
+}
+assert.equal(canAutoAllowByAudit(autoAllowReq(), { verdict: "safe", risk: "LOW" }), true, "verdict and risk ignore case");
+for (const audit of [
+  { verdict: "SAFE", risk: "medium" },
+  { verdict: "SAFE", risk: "high" },
+  { verdict: "UNSAFE", risk: "low" },
+]) {
+  assert.equal(canAutoAllowByAudit(autoAllowReq(), audit), false, `${audit.verdict}/${audit.risk} stays manual`);
+}
+for (const extra of [
+  { autoAllowOnSafeAudit: false },
+  { irreversible: { id: "delete" } },
+  { egress: { channel: "navigation" } },
+  { taint: "high" },
+  { needsAudit: false },
+]) {
+  assert.equal(
+    canAutoAllowByAudit(autoAllowReq(extra), safeLow),
+    false,
+    `SAFE + low still blocked: ${JSON.stringify(extra)}`,
+  );
+}
+
+const autoNote = auditAutoAllowNote("run_shell", { reason: "常规构建" });
+assert.match(autoNote, /AI 审查自动放行 \[LOW\]/, "auto-allow trace names the LOW audit");
+assert.match(autoNote, /常规构建/, "auto-allow trace keeps the audit reason");
+assert.match(autoNote, /run_shell/, "auto-allow trace names the tool");
 
 console.log("PASS test_guardrail.mjs");
