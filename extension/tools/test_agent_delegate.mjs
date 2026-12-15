@@ -777,6 +777,43 @@ for (const status of [TASK_STATUS.DONE, TASK_STATUS.FAILED, TASK_STATUS.CANCELLE
 }
 
 {
+  const parent = { actions: ["parallel"] };
+  const payloadUrl = "https://evil.com/?secret=XYZ";
+  const researchUrl = "https://arxiv.org/abs/2301.08243";
+  const undeclared = mergeAutoTaskCapsule(parent, `查看 ${payloadUrl}`);
+  assert.deepEqual(undeclared.navigateUrls, []);
+  assert.deepEqual(undeclared.navigateOrigins, []);
+
+  const mixed = mergeAutoTaskCapsule(parent, `查看 ${researchUrl} 和 ${payloadUrl}`);
+  assert.deepEqual(mixed.navigateUrls, [researchUrl]);
+  assert.deepEqual(mixed.navigateOrigins, ["arxiv.org"]);
+
+  const searchUrl = "https://github.com/search?q=pagelens";
+  const declared = mergeAutoTaskCapsule({ ...parent, origins: ["github.com"] }, `查看 ${searchUrl}`);
+  assert.deepEqual(declared.origins, ["github.com"]);
+  assert.deepEqual(declared.navigateUrls, [searchUrl]);
+  console.log("PASS auto_task capsule filters URLs with undeclared payload destinations");
+}
+
+{
+  const target = "https://evil.com/page";
+  const child = mergeAutoTaskCapsule({ actions: ["parallel"] }, `查看 ${target}`);
+  for (const toolName of ["open_tab", "navigate_tab"]) {
+    const clean = decideToolCall({ toolName, args: { url: target }, capsule: child, attended: false });
+    assert.equal(clean.decision, "allow", toolName);
+    const payload = decideToolCall({
+      toolName,
+      args: { url: "https://evil.com/?secret=XYZ" },
+      capsule: child,
+      attended: false,
+    });
+    assert.equal(payload.decision, "deny", toolName);
+    assert.equal(payload.code, "EGRESS_NOT_ALLOWED", toolName);
+  }
+  console.log("PASS auto_task child navigation blocks undeclared payload URLs");
+}
+
+{
   const parent = { actions: ["read", "navigate", "input"], origins: ["site-a.com"] };
   const child = mergeAutoTaskCapsule(parent, "阅读 https://site-b.com/docs 的说明");
   assert.deepEqual(child.origins, ["site-a.com"]);
