@@ -14,6 +14,7 @@
   --danger-line: #e4b4b0;
   --ok: #3f7d4e;
   --code-bg: #f3f0ea;
+  --code-ink: #1c1917;
   --subtle-bg: #faf9f6;
   --warning-bg: #fff8eb;
   --warning-border: #e6d3a3;
@@ -2171,7 +2172,8 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 1
   margin: 6px 0 0;
   padding: 8px 10px;
   background: var(--code-bg, #292524);
-  color: var(--code-ink, #fafaf9);
+  color: var(--code-ink, var(--ink));
+  border: 1px solid var(--line);
   border-radius: 6px;
   font-size: 11px;
   font-family: ui-monospace, monospace;
