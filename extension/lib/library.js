@@ -5,7 +5,7 @@
 
 import { formatTranscript } from "./asr.js";
 import { detectImageMagic, fileExt, IMAGE_FILE_EXT, MAX_FS_IMAGE_BYTES, MAX_FS_TEXT, pathBasename, splitRelParts, TEXT_FILE_EXT } from "./fs-path.js";
-import { nativeFs, nativeFsWriteBytes } from "./native-host.js";
+import { nativeFs, nativeFsWriteBytes, pingNativeHost } from "./native-host.js";
 import { formatTime } from "./prompts.js";
 import { sessionNoteRelPath, sessionToObsidianMarkdown } from "./sessions.js";
 
@@ -459,7 +459,27 @@ function requireLibraryRoot(root) {
   return root;
 }
 
-async function writeNativeText(rootPath, rel, text) {
+/** 旧宿主的 writeText 会忽略未知字段。只有 ping 明确声明该能力时，才发送仅新建写入。 */
+export function nativeHostSupportsFsCreateOnly(ping) {
+  return ping?.ok === true && ping?.capabilities?.fsCreateOnly === true;
+}
+
+const CREATE_ONLY_HOST_ERROR = "当前 Native Host 不支持仅新建写入，已拒绝，避免覆盖已有文稿。请更新本机 Native Host 后重试。";
+const PICKER_CREATE_ONLY_ERROR = "目录选择器模式不支持原子仅新建写入，已拒绝，避免覆盖已有文稿。请确认覆盖或改用 Native Host 绝对路径文库。";
+let fsCreateOnlyReady = false;
+
+async function hasFsCreateOnlyHost(ping) {
+  return nativeHostSupportsFsCreateOnly(await ping());
+}
+
+async function assertFsCreateOnlyHost(ping = pingNativeHost) {
+  const cacheable = ping === pingNativeHost;
+  if (cacheable && fsCreateOnlyReady) return;
+  if (!(await hasFsCreateOnlyHost(ping))) throw new Error(CREATE_ONLY_HOST_ERROR);
+  if (cacheable) fsCreateOnlyReady = true;
+}
+
+async function writeNativeText(rootPath, rel, text, { createOnly = false, fs = nativeFs, ping = pingNativeHost } = {}) {
   const parts = splitRelPath(rel);
   const name = parts[parts.length - 1];
   if (!TEXT_EXT.has(extOf(name))) {
@@ -467,7 +487,14 @@ async function writeNativeText(rootPath, rel, text) {
   }
   const body = String(text ?? "");
   if (body.length > MAX_TEXT) throw new Error(`文件太大（>${MAX_TEXT} 字）。`);
-  const res = await nativeFs({ action: "writeText", root: rootPath, rel: parts.join("/"), text: body });
+  if (createOnly) await assertFsCreateOnlyHost(ping);
+  const res = await fs({
+    action: "writeText",
+    root: rootPath,
+    rel: parts.join("/"),
+    text: body,
+    createOnly: createOnly === true,
+  });
   if (!res.ok) throw new Error(res.error || "写入失败。");
   return { ok: true, path: parts.join("/"), bytes: body.length };
 }
@@ -491,8 +518,25 @@ export async function readCacheText(rel) {
   return readNativeText(root.path, rel);
 }
 
-export async function writeLibraryText(rel, text, { request = false } = {}) {
-  const root = requireLibraryRoot(await getLibraryRoot({ request }));
+/** 模型参数里的同名标志无效。只有信任边界调用 authorizeLibraryOverwrite 才能覆盖。 */
+export const libraryOverwriteAuth = Symbol("pagelens.libraryOverwrite");
+
+export function authorizeLibraryOverwrite(args) {
+  if (args && typeof args === "object") args[libraryOverwriteAuth] = true;
+}
+
+export function libraryWriteCreateOnly(args) {
+  return args?.[libraryOverwriteAuth] !== true;
+}
+
+export async function writeLibraryText(rel, text, {
+  request = false,
+  createOnly = false,
+  root: injectedRoot,
+  fs = nativeFs,
+  ping = pingNativeHost,
+} = {}) {
+  const root = requireLibraryRoot(injectedRoot ?? await getLibraryRoot({ request }));
   const parts = splitRelPath(rel);
   const name = parts[parts.length - 1];
   if (!TEXT_EXT.has(extOf(name))) {
@@ -501,8 +545,9 @@ export async function writeLibraryText(rel, text, { request = false } = {}) {
   const body = String(text ?? "");
   if (body.length > MAX_TEXT) throw new Error(`文件太大（>${MAX_TEXT} 字）。`);
   if (root.mode === "path") {
-    return writeNativeText(root.path, parts.join("/"), body);
+    return writeNativeText(root.path, parts.join("/"), body, { createOnly, fs, ping });
   }
+  if (createOnly) throw new Error(PICKER_CREATE_ONLY_ERROR);
   const dir = await walkDir(root.handle, parts.slice(0, -1), true);
   const file = await dir.getFileHandle(name, { create: true });
   const writable = await file.createWritable();
@@ -525,6 +570,37 @@ export async function readLibraryText(rel, { request = false } = {}) {
   const blob = await file.getFile();
   const body = await blob.text();
   return { ok: true, path: parts.join("/"), text: body, bytes: body.length };
+}
+
+/** 仅在宿主确认目标不存在且支持原子仅新建时返回 false。 */
+export async function libraryFileExists(rel, {
+  root: injectedRoot,
+  fs = nativeFs,
+  ping = pingNativeHost,
+} = {}) {
+  const root = injectedRoot ?? await getLibraryRoot({ request: false });
+  if (!root?.granted) throw new Error(root?.error || "无法确认文稿是否已存在。");
+  const parts = splitRelPath(rel);
+  if (root.mode === "path") {
+    const separator = root.path.includes("\\") ? "\\" : "/";
+    const fullPath = [root.path.replace(/[/\\]+$/, ""), ...parts].join(separator);
+    const res = await fs({ action: "stat", path: fullPath });
+    if (res?.ok && (res.kind === "file" || res.kind === "directory")) return true;
+    if (!res?.ok && res?.code === "ENOENT") {
+      if (await hasFsCreateOnlyHost(ping)) return false;
+      throw new Error(CREATE_ONLY_HOST_ERROR);
+    }
+    throw new Error(res?.error || "无法确认文稿是否已存在。");
+  }
+  if (root.mode !== "picker") throw new Error("无法确认文稿是否已存在。");
+  const name = parts[parts.length - 1];
+  try {
+    const dir = await walkDir(root.handle, parts.slice(0, -1), false);
+    await dir.getFileHandle(name, { create: false });
+    return true;
+  } catch {
+    throw new Error(PICKER_CREATE_ONLY_ERROR);
+  }
 }
 
 export async function deleteLibraryFile(rel, { request = false } = {}) {

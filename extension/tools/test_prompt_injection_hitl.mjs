@@ -72,6 +72,16 @@ assert.equal(
 const unknown = checkHitlRequirement({ toolName: "open_tab", args: { url: "file:///etc/passwd" }, targetUrl: "file:///etc/passwd", userUrl: HOME });
 assert.equal(unknown.needsConfirmation, true);
 assert.equal(unknown.approveOrigin, undefined, "non-http origins are never remembered");
+assert.equal(unknown.autoAllowOnSafeAudit, false, "file:// is never eligible for AI auto-allow");
+const sensitiveJs = checkHitlRequirement({
+  toolName: "run_js",
+  args: { code: "return document.cookie" },
+  hitlMode: "balanced",
+  targetUrl: HOME,
+  userUrl: HOME,
+});
+assert.equal(sensitiveJs.needsConfirmation, true, "sensitive run_js still confirms");
+assert.equal(sensitiveJs.autoAllowOnSafeAudit, false, "sensitive run_js is never eligible for AI auto-allow");
 assert.equal(
   checkHitlRequirement({ toolName: "open_tab", args: { url: OTHER }, hitlMode: "autonomous", targetUrl: OTHER, userUrl: HOME }).needsConfirmation,
   false,

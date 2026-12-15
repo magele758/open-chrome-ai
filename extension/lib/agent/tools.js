@@ -7,6 +7,7 @@ import { isTtsReady, loadSettings } from "../storage.js";
 import { captureVoiceRefFromTab, synthesizeTts } from "../tts.js";
 import {
   libraryStatus,
+  libraryWriteCreateOnly,
   listLibrary,
   readLibraryText,
   writeLibraryText,
@@ -2006,7 +2007,9 @@ export function createAgentTools(ctx) {
       ),
       async execute(args) {
         try {
-          return toToolText(await writeLibraryText(String(args.path || ""), String(args.text || "")));
+          return toToolText(await writeLibraryText(String(args.path || ""), String(args.text || ""), {
+            createOnly: libraryWriteCreateOnly(args),
+          }));
         } catch (err) {
           return `无法写入：${err?.message || err}`;
         }
@@ -2676,7 +2679,12 @@ export async function resolveHitlTargetUrls(toolName, args = {}, opts = {}) {
 
 /** HITL 判定：按来源授权（胶囊 / 污点 / 出站 / 不可逆清单），见 trust/decide.js */
 export function checkHitlRequirement(opts = {}) {
-  const decision = decideToolCall({ ...opts, ownedResearchTab: Boolean(opts.ownedResearchTab) });
+  const decision = decideToolCall({
+    ...opts,
+    ownedResearchTab: Boolean(opts.ownedResearchTab),
+    overwrite: Boolean(opts.overwrite),
+    libraryUncertain: Boolean(opts.libraryUncertain),
+  });
   if (decision.why === "owned_research_tab" && opts.args?.tabId != null) {
     approvedResearchCloses.set(opts.args, Number(opts.args.tabId));
   }

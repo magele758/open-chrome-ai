@@ -1022,12 +1022,12 @@
                   </label>
                   <label class="field">安全授权模式
                     <select id="hitl-mode">
-                      <option value="balanced">智能审查（推荐）：只读与同源操作直接放行，特权或跨源操作经 AI 预审后弹窗确认</option>
+                      <option value="balanced">智能审查（推荐）：只读、并行调研、干净跨源浏览等常规操作直接放行；待审操作经 AI 判低风险自动放行，中高风险或不可逆操作弹窗确认</option>
                       <option value="strict">严格模式：任何特权与 Shell 命令 100% 物理弹窗确认</option>
                       <option value="autonomous">全自动模式：所有命令自动静默执行，零弹窗中断</option>
                     </select>
                   </label>
-                  <p class="hint">智能审查会自动放行只读和同源操作；跨源执行脚本、输入、打开链接等需确认，AI 审查只给风险提示，不会代你放行。你在提问里明确要求的动作与目标（网址、平台、`命令`）会自动放行；网页和工具结果里的内容永远不能授权操作。</p>
+                  <p class="hint">自动放行只读、同源、并行调研、干净跨源浏览与新建本地笔记；其余待审操作经 AI 审查判为低风险时自动放行并在执行轨迹记录，中高风险、跨源外发、敏感路径、不可逆操作及疑似注入状态仍弹窗人工确认；提问中明确要求的动作与目标也会自动放行，网页与工具结果永远不能授权操作。</p>
                   <label class="check">
                     <input type="checkbox" id="research-window-enabled" />
                     调研和搜索使用独立后台窗口（不打扰当前浏览窗口）

@@ -40,7 +40,7 @@ import { resolveClickElementText } from "../lib/agent/click-label.js";
 import { createArticleSummaryLoop } from "./article-summary-loop.js";
 import { isCurrentPageSummary, isResumableRun } from "../lib/agent/context.js";
 import { buildEgressPolicy } from "../lib/agent/egress.js";
-import { auditConfirmReason, auditToolCall } from "../lib/agent/guardrail.js";
+import { auditAutoAllowNote, auditConfirmReason, auditToolCall, canAutoAllowByAudit } from "../lib/agent/guardrail.js";
 import { createHubAgentTools } from "../lib/agent/hub-tools.js";
 import { LOOP_ENGINE_ID, createKernelAgentLoop } from "../lib/agent/loop-kernel.js";
 import { RESEARCH_MODES, classifyResearchIntent, isKeepResearchRequested } from "../lib/agent/research-intent.js";
@@ -60,6 +60,7 @@ import { formatTrustDenial } from "../lib/agent/trust/decide.js";
 import { normalizeIrreversibleActions } from "../lib/agent/trust/irreversible.js";
 import { inject, injectFrames } from "../lib/chrome.js";
 import { debugLog } from "../lib/debug-log.js";
+import { authorizeLibraryOverwrite, libraryFileExists } from "../lib/library.js";
 import { mergePage } from "../lib/sessions.js";
 import { splitThinking } from "../lib/markdown.js";
 import { multimodalUserContent, streamTurn } from "../lib/openai.js";
@@ -595,6 +596,22 @@ async function executeLoop({
             inject,
             injectFrames,
           });
+          let overwrite = false;
+          let libraryUncertain = false;
+          if (tool.name === "write_library" && args && typeof args === "object") {
+            delete args.__libraryOverwrite;
+            try {
+              overwrite = await libraryFileExists(String(args.path || "")) === true;
+            } catch {
+              libraryUncertain = true;
+            }
+          }
+          const grantLibraryOverwrite = () => {
+            if (tool.name === "write_library" && overwrite) authorizeLibraryOverwrite(args);
+          };
+          const grantConfirmedLibraryWrite = () => {
+            if (tool.name === "write_library" && (overwrite || libraryUncertain)) authorizeLibraryOverwrite(args);
+          };
           const req = checkHitlRequirement({
             toolName: tool.name,
             args,
@@ -611,6 +628,7 @@ async function executeLoop({
             delegationDepth: 0,
             settings: state.settings,
             elementText,
+            ...(tool.name === "write_library" ? { overwrite, libraryUncertain } : {}),
             ...(researchClient ? { ownedResearchTab: tool.name === "close_tab" && ownedResearchTab } : {}),
           });
           debugLog("trust.decision", {
@@ -629,6 +647,7 @@ async function executeLoop({
             if (tool.name === "run_shell") {
               debugLog("hitl.skip", { tool: tool.name, command: args?.command || "", hitlMode, inCapsule: Boolean(req.inCapsule) });
             }
+            grantLibraryOverwrite();
             return { allow: true };
           }
 
@@ -637,6 +656,7 @@ async function executeLoop({
             const approved = await approvalQueue.consumeApproved(tool.name, args, { principal: `panel:${windowId}:${session.id}` }).catch(() => null);
             if (approved) {
               debugLog("hitl.queue.consume", { tool: tool.name, pendingId: approved.id });
+              grantConfirmedLibraryWrite();
               return { allow: true };
             }
           }
@@ -650,8 +670,28 @@ async function executeLoop({
               model: resolveModel(state.settings, "text"),
               signal: callSignal,
             });
+            const autoAllowed = canAutoAllowByAudit(req, audit);
+            debugLog("hitl.audit", {
+              tool: tool.name,
+              command: args?.command || "",
+              verdict: audit.verdict,
+              risk: audit.risk,
+              reason: audit.reason,
+              autoAllowed,
+            });
+            if (autoAllowed) {
+              grantLibraryOverwrite();
+              if (botMsg) {
+                pushTraceItem(botMsg, { kind: "meta", name: auditAutoAllowNote(tool.name, audit), ok: true });
+                try {
+                  paintBot(botMsg, { session });
+                } catch (err) {
+                  console.warn("[pagelens] paintBot", err);
+                }
+              }
+              return { allow: true };
+            }
             req.reason = auditConfirmReason(audit, req.reason);
-            debugLog("hitl.audit", { tool: tool.name, command: args?.command || "", verdict: audit.verdict, risk: audit.risk, reason: audit.reason });
           }
 
           return new Promise((resolve) => {
@@ -675,6 +715,7 @@ async function executeLoop({
                   allow: Boolean(decision?.allow),
                   reason: decision?.reason || req.reason || "",
                 });
+                if (decision?.allow) grantConfirmedLibraryWrite();
                 if (decision?.allow && req.approveOrigin) session.hitlApprovedOrigins.add(req.approveOrigin);
                 if (!decision?.allow && decision?.timedOut && req.irreversible) {
                   const entry = await approvalQueue

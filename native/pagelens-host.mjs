@@ -331,7 +331,7 @@ export function handleFs(req) {
     } = require("../extension/lib/fs-path.js");
     if (action === "stat") {
       const abs = resolveAbs(req.path);
-      if (!fs.existsSync(abs)) return { ok: false, op: "fs", action, error: `路径不存在：${abs}` };
+      if (!fs.existsSync(abs)) return { ok: false, op: "fs", action, code: "ENOENT", error: `路径不存在：${abs}` };
       const st = fs.statSync(abs);
       return {
         ok: true,
@@ -436,6 +436,23 @@ export function handleFs(req) {
       }
       const abs = safeJoinRoot(req.root, rel);
       fs.mkdirSync(path.dirname(abs), { recursive: true });
+      if (req.createOnly === true) {
+        let fd;
+        try {
+          fd = fs.openSync(abs, "wx");
+        } catch (err) {
+          if (err?.code === "EEXIST" || err?.code === "EISDIR") {
+            return { ok: false, op: "fs", action, code: "EEXIST", error: "文稿已存在，未覆盖。" };
+          }
+          throw err;
+        }
+        try {
+          fs.writeFileSync(fd, body, "utf8");
+        } finally {
+          fs.closeSync(fd);
+        }
+        return { ok: true, op: "fs", action, path: parts.join("/"), bytes: body.length, created: true };
+      }
       fs.writeFileSync(abs, body, "utf8");
       return { ok: true, op: "fs", action, path: parts.join("/"), bytes: body.length };
     }
@@ -677,6 +694,7 @@ export async function handleRequest(req, { pickDirectory, hubRegistry } = {}) {
       op: "ping",
       name: HOST_NAME,
       version: HOST_VERSION,
+      capabilities: { fsCreateOnly: true },
       shell: process.env.SHELL || "",
       platform: process.platform,
       repoRoot: path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."),

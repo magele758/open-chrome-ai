@@ -14,11 +14,13 @@
 import { resolveModelContext } from "../model-context.js";
 import { withWindowTask } from "../window-scope.js";
 import { createKernelAgentLoop } from "./loop-kernel.js";
+import { authorizeLibraryOverwrite, libraryFileExists } from "../library.js";
+import { urlCarriesPayload } from "./egress.js";
 import { resolveHitlTargetUrl, resolveHitlTargetUrls } from "./tools.js";
-import { describeCapsule, extractCapsule, normalizeCapsule, normalizeDomain } from "./trust/capsule.js";
+import { describeCapsule, extractCapsule, hostMatchesDomain, normalizeCapsule, normalizeDomain } from "./trust/capsule.js";
 import { CONFIRMATION_REQUIRED, NEEDS_WIDER_AUTHORIZATION, decideToolCall, formatTrustDenial } from "./trust/decide.js";
 import { createTaintState, ingestData, markHighTaint, taintLevel } from "./trust/taint.js";
-import { READ_ONLY_TOOLS } from "./trust/tool-classes.js";
+import { READ_ONLY_TOOLS, urlHost } from "./trust/tool-classes.js";
 import { withUntrustedOutput } from "../untrusted.js";
 
 const WINDOW_BUSY_MESSAGE = "此窗口已有任务运行。请在独立窗口开始另一项任务，或等当前任务结束。";
@@ -141,6 +143,7 @@ export function resolveDelegateCapsule({ prompt, capsule } = {}) {
 /**
  * 自动分工只把子任务里写明的 http(s) 网址并进父胶囊。
  * 不从子任务文字升级 shell / publish / input / write 等不可逆动作。
+ * 未在父胶囊声明的带载荷 URL 不得进入 navigateUrls / navigateOrigins。
  */
 export function mergeAutoTaskCapsule(parentCapsule, prompt) {
   const parent = normalizeCapsule(
@@ -149,9 +152,13 @@ export function mergeAutoTaskCapsule(parentCapsule, prompt) {
   );
   const extracted = extractCapsule(String(prompt || ""), { principal: "agent" });
   const urls = (extracted.urls || []).filter((url) => /^https?:\/\//i.test(url));
-  if (!urls.length) return parent;
+  const isDeclaredInParent = (parentCapsule, url) => (parentCapsule.urls || []).includes(url)
+    || Boolean(urlHost(url) && (parentCapsule.origins || []).some((d) => hostMatchesDomain(urlHost(url), d)));
+  const safeUrls = urls.filter((url) => !urlCarriesPayload(url) || isDeclaredInParent(parent, url));
+  if (!safeUrls.length) return parent;
   const navigateOrigins = [];
-  for (const url of urls) {
+  for (const url of safeUrls) {
+    if (urlCarriesPayload(url)) continue;
     const domain = normalizeDomain(url);
     if (domain) navigateOrigins.push(domain);
   }
@@ -161,7 +168,7 @@ export function mergeAutoTaskCapsule(parentCapsule, prompt) {
     actions,
     urls: parent.urls,
     origins: parent.origins,
-    navigateUrls: [...(parent.navigateUrls || []), ...urls],
+    navigateUrls: [...(parent.navigateUrls || []), ...safeUrls],
     navigateOrigins: [...(parent.navigateOrigins || []), ...navigateOrigins],
   }, { principal: parent.principal || "agent" });
 }
@@ -404,6 +411,16 @@ export function createDelegateManager({
           sourceTabUrl = "";
         }
       }
+      let overwrite = false;
+      let libraryUncertain = false;
+      if (toolName === "write_library" && args && typeof args === "object") {
+        delete args.__libraryOverwrite;
+        try {
+          overwrite = await libraryFileExists(String(args.path || "")) === true;
+        } catch {
+          libraryUncertain = true;
+        }
+      }
       const d = decideToolCall({
         toolName,
         args,
@@ -418,6 +435,7 @@ export function createDelegateManager({
         tokenEgress: Array.isArray(session?.egress) ? session.egress : [],
         skipIrreversible: session?.skipIrreversible === true,
         elementText,
+        ...(toolName === "write_library" ? { overwrite, libraryUncertain } : {}),
       });
       if (d.decision === "allow") return { allow: true };
 
@@ -426,6 +444,7 @@ export function createDelegateManager({
         const principal = session?.tokenId ? `token:${session.tokenId}` : `agent:${task.agentName || "external"}`;
         const approved = await approvals?.consumeApproved?.(toolName, args, { principal }).catch(() => null);
         if (approved) {
+          if (toolName === "write_library" && (overwrite || libraryUncertain)) authorizeLibraryOverwrite(args);
           addStep(task, { kind: "note", name: toolName, summary: `使用用户已批准的待办 ${approved.id}` });
           return { allow: true };
         }
