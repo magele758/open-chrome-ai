@@ -268,6 +268,19 @@ assert.equal(
   assert.equal(checkout.decision, "confirm");
   assert.equal(checkout.irreversible.id, "checkout_pay");
   assert.equal(checkout.autoAllowOnSafeAudit, false, "checkout navigation is not AI-auto-allowable");
+  const crossRestore = d({
+    toolName: "restore_closed_tab",
+    args: { url: "https://other.example/page" },
+    userUrl: "https://a.example/post",
+  });
+  assert.equal(crossRestore.needsConfirmation, true, "cross-origin restore still confirms");
+  assert.match(crossRestore.reason, /跨源/);
+  assert.equal(
+    d({ toolName: "restore_closed_tab", args: { url: `${new URL(SRC).origin}/old` } }).needsConfirmation,
+    false,
+    "same-origin restore does not ask again",
+  );
+
   for (const toolName of ["open_tab", "navigate_tab", "create_window"]) {
     const strictNav = d({ toolName, args: { url: ARXIV }, hitlMode: "strict" });
     assert.equal(strictNav.decision, "confirm", `${toolName} stays confirmed in strict mode`);

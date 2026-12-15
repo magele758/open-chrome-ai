@@ -12,8 +12,10 @@
  *  5. 只读 → 放行
  *  6. 高污染（命中注入特征）且胶囊外有副作用 → 确认（含全自动）；无人值守 NEEDS_WIDER_AUTHORIZATION
  *  7. 无人值守且已读入数据、胶囊外有副作用 → NEEDS_WIDER_AUTHORIZATION
- *  8. 其余按确认模式与跨源规则；有人值守的智能审查放行并行调研、无载荷的 HTTP(S) 导航、
- *     文库新建和内置平台账号检查。run_shell 仍按白名单分类。
+ *  8. 其余按确认模式与跨源规则；有人值守的智能审查放行并行调研、无载荷的 HTTP(S)
+ *     浏览（open_tab / navigate_tab / create_window）、文库新建和内置平台账号检查。
+ *     恢复已关闭标签不走这条浏览放行：同源免确认，跨源仍按跨源规则确认。
+ *     run_shell 仍按白名单分类。
  * 只有第 8 步符合资格的智能审查确认可由低风险 AI 审查结果自动放行。
  */
 import { capsuleCovers } from "./capsule.js";
@@ -201,11 +203,14 @@ function isAiAutoAllowEligible({ toolName, args, hitlMode, attended, crossOrigin
   return !String(toolName || "").startsWith("hub_");
 }
 
+/** 智能审查直接放行的无载荷跨源浏览。恢复已关闭标签不在此列。 */
+const BALANCED_CLEAN_NAV_TOOLS = new Set(["open_tab", "navigate_tab", "create_window"]);
+
 function legacyModeDecision({ toolName, args, hitlMode, attended, privileged, crossOpts, overwrite, base }) {
   if (hitlMode === "autonomous") return allow(base);
   if (attended && hitlMode === "balanced") {
     if (toolName === "run_parallel_tasks") return allow({ ...base, why: "balanced_parallel_research" });
-    if (ORIGIN_SCOPED_NAV_TOOLS.has(toolName)) {
+    if (BALANCED_CLEAN_NAV_TOOLS.has(toolName)) {
       const navUrl = String(crossOpts.targetUrl || args?.url || "").trim();
       if (urlOrigin(navUrl) && !urlCarriesPayload(navUrl)) return allow({ ...base, why: "balanced_clean_navigation" });
     }
