@@ -1,7 +1,10 @@
+import { nativeSend, NATIVE_HOST_NAME } from "./native-host.js";
+
 // Bounded diagnostic log. Memory + chrome.storage.session so export survives
 // sidepanel reloads in the same Chrome session. No credentials or audio bodies.
 
 export const DEBUG_BUILD = "agent-debug-v1";
+
 export const DEBUG_LIMIT = 1200;
 const EVICTION_BATCH = 100;
 const STORAGE_KEY = "pl.debug.log";
@@ -332,7 +335,7 @@ function enqueueSink(entry) {
 export function installNativeDebugLogSink({
   source = "pagelens",
   chromeApi = globalThis.chrome,
-  hostName = "com.pagelens.host",
+  hostName = NATIVE_HOST_NAME,
   errorFlushCooldownMs = 5000,
   includeMetrics = false,
   ...options
@@ -341,8 +344,11 @@ export function installNativeDebugLogSink({
   let disposed = false;
   async function sink(batch) {
     if (disposed) return { ok: false };
-    const send = chromeApi?.runtime?.sendNativeMessage;
-    if (typeof send !== "function") return { ok: false };
+    const runtime = chromeApi?.runtime;
+    const send = runtime?.sendNativeMessage;
+    const useSharedTransport = chromeApi === globalThis.chrome && hostName === NATIVE_HOST_NAME &&
+      typeof runtime?.connectNative === "function";
+    if (!useSharedTransport && typeof send !== "function") return { ok: false };
     const contains = chromeApi?.permissions?.contains;
     // Already-granted check only. Never call permissions.request (it prompts).
     if (typeof contains === "function") {
@@ -355,11 +361,10 @@ export function installNativeDebugLogSink({
       if (granted !== true) return { ok: false };
     }
     try {
-      const res = await send.call(chromeApi.runtime, hostName, {
-        op: "events.append",
-        source,
-        entries: batch,
-      });
+      const message = { op: "events.append", source, entries: batch };
+      const res = useSharedTransport
+        ? await nativeSend(message, { interactive: false, timeoutMs: 15000 })
+        : await send.call(runtime, hostName, message);
       if (res && typeof res === "object" && res.ok === false) return { ok: false };
       return res && typeof res === "object" ? res : { ok: true };
     } catch {

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { mock } from 'node:test';
 import { debugLog, debugId, exportDebugLog, DEBUG_LIMIT } from '../lib/debug-log.js';
 import { setDebugLogContext, setDebugLogSink, flushDebugLog, installNativeDebugLogSink } from '../lib/debug-log.js';
+import { closeNativeTransport, getNativeTransportStats } from '../lib/native-host.js';
 const original = console.info;
 const printed = [];
 console.info = (...args) => printed.push(args);
@@ -337,6 +338,79 @@ try {
   assert.deepEqual(nativeBatches.flat().map((entry) => entry.event), ['native.replacement']);
   nextCleanup();
 
+  // The exact global Chrome object routes the debug sink through the shared port.
+  closeNativeTransport('debug-log test reset');
+  nativeBatches.length = 0;
+  let containsCalls = 0;
+  let permissionRequests = 0;
+  let connectionCount = 0;
+  const sharedFrames = [];
+  const nativePort = ({ autoReply = true } = {}) => {
+    const messageListeners = new Set();
+    const disconnectListeners = new Set();
+    return {
+      onMessage: {
+        addListener: listener => messageListeners.add(listener),
+        removeListener: listener => messageListeners.delete(listener),
+      },
+      onDisconnect: {
+        addListener: listener => disconnectListeners.add(listener),
+        removeListener: listener => disconnectListeners.delete(listener),
+      },
+      postMessage(frame) {
+        sharedFrames.push(frame.payload);
+        if (!autoReply) return;
+        for (const listener of messageListeners) {
+          listener({ type: 'rpc.result', callId: frame.callId, ok: true, result: { ok: true } });
+        }
+      },
+      disconnect() {
+        for (const listener of disconnectListeners) listener();
+      },
+      remoteDisconnect() {
+        for (const listener of disconnectListeners) listener();
+      },
+    };
+  };
+  globalThis.chrome = {
+    runtime: { connectNative: () => { connectionCount++; return nativePort(); } },
+    permissions: {
+      contains: async query => { containsCalls++; return query.permissions.includes('nativeMessaging'); },
+      request: async () => { permissionRequests++; return true; },
+    },
+  };
+  const sharedCleanup = nativeLog.installNativeDebugLogSink({ batchSize: 1, backoffMs: 60000, errorFlushCooldownMs: 0 });
+  nativeLog.debugLog('native.shared.one', { level: 'error' });
+  await new Promise(setImmediate);
+  nativeLog.debugLog('native.shared.two', { level: 'error' });
+  await new Promise(setImmediate);
+  assert.equal(connectionCount, 1, 'repeated debug flushes reuse the shared native connection');
+  assert.ok(containsCalls >= 2, 'shared native sends check nativeMessaging permission without prompting');
+  assert.equal(permissionRequests, 0, 'native debug sink never requests permission');
+  assert.deepEqual(sharedFrames.map(message => message.op), ['events.append', 'events.append']);
+  assert.equal(getNativeTransportStats().connectCount, 1);
+
+  // A remote disconnect fails the sink send and holds queued entries for its full backoff.
+  const activePort = nativePort({ autoReply: false });
+  globalThis.chrome.runtime.connectNative = () => { connectionCount++; return activePort; };
+  closeNativeTransport('replace test connection');
+  nativeLog.debugLog('native.disconnect.pending', { level: 'error' });
+  await new Promise(setImmediate);
+  activePort.remoteDisconnect();
+  await new Promise(resolve => setImmediate(() => setImmediate(resolve)));
+  const connectsBeforeBackoff = connectionCount;
+  nativeLog.debugLog('native.disconnect.queued', { level: 'error' });
+  mock.timers.tick(59999);
+  await new Promise(setImmediate);
+  assert.equal(connectionCount, connectsBeforeBackoff, 'disconnect failure keeps the debug sink in 60 second backoff');
+  mock.timers.tick(1);
+  await new Promise(setImmediate);
+  assert.equal(connectionCount, connectsBeforeBackoff + 1, 'debug sink retries when the 60 second backoff expires');
+  closeNativeTransport('debug-log test cleanup');
+  assert.equal(getNativeTransportStats().connected, false, 'closeNativeTransport clears the shared connection');
+  assert.equal(getNativeTransportStats().inFlight, 0, 'closeNativeTransport settles pending shared requests');
+  sharedCleanup();
+
   const persisted = [];
   globalThis.chrome = { storage: { session: {
     get: async () => ({}),
@@ -354,6 +428,7 @@ try {
   mock.timers.tick(4000);
   assert.equal(persisted.length, 2, 'fresh export clears the pending persistence timer');
 } finally {
+  closeNativeTransport('debug-log test teardown');
   mock.timers.reset();
   if (originalChrome === undefined) delete globalThis.chrome;
   else globalThis.chrome = originalChrome;
