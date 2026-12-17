@@ -10,7 +10,7 @@ import { listDubArchives } from "./audio-composer.js";
 import { loadDubJobs, unfinished, unifiedDubList } from "./dub-queue.js";
 import { videoIdentity } from "./library.js";
 import { injectVideo } from "./chrome.js";
-import { NATIVE_HOST_NAME } from "./native-host.js";
+import { NATIVE_HOST_NAME, nativeSend } from "./native-host.js";
 import { AUDIO_PAGE, offscreenDoc } from "./offscreen-doc.js";
 import { INTERPRET_CMD, INTERPRET_EVENT, INTERPRET_HOST, INTERPRET_NATIVE, INTERPRET_VIDEO, isActiveState } from "./interpret-messages.js";
 
@@ -180,12 +180,18 @@ export function createInterpretRouter({
       }
       if (granted !== true) return { ok: true, result: { ok: false, error: "nativeMessaging_not_granted" } };
     }
+    if (chromeApi === globalThis.chrome && !nativePortOptions && typeof chromeApi?.runtime?.connectNative === "function") {
+      return { ok: true, result: await nativeSend(message, { interactive: false, timeoutMs: 15000 }) };
+    }
     if (message?.op === "events.append" && typeof chromeApi?.runtime?.connectNative === "function") {
       eventPort ||= createNativeEventPort(chromeApi, nativePortOptions);
       try {
         return { ok: true, result: await eventPort.send(message) };
-      } catch {
-        /* port unavailable: fall back to a one-shot native message */
+      } catch (err) {
+        if (/Specified native messaging host not found|host not found|forbidden/i.test(errorText(err))) {
+          return { ok: true, result: { ok: false, error: errorText(err) } };
+        }
+        /* Other port failures can use a one-shot native message. */
       }
     }
     const response = await chromeApi.runtime.sendNativeMessage(NATIVE_HOST_NAME, message);

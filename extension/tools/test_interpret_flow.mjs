@@ -446,7 +446,7 @@ const tab = { id: 7, url: 'https://video.test/watch?v=flow', title: 'Flow' };
 // Event-log batches reuse one idle-closing native port; failures fall back to one-shot messages.
 {
   const AUDIO = BASE + AUDIO_PAGE;
-  function fakeChrome({ broken = false } = {}) {
+  function fakeChrome({ broken = false, fatalError = null } = {}) {
     const stats = { connects: 0, posts: [], oneShot: [], disconnects: 0 };
     let replies = 0;
     const chromeApi = {
@@ -462,7 +462,7 @@ const tab = { id: 7, url: 'https://video.test/watch?v=flow', title: 'Flow' };
             onDisconnect: { addListener: fn => dcFns.add(fn) },
             postMessage: message => {
               stats.posts.push(message);
-              if (broken) { setTimeout(() => { chromeApi.runtime.lastError = { message: 'host not found' }; for (const fn of dcFns) fn(port); chromeApi.runtime.lastError = undefined; }, 1); return; }
+              if (broken || fatalError) { setTimeout(() => { chromeApi.runtime.lastError = { message: fatalError || 'Native port disconnected unexpectedly' }; for (const fn of dcFns) fn(port); chromeApi.runtime.lastError = undefined; }, 1); return; }
               // Replies arrive asynchronously and in order, with no request id.
               setTimeout(() => { const n = ++replies; for (const fn of msgFns) fn({ ok: true, n, batch: message.batch }); }, 5);
             },
@@ -494,6 +494,12 @@ const tab = { id: 7, url: 'https://video.test/watch?v=flow', title: 'Flow' };
   const res = await append(fallback, 5);
   assert.equal(res.result.oneShot, true, 'disconnected port falls back to sendNativeMessage');
   assert.deepEqual(broken.stats.oneShot, ['events.append']);
+
+  const fatal = fakeChrome({ fatalError: 'Specified native messaging host not found' });
+  const fatalRouter = createInterpretRouter({ chromeApi: fatal.chromeApi, doc: {}, video: async () => ({}) });
+  const fatalRes = await append(fatalRouter, 6);
+  assert.deepEqual(fatalRes, { ok: true, result: { ok: false, error: 'Specified native messaging host not found' } });
+  assert.deepEqual(fatal.stats.oneShot, [], 'fatal host configuration errors must not relaunch the native host');
 
   const slow = createNativeEventPort({ runtime: { connectNative: () => ({ onMessage: { addListener() {} }, onDisconnect: { addListener() {} }, postMessage() {}, disconnect() {} }) } }, { timeoutMs: 10 });
   await assert.rejects(slow.send({ op: 'events.append' }), /timed out/);
