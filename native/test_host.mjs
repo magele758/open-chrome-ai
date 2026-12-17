@@ -10,6 +10,7 @@ import {
   execCommand,
   handleFs,
   handleRequest,
+  createHostMessageHandler,
   isUnderAgentRoot,
   safeJoinRoot,
   tryReadMessage,
@@ -23,6 +24,52 @@ const ping = await handleRequest({ op: "ping" });
 assert(ping.ok && ping.name === HOST_NAME && ping.version, "ping");
 assert(ping.capabilities?.fsCreateOnly === true, "ping advertises createOnly");
 assert(ping.repoRoot && fs.existsSync(path.join(ping.repoRoot, "tools/media_helper.py")), "ping repoRoot");
+
+const hostWrites = [];
+const rpcHost = createHostMessageHandler({ write: (message) => hostWrites.push(message) });
+const rpcCall = (callId, payload) => rpcHost.onMessage({ type: "rpc.call", callId, payload });
+const waitForWrites = async (count) => {
+  for (let i = 0; hostWrites.length < count && i < 100; i++) {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  assert(hostWrites.length >= count, `expected ${count} RPC writes, got ${hostWrites.length}`);
+};
+const rpcPing = hostWrites.length;
+await rpcCall("ping-capability", { op: "ping" });
+await waitForWrites(rpcPing + 1);
+assert(hostWrites[rpcPing].type === "rpc.result" && hostWrites[rpcPing].callId === "ping-capability" && hostWrites[rpcPing].ok === true, "RPC ping callId and success");
+assert(hostWrites[rpcPing].result?.capabilities?.rpcMultiplex === true, "ping advertises RPC multiplex");
+await rpcHost.onMessage({ op: "ping" });
+await waitForWrites(rpcPing + 2);
+assert(hostWrites[rpcPing + 1].ok && hostWrites[rpcPing + 1].op === "ping", "bare ping compatibility");
+
+const rpcBase = hostWrites.length;
+const slowRequest = rpcCall("slow-call", { op: "exec", command: "sleep 0.15; echo rpc-slow" });
+const fastRequest = rpcCall("fast-call", { op: "exec", command: "echo rpc-fast" });
+await Promise.all([slowRequest, fastRequest]);
+await waitForWrites(rpcBase + 2);
+const rpcResults = hostWrites.slice(rpcBase, rpcBase + 2);
+assert(rpcResults[0].type === "rpc.result" && rpcResults[1].type === "rpc.result", "concurrent calls return RPC results");
+assert(rpcResults[0].callId === "fast-call" && rpcResults[1].callId === "slow-call", "RPC results preserve callId on out-of-order completion");
+assert(rpcResults[0].ok && /rpc-fast/.test(rpcResults[0].result.stdout), "fast RPC response matches fast call");
+assert(rpcResults[1].ok && /rpc-slow/.test(rpcResults[1].result.stdout), "slow RPC response matches slow call");
+
+const errorBase = hostWrites.length;
+await rpcCall("business-error", { op: "nope" });
+await waitForWrites(errorBase + 1);
+assert(hostWrites[errorBase].type === "rpc.result" && hostWrites[errorBase].callId === "business-error", "business error is RPC result");
+assert(hostWrites[errorBase].ok === true && hostWrites[errorBase].result?.ok === false, "business error stays inside successful RPC envelope");
+const afterErrorBase = hostWrites.length;
+await rpcCall("after-business-error", { op: "ping" });
+await waitForWrites(afterErrorBase + 1);
+assert(hostWrites[afterErrorBase].callId === "after-business-error" && hostWrites[afterErrorBase].ok && hostWrites[afterErrorBase].result?.ok, "RPC remains usable after business error");
+
+const invalidBase = hostWrites.length;
+await rpcHost.onMessage({ type: "rpc.call", callId: "invalid-frame", payload: null });
+await waitForWrites(invalidBase + 1);
+assert(hostWrites[invalidBase].type === "rpc.result" && hostWrites[invalidBase].callId === "invalid-frame", "invalid RPC frame returns result");
+assert(hostWrites[invalidBase].ok === false && hostWrites[invalidBase].error === "Invalid rpc.call frame", "invalid RPC frame reports a failure");
+await rpcHost.close();
 
 const unknown = await handleRequest({ op: "nope" });
 assert(unknown.ok === false && /未知/.test(unknown.error), "unknown op");
