@@ -4,7 +4,7 @@
  * Zero new daemon — external agents drop jobs; the service worker picks them up.
  */
 
-import { nativeFs, nativeSend } from "../native-host.js";
+import { closeIdleNativeTransport, nativeFs, nativeSend } from "../native-host.js";
 import { getCdp } from "../cdp.js";
 import { keyEvents } from "../cdp-input.js";
 import { inject, injectMain, restrictedUrl } from "../chrome.js";
@@ -1324,6 +1324,8 @@ export async function syncAgentInboxAlarm() {
   if (settings.agentInboxEnabled !== true) {
     if (existing) await chrome.alarms.clear(ALARM_NAME);
     gate.reset();
+    // Drop the shared host only when nothing else is in flight.
+    closeIdleNativeTransport("inbox_disabled");
     return { enabled: false };
   }
   const periodInMinutes = pollMinutesFor({ packaged: await isPackagedInstall() });
