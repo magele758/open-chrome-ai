@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -356,7 +356,7 @@ if (process.platform !== "win32") {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 
-  const writeStubborn = (root) => {
+  const writeStubborn = (root, { wait = true } = {}) => {
     const script = path.join(root, "ignore-term.mjs");
     const pidFile = path.join(root, "child.pid");
     fs.writeFileSync(script, [
@@ -369,7 +369,7 @@ if (process.platform !== "win32") {
     ].join("\n"));
     return {
       pidFile,
-      command: `${JSON.stringify(process.execPath)} ${JSON.stringify(script)} ${JSON.stringify(pidFile)} & wait`,
+      command: `${JSON.stringify(process.execPath)} ${JSON.stringify(script)} ${JSON.stringify(pidFile)} &${wait ? " wait" : ""}`,
     };
   };
   const killPid = (pid) => {
@@ -487,6 +487,91 @@ if (process.platform !== "win32") {
     } finally {
       killPid(childPid);
       killPid(fastPid);
+      try { hostProc.kill("SIGKILL"); } catch { /* already gone */ }
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "pagelens-reap-"));
+    const { pidFile, command } = writeStubborn(root, { wait: false });
+    const frames = [];
+    const host = createHostMessageHandler({ write: (message) => frames.push(message) });
+    let childPid = 0;
+    const pending = host.onMessage({ op: "exec", command, cwd: root, timeoutMs: 20000 });
+    try {
+      childPid = await waitForPid(pidFile);
+      const reparented = Date.now() + 4000;
+      let ppid = 0;
+      while (Date.now() < reparented) {
+        const ps = spawnSync("ps", ["-o", "ppid=", "-p", String(childPid)], { encoding: "utf8" });
+        ppid = Number(String(ps.stdout || "").trim());
+        if (ppid === 1) break;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      assert(ppid === 1, `shell was still the parent (${ppid}); this case needs the leader to exit first`);
+      const started = Date.now();
+      await host.close();
+      assert(!alive(childPid), `reparented pid ${childPid} still alive ${Date.now() - started}ms after host.close()`);
+      await Promise.race([
+        pending,
+        new Promise((_, reject) => setTimeout(() => reject(new Error("exec still running after the leader's group was reaped")), 2000)),
+      ]);
+    } finally {
+      killPid(childPid);
+      await host.close().catch(() => {});
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "pagelens-reap-"));
+    const { pidFile, command } = writeStubborn(root);
+    const lateFile = path.join(root, "after-epipe.pid");
+    const hostProc = spawn(process.execPath, [hostPath], { stdio: ["pipe", "pipe", "pipe"] });
+    let stderr = "";
+    hostProc.stdout.on("error", () => {});
+    hostProc.stdin.on("error", () => {});
+    hostProc.stderr.on("data", (chunk) => { stderr += chunk; });
+    let childPid = 0;
+    try {
+      hostProc.stdin.write(encodeMessage({ op: "exec", command, cwd: root, timeoutMs: 30000 }));
+      hostProc.stdin.write(encodeMessage({
+        op: "exec",
+        command: "sleep 0.8; echo trigger-reply",
+        cwd: root,
+        timeoutMs: 30000,
+      }));
+      childPid = await waitForPid(pidFile);
+      hostProc.stdout.destroy();
+      const shutdownAt = Date.now();
+      while (!stderr.includes("stdio shutdown")) {
+        if (Date.now() - shutdownAt > 4000) throw new Error(`stdout close did not start shutdown\n${stderr}`);
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      assert(hostProc.exitCode == null, "host exited before the stdin-open window");
+      hostProc.stdin.write(encodeMessage({
+        op: "exec",
+        command: `echo $$ > ${JSON.stringify(lateFile)}; sleep 30`,
+        cwd: root,
+        timeoutMs: 30000,
+      }));
+      const code = await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          hostProc.kill("SIGKILL");
+          reject(new Error(`host still alive after EPIPE with stdin open (childAlive=${alive(childPid)}, late=${fs.existsSync(lateFile)})\n${stderr}`));
+        }, 2000);
+        hostProc.once("exit", (status) => {
+          clearTimeout(timer);
+          resolve(status);
+        });
+      });
+      assert(code === 0, `host exit ${code} ${stderr}`);
+      assert(!alive(childPid), `pid ${childPid} survived shutdown while stdin was still open`);
+      assert(!fs.existsSync(lateFile), "exec sent after stdout EPIPE started a child");
+    } finally {
+      killPid(childPid);
+      if (fs.existsSync(lateFile)) killPid(Number(fs.readFileSync(lateFile, "utf8").trim()));
       try { hostProc.kill("SIGKILL"); } catch { /* already gone */ }
       fs.rmSync(root, { recursive: true, force: true });
     }

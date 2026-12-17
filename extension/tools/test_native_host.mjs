@@ -400,20 +400,21 @@ await withFakeNative(async ({ createTransport, ports, timers }) => {
   strict.equal(ports.length, 1, "pagehide does not reissue even an active read");
 }, { page });
 
-await withFakeNative(async ({ createTransport, ports, oneShots, advance }) => {
+await withFakeNative(async ({ createTransport, ports, oneShots }) => {
   const transport = createTransport();
-  const open = transport.send({ op: "saved_tab_groups", action: "open" }, { timeoutMs: 60_000 });
-  const ping = transport.send({ op: "ping" }, { timeoutMs: 12_000 });
+  const logged = transport.send({ op: "events.append", entries: [] }, { timeoutMs: 20_000 });
+  const listed = transport.send({ op: "fs", action: "readdir", root: "/inbox", rel: "" }, { timeoutMs: 12_000 });
   await flushDispatch();
-  strict.equal(ports.length, 1, "the first saved-group open still uses one native port");
-  strict.equal(ports[0].sent.length, 1);
-  strict.equal(ports[0].sent[0].payload.action, "open");
-  strict.deepEqual(oneShots, [{ op: "ping" }], "a ping behind the first call must already have been sent");
-  advance(12_000);
-  strict.deepEqual(await ping, { ok: true, channel: "oneshot" });
-  strict.equal(ports[0].sent.length, 1, "the timed-out ping must not have been waiting to send a frame");
-  rpcReply(ports[0], ports[0].sent[0], { ok: true, opened: true });
-  strict.deepEqual(await open, { ok: true, opened: true });
+  strict.equal(ports.length, 1, "a cold interpret log and inbox readdir share one connection");
+  strict.equal(oneShots.length, 0, "the shorter readdir must not open another host before the first reply");
+  strict.equal(ports[0].sent.length, 2, "the readdir frame is sent on the shared port before the probe replies");
+  strict.equal(ports[0].sent[0].payload.op, "events.append");
+  strict.equal(ports[0].sent[1].payload.action, "readdir");
+  rpcReply(ports[0], ports[0].sent[1], { ok: true, entries: [] });
+  strict.deepEqual(await listed, { ok: true, entries: [] });
+  strict.equal(oneShots.length, 0);
+  rpcReply(ports[0], ports[0].sent[0], { ok: true, appended: true });
+  strict.deepEqual(await logged, { ok: true, appended: true });
 });
 
 await withFakeNative(async ({ createTransport, ports, oneShots }) => {

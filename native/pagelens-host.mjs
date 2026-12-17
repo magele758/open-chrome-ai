@@ -132,9 +132,31 @@ function pidIdentity(pid) {
   }
 }
 
+function groupPids(leader) {
+  if (process.platform === "win32") return [];
+  let stdout = "";
+  try {
+    stdout = require("node:child_process").spawnSync("pgrep", ["-g", String(leader)], { encoding: "utf8" }).stdout || "";
+  } catch {
+    return [];
+  }
+  const out = [];
+  for (const line of stdout.split("\n")) {
+    const pid = Number(line.trim());
+    if (Number.isInteger(pid) && pid > 0 && pid !== process.pid) out.push(pid);
+  }
+  return out;
+}
+
 function snapshotTree(leader) {
+  // pgrep -P misses children after the shell exits and they are reparented.
+  // They keep the shell's process group, so include that group as well.
   const pids = new Set([leader]);
-  for (const pid of descendantPids(leader)) pids.add(pid);
+  for (const seed of [leader, ...groupPids(leader)]) {
+    pids.add(seed);
+    for (const pid of descendantPids(seed)) pids.add(pid);
+  }
+  pids.delete(process.pid);
   return [...pids];
 }
 
@@ -1557,6 +1579,7 @@ export function createHostMessageHandler({
 
   return {
     async onMessage(msg) {
+      if (closed) return;
       if (msg?.type === "mx.create" || msg?.type === "mx.repair" || msg?.type === "mx.seller") {
         try {
           const { draftPort } = await import("./mx-draft-port.mjs");
@@ -1783,6 +1806,7 @@ export function attachStdio(
     finishing = true;
     // Chrome force-kills the host about 2s after stdin closes. Waiting for an
     // in-flight command used the whole window before SIGKILL could run.
+    log("stdio shutdown");
     host.close().catch(() => {}).finally(() => exit(code));
   };
   if (stdoutWrite === writeReply) {
@@ -1796,8 +1820,11 @@ export function attachStdio(
     });
   }
   stdin.on("data", (chunk) => {
+    // EPIPE on stdout starts shutdown while Chrome can still deliver stdin.
+    // A command accepted in that window used to spawn and outlive the host.
+    if (finishing) return;
     buf = Buffer.concat([buf, chunk]);
-    while (true) {
+    while (!finishing) {
       let parsed;
       try {
         parsed = tryReadMessage(buf);
@@ -1808,6 +1835,7 @@ export function attachStdio(
       }
       if (!parsed) break;
       buf = parsed.rest;
+      if (finishing) return;
       Promise.resolve(host.onMessage(parsed.msg)).catch(() => {});
     }
   });

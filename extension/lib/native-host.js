@@ -226,10 +226,13 @@ export function createNativeRpcTransport({
       }
     } else {
       if (protocolMode === "multiplex" || (protocolMode === "unknown" && reply?.type)) return;
-      const request = state.pending.values().next().value;
+      const pendingRequests = [...state.pending.values()];
+      const request = pendingRequests.find((item) => item.sentEnvelope && !item.rewritten) || pendingRequests[0];
       if (!request) return;
-      if (protocolMode === "unknown" && reply?.ok === false && /未知 op|unknown op/i.test(reply.error || "")) {
+      const unknownOp = reply?.ok === false && /未知 op|unknown op/i.test(reply.error || "");
+      if (unknownOp && (protocolMode === "unknown" || (request.sentEnvelope && !request.rewritten))) {
         protocolMode = "serial";
+        request.rewritten = true;
         if (expired(request)) finish(request, failure(timeoutMessage(request.timeoutMs)));
         else if (isLongSerial(request.timeoutMs)) forwardOneShot(request, getChrome()?.runtime);
         else post(state, request, request.message);
@@ -289,11 +292,20 @@ export function createNativeRpcTransport({
           forwardOneShot(request, runtime);
           continue;
         }
-        // The first in-flight call probes multiplex. A shorter request used to sit
-        // unsent until that reply and could time out before any frame left. Send
-        // it on its own connection. Equal budgets still share the probe port.
+        // A shorter call used to open a second host while the shared port was still
+        // healthy. Keep it on that port so cold start stays one connection, and
+        // the frame is sent before its deadline instead of waiting out the probe.
         if (connection?.pending.size && protocolMode !== "multiplex") {
-          if (protocolMode === "unknown" && probeOutlives(request)) forwardOneShot(request, runtime);
+          if (protocolMode === "unknown" && probeOutlives(request) && !expired(request)) {
+            waiting.delete(request);
+            request.connection = connection;
+            request.reused = true;
+            request.callId = `rpc_${++nextCallId}`;
+            request.sentEnvelope = true;
+            reuseHits++;
+            connection.pending.set(request.callId, request);
+            post(connection, request, { type: "rpc.call", callId: request.callId, payload: request.message });
+          }
           continue;
         }
         if (expired(request)) {
@@ -318,9 +330,11 @@ export function createNativeRpcTransport({
         request.callId = `rpc_${++nextCallId}`;
         if (reused) reuseHits++;
         state.pending.set(request.callId, request);
-        post(state, request, protocolMode === "serial" ? request.message : {
+        const frame = protocolMode === "serial" ? request.message : {
           type: "rpc.call", callId: request.callId, payload: request.message,
-        });
+        };
+        request.sentEnvelope = frame?.type === "rpc.call";
+        post(state, request, frame);
       }
     } finally {
       draining = false;
