@@ -370,6 +370,34 @@ await withFakeNative(async ({ createTransport, ports, advance }) => {
   strict.deepEqual(await refused, { ok: false, error: "Native Host 调用失败。", code: "NOT_ALLOWED" });
 });
 
+await withFakeNative(async ({ createTransport, ports, advance }) => {
+  const transport = createTransport();
+  const port = await warmPort(transport, ports);
+  const slow = transport.send(fsStat("/overlap-slow"), { timeoutMs: 1_000 });
+  let siblingResult;
+  const sibling = transport.send(fsStat("/overlap-sibling"), { timeoutMs: 8_000 })
+    .then((result) => { siblingResult = result; return result; });
+  await flushDispatch();
+  const siblingCall = port.sent.at(-1);
+  advance(1_000);
+  strict.equal((await slow).ok, false);
+  strict.equal(port.disconnectCount, 0, "the original port stays up for the call still in flight");
+  const next = transport.send(fsStat("/overlap-legacy"));
+  await flushDispatch();
+  const fresh = ports.at(-1);
+  strict.notEqual(fresh, port, "the replacement is opened while the original port is still finishing");
+  fresh.onMessage.emit({ ok: false, error: "未知 op：(空)" });
+  await flushDispatch();
+  strict.equal(transport.stats().protocolMode, "serial");
+  rpcReply(port, siblingCall, { ok: true, path: "/overlap-sibling" });
+  await flushDispatch();
+  strict.deepEqual(siblingResult, { ok: true, path: "/overlap-sibling" });
+  fresh.onMessage.emit({ ok: true, path: "/overlap-legacy" });
+  strict.deepEqual(await next, { ok: true, path: "/overlap-legacy" });
+  await sibling;
+  advance(8_000);
+});
+
 await withFakeNative(async ({ createTransport, ports, timers, advance }) => {
   const transport = createTransport({ idleMs: 40 });
   const port = await warmPort(transport, ports);

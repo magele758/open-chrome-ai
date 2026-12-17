@@ -861,6 +861,108 @@ if (process.platform !== "win32") {
       fs.rmSync(root, { recursive: true, force: true });
     }
   }
+
+  {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "pagelens-reap-"));
+    const parentFile = path.join(root, "parent.pid");
+    const childFile = path.join(root, "heir.pid");
+    const marker = path.join(root, "after-close.txt");
+    const childScript = path.join(root, "heir.mjs");
+    const parentScript = path.join(root, "parent.mjs");
+    fs.writeFileSync(childScript, [
+      "import fs from 'node:fs';",
+      "process.on('SIGTERM', () => {});",
+      "process.on('SIGHUP', () => {});",
+      "fs.writeFileSync(process.argv[2], String(process.pid));",
+      "setTimeout(() => fs.writeFileSync(process.argv[3], 'wrote-after-close'), 8000);",
+      "setInterval(() => {}, 1000);",
+      "",
+    ].join("\n"));
+    fs.writeFileSync(parentScript, [
+      "import { spawn } from 'node:child_process';",
+      "import fs from 'node:fs';",
+      "fs.writeFileSync(process.argv[2], String(process.pid));",
+      "process.on('SIGTERM', () => {",
+      "  const child = spawn(process.execPath, [process.argv[3], process.argv[4], process.argv[5]], { detached: true, stdio: 'inherit' });",
+      "  child.unref();",
+      "  setTimeout(() => process.exit(0), 20);",
+      "});",
+      "setInterval(() => {}, 1000);",
+      "",
+    ].join("\n"));
+    const command = [
+      JSON.stringify(process.execPath),
+      JSON.stringify(parentScript),
+      JSON.stringify(parentFile),
+      JSON.stringify(childScript),
+      JSON.stringify(childFile),
+      JSON.stringify(marker),
+    ].join(" ");
+    const host = createHostMessageHandler({ write: () => {} });
+    let childPid = 0;
+    const pending = host.onMessage({ op: "exec", command, cwd: root, timeoutMs: 20000 });
+    try {
+      await waitForPid(parentFile);
+      await host.close();
+      const appeared = Date.now() + 1000;
+      while (!fs.existsSync(childFile) && Date.now() < appeared) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      assert(fs.existsSync(childFile), "SIGTERM handler did not start a new-session stdout heir");
+      childPid = Number(fs.readFileSync(childFile, "utf8").trim());
+      assert(!alive(childPid), `new-session pid ${childPid} kept writing after host.close()`);
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      assert(!alive(childPid), `new-session pid ${childPid} was still alive after close returned`);
+      assert(!fs.existsSync(marker), "stdout heir wrote after host.close() returned");
+      await Promise.race([
+        pending,
+        new Promise((_, reject) => setTimeout(() => reject(new Error("exec still running after the sigterm session heir was reaped")), 2000)),
+      ]);
+    } finally {
+      killPid(childPid);
+      if (!childPid && fs.existsSync(childFile)) killPid(Number(fs.readFileSync(childFile, "utf8").trim()));
+      await host.close().catch(() => {});
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "pagelens-reap-"));
+    const pidFile = path.join(root, "holder.pid");
+    const childScript = path.join(root, "holder.mjs");
+    const parentScript = path.join(root, "detach.mjs");
+    fs.writeFileSync(childScript, [
+      "import fs from 'node:fs';",
+      "process.on('SIGTERM', () => {});",
+      "process.on('SIGHUP', () => {});",
+      "fs.writeFileSync(process.argv[2], String(process.pid));",
+      "setInterval(() => {}, 1000);",
+      "",
+    ].join("\n"));
+    fs.writeFileSync(parentScript, [
+      "import { spawn } from 'node:child_process';",
+      "const child = spawn(process.execPath, [process.argv[2], process.argv[3]], { detached: true, stdio: 'inherit' });",
+      "child.unref();",
+      "process.exit(0);",
+      "",
+    ].join("\n"));
+    const command = `${JSON.stringify(process.execPath)} ${JSON.stringify(parentScript)} ${JSON.stringify(childScript)} ${JSON.stringify(pidFile)}`;
+    let childPid = 0;
+    const started = Date.now();
+    const pending = execCommand({ command, cwd: root, timeoutMs: 1000 });
+    try {
+      childPid = await waitForPid(pidFile);
+      const result = await pending;
+      const elapsed = Date.now() - started;
+      assert(result.timedOut === true && result.code === 124, `timeout result ${JSON.stringify(result)}`);
+      assert(elapsed < 2000, `pipe holder kept the 1s exec running for ${elapsed}ms`);
+      assert(alive(childPid), "timeout result waited until the detached pipe holder exited");
+    } finally {
+      killPid(childPid);
+      if (!childPid && fs.existsSync(pidFile)) killPid(Number(fs.readFileSync(pidFile, "utf8").trim()));
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }
 }
 
 console.log("PASS native-host");

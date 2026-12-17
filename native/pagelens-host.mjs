@@ -331,30 +331,37 @@ async function reapExecProcesses({ graceMs = FORCE_KILL_GRACE_MS } = {}) {
     beginTerminate(child, graceMs);
   }
   const groupDeadline = Date.now() + graceMs;
+  const children = () => [...activeExecChildren];
   for (const leader of leaders) trackGroup(leader, groupDeadline);
-  trackPipeHolders([...activeExecChildren], groupDeadline);
+  trackPipeHolders(children(), groupDeadline);
   if (stubbornPids.size === 0 && leaders.size === 0) return;
   const deadlines = [
     ...[...stubbornPids.values()].map((item) => item.deadline),
     ...[...leaders].map((leader) => liveGroups.get(leader) ?? groupDeadline),
   ];
   const until = deadlines.length ? Math.max(groupDeadline, ...deadlines) : groupDeadline;
-  const groupClear = () => {
+  const snapshotClear = () => {
     for (const leader of leaders) trackGroup(leader, until);
+    // The SIGTERM handler can setsid a new stdout heir after the first scan.
+    trackPipeHolders(children(), until);
     const watched = [...stubbornPids.keys()].every((pid) => !alivePid(pid));
     const groups = [...leaders].every((leader) => !groupAlive(leader));
     return watched && groups;
   };
+  // One immediate scan misses a child the handler has not spawned yet.
+  // Require the same empty result again after the handler has had a turn.
+  let sawClear = false;
   while (Date.now() < until) {
-    // A SIGTERM handler can fork a new group member and exit. The pre-signal
-    // snapshot is then all dead, but the leader id still names that group.
-    if (groupClear() && groupClear()) {
+    const clear = snapshotClear();
+    if (sawClear && clear) {
       stubbornPids.clear();
       for (const leader of leaders) liveGroups.delete(leader);
       return;
     }
+    sawClear = clear;
     await new Promise((resolve) => setTimeout(resolve, 40));
   }
+  snapshotClear();
   for (const leader of leaders) trackGroup(leader, until);
   const byLeader = new Map();
   for (const [pid, item] of stubbornPids) {
@@ -463,9 +470,42 @@ export async function execCommand({ command, cwd, timeoutMs } = {}) {
       });
     };
 
+    const releasePipes = () => {
+      for (const stream of [child.stdout, child.stderr]) {
+        try { stream?.destroy(); } catch { /* already closed */ }
+      }
+    };
     const timer = setTimeout(() => {
       timedOut = true;
       beginTerminate(child);
+      const graceAt = Date.now() + FORCE_KILL_GRACE_MS;
+      const holders = new Set();
+      const armHolders = () => {
+        for (const pid of pipeHolderPids([child])) {
+          holders.add(pid);
+          if (stubbornPids.has(pid)) continue;
+          stubbornPids.set(pid, { leader: pid, deadline: graceAt, identity: pidIdentity(pid) });
+          signalPid(pid, "SIGTERM");
+        }
+      };
+      armHolders();
+      // The shell can already have exited while a detached peer keeps the
+      // pipes open. Scan again once the shell's SIGTERM handler has run,
+      // then return 124 without waiting for that peer to exit.
+      const cut = () => {
+        armHolders();
+        releasePipes();
+        finish({ code: 124 });
+      };
+      if (child.exitCode != null || child.signalCode != null) cut();
+      else child.once("exit", cut);
+      const killHolders = setTimeout(() => {
+        for (const pid of new Set([...holders, ...pipeHolderPids([child])])) {
+          const item = stubbornPids.get(pid);
+          if (!item || sameProcess(pid, item)) signalPid(pid, "SIGKILL");
+        }
+      }, FORCE_KILL_GRACE_MS);
+      killHolders.unref?.();
     }, timeout);
 
     child.stdout.setEncoding("utf8");

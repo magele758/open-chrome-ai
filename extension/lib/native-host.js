@@ -49,7 +49,10 @@ export function createNativeRpcTransport({
   const waiting = new Set();
   const livePorts = new Set();
   let connection;
-  let protocolMode = "unknown";
+  // Routing remembers the host we are talking to. Each port keeps its own
+  // copy so a replacement that falls back to serial cannot discard a
+  // multiplex result still arriving on the previous port.
+  let hostProtocol = "unknown";
   let idleTimer;
   let draining = false;
   let nextCallId = 0;
@@ -165,8 +168,13 @@ export function createNativeRpcTransport({
     if (inFlight === 0 && connection) close(reason);
   }
 
+  function noteProtocol(state, mode) {
+    state.protocol = mode;
+    if (state === connection) hostProtocol = mode;
+  }
+
   function isLongSerial(timeoutMs) {
-    return protocolMode === "serial" && timeoutMs > 30_000;
+    return hostProtocol === "serial" && timeoutMs > 30_000;
   }
 
   function requeueUnsent(state) {
@@ -236,20 +244,20 @@ export function createNativeRpcTransport({
   function onReply(state, reply) {
     if (state.dropped) return;
     if (reply?.type === "rpc.chunk") {
-      if (protocolMode === "serial") return;
+      if (state.protocol === "serial") return;
       const request = state.pending.get(reply.callId);
       if (!request || !Number.isInteger(reply.index) || reply.index < 0 || reply.index > 1024 || typeof reply.data !== "string") return;
-      protocolMode = "multiplex";
+      noteProtocol(state, "multiplex");
       if (!request.chunks) request.chunks = [];
       request.chunks[reply.index] = reply.data;
       drain();
       return;
     }
     if (reply?.type === "rpc.result") {
-      if (protocolMode === "serial") return;
+      if (state.protocol === "serial") return;
       const request = state.pending.get(reply.callId);
       if (!request) return;
-      protocolMode = "multiplex";
+      noteProtocol(state, "multiplex");
       if (reply.chunked === true && reply.ok) {
         let parsed = null;
         let invalid = false;
@@ -269,14 +277,14 @@ export function createNativeRpcTransport({
         });
       }
     } else {
-      if (protocolMode === "multiplex" || (protocolMode === "unknown" && reply?.type)) return;
+      if (state.protocol === "multiplex" || (state.protocol === "unknown" && reply?.type)) return;
       const unknownOp = reply?.ok === false && /未知 op|unknown op/i.test(reply.error || "");
       if (unknownOp && state.handshakePending > 0) {
         // A legacy host has no call id. This reply belongs to an rpc.call we
         // already sent, including one that timed out. It is not the business
         // result of whichever longer call is still bare.
         state.handshakePending -= 1;
-        protocolMode = "serial";
+        noteProtocol(state, "serial");
         // One unknown op means every outstanding envelope is on a legacy host.
         // Downgrade them together; the extra handshake replies stay ignored.
         for (const enveloped of [...state.pending.values()].filter((item) => item.sentEnvelope && !item.rewritten)) {
@@ -311,7 +319,7 @@ export function createNativeRpcTransport({
       if (typeof port?.disconnect === "function") port.disconnect();
       throw new Error("Native Host 返回无效端口。");
     }
-    const state = { port, runtime, pending: new Map(), handshakePending: 0 };
+    const state = { port, runtime, pending: new Map(), handshakePending: 0, protocol: "unknown" };
     const onMessage = reply => onReply(state, reply);
     const onDisconnect = () => {
       const reason = runtime.lastError || "Native port disconnected";
@@ -337,7 +345,7 @@ export function createNativeRpcTransport({
     port.onDisconnect.addListener(onDisconnect);
     permissions?.addListener?.(onRemoved);
     page?.addEventListener?.("pagehide", onPageHide);
-    protocolMode = "unknown";
+    hostProtocol = "unknown";
     connection = state;
     livePorts.add(state);
     connectCount++;
@@ -363,8 +371,8 @@ export function createNativeRpcTransport({
         // the first reply. Same-budget and longer calls used to wait behind
         // the probe and time out without a frame.
         const active = usableConnection();
-        if (active?.pending.size && protocolMode !== "multiplex") {
-          if (protocolMode === "unknown" && !expired(request)) {
+        if (active?.pending.size && active.protocol !== "multiplex") {
+          if (active.protocol === "unknown" && !expired(request)) {
             waiting.delete(request);
             request.connection = active;
             request.reused = true;
@@ -400,7 +408,7 @@ export function createNativeRpcTransport({
         request.chunks = undefined;
         if (reused) reuseHits++;
         state.pending.set(request.callId, request);
-        const frame = protocolMode === "serial" ? request.message : {
+        const frame = state.protocol === "serial" ? request.message : {
           type: "rpc.call", callId: request.callId, payload: request.message,
         };
         request.sentEnvelope = frame?.type === "rpc.call";
@@ -431,7 +439,7 @@ export function createNativeRpcTransport({
           if (request.done) return;
           const state = request.connection;
           finish(request, failure(timeoutMessage(ms)));
-          if (state && !state.dropped && state.serialBare === request && protocolMode === "serial") {
+          if (state && !state.dropped && state.serialBare === request && state.protocol === "serial") {
             state.serialBare = null;
             requeueUnsent(state);
           }
@@ -440,9 +448,9 @@ export function createNativeRpcTransport({
           // A known serial host still drops the stuck port, without flushing
           // queued bare writes onto it first.
           const othersInFlight = state?.pending.size > 0;
-          if (state && !state.dropped && protocolMode !== "multiplex" && (protocolMode === "serial" || !othersInFlight)) {
+          if (state && !state.dropped && state.protocol !== "multiplex" && (state.protocol === "serial" || !othersInFlight)) {
             dropConnection(state, "timeout");
-          } else if (state && !state.dropped && protocolMode === "multiplex") {
+          } else if (state && !state.dropped && state.protocol === "multiplex") {
             state.retired = true;
             if (state.pending.size === 0) dropConnection(state, "timeout");
           }
@@ -453,7 +461,14 @@ export function createNativeRpcTransport({
     });
   }
 
-  const stats = () => ({ connected: Boolean(connection), protocolMode, inFlight, connectCount, reuseHits, fallbackOneShotCount });
+  const stats = () => ({
+    connected: Boolean(connection),
+    protocolMode: hostProtocol,
+    inFlight,
+    connectCount,
+    reuseHits,
+    fallbackOneShotCount,
+  });
   return { send, close, closeIfIdle, stats };
 }
 
