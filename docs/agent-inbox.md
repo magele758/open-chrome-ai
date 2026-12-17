@@ -2,7 +2,7 @@
 
 Zero-new-daemon bridge: drop a JSON job under `~/.pagelens/agent-inbox/`, PageLens service worker polls it (only when 设置 → “启用文件 inbox” is on, default **off**), executes, writes `~/.pagelens/agent-outbox/<id>.json`, and moves the job to `agent-inbox/processed/`.
 
-Poll interval: 30s for packaged installs (Chrome clamps alarms to ≥30s), ~6s when loaded unpacked. Each poll costs one Native Host process (`readdir`); if the host is unavailable, polling backs off from 1 to 30 minutes.
+Poll interval: 30s for packaged installs (Chrome clamps alarms to ≥30s), ~6s when loaded unpacked. Polling lazily reuses one persistent `connectNative` RPC port by default. The current Native Host multiplexes concurrent `rpc.call` / `rpc.result` requests; older hosts are detected and used in serial mode. The port closes after 90s idle in the service worker or 45s idle in a page; disabling Agent Inbox immediately closes an idle port (in-flight work is allowed to finish). Where `connectNative` is unavailable, requests gracefully fall back to one-shot `sendNativeMessage`. If the host is unavailable, polling backs off from 1 to 30 minutes.
 
 Page actions (`paste_html`, `wechat_fill_draft`, `cose_publish`) only target tabs whose origin is in `agentBridgeOrigins` (same allowlist as the bridge), and each job opens a confirmation window. Unanswered within 60s → rejected (`failCriteria: "not_confirmed"`). Use `wait --timeout` ≥ 90000 so there is time to click 允许.
 
