@@ -10,7 +10,7 @@ import { listDubArchives } from "./audio-composer.js";
 import { loadDubJobs, unfinished, unifiedDubList } from "./dub-queue.js";
 import { videoIdentity } from "./library.js";
 import { injectVideo } from "./chrome.js";
-import { NATIVE_HOST_NAME } from "./native-host.js";
+import { NATIVE_HOST_NAME, nativeSend } from "./native-host.js";
 import { AUDIO_PAGE, offscreenDoc } from "./offscreen-doc.js";
 import { INTERPRET_CMD, INTERPRET_EVENT, INTERPRET_HOST, INTERPRET_NATIVE, INTERPRET_VIDEO, isActiveState } from "./interpret-messages.js";
 
@@ -170,6 +170,15 @@ export function createInterpretRouter({
     return forward(msg);
   }
 
+  function interpretNativeTimeout(message) {
+    const requested = Number(message?.timeoutMs);
+    const budget = Number.isFinite(requested) && requested > 0 ? Math.min(Math.floor(requested), 300_000) : 0;
+    // Isolated exec keeps the caller's budget. Other forwards match the offscreen
+    // proxy, which waits up to 20s for the media helper to start.
+    if (message?.op === "exec") return (budget || 60_000) + 5_000;
+    return Math.max(20_000, budget);
+  }
+
   async function nativeCall(message) {
     if (message?.op === "events.append" && typeof chromeApi?.permissions?.contains === "function") {
       let granted = false;
@@ -180,12 +189,18 @@ export function createInterpretRouter({
       }
       if (granted !== true) return { ok: true, result: { ok: false, error: "nativeMessaging_not_granted" } };
     }
+    if (chromeApi === globalThis.chrome && !nativePortOptions && typeof chromeApi?.runtime?.connectNative === "function") {
+      return { ok: true, result: await nativeSend(message, { interactive: false, timeoutMs: interpretNativeTimeout(message) }) };
+    }
     if (message?.op === "events.append" && typeof chromeApi?.runtime?.connectNative === "function") {
       eventPort ||= createNativeEventPort(chromeApi, nativePortOptions);
       try {
         return { ok: true, result: await eventPort.send(message) };
-      } catch {
-        /* port unavailable: fall back to a one-shot native message */
+      } catch (err) {
+        if (/Specified native messaging host not found|host not found|forbidden/i.test(errorText(err))) {
+          return { ok: true, result: { ok: false, error: errorText(err) } };
+        }
+        /* Other port failures can use a one-shot native message. */
       }
     }
     const response = await chromeApi.runtime.sendNativeMessage(NATIVE_HOST_NAME, message);

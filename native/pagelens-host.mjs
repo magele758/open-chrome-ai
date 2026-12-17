@@ -4,6 +4,7 @@
  * Protocol: 4-byte native-endian length + UTF-8 JSON. Logs go to stderr only.
  */
 
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
@@ -14,6 +15,24 @@ import { appendEventBatch } from "./event-log.mjs";
 // Node 22's synchronous ESM loader lets these public helpers load their dependencies on demand.
 const require = createRequire(import.meta.url);
 const MAX_NATIVE_FRAME_BYTES = 1024 * 1024;
+
+const activeExecChildren = new Set();
+const stubbornPids = new Map();
+// Timeout snapshots the group before SIGTERM. The shell can fork a replacement
+// in that handler and exit, which drops it from activeExecChildren. The leader
+// pid stays here so a later close can still see pgrep -g.
+const liveGroups = new Map();
+// Close only used to snapshot children that had already reached spawn. An exec
+// accepted earlier can still be inside its async import and call spawn after
+// that snapshot. Count those launches and refuse them once shutdown begins.
+let execEpoch = 0;
+let execSetup = 0;
+const execSetupWaiters = new Set();
+let beforeExecSpawn = null;
+const FORCE_KILL_GRACE_MS = 1500;
+// Chrome SIGKILLs a native host about 2s after the port closes. Shutdown must
+// finish inside that window, so it cannot use the longer command-timeout grace.
+const SHUTDOWN_GRACE_MS = 700;
 
 export const HOST_NAME = "com.pagelens.host";
 export const HOST_VERSION = "1.4.0";
@@ -72,27 +91,473 @@ function loginShell() {
   return { bin: sh, args: ["-lc"] };
 }
 
-export async function execCommand({ command, cwd, timeoutMs } = {}) {
-  const cmd = String(command || "").trim();
-  if (!cmd) return { ok: false, error: "command 不能为空。" };
-  if (cmd.length > MAX_COMMAND) return { ok: false, error: "command 过长。" };
-  const { shellPolicyBlock } = await import("../extension/lib/agent/shell-policy.js");
-  const blocked = shellPolicyBlock(cmd);
-  if (blocked) return { ok: false, error: blocked };
-
-  let workdir;
+function signalPid(pid, signal) {
   try {
-    workdir = resolveCwd(cwd);
-  } catch (err) {
-    return { ok: false, error: err.message || String(err) };
+    process.kill(pid, signal);
+  } catch {
+    /* already gone */
   }
+}
 
-  const timeout = resolveTimeout(timeoutMs);
-  const shell = loginShell();
-  const { spawn } = await import("node:child_process");
-  const started = Date.now();
+function psTable() {
+  if (process.platform === "win32") return [];
+  let stdout = "";
+  try {
+    stdout = require("node:child_process").spawnSync("ps", ["-axo", "pid=,ppid=,pgid="], {
+      encoding: "utf8",
+      maxBuffer: 8 * 1024 * 1024,
+    }).stdout || "";
+  } catch {
+    return [];
+  }
+  const rows = [];
+  for (const line of stdout.split("\n")) {
+    const parts = line.trim().split(/\s+/);
+    if (parts.length < 3) continue;
+    const pid = Number(parts[0]);
+    const ppid = Number(parts[1]);
+    const pgid = Number(parts[2]);
+    if (Number.isInteger(pid) && pid > 0) rows.push({ pid, ppid, pgid });
+  }
+  return rows;
+}
 
-  return new Promise((resolve) => {
+function alivePid(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function pidIdentity(pid) {
+  if (process.platform === "win32") return "";
+  try {
+    const out = require("node:child_process").spawnSync("ps", ["-p", String(pid), "-o", "lstart="], { encoding: "utf8" });
+    if (out.status !== 0) return "";
+    return String(out.stdout || "").trim();
+  } catch {
+    return "";
+  }
+}
+
+function openPipeChildren() {
+  return [...activeExecChildren].filter((child) =>
+    [child?.stdout, child?.stderr].some(
+      (stream) => stream && !stream.destroyed && !stream.readableEnded && Number.isInteger(stream._handle?.fd) && stream._handle.fd >= 0,
+    ),
+  );
+}
+
+function localPipeIds(fds) {
+  if (!fds.length) return new Set();
+  let stdout = "";
+  try {
+    stdout = require("node:child_process").spawnSync(
+      "lsof",
+      ["-nP", "-p", String(process.pid), "-a", "-d", fds.join(",")],
+      { encoding: "utf8" },
+    ).stdout || "";
+  } catch {
+    return new Set();
+  }
+  const ids = new Set();
+  for (const row of stdout.split("\n")) {
+    if (!row.includes("->")) continue;
+    const match = row.match(/0x[0-9a-f]+/i);
+    if (match) ids.add(match[0].toLowerCase());
+  }
+  return ids;
+}
+
+function linuxPipeHolderPids(children) {
+  const sockInodes = new Set();
+  const peerTargets = new Set();
+  for (const child of children) {
+    for (const stream of [child?.stdout, child?.stderr]) {
+      const fd = stream?._handle?.fd;
+      if (!Number.isInteger(fd) || fd < 0) continue;
+      let target = "";
+      try {
+        target = fs.readlinkSync(`/proc/self/fd/${fd}`);
+      } catch {
+        continue;
+      }
+      if (target.startsWith("pipe:[")) {
+        peerTargets.add(target);
+        continue;
+      }
+      const sock = target.match(/^socket:\[(\d+)\]$/);
+      if (sock) sockInodes.add(sock[1]);
+    }
+  }
+  if (sockInodes.size > 0) {
+    let listed = "";
+    try {
+      listed = require("node:child_process").spawnSync("ss", ["-H", "-x", "-a"], {
+        encoding: "utf8",
+        maxBuffer: 8 * 1024 * 1024,
+      }).stdout || "";
+    } catch {
+      listed = "";
+    }
+    for (const line of listed.split("\n")) {
+      const cols = line.trim().split(/\s+/);
+      const base = cols[0] === "u_str" || cols[0] === "u_dgr" || cols[0] === "u_seq" ? 4 : 3;
+      if (cols.length <= base + 3) continue;
+      const localInode = cols[base + 1];
+      const peerInode = cols[base + 3];
+      if (sockInodes.has(localInode) && /^\d+$/.test(peerInode)) peerTargets.add(`socket:[${peerInode}]`);
+      if (sockInodes.has(peerInode) && /^\d+$/.test(localInode)) peerTargets.add(`socket:[${localInode}]`);
+    }
+  }
+  if (peerTargets.size === 0) return [];
+  let entries;
+  try {
+    entries = fs.readdirSync("/proc");
+  } catch {
+    return [];
+  }
+  const found = new Set();
+  for (const entry of entries) {
+    if (!/^\d+$/.test(entry)) continue;
+    const pid = Number(entry);
+    if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) continue;
+    let fds;
+    try {
+      fds = fs.readdirSync(`/proc/${entry}/fd`);
+    } catch {
+      continue;
+    }
+    for (const fdName of fds) {
+      try {
+        if (peerTargets.has(fs.readlinkSync(`/proc/${entry}/fd/${fdName}`))) {
+          found.add(pid);
+          break;
+        }
+      } catch {
+        /* fd disappeared */
+      }
+    }
+  }
+  return [...found];
+}
+
+function pipeHolderPids(children) {
+  if (process.platform === "win32") return [];
+  if (process.platform === "linux") return linuxPipeHolderPids(children);
+  const fds = [];
+  for (const child of children) {
+    for (const stream of [child?.stdout, child?.stderr]) {
+      const fd = stream?._handle?.fd;
+      if (Number.isInteger(fd) && fd >= 0) fds.push(fd);
+    }
+  }
+  const localIds = localPipeIds(fds);
+  if (localIds.size === 0) return [];
+  let listed = "";
+  try {
+    // A full process listing overflows the default pipe and drops the peers.
+    // Inherited stdout and stderr are fds 1 and 2, which is enough to find them.
+    listed = require("node:child_process").spawnSync("lsof", ["-nP", "-d", "1,2", "-F", "pn"], {
+      encoding: "utf8",
+      maxBuffer: 8 * 1024 * 1024,
+    }).stdout || "";
+  } catch {
+    return [];
+  }
+  const found = new Set();
+  let pid = 0;
+  for (const line of listed.split("\n")) {
+    if (line.startsWith("p")) {
+      pid = Number(line.slice(1));
+      continue;
+    }
+    if (!line.startsWith("n->")) continue;
+    const id = line.slice(3).trim().toLowerCase();
+    if (localIds.has(id) && Number.isInteger(pid) && pid > 0 && pid !== process.pid) found.add(pid);
+  }
+  return [...found];
+}
+
+function trackPipeHolders(children, deadline) {
+  // A descendant that called setsid is reparented after the shell exits, so
+  // neither pgrep -P nor pgrep -g can see it. It still holds the exec pipe.
+  for (const pid of pipeHolderPids(children)) {
+    if (stubbornPids.has(pid)) continue;
+    stubbornPids.set(pid, { leader: pid, deadline, identity: pidIdentity(pid) });
+    signalPid(pid, "SIGTERM");
+  }
+}
+
+function groupPids(leader) {
+  if (process.platform === "win32" || !Number.isInteger(leader) || leader <= 0) return [];
+  const out = [];
+  for (const row of psTable()) {
+    if (row.pgid === leader && row.pid !== process.pid) out.push(row.pid);
+  }
+  return out;
+}
+
+function snapshotTree(leader) {
+  // Walking one ps snapshot captures both descendants and any children that
+  // were reparented after the login shell exited while keeping its pgid.
+  const rows = psTable();
+  const byParent = new Map();
+  const seeds = new Set([leader]);
+  for (const row of rows) {
+    if (!byParent.has(row.ppid)) byParent.set(row.ppid, []);
+    byParent.get(row.ppid).push(row.pid);
+    if (row.pgid === leader && row.pid !== process.pid) seeds.add(row.pid);
+  }
+  const pids = new Set();
+  const stack = [...seeds];
+  while (stack.length) {
+    const cur = stack.pop();
+    if (!Number.isInteger(cur) || cur <= 0 || cur === process.pid || pids.has(cur)) continue;
+    pids.add(cur);
+    for (const childPid of byParent.get(cur) || []) stack.push(childPid);
+  }
+  return [...pids];
+}
+
+function signalTree(leader, pids, signal) {
+  if (!Number.isInteger(leader) || leader <= 0) return;
+  if (process.platform === "win32") {
+    try {
+      const args = ["/PID", String(leader), "/T"];
+      if (signal === "SIGKILL") args.push("/F");
+      require("node:child_process").spawnSync("taskkill", args, { stdio: "ignore", windowsHide: true });
+    } catch {
+      /* ignore */
+    }
+    return;
+  }
+  try {
+    process.kill(-leader, signal);
+  } catch {
+    /* group already gone */
+  }
+  for (const pid of pids) signalPid(pid, signal);
+}
+
+function sameProcess(pid, item) {
+  if (!item || !alivePid(pid)) return false;
+  if (!item.identity) return true;
+  const nowId = pidIdentity(pid);
+  return !nowId || nowId === item.identity;
+}
+
+function rememberLeader(leader, deadline) {
+  const current = liveGroups.get(leader);
+  if (current == null || deadline < current) liveGroups.set(leader, deadline);
+}
+
+function groupAlive(leader) {
+  if (process.platform === "win32" || !Number.isInteger(leader) || leader <= 0) return false;
+  try {
+    process.kill(-leader, 0);
+    return true;
+  } catch (err) {
+    return err?.code === "EPERM";
+  }
+}
+
+function forceKillLeader(leader, tracked) {
+  const live = [];
+  for (const pid of tracked) {
+    const item = stubbornPids.get(pid);
+    if (!sameProcess(pid, item)) {
+      stubbornPids.delete(pid);
+      continue;
+    }
+    live.push(pid);
+  }
+  for (const pid of groupPids(leader)) {
+    if (!live.includes(pid) && alivePid(pid)) live.push(pid);
+  }
+  if (live.length) signalTree(leader, live, "SIGKILL");
+  for (const pid of tracked) stubbornPids.delete(pid);
+  if (!groupAlive(leader)) liveGroups.delete(leader);
+}
+
+// Snapshot descendants before SIGTERM. Once the login shell exits, pgrep can no
+// longer see reparented children, and a later exitCode check must not skip them.
+// A child started from the SIGTERM handler is not in that snapshot; keep the
+// leader id and scan the group again before the grace kill.
+function beginTerminate(child, graceMs = FORCE_KILL_GRACE_MS) {
+  const leader = child?.pid;
+  if (!Number.isInteger(leader) || leader <= 0) return;
+  const deadline = Date.now() + graceMs;
+  if (liveGroups.has(leader)) {
+    rememberLeader(leader, deadline);
+    return;
+  }
+  rememberLeader(leader, deadline);
+  const pids = snapshotTree(leader);
+  for (const pid of pids) {
+    const existing = stubbornPids.get(pid);
+    if (existing) {
+      if (existing.deadline > deadline) existing.deadline = deadline;
+      continue;
+    }
+    stubbornPids.set(pid, { leader, deadline, identity: pidIdentity(pid) });
+  }
+  signalTree(leader, pids, "SIGTERM");
+  const tracked = pids.slice();
+  const timer = setTimeout(() => {
+    forceKillLeader(leader, tracked);
+  }, graceMs);
+  timer.unref?.();
+}
+
+function trackGroup(leader, deadline) {
+  for (const pid of groupPids(leader)) {
+    if (stubbornPids.has(pid)) continue;
+    stubbornPids.set(pid, { leader, deadline, identity: pidIdentity(pid) });
+  }
+}
+
+async function reapExecProcesses({ graceMs = FORCE_KILL_GRACE_MS } = {}) {
+  const cap = Date.now() + graceMs;
+  for (const item of stubbornPids.values()) {
+    if (item.deadline > cap) item.deadline = cap;
+  }
+  for (const [leader, deadline] of liveGroups) {
+    if (deadline > cap) liveGroups.set(leader, cap);
+  }
+  const leaders = new Set(liveGroups.keys());
+  for (const child of [...activeExecChildren]) {
+    if (Number.isInteger(child?.pid) && child.pid > 0) leaders.add(child.pid);
+    beginTerminate(child, graceMs);
+  }
+  const groupDeadline = Date.now() + graceMs;
+  const knownClear = () => {
+    const watched = [...stubbornPids.keys()].every((pid) => !alivePid(pid));
+    const groups = [...leaders].every((leader) => !groupAlive(leader));
+    return watched && groups;
+  };
+  if (knownClear()) {
+    const open = openPipeChildren();
+    if (open.length) trackPipeHolders(open, groupDeadline);
+  }
+  if (stubbornPids.size === 0 && leaders.size === 0 && openPipeChildren().length === 0) return;
+  const deadlines = [
+    ...[...stubbornPids.values()].map((item) => item.deadline),
+    ...[...leaders].map((leader) => liveGroups.get(leader) ?? groupDeadline),
+  ];
+  const until = deadlines.length ? Math.max(groupDeadline, ...deadlines) : groupDeadline;
+  // One immediate scan misses a child the handler has not spawned yet.
+  // Require the same empty result again after the handler has had a turn.
+  let sawClear = false;
+  while (Date.now() < until) {
+    let clear = knownClear();
+    if (clear) {
+      const open = openPipeChildren();
+      if (open.length) {
+        // The SIGTERM handler can setsid a new stdout heir after the shell exits.
+        // Only pay for a pipe-holder scan once known pids and groups are gone.
+        trackPipeHolders(open, until);
+        clear = knownClear() && openPipeChildren().length === 0;
+      }
+    }
+    if (sawClear && clear) {
+      stubbornPids.clear();
+      for (const leader of leaders) liveGroups.delete(leader);
+      return;
+    }
+    sawClear = clear;
+    await new Promise((resolve) => setTimeout(resolve, 40));
+  }
+  for (const leader of leaders) trackGroup(leader, until);
+  const byLeader = new Map();
+  for (const [pid, item] of stubbornPids) {
+    if (!sameProcess(pid, item)) continue;
+    if (!byLeader.has(item.leader)) byLeader.set(item.leader, []);
+    byLeader.get(item.leader).push(pid);
+  }
+  for (const leader of leaders) {
+    const pids = new Set([...(byLeader.get(leader) || []), ...groupPids(leader)]);
+    if (pids.size) signalTree(leader, [...pids], "SIGKILL");
+  }
+  for (const [pid, item] of stubbornPids) {
+    // Pipe holders that left the shell's group are keyed by their own pid.
+    if (!sameProcess(pid, item) || leaders.has(item.leader)) continue;
+    signalTree(pid, [pid], "SIGKILL");
+  }
+  const killUntil = Date.now() + 250;
+  while (Date.now() < killUntil) {
+    const still = [...leaders].some((leader) => groupAlive(leader))
+      || [...stubbornPids.keys()].some((pid) => alivePid(pid));
+    if (!still) break;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  // If a stubborn parent spawned a detached pipe heir just before SIGKILL, reap it now.
+  const leftoverOpen = openPipeChildren();
+  if (leftoverOpen.length) {
+    const lateHolders = pipeHolderPids(leftoverOpen);
+    for (const pid of lateHolders) signalPid(pid, "SIGKILL");
+    const lateUntil = Date.now() + 250;
+    while (lateHolders.length && Date.now() < lateUntil) {
+      if (lateHolders.every((pid) => !alivePid(pid))) break;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+  }
+  stubbornPids.clear();
+  for (const leader of leaders) {
+    if (!groupAlive(leader)) liveGroups.delete(leader);
+  }
+}
+
+function releaseExecSetup() {
+  execSetup -= 1;
+  if (execSetup > 0) return;
+  for (const wake of execSetupWaiters) wake();
+  execSetupWaiters.clear();
+}
+
+function waitForExecSetup() {
+  if (execSetup === 0) return Promise.resolve();
+  return new Promise((resolve) => execSetupWaiters.add(resolve));
+}
+
+const CLOSING_EXEC = { ok: false, error: "Native host is closing." };
+
+// Tests hold the launch here so close() can be observed before spawn.
+export function setBeforeExecSpawn(fn) {
+  beforeExecSpawn = typeof fn === "function" ? fn : null;
+}
+
+export async function execCommand({ command, cwd, timeoutMs } = {}) {
+  const epoch = execEpoch;
+  execSetup += 1;
+  let launched = null;
+  try {
+    if (epoch !== execEpoch) return CLOSING_EXEC;
+    const cmd = String(command || "").trim();
+    if (!cmd) return { ok: false, error: "command 不能为空。" };
+    if (cmd.length > MAX_COMMAND) return { ok: false, error: "command 过长。" };
+    const { shellPolicyBlock } = await import("../extension/lib/agent/shell-policy.js");
+    if (epoch !== execEpoch) return CLOSING_EXEC;
+    const blocked = shellPolicyBlock(cmd);
+    if (blocked) return { ok: false, error: blocked };
+
+    let workdir;
+    try {
+      workdir = resolveCwd(cwd);
+    } catch (err) {
+      return { ok: false, error: err.message || String(err) };
+    }
+
+    const timeout = resolveTimeout(timeoutMs);
+    const shell = loginShell();
+    const { spawn } = await import("node:child_process");
+    if (beforeExecSpawn) await beforeExecSpawn();
+    if (epoch !== execEpoch) return CLOSING_EXEC;
+    const started = Date.now();
+
+    launched = new Promise((resolve) => {
     let stdout = "";
     let stderr = "";
     let timedOut = false;
@@ -102,7 +567,12 @@ export async function execCommand({ command, cwd, timeoutMs } = {}) {
       cwd: workdir,
       env: process.env,
       stdio: ["ignore", "pipe", "pipe"],
+      // Own process group so shutdown can signal the shell and its children together.
+      detached: process.platform !== "win32",
     });
+    activeExecChildren.add(child);
+    child.once("close", () => activeExecChildren.delete(child));
+    child.once("error", () => activeExecChildren.delete(child));
 
     const finish = (extra) => {
       if (settled) return;
@@ -119,20 +589,42 @@ export async function execCommand({ command, cwd, timeoutMs } = {}) {
       });
     };
 
+    const releasePipes = () => {
+      for (const stream of [child.stdout, child.stderr]) {
+        try { stream?.destroy(); } catch { /* already closed */ }
+      }
+    };
     const timer = setTimeout(() => {
       timedOut = true;
-      try {
-        child.kill("SIGTERM");
-      } catch {
-        /* ignore */
-      }
-      setTimeout(() => {
-        try {
-          child.kill("SIGKILL");
-        } catch {
-          /* ignore */
+      beginTerminate(child);
+      const graceAt = Date.now() + FORCE_KILL_GRACE_MS;
+      const holders = new Set();
+      const armHolders = () => {
+        for (const pid of pipeHolderPids([child])) {
+          holders.add(pid);
+          if (stubbornPids.has(pid)) continue;
+          stubbornPids.set(pid, { leader: pid, deadline: graceAt, identity: pidIdentity(pid) });
+          signalPid(pid, "SIGTERM");
         }
-      }, 1500);
+      };
+      armHolders();
+      // The shell can already have exited while a detached peer keeps the
+      // pipes open. Scan again once the shell's SIGTERM handler has run,
+      // then return 124 without waiting for that peer to exit.
+      const cut = () => {
+        armHolders();
+        releasePipes();
+        finish({ code: 124 });
+      };
+      if (child.exitCode != null || child.signalCode != null) cut();
+      else child.once("exit", cut);
+      const killHolders = setTimeout(() => {
+        for (const pid of new Set([...holders, ...pipeHolderPids([child])])) {
+          const item = stubbornPids.get(pid);
+          if (!item || sameProcess(pid, item)) signalPid(pid, "SIGKILL");
+        }
+      }, FORCE_KILL_GRACE_MS);
+      killHolders.unref?.();
     }, timeout);
 
     child.stdout.setEncoding("utf8");
@@ -150,7 +642,11 @@ export async function execCommand({ command, cwd, timeoutMs } = {}) {
     child.on("close", (code, signal) => {
       finish({ code: timedOut ? 124 : code == null ? (signal ? 1 : 0) : code });
     });
-  });
+    });
+  } finally {
+    releaseExecSetup();
+  }
+  return launched || CLOSING_EXEC;
 }
 
 function resolveAbs(raw) {
@@ -651,12 +1147,103 @@ export function prepareOutboundHubFrame(frame, payloadStore) {
   if (frame?.op === "hub") {
     return { ok: false, op: "hub", method: frame.method, error: errorObj };
   }
+  // Multiplex clients drop frames that are not `rpc.result` for the pending callId.
+  // An oversized read must still name that call, or the caller times out while ping works.
+  const callId = typeof frame?.callId === "string"
+    ? frame.callId.slice(0, 128)
+    : frame?.callId ?? null;
+  if (frame?.type === "rpc.result") {
+    return {
+      type: "rpc.result",
+      callId,
+      ok: false,
+      code: HUB_ERROR_CODES.PAYLOAD_TOO_LARGE,
+      error: errorObj.message,
+    };
+  }
   return {
+    ...(typeof frame?.type === "string" ? { type: frame.type } : {}),
+    ...(frame && Object.prototype.hasOwnProperty.call(frame, "callId") ? { callId } : {}),
     ok: false,
     ...(typeof frame?.op === "string" ? { op: frame.op } : {}),
     code: HUB_ERROR_CODES.PAYLOAD_TOO_LARGE,
     error: errorObj.message,
   };
+}
+
+function frameBytes(frame) {
+  return Buffer.byteLength(JSON.stringify(frame), "utf8");
+}
+
+function writeChunkedRpcResult(write, callId, result) {
+  let json;
+  try {
+    json = JSON.stringify(result);
+  } catch {
+    return false;
+  }
+  if (typeof json !== "string") return false;
+  const parts = [];
+  let offset = 0;
+  while (offset < json.length) {
+    let size = Math.min(json.length - offset, 512 * 1024);
+    let frame = null;
+    while (size > 0) {
+      const candidate = { type: "rpc.chunk", callId, index: parts.length, data: json.slice(offset, offset + size) };
+      if (frameBytes(candidate) < MAX_NATIVE_FRAME_BYTES) {
+        frame = candidate;
+        break;
+      }
+      size = Math.floor(size * 0.75);
+    }
+    if (!frame) return false;
+    parts.push(frame);
+    offset += frame.data.length;
+  }
+  const done = { type: "rpc.result", callId, ok: true, chunked: true, count: parts.length };
+  if (!parts.length || frameBytes(done) >= MAX_NATIVE_FRAME_BYTES) return false;
+  for (const part of parts) write(part);
+  write(done);
+  return true;
+}
+
+// A bare result under 1 MiB used to fit in one native frame. Wrapping it in
+// rpc.result can cross that limit; deliver the same result in chunks instead
+// of turning a successful read into PAYLOAD_TOO_LARGE.
+export function emitRpcResult(write, callId, result) {
+  const frame = { type: "rpc.result", callId, ok: true, result };
+  let encoded;
+  try {
+    encoded = JSON.stringify(frame);
+  } catch {
+    write(prepareOutboundHubFrame(frame, null));
+    return;
+  }
+  if (typeof encoded === "string" && Buffer.byteLength(encoded, "utf8") < MAX_NATIVE_FRAME_BYTES) {
+    write(frame);
+    return;
+  }
+  if (!writeChunkedRpcResult(write, callId, result)) write(prepareOutboundHubFrame(frame, null));
+}
+
+// PID plus Date.now() collides when two clipboard writes start in the same
+// millisecond and the second write replaces the script the first one runs.
+export function writeClipboardScript(script) {
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const tmp = path.join(os.tmpdir(), `pagelens-clip-${process.pid}-${randomUUID()}.js`);
+    try {
+      const fd = fs.openSync(tmp, "wx");
+      try {
+        fs.writeFileSync(fd, script);
+      } finally {
+        fs.closeSync(fd);
+      }
+      return tmp;
+    } catch (err) {
+      if (err?.code !== "EEXIST") throw err;
+    }
+  }
+  throw new Error("clipboard script path collided");
 }
 
 export async function handleRequest(req, { pickDirectory, hubRegistry } = {}) {
@@ -694,7 +1281,7 @@ export async function handleRequest(req, { pickDirectory, hubRegistry } = {}) {
       op: "ping",
       name: HOST_NAME,
       version: HOST_VERSION,
-      capabilities: { fsCreateOnly: true },
+      capabilities: { fsCreateOnly: true, rpcMultiplex: true },
       shell: process.env.SHELL || "",
       platform: process.platform,
       repoRoot: path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."),
@@ -751,9 +1338,8 @@ export async function handleRequest(req, { pickDirectory, hubRegistry } = {}) {
       "pb.setStringForType($(plain), $.NSPasteboardTypeString);\n" +
       "if (html) pb.setStringForType($(html), $.NSPasteboardTypeHTML);\n" +
       "'ok';\n";
-    const tmp = path.join(os.tmpdir(), `pagelens-clip-${process.pid}-${Date.now()}.js`);
+    const tmp = writeClipboardScript(script);
     try {
-      fs.writeFileSync(tmp, script, "utf8");
       const out = await execCommand({
         command: `osascript -l JavaScript ${JSON.stringify(tmp)}`,
         timeoutMs: 12000,
@@ -1180,8 +1766,31 @@ export function attachMcpStdio(stdin = process.stdin, stdout = process.stdout, h
   stdin.on("error", () => process.exit(1));
 }
 
+function brokenPipe(err) {
+  return err?.code === "EPIPE" || err?.code === "ERR_STREAM_DESTROYED";
+}
+
+const stdoutFlushes = new Set();
+
 function writeReply(obj) {
-  process.stdout.write(encodeMessage(obj));
+  // Chrome can close the stdout read end while an earlier command is still
+  // writing its reply. An unhandled EPIPE kills the host before siblings are reaped.
+  // process.exit drops bytes still queued behind a full pipe, so the callback
+  // is part of shutdown instead of a no-op.
+  const frame = encodeMessage(obj);
+  let settle = () => {};
+  const flushed = new Promise((resolve) => { settle = resolve; });
+  stdoutFlushes.add(flushed);
+  const done = () => {
+    stdoutFlushes.delete(flushed);
+    settle();
+  };
+  try {
+    process.stdout.write(frame, () => done());
+  } catch (err) {
+    done();
+    if (!brokenPipe(err)) throw err;
+  }
 }
 
 /**
@@ -1272,6 +1881,7 @@ export function createHostMessageHandler({
 
   return {
     async onMessage(msg) {
+      if (closed) return;
       if (msg?.type === "mx.create" || msg?.type === "mx.repair" || msg?.type === "mx.seller") {
         try {
           const { draftPort } = await import("./mx-draft-port.mjs");
@@ -1392,6 +2002,26 @@ export function createHostMessageHandler({
         }
         return;
       }
+      if (msg?.type === "rpc.call") {
+        if (typeof msg.callId !== "string" || !msg.callId || !msg.payload || typeof msg.payload !== "object") {
+          safeWrite({ type: "rpc.result", callId: msg.callId ?? null, ok: false, error: "Invalid rpc.call frame" });
+          return;
+        }
+        try {
+          const opts = msg.payload.op === "hub" ? { hubRegistry: await getHubRegistry() } : {};
+          const result = await handleRequest(msg.payload, opts);
+          emitRpcResult(write, msg.callId, result);
+        } catch (err) {
+          safeWrite({
+            type: "rpc.result",
+            callId: msg.callId,
+            ok: false,
+            error: err?.message || String(err),
+            ...(err?.code ? { code: err.code } : {}),
+          });
+        }
+        return;
+      }
       if (typeof msg?.type === "string" && msg.type.startsWith("bridge.")) {
         if (msg.type === "bridge.result") {
           const bytes = Buffer.byteLength(JSON.stringify(msg), "utf8");
@@ -1430,7 +2060,10 @@ export function createHostMessageHandler({
     },
     async close() {
       closed = true;
+      execEpoch += 1;
       draft?.close();
+      await waitForExecSetup();
+      await reapExecProcesses({ graceMs: SHUTDOWN_GRACE_MS });
       pendingRead?.reject(Error("Native port closed"));
       await loadingRegistry?.catch(() => {});
       if (registryInstance) {
@@ -1469,26 +2102,43 @@ export function attachStdio(
 ) {
   const host = createHostMessageHandler({ write: stdoutWrite, log, hubRegistry, payloadStore, binResolver, tasksDir });
   let buf = Buffer.alloc(0);
-  const inFlight = new Set();
   let finishing = false;
+  const inFlight = new Set();
   const finish = (code) => {
     if (finishing) return;
     finishing = true;
-    const drain =
-      code === 0 && inFlight.size > 0
-        ? Promise.race([
-            Promise.allSettled([...inFlight]),
-            new Promise((resolve) => setTimeout(resolve, 4_000).unref?.()),
-          ])
-        : Promise.resolve();
-    drain
-      .catch(() => {})
-      .then(() => host.close().catch(() => {}))
-      .finally(() => exit(code));
+    // Chrome force-kills the host about 2s after the port closes, so child
+    // cleanup starts immediately. Calls already read from stdin still get to
+    // write their reply; a hung one cannot hold the process open past that window.
+    log("stdio shutdown");
+    const replies = Promise.race([
+      (async () => {
+        await Promise.allSettled([...inFlight]);
+        // The handler can return as soon as write() queues the frame. Wait
+        // until that frame is in the kernel before exiting.
+        await Promise.allSettled([...stdoutFlushes]);
+      })(),
+      new Promise((resolve) => setTimeout(resolve, 1500)),
+    ]);
+    const closed = host.close().catch(() => {});
+    Promise.all([replies, closed]).finally(() => exit(code));
   };
+  if (stdoutWrite === writeReply) {
+    process.stdout.on("error", (err) => {
+      if (brokenPipe(err)) {
+        finish(0);
+        return;
+      }
+      try { process.stderr.write(`[pagelens-host] stdout: ${err?.stack || err}\n`); } catch { /* stderr may be gone too */ }
+      finish(1);
+    });
+  }
   stdin.on("data", (chunk) => {
+    // EPIPE on stdout starts shutdown while Chrome can still deliver stdin.
+    // A command accepted in that window used to spawn and outlive the host.
+    if (finishing) return;
     buf = Buffer.concat([buf, chunk]);
-    while (true) {
+    while (!finishing) {
       let parsed;
       try {
         parsed = tryReadMessage(buf);
@@ -1499,10 +2149,10 @@ export function attachStdio(
       }
       if (!parsed) break;
       buf = parsed.rest;
-      const p = Promise.resolve(host.onMessage(parsed.msg)).finally(() => {
-        inFlight.delete(p);
-      });
-      inFlight.add(p);
+      if (finishing) return;
+      const task = Promise.resolve(host.onMessage(parsed.msg));
+      inFlight.add(task);
+      task.finally(() => inFlight.delete(task)).catch(() => {});
     }
   });
   stdin.on("end", () => finish(0));

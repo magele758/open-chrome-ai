@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { closeNativeTransport } from "../lib/native-host.js";
 import { normalizeSettings } from "../lib/storage.js";
 import {
   BACKOFF_BASE_MS,
@@ -390,6 +391,95 @@ store.settings = { agentInboxEnabled: true, agentInboxVersion: 1, cdpInput: fals
   assert.equal(legacy.failCriteria, "not_confirmed");
   assert.equal(asked, 1, "tokenless cose_publish keeps the per-job confirmation");
   assert.equal((await approvals.list()).length, pendingBefore, "tokenless jobs never use the approval queue");
+}
+
+// --- connectNative: one long-lived host across polls, released when inbox turns off ---
+{
+  const previousChrome = globalThis.chrome;
+  const previousSettings = store.settings;
+  const lane = { connectCount: 0, disconnectCount: 0, posted: [] };
+
+  function fakeEvent() {
+    const listeners = new Set();
+    return {
+      addListener(fn) { listeners.add(fn); },
+      removeListener(fn) { listeners.delete(fn); },
+      emit(message) {
+        for (const fn of [...listeners]) fn(message);
+      },
+    };
+  }
+
+  globalThis.chrome = {
+    ...previousChrome,
+    runtime: {
+      ...previousChrome.runtime,
+      connectNative(name) {
+        assert.equal(name, "com.pagelens.host");
+        lane.connectCount += 1;
+        const onMessage = fakeEvent();
+        return {
+          onMessage,
+          onDisconnect: fakeEvent(),
+          postMessage(message) {
+            lane.posted.push(message);
+            const payload = message?.payload;
+            const action = payload?.action;
+            const result = action === "ensureDir"
+              ? { ok: true }
+              : action === "readdir"
+                ? { ok: true, entries: [] }
+                : { ok: false, error: `unexpected ${JSON.stringify(payload)}` };
+            queueMicrotask(() => {
+              onMessage.emit({ type: "rpc.result", callId: message.callId, ok: true, result });
+            });
+          },
+          disconnect() {
+            lane.disconnectCount += 1;
+          },
+        };
+      },
+    },
+  };
+
+  try {
+    store.settings = { ...previousSettings, agentInboxEnabled: false, agentInboxVersion: 1 };
+    assert.deepEqual(await inbox.syncAgentInboxAlarm(), { enabled: false });
+    assert.equal(lane.connectCount, 0, "resetting a disabled inbox does not start a host");
+    assert.equal(lane.disconnectCount, 0, "idle close is a no-op before the first port");
+
+    store.settings = { ...store.settings, agentInboxEnabled: true };
+    const cold = await inbox.pollAgentInboxOnce();
+    assert.equal(cold.ok, true);
+    for (let i = 0; i < 5; i += 1) {
+      assert.equal((await inbox.pollAgentInboxOnce()).ok, true);
+    }
+    assert.equal(lane.connectCount, 1, "cold poll plus five steady polls share one host, not nine");
+    const actions = lane.posted.map((message) => message.payload?.action);
+    assert.deepEqual(actions, [
+      "ensureDir", "ensureDir", "ensureDir", "readdir",
+      "readdir", "readdir", "readdir", "readdir", "readdir",
+    ]);
+    assert.ok(lane.posted.every((message) => message.type === "rpc.call" && message.callId && message.payload?.op === "fs"));
+    assert.deepEqual(
+      lane.posted.filter((message) => message.payload.action === "ensureDir").map((message) => message.payload.path),
+      ["~/.pagelens/agent-inbox", "~/.pagelens/agent-outbox", "~/.pagelens/agent-inbox/processed"],
+    );
+    assert.ok(lane.posted.filter((message) => message.payload.action === "readdir").every((message) =>
+      message.payload.root === "~/.pagelens/agent-inbox" && message.payload.rel === ""));
+
+    store.settings = { ...store.settings, agentInboxEnabled: false };
+    assert.deepEqual(await inbox.syncAgentInboxAlarm(), { enabled: false });
+    assert.equal(lane.disconnectCount, 1, "disabling the inbox disconnects the idle port immediately");
+
+    store.settings = { ...store.settings, agentInboxEnabled: true };
+    assert.equal((await inbox.pollAgentInboxOnce()).ok, true, "re-enabling rebuilds the host and polls");
+    assert.equal(lane.connectCount, 2);
+  } finally {
+    store.settings = previousSettings;
+    globalThis.chrome = previousChrome;
+    closeNativeTransport("test_cleanup");
+  }
 }
 
 console.log("test_agent_inbox: ok");

@@ -194,6 +194,61 @@ let chrome = null;
 let conn = null;
 let bridge = null;
 
+function cdpFailure(result, fallback) {
+  return result?.exceptionDetails?.exception?.description || result?.exceptionDetails?.text || fallback;
+}
+
+async function wrapExistingNativePorts(conn, sessionId) {
+  await conn.send("Runtime.enable", {}, sessionId).catch(() => {});
+  const kind = await conn.send("Runtime.evaluate", {
+    expression: `(() => {
+      const proto = globalThis.__plPortProto;
+      return Boolean(proto && proto !== Object.prototype && typeof proto.postMessage === "function");
+    })()`,
+    returnByValue: true,
+  }, sessionId);
+  if (kind.exceptionDetails) throw new Error(cdpFailure(kind, "port prototype probe failed"));
+  if (kind.result?.value !== true) return null;
+  const proto = await conn.send("Runtime.evaluate", {
+    expression: "globalThis.__plPortProto",
+    returnByValue: false,
+  }, sessionId);
+  if (proto.exceptionDetails) throw new Error(cdpFailure(proto, "port prototype lookup failed"));
+  const prototypeObjectId = proto.result?.objectId;
+  if (!prototypeObjectId) throw new Error("port prototype was not returned by CDP");
+  try {
+    const found = await conn.send("Runtime.queryObjects", { prototypeObjectId }, sessionId);
+    const objectsId = found.objects?.objectId;
+    if (!objectsId) throw new Error("CDP did not return native port objects");
+    const called = await conn.send("Runtime.callFunctionOn", {
+      objectId: objectsId,
+      functionDeclaration: `function() {
+        const wrap = globalThis.__plWrapNativePort;
+        let seen = 0;
+        let wrapped = 0;
+        for (const port of this) {
+          if (!port || typeof port.postMessage !== "function") continue;
+          seen += 1;
+          if (typeof wrap === "function" && wrap(port) === true && port.postMessage.__plWrapped === true) wrapped += 1;
+        }
+        return { seen, wrapped };
+      }`,
+      returnByValue: true,
+    }, sessionId);
+    if (called.exceptionDetails) throw new Error(cdpFailure(called, "port hook failed"));
+    const stats = called.result?.value;
+    if (!stats || typeof stats.seen !== "number" || typeof stats.wrapped !== "number") {
+      throw new Error("port hook did not report which ports were wrapped");
+    }
+    if (stats.wrapped < stats.seen) {
+      throw new Error(`native port hook wrapped ${stats.wrapped} of ${stats.seen}`);
+    }
+    return stats;
+  } finally {
+    await conn.send("Runtime.releaseObject", { objectId: prototypeObjectId }, sessionId).catch(() => {});
+  }
+}
+
 try {
   const launched = await launchChrome(profile);
   chrome = launched.child;
@@ -638,33 +693,104 @@ try {
 
     await panelAction("#sg-use-helper");
     await waitFor(async () => (await helperPref()) === false, 10000, "Helper 关闭设置已保存");
-    const manual = await evalPanel(`(async () => {
+    const hooked = await evalPanel(`(() => {
       const runtime = chrome.runtime;
-      const { sendMessage, sendNativeMessage } = runtime;
       const helperRequests = [];
-      runtime.sendMessage = function(message, ...args) {
+      globalThis.__plHelperRequests = helperRequests;
+      const note = (message) => {
+        const payload = message?.type === "rpc.call" ? message.payload : message;
+        if (payload?.op === "saved_tab_groups" && payload.action !== "list") helperRequests.push(payload.action);
+      };
+      globalThis.__plNoteNative = note;
+      const wrapPort = (port) => {
+        if (!port || typeof port.postMessage !== "function") return false;
+        if (port.postMessage.__plWrapped === true) return true;
+        const post = port.postMessage;
+        const wrapped = function(message) {
+          note(message);
+          return post.call(this, message);
+        };
+        wrapped.__plWrapped = true;
+        try {
+          Object.defineProperty(port, "postMessage", { configurable: true, writable: true, value: wrapped });
+        } catch {
+          try { port.postMessage = wrapped; } catch { return false; }
+        }
+        return port.postMessage === wrapped && port.postMessage.__plWrapped === true;
+      };
+      globalThis.__plWrapNativePort = wrapPort;
+      const { sendMessage, sendNativeMessage, connectNative } = runtime;
+      const sendWrapped = function(message, ...args) {
         if (message?.type?.startsWith("pl.savedGroups.")) helperRequests.push(message.type);
         return sendMessage.call(this, message, ...args);
       };
-      runtime.sendNativeMessage = function(host, message, ...args) {
-        if (message?.op === "saved_tab_groups" && message.action !== "list") helperRequests.push(message.action);
-        return sendNativeMessage.call(this, host, message, ...args);
-      };
-      try {
-        document.querySelector("#btn-sg-batch-delete").click();
-        await new Promise(resolve => setTimeout(resolve, 250));
-        const guide = document.querySelector("#sg-manual-target");
-        return {
-          guide: guide.textContent,
-          visible: guide.checkVisibility(),
-          dialogOpen: document.querySelector("#sg-dialog").open,
-          resume: document.querySelector("#btn-sg-manual-refresh").textContent,
-          helperRequests,
+      sendWrapped.__plWrapped = true;
+      runtime.sendMessage = sendWrapped;
+      let nativeWrapped = false;
+      if (typeof sendNativeMessage === "function") {
+        const wrappedNative = function(host, message, ...args) {
+          note(message);
+          return sendNativeMessage.call(this, host, message, ...args);
         };
-      } finally {
-        runtime.sendMessage = sendMessage;
-        runtime.sendNativeMessage = sendNativeMessage;
+        wrappedNative.__plWrapped = true;
+        runtime.sendNativeMessage = wrappedNative;
+        nativeWrapped = runtime.sendNativeMessage.__plWrapped === true;
       }
+      let connectWrapped = false;
+      let probeWrapped = false;
+      if (typeof connectNative === "function") {
+        const wrappedConnect = function(host, ...args) {
+          const port = connectNative.call(this, host, ...args);
+          if (wrapPort(port) !== true) throw new Error("native port postMessage was not hooked");
+          return port;
+        };
+        wrappedConnect.__plWrapped = true;
+        runtime.connectNative = wrappedConnect;
+        connectWrapped = runtime.connectNative.__plWrapped === true;
+        const probe = runtime.connectNative("com.pagelens.host");
+        globalThis.__plPortProto = Object.getPrototypeOf(probe);
+        probeWrapped = probe?.postMessage?.__plWrapped === true;
+        probe.disconnect();
+      }
+      return { nativeWrapped, connectWrapped, probeWrapped };
+    })()`);
+    assert.equal(hooked.nativeWrapped, true, "sendNativeMessage hook was not installed");
+    assert.equal(hooked.connectWrapped, true, "connectNative hook was not installed");
+    assert.equal(hooked.probeWrapped, true, "native port postMessage hook did not stick");
+    const existingPorts = await wrapExistingNativePorts(conn, panelSession);
+    if (!existingPorts) {
+      const fallback = await evalPanel(`(() => {
+        const proto = globalThis.__plPortProto;
+        const note = globalThis.__plNoteNative;
+        if (!proto || proto === Object.prototype || typeof proto.postMessage !== "function" || typeof note !== "function") return false;
+        if (proto.postMessage.__plWrapped === true) return true;
+        const post = proto.postMessage;
+        const wrapped = function(message) {
+          note(message);
+          return post.call(this, message);
+        };
+        wrapped.__plWrapped = true;
+        try {
+          Object.defineProperty(proto, "postMessage", { configurable: true, writable: true, value: wrapped });
+        } catch {
+          try { proto.postMessage = wrapped; } catch { return false; }
+        }
+        return proto.postMessage === wrapped && proto.postMessage.__plWrapped === true;
+      })()`);
+      assert.equal(fallback, true, "existing native port postMessage was not hooked");
+    }
+    const manual = await evalPanel(`(async () => {
+      globalThis.__plHelperRequests.length = 0;
+      document.querySelector("#btn-sg-batch-delete").click();
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      const guide = document.querySelector("#sg-manual-target");
+      return {
+        guide: guide.textContent,
+        visible: guide.checkVisibility(),
+        dialogOpen: document.querySelector("#sg-dialog").open,
+        resume: document.querySelector("#btn-sg-manual-refresh").textContent,
+        helperRequests: globalThis.__plHelperRequests.slice(),
+      };
     })()`);
     assert.equal(manual.visible, true);
     assert.match(manual.guide, /请在 Chrome 中打开/);
