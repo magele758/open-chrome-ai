@@ -563,13 +563,14 @@ if (process.platform !== "win32") {
       childPid = await waitForPid(pidFile);
       const reparented = Date.now() + 4000;
       let ppid = 0;
+      let pgid = 0;
       while (Date.now() < reparented) {
-        const ps = spawnSync("ps", ["-o", "ppid=", "-p", String(childPid)], { encoding: "utf8" });
-        ppid = Number(String(ps.stdout || "").trim());
-        if (ppid === 1) break;
+        const ps = spawnSync("ps", ["-o", "ppid=,pgid=", "-p", String(childPid)], { encoding: "utf8" });
+        [ppid, pgid] = String(ps.stdout || "").trim().split(/\s+/).map(Number);
+        if (ppid > 0 && pgid > 0 && ppid !== pgid && !alive(pgid)) break;
         await new Promise((resolve) => setTimeout(resolve, 20));
       }
-      assert(ppid === 1, `shell was still the parent (${ppid}); this case needs the leader to exit first`);
+      assert(ppid > 0 && pgid > 0 && ppid !== pgid && !alive(pgid), `shell was still the parent (ppid=${ppid}, pgid=${pgid}); this case needs the leader to exit first`);
       const started = Date.now();
       await host.close();
       assert(!alive(childPid), `reparented pid ${childPid} still alive ${Date.now() - started}ms after host.close()`);
@@ -805,6 +806,7 @@ if (process.platform !== "win32") {
   {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "pagelens-reap-"));
     const pidFile = path.join(root, "child.pid");
+    const parentPidFile = path.join(root, "parent.pid");
     const marker = path.join(root, "after-close.txt");
     const childScript = path.join(root, "child.mjs");
     const parentScript = path.join(root, "parent.mjs");
@@ -819,12 +821,14 @@ if (process.platform !== "win32") {
     ].join("\n"));
     fs.writeFileSync(parentScript, [
       "import { spawn } from 'node:child_process';",
+      "import fs from 'node:fs';",
+      "fs.writeFileSync(process.argv[5], String(process.pid));",
       "const child = spawn(process.execPath, [process.argv[2], process.argv[3], process.argv[4]], { detached: true, stdio: 'inherit' });",
       "child.unref();",
       "process.exit(0);",
       "",
     ].join("\n"));
-    const command = `${JSON.stringify(process.execPath)} ${JSON.stringify(parentScript)} ${JSON.stringify(childScript)} ${JSON.stringify(pidFile)} ${JSON.stringify(marker)}`;
+    const command = `${JSON.stringify(process.execPath)} ${JSON.stringify(parentScript)} ${JSON.stringify(childScript)} ${JSON.stringify(pidFile)} ${JSON.stringify(marker)} ${JSON.stringify(parentPidFile)}`;
     const host = createHostMessageHandler({ write: () => {} });
     let childPid = 0;
     let settled = false;
@@ -834,16 +838,17 @@ if (process.platform !== "win32") {
     });
     try {
       childPid = await waitForPid(pidFile);
+      const parentPid = Number(fs.readFileSync(parentPidFile, "utf8").trim());
       let ppid = 0;
       let pgid = 0;
       const reparented = Date.now() + 4000;
       while (Date.now() < reparented) {
         const ps = spawnSync("ps", ["-o", "ppid=,pgid=", "-p", String(childPid)], { encoding: "utf8" });
         [ppid, pgid] = String(ps.stdout || "").trim().split(/\s+/).map(Number);
-        if (ppid === 1 && pgid === childPid) break;
+        if (ppid > 0 && ppid !== parentPid && !alive(parentPid) && pgid === childPid) break;
         await new Promise((resolve) => setTimeout(resolve, 20));
       }
-      assert(ppid === 1, `descendant was not reparented (ppid ${ppid})`);
+      assert(ppid > 0 && ppid !== parentPid && !alive(parentPid), `descendant was not reparented (ppid ${ppid}, parent ${parentPid})`);
       assert(pgid === childPid, `descendant stayed in the shell group (pgid ${pgid})`);
       assert(!settled, "exec resolved while the reparented descendant still held stdout");
       await host.close();

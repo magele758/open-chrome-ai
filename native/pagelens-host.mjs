@@ -99,21 +99,27 @@ function signalPid(pid, signal) {
   }
 }
 
-function descendantPids(pid, seen = new Set()) {
+function psTable() {
+  if (process.platform === "win32") return [];
   let stdout = "";
   try {
-    stdout = require("node:child_process").spawnSync("pgrep", ["-P", String(pid)], { encoding: "utf8" }).stdout || "";
+    stdout = require("node:child_process").spawnSync("ps", ["-axo", "pid=,ppid=,pgid="], {
+      encoding: "utf8",
+      maxBuffer: 8 * 1024 * 1024,
+    }).stdout || "";
   } catch {
     return [];
   }
-  const out = [];
+  const rows = [];
   for (const line of stdout.split("\n")) {
-    const childPid = Number(line.trim());
-    if (!Number.isInteger(childPid) || childPid <= 0 || seen.has(childPid)) continue;
-    seen.add(childPid);
-    out.push(...descendantPids(childPid, seen), childPid);
+    const parts = line.trim().split(/\s+/);
+    if (parts.length < 3) continue;
+    const pid = Number(parts[0]);
+    const ppid = Number(parts[1]);
+    const pgid = Number(parts[2]);
+    if (Number.isInteger(pid) && pid > 0) rows.push({ pid, ppid, pgid });
   }
-  return out;
+  return rows;
 }
 
 function alivePid(pid) {
@@ -136,32 +142,119 @@ function pidIdentity(pid) {
   }
 }
 
-function localPipeId(fd) {
+function openPipeChildren() {
+  return [...activeExecChildren].filter((child) =>
+    [child?.stdout, child?.stderr].some(
+      (stream) => stream && !stream.destroyed && !stream.readableEnded && Number.isInteger(stream._handle?.fd) && stream._handle.fd >= 0,
+    ),
+  );
+}
+
+function localPipeIds(fds) {
+  if (!fds.length) return new Set();
   let stdout = "";
   try {
     stdout = require("node:child_process").spawnSync(
       "lsof",
-      ["-nP", "-p", String(process.pid), "-a", "-d", String(fd)],
+      ["-nP", "-p", String(process.pid), "-a", "-d", fds.join(",")],
       { encoding: "utf8" },
     ).stdout || "";
   } catch {
-    return "";
+    return new Set();
   }
-  const line = stdout.split("\n").find((row) => row.includes("->"));
-  return line?.match(/0x[0-9a-f]+/i)?.[0]?.toLowerCase() || "";
+  const ids = new Set();
+  for (const row of stdout.split("\n")) {
+    if (!row.includes("->")) continue;
+    const match = row.match(/0x[0-9a-f]+/i);
+    if (match) ids.add(match[0].toLowerCase());
+  }
+  return ids;
 }
 
-function pipeHolderPids(children) {
-  if (process.platform === "win32") return [];
-  const localIds = new Set();
+function linuxPipeHolderPids(children) {
+  const sockInodes = new Set();
+  const peerTargets = new Set();
   for (const child of children) {
     for (const stream of [child?.stdout, child?.stderr]) {
       const fd = stream?._handle?.fd;
       if (!Number.isInteger(fd) || fd < 0) continue;
-      const local = localPipeId(fd);
-      if (local) localIds.add(local);
+      let target = "";
+      try {
+        target = fs.readlinkSync(`/proc/self/fd/${fd}`);
+      } catch {
+        continue;
+      }
+      if (target.startsWith("pipe:[")) {
+        peerTargets.add(target);
+        continue;
+      }
+      const sock = target.match(/^socket:\[(\d+)\]$/);
+      if (sock) sockInodes.add(sock[1]);
     }
   }
+  if (sockInodes.size > 0) {
+    let listed = "";
+    try {
+      listed = require("node:child_process").spawnSync("ss", ["-H", "-x", "-a"], {
+        encoding: "utf8",
+        maxBuffer: 8 * 1024 * 1024,
+      }).stdout || "";
+    } catch {
+      listed = "";
+    }
+    for (const line of listed.split("\n")) {
+      const cols = line.trim().split(/\s+/);
+      const base = cols[0] === "u_str" || cols[0] === "u_dgr" || cols[0] === "u_seq" ? 4 : 3;
+      if (cols.length <= base + 3) continue;
+      const localInode = cols[base + 1];
+      const peerInode = cols[base + 3];
+      if (sockInodes.has(localInode) && /^\d+$/.test(peerInode)) peerTargets.add(`socket:[${peerInode}]`);
+      if (sockInodes.has(peerInode) && /^\d+$/.test(localInode)) peerTargets.add(`socket:[${localInode}]`);
+    }
+  }
+  if (peerTargets.size === 0) return [];
+  let entries;
+  try {
+    entries = fs.readdirSync("/proc");
+  } catch {
+    return [];
+  }
+  const found = new Set();
+  for (const entry of entries) {
+    if (!/^\d+$/.test(entry)) continue;
+    const pid = Number(entry);
+    if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) continue;
+    let fds;
+    try {
+      fds = fs.readdirSync(`/proc/${entry}/fd`);
+    } catch {
+      continue;
+    }
+    for (const fdName of fds) {
+      try {
+        if (peerTargets.has(fs.readlinkSync(`/proc/${entry}/fd/${fdName}`))) {
+          found.add(pid);
+          break;
+        }
+      } catch {
+        /* fd disappeared */
+      }
+    }
+  }
+  return [...found];
+}
+
+function pipeHolderPids(children) {
+  if (process.platform === "win32") return [];
+  if (process.platform === "linux") return linuxPipeHolderPids(children);
+  const fds = [];
+  for (const child of children) {
+    for (const stream of [child?.stdout, child?.stderr]) {
+      const fd = stream?._handle?.fd;
+      if (Number.isInteger(fd) && fd >= 0) fds.push(fd);
+    }
+  }
+  const localIds = localPipeIds(fds);
   if (localIds.size === 0) return [];
   let listed = "";
   try {
@@ -199,30 +292,33 @@ function trackPipeHolders(children, deadline) {
 }
 
 function groupPids(leader) {
-  if (process.platform === "win32") return [];
-  let stdout = "";
-  try {
-    stdout = require("node:child_process").spawnSync("pgrep", ["-g", String(leader)], { encoding: "utf8" }).stdout || "";
-  } catch {
-    return [];
-  }
+  if (process.platform === "win32" || !Number.isInteger(leader) || leader <= 0) return [];
   const out = [];
-  for (const line of stdout.split("\n")) {
-    const pid = Number(line.trim());
-    if (Number.isInteger(pid) && pid > 0 && pid !== process.pid) out.push(pid);
+  for (const row of psTable()) {
+    if (row.pgid === leader && row.pid !== process.pid) out.push(row.pid);
   }
   return out;
 }
 
 function snapshotTree(leader) {
-  // pgrep -P misses children after the shell exits and they are reparented.
-  // They keep the shell's process group, so include that group as well.
-  const pids = new Set([leader]);
-  for (const seed of [leader, ...groupPids(leader)]) {
-    pids.add(seed);
-    for (const pid of descendantPids(seed)) pids.add(pid);
+  // Walking one ps snapshot captures both descendants and any children that
+  // were reparented after the login shell exited while keeping its pgid.
+  const rows = psTable();
+  const byParent = new Map();
+  const seeds = new Set([leader]);
+  for (const row of rows) {
+    if (!byParent.has(row.ppid)) byParent.set(row.ppid, []);
+    byParent.get(row.ppid).push(row.pid);
+    if (row.pgid === leader && row.pid !== process.pid) seeds.add(row.pid);
   }
-  pids.delete(process.pid);
+  const pids = new Set();
+  const stack = [...seeds];
+  while (stack.length) {
+    const cur = stack.pop();
+    if (!Number.isInteger(cur) || cur <= 0 || cur === process.pid || pids.has(cur)) continue;
+    pids.add(cur);
+    for (const childPid of byParent.get(cur) || []) stack.push(childPid);
+  }
   return [...pids];
 }
 
@@ -259,7 +355,13 @@ function rememberLeader(leader, deadline) {
 }
 
 function groupAlive(leader) {
-  return groupPids(leader).some((pid) => alivePid(pid));
+  if (process.platform === "win32" || !Number.isInteger(leader) || leader <= 0) return false;
+  try {
+    process.kill(-leader, 0);
+    return true;
+  } catch (err) {
+    return err?.code === "EPERM";
+  }
 }
 
 function forceKillLeader(leader, tracked) {
@@ -331,28 +433,35 @@ async function reapExecProcesses({ graceMs = FORCE_KILL_GRACE_MS } = {}) {
     beginTerminate(child, graceMs);
   }
   const groupDeadline = Date.now() + graceMs;
-  const children = () => [...activeExecChildren];
-  for (const leader of leaders) trackGroup(leader, groupDeadline);
-  trackPipeHolders(children(), groupDeadline);
-  if (stubbornPids.size === 0 && leaders.size === 0) return;
+  const knownClear = () => {
+    const watched = [...stubbornPids.keys()].every((pid) => !alivePid(pid));
+    const groups = [...leaders].every((leader) => !groupAlive(leader));
+    return watched && groups;
+  };
+  if (knownClear()) {
+    const open = openPipeChildren();
+    if (open.length) trackPipeHolders(open, groupDeadline);
+  }
+  if (stubbornPids.size === 0 && leaders.size === 0 && openPipeChildren().length === 0) return;
   const deadlines = [
     ...[...stubbornPids.values()].map((item) => item.deadline),
     ...[...leaders].map((leader) => liveGroups.get(leader) ?? groupDeadline),
   ];
   const until = deadlines.length ? Math.max(groupDeadline, ...deadlines) : groupDeadline;
-  const snapshotClear = () => {
-    for (const leader of leaders) trackGroup(leader, until);
-    // The SIGTERM handler can setsid a new stdout heir after the first scan.
-    trackPipeHolders(children(), until);
-    const watched = [...stubbornPids.keys()].every((pid) => !alivePid(pid));
-    const groups = [...leaders].every((leader) => !groupAlive(leader));
-    return watched && groups;
-  };
   // One immediate scan misses a child the handler has not spawned yet.
   // Require the same empty result again after the handler has had a turn.
   let sawClear = false;
   while (Date.now() < until) {
-    const clear = snapshotClear();
+    let clear = knownClear();
+    if (clear) {
+      const open = openPipeChildren();
+      if (open.length) {
+        // The SIGTERM handler can setsid a new stdout heir after the shell exits.
+        // Only pay for a pipe-holder scan once known pids and groups are gone.
+        trackPipeHolders(open, until);
+        clear = knownClear() && openPipeChildren().length === 0;
+      }
+    }
     if (sawClear && clear) {
       stubbornPids.clear();
       for (const leader of leaders) liveGroups.delete(leader);
@@ -361,7 +470,6 @@ async function reapExecProcesses({ graceMs = FORCE_KILL_GRACE_MS } = {}) {
     sawClear = clear;
     await new Promise((resolve) => setTimeout(resolve, 40));
   }
-  snapshotClear();
   for (const leader of leaders) trackGroup(leader, until);
   const byLeader = new Map();
   for (const [pid, item] of stubbornPids) {
@@ -378,12 +486,23 @@ async function reapExecProcesses({ graceMs = FORCE_KILL_GRACE_MS } = {}) {
     if (!sameProcess(pid, item) || leaders.has(item.leader)) continue;
     signalTree(pid, [pid], "SIGKILL");
   }
-  const killUntil = Date.now() + 500;
+  const killUntil = Date.now() + 250;
   while (Date.now() < killUntil) {
     const still = [...leaders].some((leader) => groupAlive(leader))
       || [...stubbornPids.keys()].some((pid) => alivePid(pid));
     if (!still) break;
     await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  // If a stubborn parent spawned a detached pipe heir just before SIGKILL, reap it now.
+  const leftoverOpen = openPipeChildren();
+  if (leftoverOpen.length) {
+    const lateHolders = pipeHolderPids(leftoverOpen);
+    for (const pid of lateHolders) signalPid(pid, "SIGKILL");
+    const lateUntil = Date.now() + 250;
+    while (lateHolders.length && Date.now() < lateUntil) {
+      if (lateHolders.every((pid) => !alivePid(pid))) break;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
   }
   stubbornPids.clear();
   for (const leader of leaders) {
