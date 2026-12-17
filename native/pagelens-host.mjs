@@ -74,6 +74,57 @@ function loginShell() {
   return { bin: sh, args: ["-lc"] };
 }
 
+function signalPid(pid, signal) {
+  try {
+    process.kill(pid, signal);
+  } catch {
+    /* already gone */
+  }
+}
+
+function descendantPids(pid, seen = new Set()) {
+  let stdout = "";
+  try {
+    stdout = require("node:child_process").spawnSync("pgrep", ["-P", String(pid)], { encoding: "utf8" }).stdout || "";
+  } catch {
+    return [];
+  }
+  const out = [];
+  for (const line of stdout.split("\n")) {
+    const childPid = Number(line.trim());
+    if (!Number.isInteger(childPid) || childPid <= 0 || seen.has(childPid)) continue;
+    seen.add(childPid);
+    out.push(...descendantPids(childPid, seen), childPid);
+  }
+  return out;
+}
+
+// A direct SIGTERM only reaps the login shell. Commands it starts (sleep, pipelines)
+// otherwise stay behind, reparented and still running.
+function signalChildTree(child, signal) {
+  const pid = child?.pid;
+  if (!Number.isInteger(pid) || pid <= 0) return;
+  if (process.platform === "win32") {
+    try {
+      const args = ["/PID", String(pid), "/T"];
+      if (signal === "SIGKILL") args.push("/F");
+      require("node:child_process").spawnSync("taskkill", args, { stdio: "ignore", windowsHide: true });
+    } catch {
+      /* ignore */
+    }
+    try { child.kill(signal); } catch { /* ignore */ }
+    return;
+  }
+  const descendants = descendantPids(pid);
+  try {
+    process.kill(-pid, signal);
+  } catch {
+    /* not a process-group leader */
+  }
+  for (const descendant of descendants) signalPid(descendant, signal);
+  signalPid(pid, signal);
+}
+
 export async function execCommand({ command, cwd, timeoutMs } = {}) {
   const cmd = String(command || "").trim();
   if (!cmd) return { ok: false, error: "command 不能为空。" };
@@ -104,6 +155,8 @@ export async function execCommand({ command, cwd, timeoutMs } = {}) {
       cwd: workdir,
       env: process.env,
       stdio: ["ignore", "pipe", "pipe"],
+      // Own process group so shutdown can signal the shell and its children together.
+      detached: process.platform !== "win32",
     });
     activeExecChildren.add(child);
     child.once("close", () => activeExecChildren.delete(child));
@@ -126,17 +179,10 @@ export async function execCommand({ command, cwd, timeoutMs } = {}) {
 
     const timer = setTimeout(() => {
       timedOut = true;
-      try {
-        child.kill("SIGTERM");
-      } catch {
-        /* ignore */
-      }
+      signalChildTree(child, "SIGTERM");
       setTimeout(() => {
-        try {
-          child.kill("SIGKILL");
-        } catch {
-          /* ignore */
-        }
+        if (child.exitCode !== null || child.signalCode) return;
+        signalChildTree(child, "SIGKILL");
       }, 1500);
     }, timeout);
 
@@ -656,7 +702,23 @@ export function prepareOutboundHubFrame(frame, payloadStore) {
   if (frame?.op === "hub") {
     return { ok: false, op: "hub", method: frame.method, error: errorObj };
   }
+  // Multiplex clients drop frames that are not `rpc.result` for the pending callId.
+  // An oversized read must still name that call, or the caller times out while ping works.
+  const callId = typeof frame?.callId === "string"
+    ? frame.callId.slice(0, 128)
+    : frame?.callId ?? null;
+  if (frame?.type === "rpc.result") {
+    return {
+      type: "rpc.result",
+      callId,
+      ok: false,
+      code: HUB_ERROR_CODES.PAYLOAD_TOO_LARGE,
+      error: errorObj.message,
+    };
+  }
   return {
+    ...(typeof frame?.type === "string" ? { type: frame.type } : {}),
+    ...(frame && Object.prototype.hasOwnProperty.call(frame, "callId") ? { callId } : {}),
     ok: false,
     ...(typeof frame?.op === "string" ? { op: frame.op } : {}),
     code: HUB_ERROR_CODES.PAYLOAD_TOO_LARGE,
@@ -1456,8 +1518,13 @@ export function createHostMessageHandler({
     async close() {
       closed = true;
       draft?.close();
-      for (const child of activeExecChildren) {
-        try { child.kill("SIGTERM"); } catch { /* ignore */ }
+      for (const child of [...activeExecChildren]) {
+        signalChildTree(child, "SIGTERM");
+        const killTimer = setTimeout(() => {
+          if (child.exitCode !== null || child.signalCode) return;
+          signalChildTree(child, "SIGKILL");
+        }, 1500);
+        killTimer.unref?.();
       }
       pendingRead?.reject(Error("Native port closed"));
       await loadingRegistry?.catch(() => {});

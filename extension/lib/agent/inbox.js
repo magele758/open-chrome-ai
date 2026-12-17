@@ -1343,6 +1343,11 @@ export function wireAgentInboxAlarm() {
   });
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== "local" || !changes.settings) return;
+    // Default inbox-off used to treat every settings write (theme included) as
+    // "inbox disabled" and drop the idle shared host. Only a real opt-in change
+    // may close that port.
+    const optedIn = (value) => value?.agentInboxVersion >= 1 && value?.agentInboxEnabled === true;
+    if (optedIn(changes.settings.oldValue) === optedIn(changes.settings.newValue)) return;
     syncAgentInboxAlarm()
       .then((res) => (res.created ? pollAgentInboxOnce() : null))
       .catch(() => {});

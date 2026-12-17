@@ -9,6 +9,8 @@ import { encodeMonoWav } from '../lib/tts.js';
 import { installMemoryIndexedDB } from './idb_mem.mjs';
 import { createInterpretHost } from '../lib/interpret-host.js';
 import { createInterpretRouter, createNativeEventPort } from '../lib/interpret-host-sw.js';
+import { closeNativeTransport } from '../lib/native-host.js';
+import { loadSettings, saveSettings } from '../lib/storage.js';
 import { INTERPRET_EVENT, INTERPRET_NATIVE, INTERPRET_VIDEO, INTERPRET_CMD, toMessage } from '../lib/interpret-messages.js';
 import { AUDIO_PAGE, createOffscreenDoc } from '../lib/offscreen-doc.js';
 import { RemoteInterpretController } from '../sidepanel/interpret-client.js';
@@ -505,4 +507,129 @@ const tab = { id: 7, url: 'https://video.test/watch?v=flow', title: 'Flow' };
   await assert.rejects(slow.send({ op: 'events.append' }), /timed out/);
   assert.equal(slow.connected, false, 'timed-out port is dropped so late replies cannot be mismatched');
   console.log('PASS event-log batches reuse an idle-closing native port with one-shot fallback');
+}
+
+// Production shared route (global chrome, no injected event port): fatal host errors
+// must not one-shot, and saving an unrelated theme must not drop the idle RPC port.
+{
+  const AUDIO = BASE + AUDIO_PAGE;
+  const previousChrome = globalThis.chrome;
+  const flush = async () => {
+    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => setImmediate(resolve));
+  };
+  function installChrome({ fatal = false } = {}) {
+    const stats = { connects: 0, posts: [], oneShot: [], disconnects: 0 };
+    const stored = {};
+    const listeners = new Set();
+    const runtime = {
+      id: 'ext',
+      getURL: (p) => BASE + p,
+      lastError: undefined,
+      sendNativeMessage: async (_name, message) => { stats.oneShot.push(message?.op); return { ok: true, oneShot: true }; },
+      connectNative: () => {
+        stats.connects += 1;
+        const msgFns = new Set();
+        const dcFns = new Set();
+        return {
+          onMessage: { addListener: (fn) => msgFns.add(fn), removeListener: (fn) => msgFns.delete(fn) },
+          onDisconnect: { addListener: (fn) => dcFns.add(fn), removeListener: (fn) => dcFns.delete(fn) },
+          postMessage: (message) => {
+            stats.posts.push(message);
+            setTimeout(() => {
+              if (fatal) {
+                runtime.lastError = { message: 'Specified native messaging host not found' };
+                for (const fn of dcFns) fn();
+                runtime.lastError = undefined;
+                return;
+              }
+              if (message?.type === 'rpc.call') {
+                for (const fn of msgFns) fn({ type: 'rpc.result', callId: message.callId, ok: true, result: { ok: true, op: message.payload?.op } });
+              }
+            }, 0);
+          },
+          disconnect: () => { stats.disconnects += 1; },
+        };
+      },
+    };
+    globalThis.chrome = {
+      runtime,
+      alarms: {
+        // Match the unpacked inbox period so enabling it does not schedule a poll.
+        get: async () => ({ periodInMinutes: 0.1 }),
+        clear: async () => {},
+        create: async () => {},
+        onAlarm: { addListener() {} },
+      },
+      permissions: {
+        contains: async () => true,
+        request: async () => true,
+        onRemoved: { addListener() {}, removeListener() {} },
+      },
+      storage: {
+        local: {
+          async get(key) {
+            if (typeof key === 'string') return { [key]: stored[key] };
+            return { ...stored };
+          },
+          async set(obj) {
+            const changes = {};
+            for (const [key, value] of Object.entries(obj)) {
+              changes[key] = { oldValue: stored[key], newValue: value };
+              stored[key] = value;
+            }
+            for (const fn of listeners) fn(changes, 'local');
+          },
+        },
+        onChanged: { addListener: (fn) => listeners.add(fn), removeListener: (fn) => listeners.delete(fn) },
+      },
+    };
+    return stats;
+  }
+  const offscreen = { url: AUDIO };
+  try {
+    const fatalStats = installChrome({ fatal: true });
+    const fatalRouter = createInterpretRouter();
+    const fatalRes = await fatalRouter.handle({ type: INTERPRET_NATIVE, message: { op: 'events.append', batch: 6 } }, offscreen);
+    assert.equal(fatalRes.ok, true);
+    assert.equal(fatalRes.result?.ok, false);
+    assert.match(fatalRes.result.error, /未安装 Native Host/);
+    assert.equal(fatalStats.connects, 1, 'fatal configuration does not open a second host');
+    assert.equal(fatalStats.posts.length, 1, 'fatal configuration does not replay the append');
+    assert.equal(fatalStats.posts[0].type, 'rpc.call', 'production route uses the shared RPC envelope');
+    assert.equal(fatalStats.posts[0].payload.op, 'events.append');
+    assert.deepEqual(fatalStats.oneShot, [], 'fatal host errors must not relaunch via sendNativeMessage');
+
+    closeNativeTransport('test_cleanup');
+    const stats = installChrome();
+    const { wireAgentInboxAlarm } = await import('../lib/agent/inbox.js');
+    wireAgentInboxAlarm();
+    const router = createInterpretRouter();
+    const ping = await router.handle({ type: INTERPRET_NATIVE, message: { op: 'ping' } }, offscreen);
+    const logged = await router.handle({ type: INTERPRET_NATIVE, message: { op: 'events.append', batch: 1 } }, offscreen);
+    assert.equal(ping.result?.ok, true);
+    assert.equal(logged.result?.op, 'events.append');
+    assert.equal(stats.connects, 1, 'ping and interpret logs share one connection');
+    assert.ok(stats.posts.every((message) => message.type === 'rpc.call'));
+    const current = await loadSettings();
+    await saveSettings({ ...current, uiTheme: 'cyber' });
+    await flush();
+    assert.equal(stats.disconnects, 0, 'saving the theme leaves the idle shared port open');
+    assert.equal(stats.connects, 1);
+    await router.handle({ type: INTERPRET_NATIVE, message: { op: 'events.append', batch: 2 } }, offscreen);
+    assert.equal(stats.connects, 1, 'the next log batch reuses the same host');
+    await saveSettings({ ...(await loadSettings()), agentInboxEnabled: true, agentInboxVersion: 1 });
+    await flush();
+    assert.equal(stats.disconnects, 0, 'turning the inbox on does not drop the shared port');
+    await saveSettings({ ...(await loadSettings()), agentInboxEnabled: false, agentInboxVersion: 1 });
+    await flush();
+    assert.equal(stats.disconnects, 1, 'turning the inbox off still releases the idle port');
+    await router.handle({ type: INTERPRET_NATIVE, message: { op: 'events.append', batch: 3 } }, offscreen);
+    assert.equal(stats.connects, 2, 'a later log opens a new host only after the inbox release');
+    assert.deepEqual(stats.oneShot, []);
+  } finally {
+    closeNativeTransport('test_cleanup');
+    globalThis.chrome = previousChrome;
+  }
+  console.log('PASS production shared route keeps fatal errors and unrelated settings off the host relaunch path');
 }

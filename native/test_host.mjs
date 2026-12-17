@@ -12,6 +12,7 @@ import {
   handleRequest,
   createHostMessageHandler,
   isUnderAgentRoot,
+  prepareOutboundHubFrame,
   safeJoinRoot,
   tryReadMessage,
 } from "./pagelens-host.mjs";
@@ -192,6 +193,140 @@ try {
   assert(isUnderAgentRoot(tmp) === true, "tmp is under agent roots");
 } finally {
   fs.rmSync(tmp, { recursive: true, force: true });
+}
+
+const FRAME_LIMIT = 1024 * 1024;
+{
+  const bare = { ok: true, op: "fs", action: "readText", text: "", bytes: 0, path: "read.txt" };
+  const wrapper = Buffer.byteLength(JSON.stringify({ type: "rpc.result", callId: "file-read", ok: true, result: bare })) - Buffer.byteLength(JSON.stringify(bare));
+  const target = 1_048_561;
+  let text = "a".repeat(Math.max(0, target - Buffer.byteLength(JSON.stringify(bare))));
+  for (let i = 0; i < 8; i += 1) {
+    bare.text = text;
+    bare.bytes = text.length;
+    const size = Buffer.byteLength(JSON.stringify(bare));
+    if (size === target) break;
+    text = "a".repeat(Math.max(0, text.length + (target - size)));
+  }
+  assert(Buffer.byteLength(JSON.stringify(bare)) === target, `bare file read should be ${target} bytes`);
+  assert(prepareOutboundHubFrame(bare, null) === bare, "bare read under 1 MiB is delivered unchanged");
+  const wrapped = { type: "rpc.result", callId: "file-read", ok: true, result: bare };
+  assert(Buffer.byteLength(JSON.stringify(wrapped)) === target + wrapper, "rpc envelope is what pushes the read over the limit");
+  assert(Buffer.byteLength(JSON.stringify(wrapped)) >= FRAME_LIMIT, "wrapped read must cross the frame limit");
+  const errFrame = prepareOutboundHubFrame(wrapped, null);
+  assert(errFrame.type === "rpc.result" && errFrame.callId === "file-read", "oversized rpc error keeps type and callId");
+  assert(errFrame.ok === false && errFrame.code === "PAYLOAD_TOO_LARGE", "oversized rpc error is PAYLOAD_TOO_LARGE");
+  assert(Buffer.byteLength(JSON.stringify(errFrame)) < FRAME_LIMIT, "the correlated error itself must fit in one frame");
+}
+
+{
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pagelens-big-read-"));
+  const file = path.join(dir, "read.txt");
+  const callId = "big-read";
+  try {
+    let count = 349000;
+    let bare = null;
+    let bareBytes = 0;
+    let wrappedBytes = 0;
+    for (let attempt = 0; attempt < 12; attempt += 1) {
+      fs.writeFileSync(file, "中".repeat(count));
+      bare = await handleRequest({ op: "fs", action: "readText", path: file });
+      assert(bare.ok === true && bare.truncated !== true, "boundary fixture is a full successful read");
+      bareBytes = Buffer.byteLength(JSON.stringify(bare));
+      wrappedBytes = Buffer.byteLength(JSON.stringify({ type: "rpc.result", callId, ok: true, result: bare }));
+      if (bareBytes < FRAME_LIMIT && wrappedBytes >= FRAME_LIMIT) break;
+      const overhead = Math.max(1, wrappedBytes - bareBytes);
+      const aim = FRAME_LIMIT - Math.ceil(overhead / 2);
+      const delta = Math.round((aim - bareBytes) / 3);
+      count = Math.min(390000, Math.max(1, count + (delta === 0 ? (bareBytes < FRAME_LIMIT ? 1 : -1) : delta)));
+    }
+    assert(bareBytes < FRAME_LIMIT && wrappedBytes >= FRAME_LIMIT, `read boundary bare=${bareBytes} wrapped=${wrappedBytes}`);
+    const frames = [];
+    const host = createHostMessageHandler({ write: (message) => frames.push(message) });
+    try {
+      await host.onMessage({ op: "fs", action: "readText", path: file });
+      assert(frames[0]?.ok === true && frames[0].bytes === bare.bytes, "bare read still succeeds on the host");
+      const before = frames.length;
+      await Promise.all([
+        host.onMessage({ type: "rpc.call", callId, payload: { op: "fs", action: "readText", path: file } }),
+        host.onMessage({ type: "rpc.call", callId: "ping-beside-big", payload: { op: "ping" } }),
+      ]);
+      const big = frames.slice(before).find((message) => message.callId === callId);
+      const ping = frames.slice(before).find((message) => message.callId === "ping-beside-big");
+      assert(big?.type === "rpc.result" && big.callId === callId && big.ok === false && big.code === "PAYLOAD_TOO_LARGE", "host keeps callId when the rpc envelope crosses 1 MiB");
+      assert(ping?.type === "rpc.result" && ping.ok === true && ping.result?.ok === true, "concurrent ping on the same host still returns");
+    } finally {
+      await host.close();
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+if (process.platform !== "win32") {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pagelens-reap-"));
+  const shellFile = path.join(dir, "shell.pid");
+  const sleepFile = path.join(dir, "sleep.pid");
+  const alive = (pid) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const waitForPid = async (file) => {
+    const start = Date.now();
+    while (Date.now() - start < 4000) {
+      if (fs.existsSync(file)) {
+        const pid = Number(fs.readFileSync(file, "utf8").trim());
+        if (Number.isInteger(pid) && pid > 0 && alive(pid)) return pid;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    throw new Error(`pid file not ready: ${file}`);
+  };
+  let shellPid = 0;
+  let sleepPid = 0;
+  const frames = [];
+  const host = createHostMessageHandler({ write: (message) => frames.push(message) });
+  const pending = host.onMessage({
+    type: "rpc.call",
+    callId: "live-shell",
+    payload: {
+      op: "exec",
+      command: `echo $$ > ${JSON.stringify(shellFile)}; sleep 30 & echo $! > ${JSON.stringify(sleepFile)}; wait`,
+      cwd: dir,
+      timeoutMs: 20000,
+    },
+  });
+  try {
+    shellPid = await waitForPid(shellFile);
+    sleepPid = await waitForPid(sleepFile);
+    assert(alive(shellPid) && alive(sleepPid), "shell and its sleep are both running before close");
+    await host.close();
+    let sleepGone = false;
+    const deadline = Date.now() + 1500;
+    while (Date.now() < deadline) {
+      if (!alive(sleepPid)) { sleepGone = true; break; }
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert(sleepGone, `sleep ${sleepPid} survived host.close()`);
+    await Promise.race([
+      pending,
+      new Promise((_, reject) => setTimeout(() => reject(new Error("exec still running after host.close()")), 2000)),
+    ]);
+    assert(!alive(shellPid), "login shell was not reaped");
+    assert(!alive(sleepPid), "sleep descendant was not reaped");
+  } finally {
+    for (const pid of [sleepPid, shellPid]) {
+      if (pid) {
+        try { process.kill(pid, "SIGKILL"); } catch { /* already gone */ }
+      }
+    }
+    await host.close().catch(() => {});
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 }
 
 console.log("PASS native-host");
