@@ -19,31 +19,316 @@ export function describeNativeError(err, extensionId) {
   return msg || "Native Host 调用失败。";
 }
 
-export async function nativeSend(message, { timeoutMs = 12000, interactive = true, userGesture = false } = {}) {
-  const denied = await requireOptionalFeature("nativeMessaging", { interactive, userGesture });
-  if (denied) return { ok: false, error: denied };
-  if (typeof chrome === "undefined" || typeof chrome.runtime?.sendNativeMessage !== "function") {
-    return { ok: false, error: "当前环境没有 Native Messaging。" };
+const IDEMPOTENT_FS_ACTIONS = new Set([
+  "stat", "readdir", "readText", "scanSkills", "loadProductDirectory", "readProductSizeChartChunk",
+]);
+
+function isIdempotent(message) {
+  return message?.op === "ping" ||
+    (message?.op === "fs" && IDEMPOTENT_FS_ACTIONS.has(message.action)) ||
+    (message?.op === "saved_tab_groups" && (message.action || "list") === "list");
+}
+
+const failure = error => ({ ok: false, error });
+const errorMessage = error => error?.message || String(error || "");
+const isFatal = error => /not found|forbidden/i.test(errorMessage(error));
+const timeoutMessage = ms => `Native Host 超时（${Math.round(ms / 1000)}s）`;
+const hostReply = reply => reply && typeof reply === "object" ? reply : failure("host 返回无效。");
+
+export function createNativeRpcTransport({
+  chromeApi,
+  hostName = NATIVE_HOST_NAME,
+  idleMs = typeof window === "undefined" ? 90_000 : 45_000,
+  defaultTimeoutMs = 12_000,
+  setTimer = (callback, ms) => setTimeout(callback, ms),
+  clearTimer = timer => clearTimeout(timer),
+  now = () => performance.now(),
+} = {}) {
+  const getChrome = () => chromeApi ?? globalThis.chrome;
+  // Waiting requests count as in flight even before their first frame is sent.
+  const waiting = new Set();
+  let connection;
+  let protocolMode = "unknown";
+  let idleTimer;
+  let draining = false;
+  let nextCallId = 0;
+  let inFlight = 0;
+  let connectCount = 0;
+  let reuseHits = 0;
+  let fallbackOneShotCount = 0;
+  const expired = request => request.deadline !== undefined && request.deadline <= now();
+
+  async function sendOneShot(runtime, message, timeoutMs, remainingMs = timeoutMs) {
+    fallbackOneShotCount++;
+    if (typeof runtime?.sendNativeMessage !== "function") return failure("当前环境没有 Native Messaging。");
+    let timer;
+    try {
+      const sent = runtime.sendNativeMessage(hostName, message);
+      const reply = remainingMs > 0
+        ? await Promise.race([
+            sent,
+            new Promise((_, reject) => {
+              timer = setTimer(() => reject(new Error(timeoutMessage(timeoutMs))), remainingMs);
+            }),
+          ])
+        : await sent;
+      return hostReply(reply);
+    } catch (error) {
+      return failure(describeNativeError(error, runtime.id));
+    } finally {
+      clearTimer(timer);
+    }
   }
-  let timer;
-  try {
-    const send = chrome.runtime.sendNativeMessage(NATIVE_HOST_NAME, message);
+
+  function clearIdle() {
+    if (idleTimer === undefined) return;
+    clearTimer(idleTimer);
+    idleTimer = undefined;
+  }
+
+  function armIdle() {
+    if (inFlight !== 0 || !connection || idleTimer !== undefined) return;
+    const timer = setTimer(() => {
+      if (idleTimer !== timer) return;
+      idleTimer = undefined;
+      closeIfIdle("idle");
+    }, idleMs);
+    idleTimer = timer;
+    idleTimer?.unref?.();
+  }
+
+  function release(request) {
+    waiting.delete(request);
+    request.connection?.pending.delete(request.callId);
+    clearTimer(request.timer);
+    request.done = true;
+    inFlight--;
+  }
+
+  function finish(request, reply) {
+    release(request);
+    request.resolve(reply);
+  }
+
+  function forwardOneShot(request, runtime) {
+    release(request);
+    const remainingMs = request.deadline === undefined ? 0 : request.deadline - now();
+    request.resolve(request.deadline !== undefined && remainingMs <= 0
+      ? failure(timeoutMessage(request.timeoutMs))
+      : sendOneShot(runtime, request.message, request.timeoutMs, remainingMs));
+  }
+
+  function dropConnection(state, reason, { remote = false, retry = false } = {}) {
+    // Keep legacy lane routing between connections. The next port probes afresh.
+    connection = undefined;
+    clearIdle();
+    state.unbind();
+    if (!remote) {
+      try { state.port.disconnect(); } catch { /* already disconnected */ }
+    }
+    const fatal = isFatal(reason);
+    const reply = failure(describeNativeError(reason, state.runtime.id));
+    for (const request of state.pending.values()) {
+      if (retry && request.reused && !request.retried && !fatal && isIdempotent(request.message)) {
+        state.pending.delete(request.callId);
+        request.connection = undefined;
+        request.retried = true;
+        waiting.add(request);
+      } else {
+        finish(request, reply);
+      }
+    }
+    if (fatal) {
+      for (const request of waiting) finish(request, reply);
+    }
+  }
+
+  function close(reason = "Native port disconnected") {
+    if (connection) dropConnection(connection, reason);
+    const reply = failure(describeNativeError(reason, getChrome()?.runtime?.id));
+    for (const request of waiting) finish(request, reply);
+  }
+
+  function closeIfIdle(reason) {
+    if (inFlight === 0 && connection) close(reason);
+  }
+
+  function isLongSerial(timeoutMs) {
+    return protocolMode === "serial" && timeoutMs > 30_000;
+  }
+
+  function post(state, request, frame) {
+    try {
+      state.port.postMessage(frame);
+    } catch (error) {
+      if (connection !== state || !state.pending.has(request.callId)) return;
+      if (isFatal(error) || /disconnect|has exited|closed port/i.test(errorMessage(error))) {
+        dropConnection(state, error, { retry: true });
+      } else {
+        finish(request, failure(describeNativeError(error, state.runtime.id)));
+      }
+    }
+  }
+
+  function onReply(state, reply) {
+    if (connection !== state) return;
+    if (reply?.type === "rpc.result") {
+      if (protocolMode === "serial") return;
+      const request = state.pending.get(reply.callId);
+      if (!request) return;
+      protocolMode = "multiplex";
+      finish(request, reply.ok ? reply.result : {
+        ok: false,
+        error: reply.error || "Native Host 调用失败。",
+        ...(reply.code ? { code: reply.code } : {}),
+      });
+    } else {
+      if (protocolMode === "multiplex" || (protocolMode === "unknown" && reply?.type)) return;
+      const request = state.pending.values().next().value;
+      if (!request) return;
+      if (protocolMode === "unknown" && reply?.ok === false && /未知 op|unknown op/i.test(reply.error || "")) {
+        protocolMode = "serial";
+        if (expired(request)) finish(request, failure(timeoutMessage(request.timeoutMs)));
+        else if (isLongSerial(request.timeoutMs)) forwardOneShot(request, getChrome()?.runtime);
+        else post(state, request, request.message);
+      } else {
+        finish(request, hostReply(reply));
+      }
+    }
+    drain();
+  }
+
+  function open(runtime) {
+    const port = runtime.connectNative(hostName);
+    if (typeof port?.postMessage !== "function" || typeof port.disconnect !== "function" ||
+        typeof port.onMessage?.addListener !== "function" || typeof port.onDisconnect?.addListener !== "function") {
+      if (typeof port?.disconnect === "function") port.disconnect();
+      throw new Error("Native Host 返回无效端口。");
+    }
+    const state = { port, runtime, pending: new Map() };
+    const onMessage = reply => onReply(state, reply);
+    const onDisconnect = () => {
+      const reason = runtime.lastError || "Native port disconnected";
+      if (connection !== state) return;
+      dropConnection(state, reason, { remote: true, retry: true });
+      drain();
+    };
+    const permissions = getChrome()?.permissions?.onRemoved;
+    const page = typeof window === "undefined" ? undefined : window;
+    const onRemoved = change => {
+      if (connection === state && change?.permissions?.includes("nativeMessaging")) close("permission_revoked");
+    };
+    const onPageHide = () => {
+      if (connection === state) close("pagehide");
+    };
+    state.unbind = () => {
+      port.onMessage.removeListener?.(onMessage);
+      port.onDisconnect.removeListener?.(onDisconnect);
+      permissions?.removeListener?.(onRemoved);
+      page?.removeEventListener?.("pagehide", onPageHide);
+    };
+    port.onMessage.addListener(onMessage);
+    port.onDisconnect.addListener(onDisconnect);
+    permissions?.addListener?.(onRemoved);
+    page?.addEventListener?.("pagehide", onPageHide);
+    protocolMode = "unknown";
+    connection = state;
+    connectCount++;
+    return state;
+  }
+
+  function drain() {
+    if (draining) return;
+    draining = true;
+    try {
+      for (const request of waiting) {
+        const runtime = getChrome()?.runtime;
+        if (isLongSerial(request.timeoutMs) || typeof runtime?.connectNative !== "function") {
+          forwardOneShot(request, runtime);
+          continue;
+        }
+        if (connection?.pending.size && protocolMode !== "multiplex") continue;
+        if (expired(request)) {
+          finish(request, failure(timeoutMessage(request.timeoutMs)));
+          continue;
+        }
+        const reused = Boolean(connection);
+        let state;
+        try {
+          state = connection || open(runtime);
+        } catch (error) {
+          const reply = failure(describeNativeError(error, runtime.id));
+          finish(request, reply);
+          if (isFatal(error)) {
+            for (const queued of waiting) finish(queued, reply);
+          }
+          continue;
+        }
+        waiting.delete(request);
+        request.connection = state;
+        request.reused = reused;
+        request.callId = `rpc_${++nextCallId}`;
+        if (reused) reuseHits++;
+        state.pending.set(request.callId, request);
+        post(state, request, protocolMode === "serial" ? request.message : {
+          type: "rpc.call", callId: request.callId, payload: request.message,
+        });
+      }
+    } finally {
+      draining = false;
+      armIdle();
+    }
+  }
+
+  function send(message, { timeoutMs = defaultTimeoutMs, transport, lane } = {}) {
+    const runtime = getChrome()?.runtime;
     const ms = Number(timeoutMs);
-    const res = Number.isFinite(ms) && ms > 0
-      ? await Promise.race([
-          send,
-          new Promise((_, reject) => {
-            timer = setTimeout(() => reject(new Error(`Native Host 超时（${Math.round(ms / 1000)}s）`)), ms);
-          }),
-        ])
-      : await send;
-    if (res && typeof res === "object") return res;
-    return { ok: false, error: "host 返回无效。" };
-  } catch (err) {
-    return { ok: false, error: describeNativeError(err, chrome.runtime?.id) };
-  } finally {
-    clearTimeout(timer);
+    const duration = Number.isFinite(ms) && ms > 0 ? ms : 0;
+    if (transport === "oneshot" || lane === "isolated" || message?.op === "exec" ||
+        message?.op === "chooseProductDirectory" || isLongSerial(ms) || typeof runtime?.connectNative !== "function") {
+      return sendOneShot(runtime, message, ms, duration);
+    }
+    clearIdle();
+    inFlight++;
+    return new Promise(resolve => {
+      const request = { message, resolve, timeoutMs: ms };
+      waiting.add(request);
+      if (duration > 0) {
+        request.deadline = now() + duration;
+        request.timer = setTimer(() => {
+          if (request.done) return;
+          const state = request.connection;
+          finish(request, failure(timeoutMessage(ms)));
+          if (state && protocolMode !== "multiplex") dropConnection(state, "timeout");
+          drain();
+        }, duration);
+      }
+      if (!connection?.pending.size || protocolMode === "multiplex") drain();
+    });
   }
+
+  const stats = () => ({ connected: Boolean(connection), protocolMode, inFlight, connectCount, reuseHits, fallbackOneShotCount });
+  return { send, close, closeIfIdle, stats };
+}
+
+const nativeTransport = createNativeRpcTransport();
+
+export function closeNativeTransport(reason) {
+  nativeTransport.close(reason);
+}
+
+export function closeIdleNativeTransport(reason) {
+  nativeTransport.closeIfIdle(reason);
+}
+
+export function getNativeTransportStats() {
+  return nativeTransport.stats();
+}
+
+export async function nativeSend(message, { timeoutMs = 12000, interactive = true, userGesture = false, transport, lane } = {}) {
+  const denied = await requireOptionalFeature("nativeMessaging", { interactive, userGesture });
+  if (denied) return failure(denied);
+  return nativeTransport.send(message, { timeoutMs, transport, lane });
 }
 
 export async function pingNativeHost() {
