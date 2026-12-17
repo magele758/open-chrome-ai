@@ -12,6 +12,7 @@ import {
   handleRequest,
   createHostMessageHandler,
   emitRpcResult,
+  setBeforeExecSpawn,
   writeClipboardScript,
   isUnderAgentRoot,
   prepareOutboundHubFrame,
@@ -442,6 +443,86 @@ if (process.platform !== "win32") {
     } finally {
       killPid(childPid);
       try { hostProc.kill("SIGKILL"); } catch { /* already gone */ }
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "pagelens-reap-"));
+    const { pidFile, command } = writeStubborn(root);
+    const fastPidFile = path.join(root, "fast.pid");
+    const hostProc = spawn(process.execPath, [hostPath], { stdio: ["pipe", "pipe", "pipe"] });
+    let stderr = "";
+    hostProc.stdout.on("error", () => {});
+    hostProc.stdin.on("error", () => {});
+    hostProc.stderr.on("data", (chunk) => { stderr += chunk; });
+    let childPid = 0;
+    let fastPid = 0;
+    try {
+      hostProc.stdin.write(encodeMessage({
+        op: "exec",
+        command: `echo $$ > ${JSON.stringify(fastPidFile)}; sleep 5`,
+        cwd: root,
+        timeoutMs: 30000,
+      }));
+      hostProc.stdin.write(encodeMessage({ op: "exec", command, cwd: root, timeoutMs: 30000 }));
+      fastPid = await waitForPid(fastPidFile);
+      childPid = await waitForPid(pidFile);
+      const closedAt = Date.now();
+      hostProc.stdout.destroy();
+      hostProc.stdin.end();
+      const code = await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          hostProc.kill("SIGKILL");
+          reject(new Error(`host still alive ${Date.now() - closedAt}ms after stdout EPIPE (childAlive=${alive(childPid)})\n${stderr}`));
+        }, 2000);
+        hostProc.once("exit", (status) => {
+          clearTimeout(timer);
+          resolve(status);
+        });
+      });
+      assert(Date.now() - closedAt < 2000, "EPIPE must not skip shutdown, and shutdown must finish inside Chrome's kill window");
+      assert(code === 0, `host exit ${code} after EPIPE ${stderr}`);
+      assert(!alive(childPid), `pid ${childPid} survived a reply written after stdout closed`);
+    } finally {
+      killPid(childPid);
+      killPid(fastPid);
+      try { hostProc.kill("SIGKILL"); } catch { /* already gone */ }
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "pagelens-reap-"));
+    const pidFile = path.join(root, "late.pid");
+    let release = () => {};
+    const gate = new Promise((resolve) => { release = resolve; });
+    setBeforeExecSpawn(() => gate);
+    const frames = [];
+    const host = createHostMessageHandler({ write: (message) => frames.push(message) });
+    const pending = host.onMessage({
+      op: "exec",
+      command: `echo $$ > ${JSON.stringify(pidFile)}; sleep 30`,
+      cwd: root,
+      timeoutMs: 20000,
+    });
+    try {
+      await new Promise((resolve) => setImmediate(resolve));
+      let closed = false;
+      const closing = host.close().then(() => { closed = true; });
+      await new Promise((resolve) => setImmediate(resolve));
+      assert(!closed, "host.close() returned before the accepted exec reached spawn");
+      assert(!fs.existsSync(pidFile), "child spawned while close was still waiting");
+      release();
+      await closing;
+      await pending;
+      assert(!fs.existsSync(pidFile), "child spawned after host.close() returned");
+      assert(frames.some((frame) => frame.ok === false && /closing/.test(frame.error || "")), "closed host reported a successful exec");
+    } finally {
+      release();
+      setBeforeExecSpawn(null);
+      if (fs.existsSync(pidFile)) killPid(Number(fs.readFileSync(pidFile, "utf8").trim()));
+      await host.close().catch(() => {});
       fs.rmSync(root, { recursive: true, force: true });
     }
   }

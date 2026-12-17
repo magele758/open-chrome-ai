@@ -18,6 +18,13 @@ const MAX_NATIVE_FRAME_BYTES = 1024 * 1024;
 
 const activeExecChildren = new Set();
 const stubbornPids = new Map();
+// Close only used to snapshot children that had already reached spawn. An exec
+// accepted earlier can still be inside its async import and call spawn after
+// that snapshot. Count those launches and refuse them once shutdown begins.
+let execEpoch = 0;
+let execSetup = 0;
+const execSetupWaiters = new Set();
+let beforeExecSpawn = null;
 const FORCE_KILL_GRACE_MS = 1500;
 // Chrome SIGKILLs a native host about 2s after the port closes. Shutdown must
 // finish inside that window, so it cannot use the longer command-timeout grace.
@@ -225,27 +232,54 @@ async function reapExecProcesses({ graceMs = FORCE_KILL_GRACE_MS } = {}) {
   for (const [pid] of watched) stubbornPids.delete(pid);
 }
 
+function releaseExecSetup() {
+  execSetup -= 1;
+  if (execSetup > 0) return;
+  for (const wake of execSetupWaiters) wake();
+  execSetupWaiters.clear();
+}
+
+function waitForExecSetup() {
+  if (execSetup === 0) return Promise.resolve();
+  return new Promise((resolve) => execSetupWaiters.add(resolve));
+}
+
+const CLOSING_EXEC = { ok: false, error: "Native host is closing." };
+
+// Tests hold the launch here so close() can be observed before spawn.
+export function setBeforeExecSpawn(fn) {
+  beforeExecSpawn = typeof fn === "function" ? fn : null;
+}
+
 export async function execCommand({ command, cwd, timeoutMs } = {}) {
-  const cmd = String(command || "").trim();
-  if (!cmd) return { ok: false, error: "command 不能为空。" };
-  if (cmd.length > MAX_COMMAND) return { ok: false, error: "command 过长。" };
-  const { shellPolicyBlock } = await import("../extension/lib/agent/shell-policy.js");
-  const blocked = shellPolicyBlock(cmd);
-  if (blocked) return { ok: false, error: blocked };
-
-  let workdir;
+  const epoch = execEpoch;
+  execSetup += 1;
+  let launched = null;
   try {
-    workdir = resolveCwd(cwd);
-  } catch (err) {
-    return { ok: false, error: err.message || String(err) };
-  }
+    if (epoch !== execEpoch) return CLOSING_EXEC;
+    const cmd = String(command || "").trim();
+    if (!cmd) return { ok: false, error: "command 不能为空。" };
+    if (cmd.length > MAX_COMMAND) return { ok: false, error: "command 过长。" };
+    const { shellPolicyBlock } = await import("../extension/lib/agent/shell-policy.js");
+    if (epoch !== execEpoch) return CLOSING_EXEC;
+    const blocked = shellPolicyBlock(cmd);
+    if (blocked) return { ok: false, error: blocked };
 
-  const timeout = resolveTimeout(timeoutMs);
-  const shell = loginShell();
-  const { spawn } = await import("node:child_process");
-  const started = Date.now();
+    let workdir;
+    try {
+      workdir = resolveCwd(cwd);
+    } catch (err) {
+      return { ok: false, error: err.message || String(err) };
+    }
 
-  return new Promise((resolve) => {
+    const timeout = resolveTimeout(timeoutMs);
+    const shell = loginShell();
+    const { spawn } = await import("node:child_process");
+    if (beforeExecSpawn) await beforeExecSpawn();
+    if (epoch !== execEpoch) return CLOSING_EXEC;
+    const started = Date.now();
+
+    launched = new Promise((resolve) => {
     let stdout = "";
     let stderr = "";
     let timedOut = false;
@@ -297,7 +331,11 @@ export async function execCommand({ command, cwd, timeoutMs } = {}) {
     child.on("close", (code, signal) => {
       finish({ code: timedOut ? 124 : code == null ? (signal ? 1 : 0) : code });
     });
-  });
+    });
+  } finally {
+    releaseExecSetup();
+  }
+  return launched || CLOSING_EXEC;
 }
 
 function resolveAbs(raw) {
@@ -1417,8 +1455,18 @@ export function attachMcpStdio(stdin = process.stdin, stdout = process.stdout, h
   stdin.on("error", () => process.exit(1));
 }
 
+function brokenPipe(err) {
+  return err?.code === "EPIPE" || err?.code === "ERR_STREAM_DESTROYED";
+}
+
 function writeReply(obj) {
-  process.stdout.write(encodeMessage(obj));
+  // Chrome can close the stdout read end while an earlier command is still
+  // writing its reply. An unhandled EPIPE kills the host before siblings are reaped.
+  try {
+    process.stdout.write(encodeMessage(obj), () => {});
+  } catch (err) {
+    if (!brokenPipe(err)) throw err;
+  }
 }
 
 /**
@@ -1687,7 +1735,9 @@ export function createHostMessageHandler({
     },
     async close() {
       closed = true;
+      execEpoch += 1;
       draft?.close();
+      await waitForExecSetup();
       await reapExecProcesses({ graceMs: SHUTDOWN_GRACE_MS });
       pendingRead?.reject(Error("Native port closed"));
       await loadingRegistry?.catch(() => {});
@@ -1735,6 +1785,16 @@ export function attachStdio(
     // in-flight command used the whole window before SIGKILL could run.
     host.close().catch(() => {}).finally(() => exit(code));
   };
+  if (stdoutWrite === writeReply) {
+    process.stdout.on("error", (err) => {
+      if (brokenPipe(err)) {
+        finish(0);
+        return;
+      }
+      try { process.stderr.write(`[pagelens-host] stdout: ${err?.stack || err}\n`); } catch { /* stderr may be gone too */ }
+      finish(1);
+    });
+  }
   stdin.on("data", (chunk) => {
     buf = Buffer.concat([buf, chunk]);
     while (true) {

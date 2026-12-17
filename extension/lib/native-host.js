@@ -157,6 +157,13 @@ export function createNativeRpcTransport({
     return protocolMode === "serial" && timeoutMs > 30_000;
   }
 
+  function probeOutlives(request) {
+    if (request.deadline === undefined) return false;
+    const active = connection?.pending.values().next().value;
+    if (!active) return false;
+    return active.deadline === undefined || active.deadline > request.deadline;
+  }
+
   function post(state, request, frame) {
     try {
       state.port.postMessage(frame);
@@ -282,7 +289,13 @@ export function createNativeRpcTransport({
           forwardOneShot(request, runtime);
           continue;
         }
-        if (connection?.pending.size && protocolMode !== "multiplex") continue;
+        // The first in-flight call probes multiplex. A shorter request used to sit
+        // unsent until that reply and could time out before any frame left. Send
+        // it on its own connection. Equal budgets still share the probe port.
+        if (connection?.pending.size && protocolMode !== "multiplex") {
+          if (protocolMode === "unknown" && probeOutlives(request)) forwardOneShot(request, runtime);
+          continue;
+        }
         if (expired(request)) {
           finish(request, failure(timeoutMessage(request.timeoutMs)));
           continue;
@@ -338,7 +351,7 @@ export function createNativeRpcTransport({
           drain();
         }, duration);
       }
-      if (!connection?.pending.size || protocolMode === "multiplex") drain();
+      drain();
     });
   }
 

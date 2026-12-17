@@ -400,6 +400,22 @@ await withFakeNative(async ({ createTransport, ports, timers }) => {
   strict.equal(ports.length, 1, "pagehide does not reissue even an active read");
 }, { page });
 
+await withFakeNative(async ({ createTransport, ports, oneShots, advance }) => {
+  const transport = createTransport();
+  const open = transport.send({ op: "saved_tab_groups", action: "open" }, { timeoutMs: 60_000 });
+  const ping = transport.send({ op: "ping" }, { timeoutMs: 12_000 });
+  await flushDispatch();
+  strict.equal(ports.length, 1, "the first saved-group open still uses one native port");
+  strict.equal(ports[0].sent.length, 1);
+  strict.equal(ports[0].sent[0].payload.action, "open");
+  strict.deepEqual(oneShots, [{ op: "ping" }], "a ping behind the first call must already have been sent");
+  advance(12_000);
+  strict.deepEqual(await ping, { ok: true, channel: "oneshot" });
+  strict.equal(ports[0].sent.length, 1, "the timed-out ping must not have been waiting to send a frame");
+  rpcReply(ports[0], ports[0].sent[0], { ok: true, opened: true });
+  strict.deepEqual(await open, { ok: true, opened: true });
+});
+
 await withFakeNative(async ({ createTransport, ports, oneShots }) => {
   const transport = createTransport();
   const cold = transport.send({ op: "ping" });
