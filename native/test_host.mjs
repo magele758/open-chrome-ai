@@ -12,6 +12,7 @@ import {
   handleRequest,
   createHostMessageHandler,
   emitRpcResult,
+  writeClipboardScript,
   isUnderAgentRoot,
   prepareOutboundHubFrame,
   safeJoinRoot,
@@ -20,6 +21,22 @@ import {
 
 function assert(cond, msg) {
   if (!cond) throw new Error(msg);
+}
+
+{
+  const bodies = ["first-clip", "second-clip"];
+  const files = await Promise.all(bodies.map(async (body) => {
+    await new Promise((resolve) => setImmediate(resolve));
+    return writeClipboardScript(body);
+  }));
+  try {
+    assert(new Set(files).size === bodies.length, "concurrent clipboard scripts must not share a path");
+    files.forEach((file, index) => {
+      assert(fs.readFileSync(file, "utf8") === bodies[index], "clipboard script was overwritten by the other request");
+    });
+  } finally {
+    for (const file of files) fs.rmSync(file, { force: true });
+  }
 }
 
 const ping = await handleRequest({ op: "ping" });
@@ -405,17 +422,21 @@ if (process.platform !== "win32") {
     try {
       hostProc.stdin.write(encodeMessage({ op: "exec", command, cwd: root, timeoutMs: 30000 }));
       childPid = await waitForPid(pidFile);
+      const eofAt = Date.now();
       hostProc.stdin.end();
       const code = await new Promise((resolve, reject) => {
         const timer = setTimeout(() => {
+          const childAlive = alive(childPid);
           hostProc.kill("SIGKILL");
-          reject(new Error(`host stayed up after stdin EOF\n${stderr}`));
-        }, 12000);
+          reject(new Error(`host still alive ${Date.now() - eofAt}ms after EOF (childAlive=${childAlive}); Chrome would have killed it\n${stderr}`));
+        }, 2000);
         hostProc.once("exit", (status) => {
           clearTimeout(timer);
           resolve(status);
         });
       });
+      const elapsed = Date.now() - eofAt;
+      assert(elapsed < 2000, `host exited ${elapsed}ms after EOF, past Chrome's kill window`);
       assert(code === 0, `host exit ${code} ${stderr}`);
       assert(!alive(childPid), `pid ${childPid} survived host exit`);
     } finally {

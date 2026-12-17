@@ -4,6 +4,7 @@
  * Protocol: 4-byte native-endian length + UTF-8 JSON. Logs go to stderr only.
  */
 
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
@@ -18,6 +19,9 @@ const MAX_NATIVE_FRAME_BYTES = 1024 * 1024;
 const activeExecChildren = new Set();
 const stubbornPids = new Map();
 const FORCE_KILL_GRACE_MS = 1500;
+// Chrome SIGKILLs a native host about 2s after the port closes. Shutdown must
+// finish inside that window, so it cannot use the longer command-timeout grace.
+const SHUTDOWN_GRACE_MS = 700;
 
 export const HOST_NAME = "com.pagelens.host";
 export const HOST_VERSION = "1.4.0";
@@ -156,19 +160,20 @@ function sameProcess(pid, item) {
 
 // Snapshot descendants before SIGTERM. Once the login shell exits, pgrep can no
 // longer see reparented children, and a later exitCode check must not skip them.
-function beginTerminate(child) {
+function beginTerminate(child, graceMs = FORCE_KILL_GRACE_MS) {
   const leader = child?.pid;
   if (!Number.isInteger(leader) || leader <= 0) return;
   const pids = snapshotTree(leader);
-  const deadline = Date.now() + FORCE_KILL_GRACE_MS;
-  let added = false;
+  const deadline = Date.now() + graceMs;
   for (const pid of pids) {
-    if (stubbornPids.has(pid)) continue;
+    const existing = stubbornPids.get(pid);
+    if (existing) {
+      if (existing.deadline > deadline) existing.deadline = deadline;
+      continue;
+    }
     stubbornPids.set(pid, { leader, deadline, identity: pidIdentity(pid) });
-    added = true;
   }
   signalTree(leader, pids, "SIGTERM");
-  if (!added) return;
   const tracked = pids.slice();
   const timer = setTimeout(() => {
     const live = [];
@@ -182,12 +187,16 @@ function beginTerminate(child) {
     }
     if (live.length) signalTree(leader, live, "SIGKILL");
     for (const pid of tracked) stubbornPids.delete(pid);
-  }, FORCE_KILL_GRACE_MS);
+  }, graceMs);
   timer.unref?.();
 }
 
-async function reapExecProcesses() {
-  for (const child of [...activeExecChildren]) beginTerminate(child);
+async function reapExecProcesses({ graceMs = FORCE_KILL_GRACE_MS } = {}) {
+  const cap = Date.now() + graceMs;
+  for (const item of stubbornPids.values()) {
+    if (item.deadline > cap) item.deadline = cap;
+  }
+  for (const child of [...activeExecChildren]) beginTerminate(child, graceMs);
   const watched = [...stubbornPids.entries()];
   if (!watched.length) return;
   const until = Math.max(...watched.map(([, item]) => item.deadline));
@@ -868,6 +877,26 @@ export function emitRpcResult(write, callId, result) {
   if (!writeChunkedRpcResult(write, callId, result)) write(prepareOutboundHubFrame(frame, null));
 }
 
+// PID plus Date.now() collides when two clipboard writes start in the same
+// millisecond and the second write replaces the script the first one runs.
+export function writeClipboardScript(script) {
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const tmp = path.join(os.tmpdir(), `pagelens-clip-${process.pid}-${randomUUID()}.js`);
+    try {
+      const fd = fs.openSync(tmp, "wx");
+      try {
+        fs.writeFileSync(fd, script);
+      } finally {
+        fs.closeSync(fd);
+      }
+      return tmp;
+    } catch (err) {
+      if (err?.code !== "EEXIST") throw err;
+    }
+  }
+  throw new Error("clipboard script path collided");
+}
+
 export async function handleRequest(req, { pickDirectory, hubRegistry } = {}) {
   const op = String(req?.op || "").trim();
   if (op === "learn_clip") {
@@ -960,9 +989,8 @@ export async function handleRequest(req, { pickDirectory, hubRegistry } = {}) {
       "pb.setStringForType($(plain), $.NSPasteboardTypeString);\n" +
       "if (html) pb.setStringForType($(html), $.NSPasteboardTypeHTML);\n" +
       "'ok';\n";
-    const tmp = path.join(os.tmpdir(), `pagelens-clip-${process.pid}-${Date.now()}.js`);
+    const tmp = writeClipboardScript(script);
     try {
-      fs.writeFileSync(tmp, script, "utf8");
       const out = await execCommand({
         command: `osascript -l JavaScript ${JSON.stringify(tmp)}`,
         timeoutMs: 12000,
@@ -1660,7 +1688,7 @@ export function createHostMessageHandler({
     async close() {
       closed = true;
       draft?.close();
-      await reapExecProcesses();
+      await reapExecProcesses({ graceMs: SHUTDOWN_GRACE_MS });
       pendingRead?.reject(Error("Native port closed"));
       await loadingRegistry?.catch(() => {});
       if (registryInstance) {
@@ -1699,22 +1727,13 @@ export function attachStdio(
 ) {
   const host = createHostMessageHandler({ write: stdoutWrite, log, hubRegistry, payloadStore, binResolver, tasksDir });
   let buf = Buffer.alloc(0);
-  const inFlight = new Set();
   let finishing = false;
   const finish = (code) => {
     if (finishing) return;
     finishing = true;
-    const drain =
-      code === 0 && inFlight.size > 0
-        ? Promise.race([
-            Promise.allSettled([...inFlight]),
-            new Promise((resolve) => setTimeout(resolve, 4_000).unref?.()),
-          ])
-        : Promise.resolve();
-    drain
-      .catch(() => {})
-      .then(() => host.close().catch(() => {}))
-      .finally(() => exit(code));
+    // Chrome force-kills the host about 2s after stdin closes. Waiting for an
+    // in-flight command used the whole window before SIGKILL could run.
+    host.close().catch(() => {}).finally(() => exit(code));
   };
   stdin.on("data", (chunk) => {
     buf = Buffer.concat([buf, chunk]);
@@ -1729,10 +1748,7 @@ export function attachStdio(
       }
       if (!parsed) break;
       buf = parsed.rest;
-      const p = Promise.resolve(host.onMessage(parsed.msg)).finally(() => {
-        inFlight.delete(p);
-      });
-      inFlight.add(p);
+      Promise.resolve(host.onMessage(parsed.msg)).catch(() => {});
     }
   });
   stdin.on("end", () => finish(0));

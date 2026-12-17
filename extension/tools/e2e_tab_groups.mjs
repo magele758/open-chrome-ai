@@ -194,6 +194,10 @@ let chrome = null;
 let conn = null;
 let bridge = null;
 
+function cdpFailure(result, fallback) {
+  return result?.exceptionDetails?.exception?.description || result?.exceptionDetails?.text || fallback;
+}
+
 async function wrapExistingNativePorts(conn, sessionId) {
   await conn.send("Runtime.enable", {}, sessionId).catch(() => {});
   const kind = await conn.send("Runtime.evaluate", {
@@ -203,28 +207,43 @@ async function wrapExistingNativePorts(conn, sessionId) {
     })()`,
     returnByValue: true,
   }, sessionId);
-  if (kind.result?.value !== true) return false;
+  if (kind.exceptionDetails) throw new Error(cdpFailure(kind, "port prototype probe failed"));
+  if (kind.result?.value !== true) return null;
   const proto = await conn.send("Runtime.evaluate", {
     expression: "globalThis.__plPortProto",
     returnByValue: false,
   }, sessionId);
+  if (proto.exceptionDetails) throw new Error(cdpFailure(proto, "port prototype lookup failed"));
   const prototypeObjectId = proto.result?.objectId;
-  if (!prototypeObjectId) return false;
+  if (!prototypeObjectId) throw new Error("port prototype was not returned by CDP");
   try {
     const found = await conn.send("Runtime.queryObjects", { prototypeObjectId }, sessionId);
     const objectsId = found.objects?.objectId;
-    if (!objectsId) return false;
-    await conn.send("Runtime.callFunctionOn", {
+    if (!objectsId) throw new Error("CDP did not return native port objects");
+    const called = await conn.send("Runtime.callFunctionOn", {
       objectId: objectsId,
       functionDeclaration: `function() {
         const wrap = globalThis.__plWrapNativePort;
-        if (typeof wrap !== "function") return 0;
-        for (const port of this) wrap(port);
-        return this.length;
+        let seen = 0;
+        let wrapped = 0;
+        for (const port of this) {
+          if (!port || typeof port.postMessage !== "function") continue;
+          seen += 1;
+          if (typeof wrap === "function" && wrap(port) === true && port.postMessage.__plWrapped === true) wrapped += 1;
+        }
+        return { seen, wrapped };
       }`,
       returnByValue: true,
     }, sessionId);
-    return true;
+    if (called.exceptionDetails) throw new Error(cdpFailure(called, "port hook failed"));
+    const stats = called.result?.value;
+    if (!stats || typeof stats.seen !== "number" || typeof stats.wrapped !== "number") {
+      throw new Error("port hook did not report which ports were wrapped");
+    }
+    if (stats.wrapped < stats.seen) {
+      throw new Error(`native port hook wrapped ${stats.wrapped} of ${stats.seen}`);
+    }
+    return stats;
   } finally {
     await conn.send("Runtime.releaseObject", { objectId: prototypeObjectId }, sessionId).catch(() => {});
   }
@@ -674,7 +693,7 @@ try {
 
     await panelAction("#sg-use-helper");
     await waitFor(async () => (await helperPref()) === false, 10000, "Helper 关闭设置已保存");
-    await evalPanel(`(() => {
+    const hooked = await evalPanel(`(() => {
       const runtime = chrome.runtime;
       const helperRequests = [];
       globalThis.__plHelperRequests = helperRequests;
@@ -684,62 +703,81 @@ try {
       };
       globalThis.__plNoteNative = note;
       const wrapPort = (port) => {
-        if (!port || typeof port.postMessage !== "function" || port.postMessage.__plWrapped) return port;
+        if (!port || typeof port.postMessage !== "function") return false;
+        if (port.postMessage.__plWrapped === true) return true;
         const post = port.postMessage;
         const wrapped = function(message) {
           note(message);
           return post.call(this, message);
         };
         wrapped.__plWrapped = true;
-        try { port.postMessage = wrapped; } catch { return port; }
-        return port;
+        try {
+          Object.defineProperty(port, "postMessage", { configurable: true, writable: true, value: wrapped });
+        } catch {
+          try { port.postMessage = wrapped; } catch { return false; }
+        }
+        return port.postMessage === wrapped && port.postMessage.__plWrapped === true;
       };
       globalThis.__plWrapNativePort = wrapPort;
       const { sendMessage, sendNativeMessage, connectNative } = runtime;
-      runtime.sendMessage = function(message, ...args) {
+      const sendWrapped = function(message, ...args) {
         if (message?.type?.startsWith("pl.savedGroups.")) helperRequests.push(message.type);
         return sendMessage.call(this, message, ...args);
       };
+      sendWrapped.__plWrapped = true;
+      runtime.sendMessage = sendWrapped;
+      let nativeWrapped = false;
       if (typeof sendNativeMessage === "function") {
-        runtime.sendNativeMessage = function(host, message, ...args) {
+        const wrappedNative = function(host, message, ...args) {
           note(message);
           return sendNativeMessage.call(this, host, message, ...args);
         };
+        wrappedNative.__plWrapped = true;
+        runtime.sendNativeMessage = wrappedNative;
+        nativeWrapped = runtime.sendNativeMessage.__plWrapped === true;
       }
+      let connectWrapped = false;
+      let probeWrapped = false;
       if (typeof connectNative === "function") {
-        runtime.connectNative = function(host, ...args) {
-          return wrapPort(connectNative.call(this, host, ...args));
+        const wrappedConnect = function(host, ...args) {
+          const port = connectNative.call(this, host, ...args);
+          if (wrapPort(port) !== true) throw new Error("native port postMessage was not hooked");
+          return port;
         };
-        try {
-          const probe = runtime.connectNative("com.pagelens.host");
-          globalThis.__plPortProto = Object.getPrototypeOf(probe);
-          probe.disconnect();
-        } catch {
-          globalThis.__plPortProto = null;
-        }
+        wrappedConnect.__plWrapped = true;
+        runtime.connectNative = wrappedConnect;
+        connectWrapped = runtime.connectNative.__plWrapped === true;
+        const probe = runtime.connectNative("com.pagelens.host");
+        globalThis.__plPortProto = Object.getPrototypeOf(probe);
+        probeWrapped = probe?.postMessage?.__plWrapped === true;
+        probe.disconnect();
       }
-      return true;
+      return { nativeWrapped, connectWrapped, probeWrapped };
     })()`);
-    let sawExistingPorts = false;
-    try {
-      sawExistingPorts = await wrapExistingNativePorts(conn, panelSession);
-    } catch {
-      sawExistingPorts = false;
-    }
-    if (!sawExistingPorts) {
-      await evalPanel(`(() => {
+    assert.equal(hooked.nativeWrapped, true, "sendNativeMessage hook was not installed");
+    assert.equal(hooked.connectWrapped, true, "connectNative hook was not installed");
+    assert.equal(hooked.probeWrapped, true, "native port postMessage hook did not stick");
+    const existingPorts = await wrapExistingNativePorts(conn, panelSession);
+    if (!existingPorts) {
+      const fallback = await evalPanel(`(() => {
         const proto = globalThis.__plPortProto;
         const note = globalThis.__plNoteNative;
-        if (!proto || proto === Object.prototype || typeof proto.postMessage !== "function" || proto.postMessage.__plWrapped || typeof note !== "function") return false;
+        if (!proto || proto === Object.prototype || typeof proto.postMessage !== "function" || typeof note !== "function") return false;
+        if (proto.postMessage.__plWrapped === true) return true;
         const post = proto.postMessage;
         const wrapped = function(message) {
           note(message);
           return post.call(this, message);
         };
         wrapped.__plWrapped = true;
-        proto.postMessage = wrapped;
-        return true;
+        try {
+          Object.defineProperty(proto, "postMessage", { configurable: true, writable: true, value: wrapped });
+        } catch {
+          try { proto.postMessage = wrapped; } catch { return false; }
+        }
+        return proto.postMessage === wrapped && proto.postMessage.__plWrapped === true;
       })()`);
+      assert.equal(fallback, true, "existing native port postMessage was not hooked");
     }
     const manual = await evalPanel(`(async () => {
       globalThis.__plHelperRequests.length = 0;
