@@ -136,6 +136,68 @@ function pidIdentity(pid) {
   }
 }
 
+function localPipeId(fd) {
+  let stdout = "";
+  try {
+    stdout = require("node:child_process").spawnSync(
+      "lsof",
+      ["-nP", "-p", String(process.pid), "-a", "-d", String(fd)],
+      { encoding: "utf8" },
+    ).stdout || "";
+  } catch {
+    return "";
+  }
+  const line = stdout.split("\n").find((row) => row.includes("->"));
+  return line?.match(/0x[0-9a-f]+/i)?.[0]?.toLowerCase() || "";
+}
+
+function pipeHolderPids(children) {
+  if (process.platform === "win32") return [];
+  const localIds = new Set();
+  for (const child of children) {
+    for (const stream of [child?.stdout, child?.stderr]) {
+      const fd = stream?._handle?.fd;
+      if (!Number.isInteger(fd) || fd < 0) continue;
+      const local = localPipeId(fd);
+      if (local) localIds.add(local);
+    }
+  }
+  if (localIds.size === 0) return [];
+  let listed = "";
+  try {
+    // A full process listing overflows the default pipe and drops the peers.
+    // Inherited stdout and stderr are fds 1 and 2, which is enough to find them.
+    listed = require("node:child_process").spawnSync("lsof", ["-nP", "-d", "1,2", "-F", "pn"], {
+      encoding: "utf8",
+      maxBuffer: 8 * 1024 * 1024,
+    }).stdout || "";
+  } catch {
+    return [];
+  }
+  const found = new Set();
+  let pid = 0;
+  for (const line of listed.split("\n")) {
+    if (line.startsWith("p")) {
+      pid = Number(line.slice(1));
+      continue;
+    }
+    if (!line.startsWith("n->")) continue;
+    const id = line.slice(3).trim().toLowerCase();
+    if (localIds.has(id) && Number.isInteger(pid) && pid > 0 && pid !== process.pid) found.add(pid);
+  }
+  return [...found];
+}
+
+function trackPipeHolders(children, deadline) {
+  // A descendant that called setsid is reparented after the shell exits, so
+  // neither pgrep -P nor pgrep -g can see it. It still holds the exec pipe.
+  for (const pid of pipeHolderPids(children)) {
+    if (stubbornPids.has(pid)) continue;
+    stubbornPids.set(pid, { leader: pid, deadline, identity: pidIdentity(pid) });
+    signalPid(pid, "SIGTERM");
+  }
+}
+
 function groupPids(leader) {
   if (process.platform === "win32") return [];
   let stdout = "";
@@ -270,6 +332,7 @@ async function reapExecProcesses({ graceMs = FORCE_KILL_GRACE_MS } = {}) {
   }
   const groupDeadline = Date.now() + graceMs;
   for (const leader of leaders) trackGroup(leader, groupDeadline);
+  trackPipeHolders([...activeExecChildren], groupDeadline);
   if (stubbornPids.size === 0 && leaders.size === 0) return;
   const deadlines = [
     ...[...stubbornPids.values()].map((item) => item.deadline),
@@ -302,6 +365,11 @@ async function reapExecProcesses({ graceMs = FORCE_KILL_GRACE_MS } = {}) {
   for (const leader of leaders) {
     const pids = new Set([...(byLeader.get(leader) || []), ...groupPids(leader)]);
     if (pids.size) signalTree(leader, [...pids], "SIGKILL");
+  }
+  for (const [pid, item] of stubbornPids) {
+    // Pipe holders that left the shell's group are keyed by their own pid.
+    if (!sameProcess(pid, item) || leaders.has(item.leader)) continue;
+    signalTree(pid, [pid], "SIGKILL");
   }
   const killUntil = Date.now() + 500;
   while (Date.now() < killUntil) {

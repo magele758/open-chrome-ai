@@ -47,6 +47,7 @@ export function createNativeRpcTransport({
   const getChrome = () => chromeApi ?? globalThis.chrome;
   // Waiting requests count as in flight even before their first frame is sent.
   const waiting = new Set();
+  const livePorts = new Set();
   let connection;
   let protocolMode = "unknown";
   let idleTimer;
@@ -106,8 +107,12 @@ export function createNativeRpcTransport({
   }
 
   function finish(request, reply) {
+    const state = request.connection;
     release(request);
     request.resolve(reply);
+    // A timed-out multiplex port stays up only for calls already on it.
+    // Once those finish, drop it so the next poll cannot keep a stuck host alive.
+    if (state?.retired && !state.dropped && state.pending.size === 0) dropConnection(state, "stalled");
   }
 
   function forwardOneShot(request, runtime) {
@@ -119,9 +124,14 @@ export function createNativeRpcTransport({
   }
 
   function dropConnection(state, reason, { remote = false, retry = false } = {}) {
-    // Keep legacy lane routing between connections. The next port probes afresh.
-    connection = undefined;
-    clearIdle();
+    if (!state || state.dropped) return;
+    state.dropped = true;
+    livePorts.delete(state);
+    // A retired port can close while a replacement is already current.
+    if (connection === state) {
+      connection = undefined;
+      clearIdle();
+    }
     state.unbind();
     if (!remote) {
       try { state.port.disconnect(); } catch { /* already disconnected */ }
@@ -146,7 +156,7 @@ export function createNativeRpcTransport({
   }
 
   function close(reason = "Native port disconnected") {
-    if (connection) dropConnection(connection, reason);
+    for (const state of [...livePorts]) dropConnection(state, reason);
     const reply = failure(describeNativeError(reason, getChrome()?.runtime?.id));
     for (const request of waiting) finish(request, reply);
   }
@@ -159,11 +169,21 @@ export function createNativeRpcTransport({
     return protocolMode === "serial" && timeoutMs > 30_000;
   }
 
-  function probeOutlives(request) {
-    if (request.deadline === undefined) return false;
-    const active = connection?.pending.values().next().value;
-    if (!active) return false;
-    return active.deadline === undefined || active.deadline > request.deadline;
+  function requeueUnsent(state) {
+    // These calls were accepted on a legacy port but not yet written as the
+    // bare operation. Posting them and then disconnecting reports failure
+    // after the host may already have applied the write.
+    for (const queued of [...state.pending.values()]) {
+      state.pending.delete(queued.callId);
+      queued.connection = undefined;
+      queued.bareQueued = false;
+      queued.sentEnvelope = false;
+      queued.rewritten = false;
+      queued.chunks = undefined;
+      queued.callId = undefined;
+      waiting.add(queued);
+    }
+    state.serialBare = null;
   }
 
   function post(state, request, frame) {
@@ -173,7 +193,7 @@ export function createNativeRpcTransport({
       // has already timed out. Count the frame, not the live request.
       if (frame?.type === "rpc.call") state.handshakePending += 1;
     } catch (error) {
-      if (connection !== state || !state.pending.has(request.callId)) return;
+      if (state.dropped || !state.pending.has(request.callId)) return;
       if (isFatal(error) || /disconnect|has exited|closed port/i.test(errorMessage(error))) {
         dropConnection(state, error, { retry: true });
       } else {
@@ -214,7 +234,7 @@ export function createNativeRpcTransport({
   }
 
   function onReply(state, reply) {
-    if (connection !== state) return;
+    if (state.dropped) return;
     if (reply?.type === "rpc.chunk") {
       if (protocolMode === "serial") return;
       const request = state.pending.get(reply.callId);
@@ -257,8 +277,9 @@ export function createNativeRpcTransport({
         // result of whichever longer call is still bare.
         state.handshakePending -= 1;
         protocolMode = "serial";
-        const enveloped = [...state.pending.values()].find((item) => item.sentEnvelope && !item.rewritten);
-        if (enveloped) {
+        // One unknown op means every outstanding envelope is on a legacy host.
+        // Downgrade them together; the extra handshake replies stay ignored.
+        for (const enveloped of [...state.pending.values()].filter((item) => item.sentEnvelope && !item.rewritten)) {
           enveloped.rewritten = true;
           if (expired(enveloped)) finish(enveloped, failure(timeoutMessage(enveloped.timeoutMs)));
           else if (isLongSerial(enveloped.timeoutMs)) forwardOneShot(enveloped, getChrome()?.runtime);
@@ -294,17 +315,17 @@ export function createNativeRpcTransport({
     const onMessage = reply => onReply(state, reply);
     const onDisconnect = () => {
       const reason = runtime.lastError || "Native port disconnected";
-      if (connection !== state) return;
+      if (state.dropped) return;
       dropConnection(state, reason, { remote: true, retry: true });
       drain();
     };
     const permissions = getChrome()?.permissions?.onRemoved;
     const page = typeof window === "undefined" ? undefined : window;
     const onRemoved = change => {
-      if (connection === state && change?.permissions?.includes("nativeMessaging")) close("permission_revoked");
+      if (!state.dropped && change?.permissions?.includes("nativeMessaging")) close("permission_revoked");
     };
     const onPageHide = () => {
-      if (connection === state) close("pagehide");
+      if (!state.dropped) close("pagehide");
     };
     state.unbind = () => {
       port.onMessage.removeListener?.(onMessage);
@@ -318,8 +339,14 @@ export function createNativeRpcTransport({
     page?.addEventListener?.("pagehide", onPageHide);
     protocolMode = "unknown";
     connection = state;
+    livePorts.add(state);
     connectCount++;
     return state;
+  }
+
+  function usableConnection() {
+    if (connection?.retired || connection?.dropped) connection = undefined;
+    return connection;
   }
 
   function drain() {
@@ -332,20 +359,21 @@ export function createNativeRpcTransport({
           forwardOneShot(request, runtime);
           continue;
         }
-        // A shorter call used to open a second host while the shared port was still
-        // healthy. Keep it on that port so cold start stays one connection, and
-        // the frame is sent before its deadline instead of waiting out the probe.
-        if (connection?.pending.size && protocolMode !== "multiplex") {
-          if (protocolMode === "unknown" && probeOutlives(request) && !expired(request)) {
+        // Cold start stays one connection, but every follower goes out before
+        // the first reply. Same-budget and longer calls used to wait behind
+        // the probe and time out without a frame.
+        const active = usableConnection();
+        if (active?.pending.size && protocolMode !== "multiplex") {
+          if (protocolMode === "unknown" && !expired(request)) {
             waiting.delete(request);
-            request.connection = connection;
+            request.connection = active;
             request.reused = true;
             request.callId = `rpc_${++nextCallId}`;
             request.chunks = undefined;
             request.sentEnvelope = true;
             reuseHits++;
-            connection.pending.set(request.callId, request);
-            post(connection, request, { type: "rpc.call", callId: request.callId, payload: request.message });
+            active.pending.set(request.callId, request);
+            post(active, request, { type: "rpc.call", callId: request.callId, payload: request.message });
           }
           continue;
         }
@@ -353,10 +381,10 @@ export function createNativeRpcTransport({
           finish(request, failure(timeoutMessage(request.timeoutMs)));
           continue;
         }
-        const reused = Boolean(connection);
+        const reused = Boolean(usableConnection());
         let state;
         try {
-          state = connection || open(runtime);
+          state = usableConnection() || open(runtime);
         } catch (error) {
           const reply = failure(describeNativeError(error, runtime.id));
           finish(request, reply);
@@ -403,16 +431,20 @@ export function createNativeRpcTransport({
           if (request.done) return;
           const state = request.connection;
           finish(request, failure(timeoutMessage(ms)));
-          if (state?.serialBare === request) {
+          if (state && !state.dropped && state.serialBare === request && protocolMode === "serial") {
             state.serialBare = null;
-            postNextBare(state);
+            requeueUnsent(state);
           }
           // Before the first reply the port may already carry a longer call.
           // Timing out the short one must not tear that call down with it.
-          // A known serial host still drops the stuck port.
+          // A known serial host still drops the stuck port, without flushing
+          // queued bare writes onto it first.
           const othersInFlight = state?.pending.size > 0;
-          if (state && protocolMode !== "multiplex" && (protocolMode === "serial" || !othersInFlight)) {
+          if (state && !state.dropped && protocolMode !== "multiplex" && (protocolMode === "serial" || !othersInFlight)) {
             dropConnection(state, "timeout");
+          } else if (state && !state.dropped && protocolMode === "multiplex") {
+            state.retired = true;
+            if (state.pending.size === 0) dropConnection(state, "timeout");
           }
           drain();
         }, duration);

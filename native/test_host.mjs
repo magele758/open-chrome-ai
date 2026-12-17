@@ -801,6 +801,66 @@ if (process.platform !== "win32") {
       fs.rmSync(root, { recursive: true, force: true });
     }
   }
+
+  {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "pagelens-reap-"));
+    const pidFile = path.join(root, "child.pid");
+    const marker = path.join(root, "after-close.txt");
+    const childScript = path.join(root, "child.mjs");
+    const parentScript = path.join(root, "parent.mjs");
+    fs.writeFileSync(childScript, [
+      "import fs from 'node:fs';",
+      "process.on('SIGTERM', () => {});",
+      "process.on('SIGHUP', () => {});",
+      "fs.writeFileSync(process.argv[2], String(process.pid));",
+      "setTimeout(() => fs.writeFileSync(process.argv[3], 'wrote-after-close'), 2500);",
+      "setInterval(() => {}, 1000);",
+      "",
+    ].join("\n"));
+    fs.writeFileSync(parentScript, [
+      "import { spawn } from 'node:child_process';",
+      "const child = spawn(process.execPath, [process.argv[2], process.argv[3], process.argv[4]], { detached: true, stdio: 'inherit' });",
+      "child.unref();",
+      "process.exit(0);",
+      "",
+    ].join("\n"));
+    const command = `${JSON.stringify(process.execPath)} ${JSON.stringify(parentScript)} ${JSON.stringify(childScript)} ${JSON.stringify(pidFile)} ${JSON.stringify(marker)}`;
+    const host = createHostMessageHandler({ write: () => {} });
+    let childPid = 0;
+    let settled = false;
+    const pending = host.onMessage({ op: "exec", command, cwd: root, timeoutMs: 20000 }).then((result) => {
+      settled = true;
+      return result;
+    });
+    try {
+      childPid = await waitForPid(pidFile);
+      let ppid = 0;
+      let pgid = 0;
+      const reparented = Date.now() + 4000;
+      while (Date.now() < reparented) {
+        const ps = spawnSync("ps", ["-o", "ppid=,pgid=", "-p", String(childPid)], { encoding: "utf8" });
+        [ppid, pgid] = String(ps.stdout || "").trim().split(/\s+/).map(Number);
+        if (ppid === 1 && pgid === childPid) break;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      assert(ppid === 1, `descendant was not reparented (ppid ${ppid})`);
+      assert(pgid === childPid, `descendant stayed in the shell group (pgid ${pgid})`);
+      assert(!settled, "exec resolved while the reparented descendant still held stdout");
+      await host.close();
+      assert(!alive(childPid), `reparented pid ${childPid} survived host.close()`);
+      await Promise.race([
+        pending,
+        new Promise((_, reject) => setTimeout(() => reject(new Error("exec still running after the new process group was reaped")), 2000)),
+      ]);
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      assert(!fs.existsSync(marker), "descendant wrote output after host.close() returned");
+    } finally {
+      killPid(childPid);
+      if (!childPid && fs.existsSync(pidFile)) killPid(Number(fs.readFileSync(pidFile, "utf8").trim()));
+      await host.close().catch(() => {});
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }
 }
 
 console.log("PASS native-host");

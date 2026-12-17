@@ -230,14 +230,14 @@ await withFakeNative(async ({ ports, oneShots, timers, advance }) => {
   await flushDispatch();
   strict.equal(ports.length, 1, "cold concurrent calls share one port");
   const [port] = ports;
-  strict.equal(port.sent.length, 1, "only one call probes the cold port");
-  strict.deepEqual(port.sent[0].payload, fsStat("/first"));
+  strict.equal(port.sent.length, 3, "same-budget cold calls are sent before the first reply");
+  strict.deepEqual(port.sent.map(({ payload }) => payload), ["/first", "/second", "/third"].map(fsStat));
   closeIdleNativeTransport("inbox_disabled");
   strict.equal(port.disconnectCount, 0, "idle close preserves protocol negotiation");
 
   rpcReply(port, port.sent[0], { ok: true, path: "/first" });
   await flushDispatch();
-  strict.equal(port.sent.length, 3, "multiplex dispatches followers without waiting on their replies");
+  strict.equal(port.sent.length, 3, "multiplex does not open a second port for followers already sent");
   strict.equal(new Set(port.sent.map(({ callId }) => callId)).size, 3);
   strict.deepEqual(port.sent.map(({ payload }) => payload), ["/first", "/second", "/third"].map(fsStat));
   const [, second, third] = port.sent;
@@ -277,10 +277,10 @@ await withFakeNative(async ({ createTransport, ports, oneShots, advance }) => {
   const long = transport.send(fsStat("/legacy-long"), { timeoutMs: 30_001 });
   await flushDispatch();
   const [port] = ports;
-  strict.equal(port.sent.length, 1);
+  strict.equal(port.sent.filter((message) => message.type === "rpc.call").length, 3, "same-budget and longer cold calls share the first port");
   port.onMessage.emit({ ok: false, error: "未知 op：(空)" });
   await flushDispatch();
-  strict.deepEqual(port.sent.slice(1), [fsStat("/legacy-first")], "strip the envelope and keep legacy sends serial");
+  strict.deepEqual(port.sent.filter((message) => message.type !== "rpc.call"), [fsStat("/legacy-first")], "strip the envelope and keep legacy sends serial");
   strict.deepEqual(oneShots, [fsStat("/legacy-long")], "long calls queued during negotiation move to the isolated lane");
   strict.deepEqual(await long, { ok: true, channel: "oneshot" });
   strict.equal(transport.stats().protocolMode, "serial");
@@ -358,12 +358,15 @@ await withFakeNative(async ({ createTransport, ports, advance }) => {
   rpcReply(port, slowCall, { ok: true, path: "late" });
   rpcReply(port, siblingCall, { ok: true, path: "/fast" });
   strict.deepEqual(await sibling, { ok: true, path: "/fast" });
+  strict.equal(port.disconnectCount, 1, "the stalled port closes once its remaining call finishes");
   strict.equal(ports.length, 1);
 
   const refused = transport.send(fsStat("/refused"));
   await flushDispatch();
-  const { callId } = port.sent.at(-1);
-  port.onMessage.emit({ type: "rpc.result", callId, ok: false, code: "NOT_ALLOWED" });
+  strict.equal(ports.length, 2, "a request after a multiplex timeout opens a fresh host");
+  const replacement = ports.at(-1);
+  const { callId } = replacement.sent.at(-1);
+  replacement.onMessage.emit({ type: "rpc.result", callId, ok: false, code: "NOT_ALLOWED" });
   strict.deepEqual(await refused, { ok: false, error: "Native Host 调用失败。", code: "NOT_ALLOWED" });
 });
 
@@ -457,6 +460,88 @@ await withFakeNative(async ({ createTransport, ports, advance }) => {
   strict.equal(bare.at(-1)?.action, "list", "the list is resent bare after the handshake");
   port.onMessage.emit({ ok: true, groups: ["kept"] });
   strict.deepEqual(await list, { ok: true, groups: ["kept"] });
+});
+
+await withFakeNative(async ({ createTransport, ports, oneShots, advance }) => {
+  const transport = createTransport();
+  const long = transport.send(fsStat("/legacy-hold"), { timeoutMs: 40_000 });
+  const list = transport.send({ op: "saved_tab_groups", action: "list" }, { timeoutMs: 1_000 });
+  let writeResult;
+  const write = transport.send({ op: "fs", action: "writeText", path: "/out.txt", text: "x" }, { timeoutMs: 5_000 })
+    .then((result) => { writeResult = result; return result; });
+  await flushDispatch();
+  const [port] = ports;
+  strict.equal(port.sent.filter((message) => message.type === "rpc.call").length, 3);
+  port.onMessage.emit({ ok: false, error: "未知 op：(空)" });
+  await flushDispatch();
+  strict.equal(oneShots.length, 1, "the long call leaves the legacy port");
+  strict.deepEqual(port.sent.filter((message) => message.type !== "rpc.call"), [{ op: "saved_tab_groups", action: "list" }]);
+  advance(1_000);
+  await flushDispatch();
+  strict.deepEqual(await list, { ok: false, error: "Native Host 超时（1s）" });
+  strict.equal(port.disconnectCount, 1, "the active legacy timeout closes the port");
+  strict.deepEqual(
+    port.sent.filter((message) => message.type !== "rpc.call"),
+    [{ op: "saved_tab_groups", action: "list" }],
+    "queued writeText is not delivered to the port that is closing",
+  );
+  strict.equal(writeResult, undefined, "the caller does not fail a write that was not sent");
+  strict.equal(ports.length, 2, "the unsent write is moved to a replacement port");
+  const frame = ports[1].sent.at(-1);
+  strict.equal((frame.payload || frame).action, "writeText");
+  if (frame.type === "rpc.call") rpcReply(ports[1], frame, { ok: true, path: "/out.txt" });
+  else ports[1].onMessage.emit({ ok: true, path: "/out.txt" });
+  strict.deepEqual(await write, { ok: true, path: "/out.txt" });
+  await long;
+});
+
+await withFakeNative(async ({ createTransport, ports, advance }) => {
+  const transport = createTransport();
+  let pingSettled = false;
+  const list = transport.send({ op: "saved_tab_groups", action: "list" }, { timeoutMs: 12_000 });
+  const ping = transport.send({ op: "ping" }, { timeoutMs: 12_000 })
+    .then((result) => { pingSettled = true; return result; });
+  await flushDispatch();
+  const [port] = ports;
+  strict.equal(ports.length, 1);
+  strict.equal(port.sent.length, 2, "a same-budget ping is sent with the slow list");
+  strict.equal(port.sent[1].payload.op, "ping");
+  advance(11_999);
+  strict.equal(pingSettled, false, "the ping must not time out while its frame is already on the port");
+  rpcReply(port, port.sent[1], { ok: true, op: "ping" });
+  strict.deepEqual(await ping, { ok: true, op: "ping" });
+  rpcReply(port, port.sent[0], { ok: true, groups: [] });
+  strict.deepEqual(await list, { ok: true, groups: [] });
+
+  transport.close("reset-cold");
+  const short = transport.send({ op: "ping" }, { timeoutMs: 12_000 });
+  const longer = transport.send({ op: "saved_tab_groups", action: "open", groupId: "g" }, { timeoutMs: 65_000 });
+  await flushDispatch();
+  const opened = ports.at(-1);
+  strict.equal(ports.length, 2);
+  strict.equal(opened.sent.length, 2, "a longer follower is sent on the cold port");
+  strict.equal(opened.sent[1].payload.action, "open");
+  rpcReply(opened, opened.sent[0], { ok: true, op: "ping" });
+  rpcReply(opened, opened.sent[1], { ok: true, opened: true });
+  strict.deepEqual(await short, { ok: true, op: "ping" });
+  strict.deepEqual(await longer, { ok: true, opened: true });
+});
+
+await withFakeNative(async ({ createTransport, ports, advance }) => {
+  const transport = createTransport();
+  const port = await warmPort(transport, ports);
+  const results = [];
+  for (let i = 0; i < 12; i += 1) {
+    const pending = transport.send(fsStat(`/stuck-${i}`), { timeoutMs: 6_000 });
+    await flushDispatch();
+    advance(6_000);
+    results.push(await pending);
+    await flushDispatch();
+  }
+  strict.equal(results.every((result) => result.ok === false), true);
+  strict.equal(new Set(results.map((result) => result.error)).size, 1);
+  strict.equal(ports.length, 12, "stalled multiplex polls must not keep reusing one port");
+  strict.equal(transport.stats().connected, false);
 });
 
 await withFakeNative(async ({ createTransport, ports, advance }) => {
