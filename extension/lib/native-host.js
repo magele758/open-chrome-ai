@@ -189,6 +189,25 @@ export function createNativeRpcTransport({
     return out;
   }
 
+  function postNextBare(state) {
+    if (state.serialBare) return;
+    const next = [...state.pending.values()].find((item) => item.bareQueued);
+    if (!next) return;
+    next.bareQueued = false;
+    if (expired(next)) {
+      finish(next, failure(timeoutMessage(next.timeoutMs)));
+      postNextBare(state);
+      return;
+    }
+    if (isLongSerial(next.timeoutMs)) {
+      forwardOneShot(next, getChrome()?.runtime);
+      postNextBare(state);
+      return;
+    }
+    state.serialBare = next;
+    post(state, next, next.message);
+  }
+
   function onReply(state, reply) {
     if (connection !== state) return;
     if (reply?.type === "rpc.chunk") {
@@ -226,17 +245,29 @@ export function createNativeRpcTransport({
       }
     } else {
       if (protocolMode === "multiplex" || (protocolMode === "unknown" && reply?.type)) return;
-      const pendingRequests = [...state.pending.values()];
-      const request = pendingRequests.find((item) => item.sentEnvelope && !item.rewritten) || pendingRequests[0];
-      if (!request) return;
       const unknownOp = reply?.ok === false && /未知 op|unknown op/i.test(reply.error || "");
-      if (unknownOp && (protocolMode === "unknown" || (request.sentEnvelope && !request.rewritten))) {
+      const enveloped = [...state.pending.values()].find((item) => item.sentEnvelope && !item.rewritten);
+      if (unknownOp && enveloped) {
+        // A legacy host has no call id. Resending every bare request at once
+        // lets a fast ping reply satisfy the list call, and the reverse.
         protocolMode = "serial";
-        request.rewritten = true;
-        if (expired(request)) finish(request, failure(timeoutMessage(request.timeoutMs)));
-        else if (isLongSerial(request.timeoutMs)) forwardOneShot(request, getChrome()?.runtime);
-        else post(state, request, request.message);
+        enveloped.rewritten = true;
+        if (expired(enveloped)) finish(enveloped, failure(timeoutMessage(enveloped.timeoutMs)));
+        else if (isLongSerial(enveloped.timeoutMs)) forwardOneShot(enveloped, getChrome()?.runtime);
+        else if (state.serialBare) enveloped.bareQueued = true;
+        else {
+          state.serialBare = enveloped;
+          post(state, enveloped, enveloped.message);
+        }
+        if (!state.serialBare) postNextBare(state);
+      } else if (state.serialBare) {
+        const request = state.serialBare;
+        state.serialBare = null;
+        finish(request, hostReply(reply));
+        postNextBare(state);
       } else {
+        const request = state.pending.values().next().value;
+        if (!request) return;
         finish(request, hostReply(reply));
       }
     }
@@ -361,7 +392,17 @@ export function createNativeRpcTransport({
           if (request.done) return;
           const state = request.connection;
           finish(request, failure(timeoutMessage(ms)));
-          if (state && protocolMode !== "multiplex") dropConnection(state, "timeout");
+          if (state?.serialBare === request) {
+            state.serialBare = null;
+            postNextBare(state);
+          }
+          // Before the first reply the port may already carry a longer call.
+          // Timing out the short one must not tear that call down with it.
+          // A known serial host still drops the stuck port.
+          const othersInFlight = state?.pending.size > 0;
+          if (state && protocolMode !== "multiplex" && (protocolMode === "serial" || !othersInFlight)) {
+            dropConnection(state, "timeout");
+          }
           drain();
         }, duration);
       }

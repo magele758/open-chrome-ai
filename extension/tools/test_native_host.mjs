@@ -417,6 +417,41 @@ await withFakeNative(async ({ createTransport, ports, oneShots }) => {
   strict.deepEqual(await logged, { ok: true, appended: true });
 });
 
+await withFakeNative(async ({ createTransport, ports, advance }) => {
+  const transport = createTransport();
+  const list = transport.send({ op: "saved_tab_groups", action: "list" }, { timeoutMs: 20_000 });
+  const ping = transport.send({ op: "ping" }, { timeoutMs: 12_000 });
+  await flushDispatch();
+  const [port] = ports;
+  strict.equal(port.sent.length, 2, "different budgets share the cold port");
+  port.onMessage.emit({ ok: false, error: "未知 op：(空)" });
+  port.onMessage.emit({ ok: false, error: "未知 op：(空)" });
+  await flushDispatch();
+  const bare = port.sent.filter((message) => message.type !== "rpc.call");
+  strict.equal(bare.length, 1, "legacy bare resends stay serial");
+  strict.equal(bare[0].action, "list");
+  port.onMessage.emit({ ok: true, groups: ["kept"] });
+  await flushDispatch();
+  strict.equal(port.sent.filter((message) => message.type !== "rpc.call").at(-1).op, "ping");
+  port.onMessage.emit({ ok: true, op: "ping", version: "old" });
+  strict.deepEqual(await list, { ok: true, groups: ["kept"] });
+  strict.deepEqual(await ping, { ok: true, op: "ping", version: "old" });
+});
+
+await withFakeNative(async ({ createTransport, ports, advance }) => {
+  const transport = createTransport();
+  const logged = transport.send({ op: "events.append", entries: [1] }, { timeoutMs: 20_000 });
+  const listed = transport.send({ op: "fs", action: "readdir", root: "/inbox", rel: "" }, { timeoutMs: 12_000 });
+  await flushDispatch();
+  const [port] = ports;
+  strict.equal(port.sent.length, 2);
+  advance(12_000);
+  strict.deepEqual(await listed, { ok: false, error: "Native Host 超时（12s）" });
+  strict.equal(port.disconnectCount, 0, "a short timeout before the first reply keeps the longer call's port");
+  rpcReply(port, port.sent[0], { ok: true, appended: true });
+  strict.deepEqual(await logged, { ok: true, appended: true });
+});
+
 await withFakeNative(async ({ createTransport, ports, oneShots }) => {
   const transport = createTransport();
   const cold = transport.send({ op: "ping" });

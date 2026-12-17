@@ -2,6 +2,7 @@ import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { PassThrough } from "node:stream";
 import { fileURLToPath } from "node:url";
 import {
   DEFAULT_TIMEOUT_MS,
@@ -10,6 +11,7 @@ import {
   execCommand,
   handleFs,
   handleRequest,
+  attachStdio,
   createHostMessageHandler,
   emitRpcResult,
   setBeforeExecSpawn,
@@ -38,6 +40,30 @@ function assert(cond, msg) {
   } finally {
     for (const file of files) fs.rmSync(file, { force: true });
   }
+}
+
+{
+  const written = [];
+  let exitCode = null;
+  const stdin = new PassThrough();
+  const registry = {
+    async call() {
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      return { defaultHub: "opc-os" };
+    },
+  };
+  attachStdio(stdin, (message) => written.push(message), {
+    hubRegistry: registry,
+    exit: (code) => { exitCode = code; },
+  });
+  stdin.write(encodeMessage({ op: "hub", method: "config.get", profileMarker: "eof-delay" }));
+  stdin.end();
+  const deadline = Date.now() + 3000;
+  while (exitCode == null && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert(exitCode === 0, `delayed hub config.get exit ${exitCode}`);
+  assert(written.some((frame) => frame.op === "hub" && frame.ok === true && frame.result?.defaultHub === "opc-os"), "EOF dropped the in-flight hub reply");
 }
 
 const ping = await handleRequest({ op: "ping" });
@@ -519,6 +545,56 @@ if (process.platform !== "win32") {
       ]);
     } finally {
       killPid(childPid);
+      await host.close().catch(() => {});
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "pagelens-reap-"));
+    const parentFile = path.join(root, "parent.pid");
+    const childFile = path.join(root, "spawned.pid");
+    const childScript = path.join(root, "spawned.mjs");
+    const parentScript = path.join(root, "parent.mjs");
+    fs.writeFileSync(childScript, [
+      "import fs from 'node:fs';",
+      "process.on('SIGTERM', () => {});",
+      "process.on('SIGHUP', () => {});",
+      "fs.writeFileSync(process.argv[2], String(process.pid));",
+      "setInterval(() => {}, 1000);",
+      "",
+    ].join("\n"));
+    fs.writeFileSync(parentScript, [
+      "import { spawn } from 'node:child_process';",
+      "import fs from 'node:fs';",
+      "fs.writeFileSync(process.argv[2], String(process.pid));",
+      "process.on('SIGTERM', () => {",
+      "  const child = spawn(process.execPath, [process.argv[4], process.argv[3]], { stdio: 'ignore' });",
+      "  child.unref();",
+      "  setTimeout(() => process.exit(0), 40);",
+      "});",
+      "setInterval(() => {}, 1000);",
+      "",
+    ].join("\n"));
+    const command = `${JSON.stringify(process.execPath)} ${JSON.stringify(parentScript)} ${JSON.stringify(parentFile)} ${JSON.stringify(childFile)} ${JSON.stringify(childScript)}`;
+    const host = createHostMessageHandler({ write: () => {} });
+    let parentPid = 0;
+    let childPid = 0;
+    const pending = host.onMessage({ op: "exec", command, cwd: root, timeoutMs: 20000 });
+    try {
+      parentPid = await waitForPid(parentFile);
+      await host.close();
+      assert(fs.existsSync(childFile), "SIGTERM handler did not start a same-group child");
+      childPid = Number(fs.readFileSync(childFile, "utf8").trim());
+      assert(!alive(childPid), `pid ${childPid} started from SIGTERM survived host.close()`);
+      await Promise.race([
+        pending,
+        new Promise((_, reject) => setTimeout(() => reject(new Error("exec still running after SIGTERM replacement was reaped")), 2000)),
+      ]);
+    } finally {
+      killPid(parentPid);
+      killPid(childPid);
+      if (!childPid && fs.existsSync(childFile)) killPid(Number(fs.readFileSync(childFile, "utf8").trim()));
       await host.close().catch(() => {});
       fs.rmSync(root, { recursive: true, force: true });
     }

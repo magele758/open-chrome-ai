@@ -220,38 +220,60 @@ function beginTerminate(child, graceMs = FORCE_KILL_GRACE_MS) {
   timer.unref?.();
 }
 
+function trackGroup(leader, deadline) {
+  for (const pid of groupPids(leader)) {
+    if (stubbornPids.has(pid)) continue;
+    stubbornPids.set(pid, { leader, deadline, identity: pidIdentity(pid) });
+  }
+}
+
 async function reapExecProcesses({ graceMs = FORCE_KILL_GRACE_MS } = {}) {
   const cap = Date.now() + graceMs;
   for (const item of stubbornPids.values()) {
     if (item.deadline > cap) item.deadline = cap;
   }
-  for (const child of [...activeExecChildren]) beginTerminate(child, graceMs);
-  const watched = [...stubbornPids.entries()];
-  if (!watched.length) return;
-  const until = Math.max(...watched.map(([, item]) => item.deadline));
+  const leaders = new Set();
+  for (const child of [...activeExecChildren]) {
+    if (Number.isInteger(child?.pid) && child.pid > 0) leaders.add(child.pid);
+    beginTerminate(child, graceMs);
+  }
+  const groupDeadline = Date.now() + graceMs;
+  for (const leader of leaders) trackGroup(leader, groupDeadline);
+  if (stubbornPids.size === 0 && leaders.size === 0) return;
+  const deadlines = [...stubbornPids.values()].map((item) => item.deadline);
+  const until = deadlines.length ? Math.max(groupDeadline, ...deadlines) : groupDeadline;
+  const groupClear = () => {
+    for (const leader of leaders) trackGroup(leader, until);
+    return [...stubbornPids.keys()].every((pid) => !alivePid(pid));
+  };
   while (Date.now() < until) {
-    if (watched.every(([pid]) => !alivePid(pid))) {
-      for (const [pid] of watched) stubbornPids.delete(pid);
+    // A SIGTERM handler can fork a new group member and exit. The pre-signal
+    // snapshot is then all dead, but the new pid must still be waited on.
+    if (groupClear() && groupClear()) {
+      stubbornPids.clear();
       return;
     }
     await new Promise((resolve) => setTimeout(resolve, 40));
   }
+  for (const leader of leaders) trackGroup(leader, until);
   const byLeader = new Map();
-  for (const [pid, item] of watched) {
-    if (!sameProcess(pid, item)) {
-      stubbornPids.delete(pid);
-      continue;
-    }
+  for (const [pid, item] of stubbornPids) {
+    if (!sameProcess(pid, item)) continue;
     if (!byLeader.has(item.leader)) byLeader.set(item.leader, []);
     byLeader.get(item.leader).push(pid);
   }
-  for (const [leader, pids] of byLeader) signalTree(leader, pids, "SIGKILL");
+  for (const leader of leaders) {
+    const pids = new Set([...(byLeader.get(leader) || []), ...groupPids(leader)]);
+    if (pids.size) signalTree(leader, [...pids], "SIGKILL");
+  }
   const killUntil = Date.now() + 500;
   while (Date.now() < killUntil) {
-    if (watched.every(([pid]) => !alivePid(pid))) break;
+    const still = [...leaders].some((leader) => groupPids(leader).some((pid) => alivePid(pid)))
+      || [...stubbornPids.keys()].some((pid) => alivePid(pid));
+    if (!still) break;
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
-  for (const [pid] of watched) stubbornPids.delete(pid);
+  stubbornPids.clear();
 }
 
 function releaseExecSetup() {
@@ -1801,13 +1823,20 @@ export function attachStdio(
   const host = createHostMessageHandler({ write: stdoutWrite, log, hubRegistry, payloadStore, binResolver, tasksDir });
   let buf = Buffer.alloc(0);
   let finishing = false;
+  const inFlight = new Set();
   const finish = (code) => {
     if (finishing) return;
     finishing = true;
-    // Chrome force-kills the host about 2s after stdin closes. Waiting for an
-    // in-flight command used the whole window before SIGKILL could run.
+    // Chrome force-kills the host about 2s after the port closes, so child
+    // cleanup starts immediately. Calls already read from stdin still get to
+    // write their reply; a hung one cannot hold the process open past that window.
     log("stdio shutdown");
-    host.close().catch(() => {}).finally(() => exit(code));
+    const replies = Promise.race([
+      Promise.allSettled([...inFlight]),
+      new Promise((resolve) => setTimeout(resolve, 1500)),
+    ]);
+    const closed = host.close().catch(() => {});
+    Promise.all([replies, closed]).finally(() => exit(code));
   };
   if (stdoutWrite === writeReply) {
     process.stdout.on("error", (err) => {
@@ -1836,7 +1865,9 @@ export function attachStdio(
       if (!parsed) break;
       buf = parsed.rest;
       if (finishing) return;
-      Promise.resolve(host.onMessage(parsed.msg)).catch(() => {});
+      const task = Promise.resolve(host.onMessage(parsed.msg));
+      inFlight.add(task);
+      task.finally(() => inFlight.delete(task)).catch(() => {});
     }
   });
   stdin.on("end", () => finish(0));
