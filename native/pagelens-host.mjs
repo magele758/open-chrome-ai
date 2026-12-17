@@ -15,6 +15,8 @@ import { appendEventBatch } from "./event-log.mjs";
 const require = createRequire(import.meta.url);
 const MAX_NATIVE_FRAME_BYTES = 1024 * 1024;
 
+const activeExecChildren = new Set();
+
 export const HOST_NAME = "com.pagelens.host";
 export const HOST_VERSION = "1.4.0";
 export const DEFAULT_TIMEOUT_MS = 60_000;
@@ -103,6 +105,9 @@ export async function execCommand({ command, cwd, timeoutMs } = {}) {
       env: process.env,
       stdio: ["ignore", "pipe", "pipe"],
     });
+    activeExecChildren.add(child);
+    child.once("close", () => activeExecChildren.delete(child));
+    child.once("error", () => activeExecChildren.delete(child));
 
     const finish = (extra) => {
       if (settled) return;
@@ -694,7 +699,7 @@ export async function handleRequest(req, { pickDirectory, hubRegistry } = {}) {
       op: "ping",
       name: HOST_NAME,
       version: HOST_VERSION,
-      capabilities: { fsCreateOnly: true },
+      capabilities: { fsCreateOnly: true, rpcMultiplex: true },
       shell: process.env.SHELL || "",
       platform: process.platform,
       repoRoot: path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."),
@@ -1392,6 +1397,26 @@ export function createHostMessageHandler({
         }
         return;
       }
+      if (msg?.type === "rpc.call") {
+        if (typeof msg.callId !== "string" || !msg.callId || !msg.payload || typeof msg.payload !== "object") {
+          safeWrite({ type: "rpc.result", callId: msg.callId ?? null, ok: false, error: "Invalid rpc.call frame" });
+          return;
+        }
+        try {
+          const opts = msg.payload.op === "hub" ? { hubRegistry: await getHubRegistry() } : {};
+          const result = await handleRequest(msg.payload, opts);
+          safeWrite({ type: "rpc.result", callId: msg.callId, ok: true, result });
+        } catch (err) {
+          safeWrite({
+            type: "rpc.result",
+            callId: msg.callId,
+            ok: false,
+            error: err?.message || String(err),
+            ...(err?.code ? { code: err.code } : {}),
+          });
+        }
+        return;
+      }
       if (typeof msg?.type === "string" && msg.type.startsWith("bridge.")) {
         if (msg.type === "bridge.result") {
           const bytes = Buffer.byteLength(JSON.stringify(msg), "utf8");
@@ -1431,6 +1456,9 @@ export function createHostMessageHandler({
     async close() {
       closed = true;
       draft?.close();
+      for (const child of activeExecChildren) {
+        try { child.kill("SIGTERM"); } catch { /* ignore */ }
+      }
       pendingRead?.reject(Error("Native port closed"));
       await loadingRegistry?.catch(() => {});
       if (registryInstance) {
