@@ -8,6 +8,7 @@
  */
 
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
@@ -1466,6 +1467,66 @@ try {
     assert.equal(probed, 1);
     assert.equal(discovered, 1);
     assert.equal(ran.hubs[0].discoveredTargets, 1);
+  });
+
+  await test("herdr child that exits immediately isolates stdin EPIPE and the next delegate respawns", async () => {
+    const crashes = [];
+    const onCrash = (err) => crashes.push(err);
+    process.on("uncaughtException", onCrash);
+    const children = [];
+    let dieFast = true;
+    const server = `
+      let buf = "";
+      process.stdin.setEncoding("utf8");
+      process.stdin.on("data", (chunk) => {
+        buf += chunk;
+        let nl;
+        while ((nl = buf.indexOf("\\n")) !== -1) {
+          const line = buf.slice(0, nl);
+          buf = buf.slice(nl + 1);
+          if (!line.trim()) continue;
+          const msg = JSON.parse(line);
+          let result = {};
+          if (msg.method === "hello") result = { version: "0.0.0", generation: 1 };
+          else if (msg.method === "terminal.list") result = { terminals: [] };
+          else if (msg.method === "templates.list") result = { templates: [] };
+          else if (msg.method === "machine.list") result = { machines: [] };
+          process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result }) + "\\n");
+        }
+      });
+    `;
+    let spawns = 0;
+    const adapter = createHerdrAdapter({
+      bins: { hc: process.execPath },
+      spawnImpl: () => {
+        spawns += 1;
+        const child = dieFast
+          ? spawn(process.execPath, ["-e", "process.exit(0)"], { stdio: ["pipe", "pipe", "pipe"] })
+          : spawn(process.execPath, ["-e", server], { stdio: ["pipe", "pipe", "pipe"] });
+        children.push(child);
+        return child;
+      },
+    });
+    try {
+      await assert.rejects(() => adapter.discover({}), (err) => err?.code === "HUB_UNAVAILABLE");
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      assert.equal(crashes.length, 0, crashes.map((err) => err?.code || err?.message).join(","));
+      assert.ok(spawns >= 1);
+      const failedSpawns = spawns;
+      dieFast = false;
+      const found = await adapter.discover({});
+      assert.ok(Array.isArray(found));
+      assert.ok(spawns > failedSpawns, "failed runner is rebuilt on the next delegate");
+      assert.equal(crashes.length, 0);
+    } finally {
+      adapter.close();
+      for (const child of children) {
+        try { child.kill(); } catch { /* already exited */ }
+      }
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      process.off("uncaughtException", onCrash);
+      if (crashes.length) throw crashes[0];
+    }
   });
 } finally {
   fs.rmSync(tmpRoot, { recursive: true, force: true });

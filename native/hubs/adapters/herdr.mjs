@@ -19,6 +19,7 @@ import { execFile, spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { guardSubprocessPipes, isBrokenPipe } from "../child-stdio.mjs";
 
 export const HERDR_ID = "herdr";
 export const HERDR_OWNER_LABEL_KEY = "pagelens.owner";
@@ -417,12 +418,20 @@ function mapRpcError(rpcErr, method) {
 /**
  * Single `hc connect` newline-delimited JSON-RPC 2.0 connection.
  */
+function pipeReason(err) {
+  if (isBrokenPipe(err)) return `stdin ${err.code || "EPIPE"}`;
+  return err?.message || "subprocess pipe error";
+}
+
 function createHcRpcConnection({ hcBin, spawnImpl, env, role, onNotification, onClose }) {
   let child = null;
   let nextId = 1;
   let buffer = "";
   let helloResult = null;
   let closed = false;
+  let opening = null;
+  let runnerFailed = false;
+  let runnerFailure = "";
   const pending = new Map();
 
   function rejectAll(err) {
@@ -463,18 +472,47 @@ function createHcRpcConnection({ hcBin, spawnImpl, env, role, onNotification, on
     }
   }
 
-  async function open() {
-    if (child && !closed) return helloResult;
-    closed = false;
-    buffer = "";
+  function failRunner(spawned, reason) {
+    if (spawned && child !== spawned) return false;
+    if (!child && closed) return false;
+    const errMsg = String(reason || runnerFailure || `hc connect (${role}) closed`);
+    closed = true;
+    runnerFailed = true;
+    runnerFailure = errMsg;
+    rejectAll(
+      createHubError("HUB_UNAVAILABLE", errMsg, {
+        retryable: true,
+        hint: "请检查 herdr-core (hc) 是否正在运行",
+      }),
+    );
+    child = null;
+    helloResult = null;
+    if (typeof onClose === "function") {
+      try {
+        onClose(errMsg);
+      } catch {
+        // A broken runner must not take down the next delegate.
+      }
+    }
+    return true;
+  }
 
-    child = spawnImpl(hcBin, ["connect"], {
+  async function openFresh() {
+    closed = false;
+    runnerFailed = false;
+    runnerFailure = "";
+    buffer = "";
+    const spawned = spawnImpl(hcBin, ["connect"], {
       stdio: ["pipe", "pipe", "pipe"],
       env,
     });
-
+    child = spawned;
     const stderrChunks = [];
-    child.stdout?.on("data", (chunk) => {
+    guardSubprocessPipes(spawned, (err) => {
+      failRunner(spawned, pipeReason(err));
+    });
+    spawned.stdout?.on("data", (chunk) => {
+      if (child !== spawned) return;
       buffer += chunk.toString("utf8");
       let nl = buffer.indexOf("\n");
       while (nl !== -1) {
@@ -484,39 +522,35 @@ function createHcRpcConnection({ hcBin, spawnImpl, env, role, onNotification, on
         nl = buffer.indexOf("\n");
       }
     });
-    child.stderr?.on("data", (chunk) => {
+    spawned.stderr?.on("data", (chunk) => {
       stderrChunks.push(chunk.toString("utf8"));
       if (stderrChunks.length > 20) stderrChunks.shift();
     });
-
-    const onTermination = (reason) => {
-      if (closed) return;
-      closed = true;
-      const errMsg = reason || stderrChunks.join("").trim() || `hc connect (${role}) closed`;
-      rejectAll(
-        createHubError("HUB_UNAVAILABLE", errMsg, {
-          retryable: true,
-          hint: "请检查 herdr-core (hc) 是否正在运行",
-        }),
-      );
-      child = null;
-      helloResult = null;
-      if (typeof onClose === "function") onClose(errMsg);
-    };
-
-    child.on?.("error", (err) => onTermination(err?.message || "hc connect spawn failed"));
-    child.on?.("exit", (code, sig) =>
-      onTermination(`hc connect (${role}) exited (${sig || code})`),
-    );
-
+    spawned.on?.("error", (err) => failRunner(spawned, err?.message || "hc connect spawn failed"));
+    spawned.on?.("exit", (code, sig) => {
+      const stderr = stderrChunks.join("").trim();
+      failRunner(spawned, stderr || `hc connect (${role}) exited (${sig || code})`);
+    });
     helloResult = await rawCall("hello", { generation: 1, client: `pagelens-${role}` }, 5_000);
     return helloResult;
   }
 
+  async function open() {
+    if (child && !closed) return helloResult;
+    if (opening) return opening;
+    opening = openFresh().finally(() => {
+      opening = null;
+    });
+    return opening;
+  }
+
   function rawCall(method, params = {}, timeoutMs = HERDR_DEFAULT_RPC_TIMEOUT_MS) {
-    if (!child || closed || !child.stdin) {
+    const spawned = child;
+    const stdinClosed = !spawned?.stdin || spawned.stdin.destroyed || spawned.stdin.writableEnded;
+    if (!spawned || closed || stdinClosed) {
+      failRunner(spawned, `hc connect (${role}) is not connected`);
       return Promise.reject(
-        createHubError("HUB_UNAVAILABLE", `hc connect (${role}) is not connected`, {
+        createHubError("HUB_UNAVAILABLE", runnerFailure || `hc connect (${role}) is not connected`, {
           retryable: true,
         }),
       );
@@ -535,15 +569,19 @@ function createHcRpcConnection({ hcBin, spawnImpl, env, role, onNotification, on
       pending.set(id, { resolve, reject, timer, method });
       try {
         const frame = JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n";
-        child.stdin.write(frame);
+        spawned.stdin.write(frame, (err) => {
+          if (err) failRunner(spawned, pipeReason(err));
+        });
       } catch (err) {
-        clearTimeout(timer);
-        pending.delete(id);
-        reject(
-          createHubError("HUB_UNAVAILABLE", `Failed to write Herdr RPC ${method}: ${err?.message}`, {
-            retryable: true,
-          }),
-        );
+        if (!failRunner(spawned, pipeReason(err))) {
+          clearTimeout(timer);
+          pending.delete(id);
+          reject(
+            createHubError("HUB_UNAVAILABLE", `Failed to write Herdr RPC ${method}: ${err?.message}`, {
+              retryable: true,
+            }),
+          );
+        }
       }
     });
   }
@@ -554,18 +592,27 @@ function createHcRpcConnection({ hcBin, spawnImpl, env, role, onNotification, on
   }
 
   function close() {
+    const spawned = child;
     closed = true;
-    rejectAll(createHubError("HUB_UNAVAILABLE", `hc connect (${role}) closed`));
-    if (child) {
-      try {
-        child.stdin?.end();
-      } catch {}
-      try {
-        child.kill?.();
-      } catch {}
-      child = null;
-    }
+    runnerFailed = false;
+    runnerFailure = "";
+    child = null;
     helloResult = null;
+    rejectAll(createHubError("HUB_UNAVAILABLE", `hc connect (${role}) closed`));
+    if (spawned) {
+      try {
+        spawned.stdin?.end();
+      } catch (err) {
+        if (!isBrokenPipe(err)) {
+          // Closing a runner that already exited is not a host failure.
+        }
+      }
+      try {
+        spawned.kill?.();
+      } catch {
+        // The child is already gone.
+      }
+    }
   }
 
   return {
@@ -577,6 +624,9 @@ function createHcRpcConnection({ hcBin, spawnImpl, env, role, onNotification, on
     },
     get isOpen() {
       return Boolean(child && !closed);
+    },
+    get runnerFailed() {
+      return runnerFailed;
     },
   };
 }

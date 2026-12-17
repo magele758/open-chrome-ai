@@ -67,7 +67,7 @@ import { buildJevRequest, formatSnapshot, interpretJevAnswers, mergeFrameSnapsho
 import { findSkill } from "./skills.js";
 import { ensureSkillBody } from "../skill-folder.js";
 import { execNativeShell, formatExecResult, nativeFs } from "../native-host.js";
-import { ensureToolPermissions, requireHostUrl, requireOptionalFeature } from "../optional-permissions.js";
+import { ensureToolPermissions, permissionRequiredText, requireHostUrl, requireOptionalFeature } from "../optional-permissions.js";
 import { aliasAgentPath, isAllowedAgentReadName, isBlockedAgentRoot } from "./fs-policy.js";
 import { isShellCommandWhitelisted, shellPolicyBlock } from "./shell-policy.js";
 import { debugLog } from "../debug-log.js";
@@ -1390,7 +1390,7 @@ export function createAgentTools(ctx) {
       }),
       async execute(args) {
         const denied = await requireOptionalFeature("history");
-        if (denied) return denied;
+        if (denied) return permissionRequiredText("history", denied);
         if (!chrome.history?.search) return "当前未授权 history。";
         const query = String(args?.query ?? "");
         const hostPrefix = normalizeHostPrefix(args?.hostPrefix);

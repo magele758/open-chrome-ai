@@ -4,7 +4,7 @@
  */
 
 import { isHttpUrl, toToolText } from "../chrome.js";
-import { requireOptionalFeature } from "../optional-permissions.js";
+import { permissionRequiredResult, requireOptionalFeature } from "../optional-permissions.js";
 
 const SAME_SITE = new Set(["no_restriction", "lax", "strict", "unspecified"]);
 const MAX_COOKIES = 40;
@@ -18,9 +18,14 @@ function obj(properties, required = []) {
  * 取 chrome.cookies。cookies 是可选权限：第一次用到时申请，chrome.cookies 要在授权后才出现，所以每次现取。
  * 返回 { cookies } 或 { error }。
  */
+function renderAccessError(error) {
+  if (!error) return "";
+  return typeof error === "string" ? error : toToolText(error);
+}
+
 export async function acquireCookiesApi(api = globalThis.chrome, deps = {}) {
   const denied = await requireOptionalFeature("cookies", deps);
-  if (denied) return { error: denied };
+  if (denied) return { error: permissionRequiredResult("cookies", denied) };
   const cookies = api?.cookies;
   if (cookies && (typeof cookies.getAll === "function" || typeof cookies.set === "function" || typeof cookies.remove === "function")) {
     return { cookies };
@@ -66,7 +71,7 @@ export function createCookieTools(_ctx, { api = globalThis.chrome } = {}) {
       ),
       async execute(args) {
         const { cookies, error } = await acquireCookiesApi(api);
-        if (error) return error;
+        if (error) return renderAccessError(error);
         if (!cookies.getAll) return missingCookies();
         const parsed = httpUrl(args);
         if (parsed.error) return parsed.error;
@@ -100,7 +105,7 @@ export function createCookieTools(_ctx, { api = globalThis.chrome } = {}) {
       ),
       async execute(args) {
         const { cookies, error } = await acquireCookiesApi(api);
-        if (error) return error;
+        if (error) return renderAccessError(error);
         if (!cookies.set) return missingCookies();
         const parsed = httpUrl(args);
         if (parsed.error) return parsed.error;
@@ -131,7 +136,7 @@ export function createCookieTools(_ctx, { api = globalThis.chrome } = {}) {
       parameters: obj({ url: { type: "string" }, name: { type: "string" } }, ["url", "name"]),
       async execute(args) {
         const { cookies, error } = await acquireCookiesApi(api);
-        if (error) return error;
+        if (error) return renderAccessError(error);
         if (!cookies.remove) return missingCookies();
         const parsed = httpUrl(args);
         if (parsed.error) return parsed.error;

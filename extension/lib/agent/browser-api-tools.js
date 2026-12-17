@@ -1,7 +1,7 @@
 /** 下载、整页存档、最近关闭的标签、默认搜索引擎：对应 downloads / pageCapture / sessions / search 权限。 */
 
 import { isHttpUrl, restrictedUrl, toToolText } from "../chrome.js";
-import { ensureToolPermissions, requireHostUrl } from "../optional-permissions.js";
+import { ensureToolPermissions, permissionRequiredText, requireHostUrl } from "../optional-permissions.js";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -118,7 +118,7 @@ export function createBrowserApiTools(ctx, { resolveTabId, api = globalThis.chro
       ),
       async execute(args, hooks = {}) {
         const denied = await ensureToolPermissions(["downloads"]);
-        if (denied) return denied;
+        if (denied) return permissionRequiredText("downloads", denied);
         if (!api.downloads?.download) return missing("downloads");
         const url = String(args?.url || "");
         if (!isHttpUrl(url)) return "只能下载 http(s) 链接。";

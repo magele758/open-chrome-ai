@@ -126,7 +126,7 @@ document.head.append(css);
 | `getSettings()` | `() => state.settings` | 只交给 `brief-planner.js`。Temu 运营面板的参数对象带了 `getSettings`，但 `bindTemuSellerOperationsPanel` 没有解构它；Suno 需要解构。不要把设置整份写入下载文件。 |
 | `downloadText(filename, text, mime)` | `extension/sidepanel/session.js` | 无返回值。用 Blob + `<a download>`。JSON 用 `application/json`，文本提示用 `text/plain`。文件名固定前缀 `suno-music-`。 |
 | `onBack()` | `() => openCatalog()` | 仅在空闲时调用。Shopee 在 `working` 时直接 return；Temu 先 abort 再回调。Suno 采用 Temu：先停再回到目录。 |
-| `requireHostUrl(url, deps)` | 面板自己 import `extension/lib/optional-permissions.js`，不要由 app 注入 | 在 `navigator.userActivation.isActive` 时带 `{ userGesture: true, force: true }` 申请主机（Temu `read()` 的写法）。运行中再次进入页面时带 `{ tabId, userGesture: true }`。返回 `""` 表示已有权限；非空字符串是拒绝原因，应当作失败展示。不要改 `manifest.json`：`test_optional_permissions.mjs` 与 `test_isolation_hygiene.mjs` 要求 `optional_permissions` 和 `optional_host_permissions` 都是空数组。安装清单里的 `host_permissions` 已含 `<all_urls>`，运行时仍以 `requireHostUrl` 为准。 |
+| `requireHostUrl(url, deps)` | 面板自己 import `extension/lib/optional-permissions.js`，不要由 app 注入 | 在 `navigator.userActivation.isActive` 时带 `{ userGesture: true, force: true }` 申请主机（Temu `read()` 的写法）。运行中再次进入页面时带 `{ tabId, userGesture: true }`。返回 `""` 表示已有权限；非空字符串是拒绝原因，应当作失败展示。`bookmarks`、`history`、`downloads`、`cookies`、`sessions` 在 `optional_permissions`；`<all_urls>` 与 `file://*/*` 在 `optional_host_permissions`。`http://*/*` 与 `https://*/*` 仍在安装时授予。运行时仍以 `requireHostUrl` 为准。 |
 
 打开函数签名跟分发一致：`async function openSunoMusic(feature, platform)`，校验 `feature.id === "suno-music-create"` 后 `showModal` 并返回 `true`。
 

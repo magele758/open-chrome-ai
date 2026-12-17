@@ -31,16 +31,11 @@
     "scripting",
     "userScripts",
     "debugger",
-    "downloads",
-    "cookies",
-    "sessions",
     "search",
     "pageCapture",
     "tabs",
     "tabGroups",
     "contextMenus",
-    "bookmarks",
-    "history",
     "notifications",
     "clipboardWrite",
     "clipboardRead",
@@ -54,9 +49,18 @@
     "favicon"
   ],
   "host_permissions": [
-    "<all_urls>",
     "http://*/*",
-    "https://*/*",
+    "https://*/*"
+  ],
+  "optional_permissions": [
+    "bookmarks",
+    "history",
+    "downloads",
+    "cookies",
+    "sessions"
+  ],
+  "optional_host_permissions": [
+    "<all_urls>",
     "file://*/*"
   ],
   "web_accessible_resources": [

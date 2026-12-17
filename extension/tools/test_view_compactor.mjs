@@ -398,7 +398,10 @@ clearAllMemoryArtifacts();
   const searchRes = await searchArtifacts({ query: "topic_3 Repo 8", handle: lazyHandle, sessionId });
   assert.ok(searchRes.ok && searchRes.totalMatches >= 1, "lazy archived artifact is searchable");
   const pageRes = await readArtifactPage({ handle: lazyHandle, page: 1, sessionId });
-  assert.ok(pageRes.ok && pageRes.content.includes("topic_3 Repo 8"), "lazy archived artifact is page-readable");
+  const originalTopic3 = makeHistoryJson("topic_3", 8, 120);
+  assert.equal(pageRes.ok, true);
+  assert.equal(pageRes.content, originalTopic3, "micro-compact artifact round-trips the original tool text");
+  assert.ok(microEvents.length >= 1, "micro compact trace recorded");
 
   // Recent substantive results (t7..t12 = last 6 substantive) MUST remain verbatim!
   for (let i = 7; i <= 12; i += 1) {

@@ -70,6 +70,21 @@ const CHROME_NAMESPACE = {
 };
 
 const TITLE = "需要授权";
+
+export function permissionRequiredResult(permission, message) {
+  const detail = String(message || "").trim();
+  return {
+    ok: false,
+    code: "PERMISSION_REQUIRED",
+    title: TITLE,
+    ...(permission ? { permission: String(permission) } : {}),
+    message: detail || TITLE,
+  };
+}
+
+export function permissionRequiredText(permission, message) {
+  return JSON.stringify(permissionRequiredResult(permission, message));
+}
 const inflight = new Map();
 const grantedKeys = new Set();
 const deniedKeys = new Set();

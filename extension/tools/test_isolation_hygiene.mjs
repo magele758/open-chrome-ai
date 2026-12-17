@@ -78,12 +78,12 @@ assert.equal(strippedSample.includes("data-pagelens-category-search"), true);
   assert.deepEqual(seller.matches, ["https://seller.tiktokshopglobalselling.com/*"]);
   assert.equal(seller.use_dynamic_url, true);
   assert.ok(wars.some((entry) => (entry.resources || []).includes("audiobook-connect.html")));
-  const installApi = ["activeTab", "alarms", "contextMenus", "debugger", "offscreen", "scripting", "sidePanel", "storage", "tts", "unlimitedStorage"];
-  const optionalApi = ["bookmarks", "clipboardRead", "clipboardWrite", "cookies", "downloads", "favicon", "history", "nativeMessaging", "notifications", "pageCapture", "search", "sessions", "tabCapture", "tabGroups", "tabs", "userScripts", "webNavigation"];
-  assert.deepEqual([...manifest.permissions].sort(), [...installApi, ...optionalApi].sort());
-  assert.deepEqual([...(manifest.optional_permissions || [])], []);
-  assert.deepEqual([...(manifest.host_permissions || [])].sort(), ["<all_urls>", "file://*/*", "http://*/*", "https://*/*"]);
-  assert.deepEqual([...(manifest.optional_host_permissions || [])], []);
+  const installApi = ["activeTab", "alarms", "clipboardRead", "clipboardWrite", "contextMenus", "debugger", "favicon", "nativeMessaging", "notifications", "offscreen", "pageCapture", "scripting", "search", "sidePanel", "storage", "tabCapture", "tabGroups", "tabs", "tts", "unlimitedStorage", "userScripts", "webNavigation"];
+  const optionalApi = ["bookmarks", "cookies", "downloads", "history", "sessions"];
+  assert.deepEqual([...manifest.permissions].sort(), [...installApi].sort());
+  assert.deepEqual([...(manifest.optional_permissions || [])].sort(), [...optionalApi].sort());
+  assert.deepEqual([...(manifest.host_permissions || [])].sort(), ["http://*/*", "https://*/*"]);
+  assert.deepEqual([...(manifest.optional_host_permissions || [])].sort(), ["<all_urls>", "file://*/*"]);
 }
 
 // 2. 宿主 DOM 不再写品牌属性。tiktok-mx-native.mjs 的 data-pagelens-mx-delist 不在本次扫描范围。
