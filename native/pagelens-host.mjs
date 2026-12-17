@@ -18,6 +18,10 @@ const MAX_NATIVE_FRAME_BYTES = 1024 * 1024;
 
 const activeExecChildren = new Set();
 const stubbornPids = new Map();
+// Timeout snapshots the group before SIGTERM. The shell can fork a replacement
+// in that handler and exit, which drops it from activeExecChildren. The leader
+// pid stays here so a later close can still see pgrep -g.
+const liveGroups = new Map();
 // Close only used to snapshot children that had already reached spawn. An exec
 // accepted earlier can still be inside its async import and call spawn after
 // that snapshot. Count those launches and refuse them once shutdown begins.
@@ -187,13 +191,47 @@ function sameProcess(pid, item) {
   return !nowId || nowId === item.identity;
 }
 
+function rememberLeader(leader, deadline) {
+  const current = liveGroups.get(leader);
+  if (current == null || deadline < current) liveGroups.set(leader, deadline);
+}
+
+function groupAlive(leader) {
+  return groupPids(leader).some((pid) => alivePid(pid));
+}
+
+function forceKillLeader(leader, tracked) {
+  const live = [];
+  for (const pid of tracked) {
+    const item = stubbornPids.get(pid);
+    if (!sameProcess(pid, item)) {
+      stubbornPids.delete(pid);
+      continue;
+    }
+    live.push(pid);
+  }
+  for (const pid of groupPids(leader)) {
+    if (!live.includes(pid) && alivePid(pid)) live.push(pid);
+  }
+  if (live.length) signalTree(leader, live, "SIGKILL");
+  for (const pid of tracked) stubbornPids.delete(pid);
+  if (!groupAlive(leader)) liveGroups.delete(leader);
+}
+
 // Snapshot descendants before SIGTERM. Once the login shell exits, pgrep can no
 // longer see reparented children, and a later exitCode check must not skip them.
+// A child started from the SIGTERM handler is not in that snapshot; keep the
+// leader id and scan the group again before the grace kill.
 function beginTerminate(child, graceMs = FORCE_KILL_GRACE_MS) {
   const leader = child?.pid;
   if (!Number.isInteger(leader) || leader <= 0) return;
-  const pids = snapshotTree(leader);
   const deadline = Date.now() + graceMs;
+  if (liveGroups.has(leader)) {
+    rememberLeader(leader, deadline);
+    return;
+  }
+  rememberLeader(leader, deadline);
+  const pids = snapshotTree(leader);
   for (const pid of pids) {
     const existing = stubbornPids.get(pid);
     if (existing) {
@@ -205,17 +243,7 @@ function beginTerminate(child, graceMs = FORCE_KILL_GRACE_MS) {
   signalTree(leader, pids, "SIGTERM");
   const tracked = pids.slice();
   const timer = setTimeout(() => {
-    const live = [];
-    for (const pid of tracked) {
-      const item = stubbornPids.get(pid);
-      if (!sameProcess(pid, item)) {
-        stubbornPids.delete(pid);
-        continue;
-      }
-      live.push(pid);
-    }
-    if (live.length) signalTree(leader, live, "SIGKILL");
-    for (const pid of tracked) stubbornPids.delete(pid);
+    forceKillLeader(leader, tracked);
   }, graceMs);
   timer.unref?.();
 }
@@ -232,7 +260,10 @@ async function reapExecProcesses({ graceMs = FORCE_KILL_GRACE_MS } = {}) {
   for (const item of stubbornPids.values()) {
     if (item.deadline > cap) item.deadline = cap;
   }
-  const leaders = new Set();
+  for (const [leader, deadline] of liveGroups) {
+    if (deadline > cap) liveGroups.set(leader, cap);
+  }
+  const leaders = new Set(liveGroups.keys());
   for (const child of [...activeExecChildren]) {
     if (Number.isInteger(child?.pid) && child.pid > 0) leaders.add(child.pid);
     beginTerminate(child, graceMs);
@@ -240,17 +271,23 @@ async function reapExecProcesses({ graceMs = FORCE_KILL_GRACE_MS } = {}) {
   const groupDeadline = Date.now() + graceMs;
   for (const leader of leaders) trackGroup(leader, groupDeadline);
   if (stubbornPids.size === 0 && leaders.size === 0) return;
-  const deadlines = [...stubbornPids.values()].map((item) => item.deadline);
+  const deadlines = [
+    ...[...stubbornPids.values()].map((item) => item.deadline),
+    ...[...leaders].map((leader) => liveGroups.get(leader) ?? groupDeadline),
+  ];
   const until = deadlines.length ? Math.max(groupDeadline, ...deadlines) : groupDeadline;
   const groupClear = () => {
     for (const leader of leaders) trackGroup(leader, until);
-    return [...stubbornPids.keys()].every((pid) => !alivePid(pid));
+    const watched = [...stubbornPids.keys()].every((pid) => !alivePid(pid));
+    const groups = [...leaders].every((leader) => !groupAlive(leader));
+    return watched && groups;
   };
   while (Date.now() < until) {
     // A SIGTERM handler can fork a new group member and exit. The pre-signal
-    // snapshot is then all dead, but the new pid must still be waited on.
+    // snapshot is then all dead, but the leader id still names that group.
     if (groupClear() && groupClear()) {
       stubbornPids.clear();
+      for (const leader of leaders) liveGroups.delete(leader);
       return;
     }
     await new Promise((resolve) => setTimeout(resolve, 40));
@@ -268,12 +305,15 @@ async function reapExecProcesses({ graceMs = FORCE_KILL_GRACE_MS } = {}) {
   }
   const killUntil = Date.now() + 500;
   while (Date.now() < killUntil) {
-    const still = [...leaders].some((leader) => groupPids(leader).some((pid) => alivePid(pid)))
+    const still = [...leaders].some((leader) => groupAlive(leader))
       || [...stubbornPids.keys()].some((pid) => alivePid(pid));
     if (!still) break;
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
   stubbornPids.clear();
+  for (const leader of leaders) {
+    if (!groupAlive(leader)) liveGroups.delete(leader);
+  }
 }
 
 function releaseExecSetup() {
@@ -1503,12 +1543,25 @@ function brokenPipe(err) {
   return err?.code === "EPIPE" || err?.code === "ERR_STREAM_DESTROYED";
 }
 
+const stdoutFlushes = new Set();
+
 function writeReply(obj) {
   // Chrome can close the stdout read end while an earlier command is still
   // writing its reply. An unhandled EPIPE kills the host before siblings are reaped.
+  // process.exit drops bytes still queued behind a full pipe, so the callback
+  // is part of shutdown instead of a no-op.
+  const frame = encodeMessage(obj);
+  let settle = () => {};
+  const flushed = new Promise((resolve) => { settle = resolve; });
+  stdoutFlushes.add(flushed);
+  const done = () => {
+    stdoutFlushes.delete(flushed);
+    settle();
+  };
   try {
-    process.stdout.write(encodeMessage(obj), () => {});
+    process.stdout.write(frame, () => done());
   } catch (err) {
+    done();
     if (!brokenPipe(err)) throw err;
   }
 }
@@ -1832,7 +1885,12 @@ export function attachStdio(
     // write their reply; a hung one cannot hold the process open past that window.
     log("stdio shutdown");
     const replies = Promise.race([
-      Promise.allSettled([...inFlight]),
+      (async () => {
+        await Promise.allSettled([...inFlight]);
+        // The handler can return as soon as write() queues the frame. Wait
+        // until that frame is in the kernel before exiting.
+        await Promise.allSettled([...stdoutFlushes]);
+      })(),
       new Promise((resolve) => setTimeout(resolve, 1500)),
     ]);
     const closed = host.close().catch(() => {});

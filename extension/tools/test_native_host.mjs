@@ -440,6 +440,27 @@ await withFakeNative(async ({ createTransport, ports, advance }) => {
 
 await withFakeNative(async ({ createTransport, ports, advance }) => {
   const transport = createTransport();
+  let listSettled = false;
+  const list = transport.send({ op: "saved_tab_groups", action: "list" }, { timeoutMs: 20_000 })
+    .then((result) => { listSettled = true; return result; });
+  const ping = transport.send({ op: "ping" }, { timeoutMs: 12_000 });
+  await flushDispatch();
+  const [port] = ports;
+  advance(12_000);
+  strict.deepEqual(await ping, { ok: false, error: "Native Host 超时（12s）" });
+  strict.equal(port.disconnectCount, 0, "the timed out probe must not drop the longer list");
+  port.onMessage.emit({ ok: false, error: "未知 op：(空)" });
+  port.onMessage.emit({ ok: false, error: "未知 op：(空)" });
+  await flushDispatch();
+  strict.equal(listSettled, false, "a late handshake error must not complete the list");
+  const bare = port.sent.filter((message) => message.type !== "rpc.call");
+  strict.equal(bare.at(-1)?.action, "list", "the list is resent bare after the handshake");
+  port.onMessage.emit({ ok: true, groups: ["kept"] });
+  strict.deepEqual(await list, { ok: true, groups: ["kept"] });
+});
+
+await withFakeNative(async ({ createTransport, ports, advance }) => {
+  const transport = createTransport();
   const logged = transport.send({ op: "events.append", entries: [1] }, { timeoutMs: 20_000 });
   const listed = transport.send({ op: "fs", action: "readdir", root: "/inbox", rel: "" }, { timeoutMs: 12_000 });
   await flushDispatch();
@@ -585,6 +606,29 @@ await withFakeNative(async ({ createTransport, ports }) => {
   port.onMessage.emit({ type: "rpc.chunk", callId: brokenRequest.callId, index: 0, data: "{\"ok\":true" });
   port.onMessage.emit({ type: "rpc.result", callId: brokenRequest.callId, ok: true, chunked: true, count: 2 });
   strict.equal((await broken).ok, false);
+});
+
+await withFakeNative(async ({ createTransport, ports }) => {
+  const transport = createTransport();
+  const port = await warmPort(transport, ports);
+  const pending = transport.send({ op: "fs", action: "readText", path: "/retry-chunks" });
+  await flushDispatch();
+  const first = port.sent.at(-1);
+  port.onMessage.emit({ type: "rpc.chunk", callId: first.callId, index: 0, data: "one" });
+  port.onMessage.emit({ type: "rpc.chunk", callId: first.callId, index: 1, data: "two" });
+  port.onMessage.emit({ type: "rpc.chunk", callId: first.callId, index: 2, data: "stale" });
+  port.hostDisconnect();
+  await flushDispatch();
+  const retryPort = ports.at(-1);
+  const retry = retryPort.sent.at(-1);
+  strict.notEqual(retry.callId, first.callId);
+  const payload = { ok: true, text: "fresh" };
+  const json = JSON.stringify(payload);
+  const mid = Math.ceil(json.length / 2);
+  retryPort.onMessage.emit({ type: "rpc.chunk", callId: retry.callId, index: 0, data: json.slice(0, mid) });
+  retryPort.onMessage.emit({ type: "rpc.chunk", callId: retry.callId, index: 1, data: json.slice(mid) });
+  retryPort.onMessage.emit({ type: "rpc.result", callId: retry.callId, ok: true, chunked: true, count: 2 });
+  strict.deepEqual(await pending, payload);
 });
 
 console.log("PASS native-host RPC transport");

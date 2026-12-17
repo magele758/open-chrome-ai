@@ -171,6 +171,40 @@ const reply = await new Promise((resolve, reject) => {
 });
 assert(reply.ok && reply.op === "ping", "stdio ping");
 
+{
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pagelens-eof-"));
+  const file = path.join(root, "big.txt");
+  const text = "m".repeat(100_000);
+  fs.writeFileSync(file, text);
+  const hostProc = spawn(process.execPath, [hostPath], { stdio: ["pipe", "pipe", "pipe"] });
+  const chunks = [];
+  hostProc.stdout.on("data", (chunk) => chunks.push(chunk));
+  hostProc.stderr.on("data", () => {});
+  hostProc.stdin.on("error", () => {});
+  try {
+    hostProc.stdin.write(encodeMessage({ op: "fs", action: "readText", path: file }));
+    hostProc.stdin.end();
+    const code = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        hostProc.kill("SIGKILL");
+        reject(new Error(`host still alive after large read EOF, stdout=${Buffer.concat(chunks).length}`));
+      }, 4000);
+      hostProc.once("exit", (status) => {
+        clearTimeout(timer);
+        resolve(status);
+      });
+    });
+    const buf = Buffer.concat(chunks);
+    const parsed = tryReadMessage(buf);
+    assert(code === 0, `large read host exit ${code}`);
+    assert(buf.length > 65536, `stdout kept only ${buf.length} bytes after EOF`);
+    assert(parsed?.msg?.text === text, "stdin EOF truncated the readText reply still queued on stdout");
+  } finally {
+    try { hostProc.kill("SIGKILL"); } catch { /* already gone */ }
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}
+
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pagelens-fs-"));
 try {
   const rel = await handleRequest({ op: "fs", action: "stat", path: "relative" });
@@ -596,6 +630,86 @@ if (process.platform !== "win32") {
       killPid(childPid);
       if (!childPid && fs.existsSync(childFile)) killPid(Number(fs.readFileSync(childFile, "utf8").trim()));
       await host.close().catch(() => {});
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "pagelens-reap-"));
+    const parentFile = path.join(root, "parent.pid");
+    const childFile = path.join(root, "spawned.pid");
+    const childScript = path.join(root, "spawned.mjs");
+    const parentScript = path.join(root, "parent.mjs");
+    fs.writeFileSync(childScript, [
+      "import fs from 'node:fs';",
+      "process.on('SIGTERM', () => {});",
+      "process.on('SIGHUP', () => {});",
+      "fs.writeFileSync(process.argv[2], String(process.pid));",
+      "setInterval(() => {}, 1000);",
+      "",
+    ].join("\n"));
+    fs.writeFileSync(parentScript, [
+      "import { spawn } from 'node:child_process';",
+      "import fs from 'node:fs';",
+      "fs.writeFileSync(process.argv[2], String(process.pid));",
+      "process.on('SIGTERM', () => {",
+      "  const child = spawn(process.execPath, [process.argv[4], process.argv[3]], { stdio: 'ignore' });",
+      "  child.unref();",
+      "  setTimeout(() => process.exit(0), 40);",
+      "});",
+      "setInterval(() => {}, 1000);",
+      "",
+    ].join("\n"));
+    const command = `${JSON.stringify(process.execPath)} ${JSON.stringify(parentScript)} ${JSON.stringify(parentFile)} ${JSON.stringify(childFile)} ${JSON.stringify(childScript)}`;
+    const hostProc = spawn(process.execPath, [hostPath], { stdio: ["pipe", "pipe", "pipe"] });
+    let stderr = "";
+    const stdout = [];
+    hostProc.stdout.on("data", (chunk) => stdout.push(chunk));
+    hostProc.stderr.on("data", (chunk) => { stderr += chunk; });
+    hostProc.stdin.on("error", () => {});
+    let childPid = 0;
+    try {
+      hostProc.stdin.write(encodeMessage({ op: "exec", command, cwd: root, timeoutMs: 1200 }));
+      const reply = await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error(`timed-out exec produced no reply\n${stderr}`)), 8000);
+        const pull = () => {
+          const buf = Buffer.concat(stdout);
+          try {
+            const parsed = tryReadMessage(buf);
+            if (!parsed) return;
+            clearTimeout(timer);
+            resolve(parsed.msg);
+          } catch (err) {
+            clearTimeout(timer);
+            reject(err);
+          }
+        };
+        hostProc.stdout.on("data", pull);
+        pull();
+      });
+      assert(reply.code === 124 && reply.timedOut === true, `timeout reply ${JSON.stringify(reply)}`);
+      assert(fs.existsSync(childFile), "SIGTERM handler did not start a same-group child");
+      childPid = Number(fs.readFileSync(childFile, "utf8").trim());
+      assert(alive(childPid), `replacement pid ${childPid} was already dead when the command returned 124`);
+      const eofAt = Date.now();
+      hostProc.stdin.end();
+      const code = await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          hostProc.kill("SIGKILL");
+          reject(new Error(`host still alive after timeout EOF (childAlive=${alive(childPid)})\n${stderr}`));
+        }, 2000);
+        hostProc.once("exit", (status) => {
+          clearTimeout(timer);
+          resolve(status);
+        });
+      });
+      assert(Date.now() - eofAt < 2000, "reaping the timeout replacement must finish inside Chrome's kill window");
+      assert(code === 0, `host exit ${code} ${stderr}`);
+      assert(!alive(childPid), `pid ${childPid} started from SIGTERM survived host exit after code 124`);
+    } finally {
+      killPid(childPid);
+      if (!childPid && fs.existsSync(childFile)) killPid(Number(fs.readFileSync(childFile, "utf8").trim()));
+      try { hostProc.kill("SIGKILL"); } catch { /* already gone */ }
       fs.rmSync(root, { recursive: true, force: true });
     }
   }

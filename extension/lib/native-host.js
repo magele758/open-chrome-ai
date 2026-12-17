@@ -133,6 +133,8 @@ export function createNativeRpcTransport({
         state.pending.delete(request.callId);
         request.connection = undefined;
         request.retried = true;
+        // A later shorter chunked result must not inherit this attempt's tail.
+        request.chunks = undefined;
         waiting.add(request);
       } else {
         finish(request, reply);
@@ -167,6 +169,9 @@ export function createNativeRpcTransport({
   function post(state, request, frame) {
     try {
       state.port.postMessage(frame);
+      // Each rpc.call can still draw one id-less "unknown op" after the caller
+      // has already timed out. Count the frame, not the live request.
+      if (frame?.type === "rpc.call") state.handshakePending += 1;
     } catch (error) {
       if (connection !== state || !state.pending.has(request.callId)) return;
       if (isFatal(error) || /disconnect|has exited|closed port/i.test(errorMessage(error))) {
@@ -246,18 +251,22 @@ export function createNativeRpcTransport({
     } else {
       if (protocolMode === "multiplex" || (protocolMode === "unknown" && reply?.type)) return;
       const unknownOp = reply?.ok === false && /未知 op|unknown op/i.test(reply.error || "");
-      const enveloped = [...state.pending.values()].find((item) => item.sentEnvelope && !item.rewritten);
-      if (unknownOp && enveloped) {
-        // A legacy host has no call id. Resending every bare request at once
-        // lets a fast ping reply satisfy the list call, and the reverse.
+      if (unknownOp && state.handshakePending > 0) {
+        // A legacy host has no call id. This reply belongs to an rpc.call we
+        // already sent, including one that timed out. It is not the business
+        // result of whichever longer call is still bare.
+        state.handshakePending -= 1;
         protocolMode = "serial";
-        enveloped.rewritten = true;
-        if (expired(enveloped)) finish(enveloped, failure(timeoutMessage(enveloped.timeoutMs)));
-        else if (isLongSerial(enveloped.timeoutMs)) forwardOneShot(enveloped, getChrome()?.runtime);
-        else if (state.serialBare) enveloped.bareQueued = true;
-        else {
-          state.serialBare = enveloped;
-          post(state, enveloped, enveloped.message);
+        const enveloped = [...state.pending.values()].find((item) => item.sentEnvelope && !item.rewritten);
+        if (enveloped) {
+          enveloped.rewritten = true;
+          if (expired(enveloped)) finish(enveloped, failure(timeoutMessage(enveloped.timeoutMs)));
+          else if (isLongSerial(enveloped.timeoutMs)) forwardOneShot(enveloped, getChrome()?.runtime);
+          else if (state.serialBare) enveloped.bareQueued = true;
+          else {
+            state.serialBare = enveloped;
+            post(state, enveloped, enveloped.message);
+          }
         }
         if (!state.serialBare) postNextBare(state);
       } else if (state.serialBare) {
@@ -281,7 +290,7 @@ export function createNativeRpcTransport({
       if (typeof port?.disconnect === "function") port.disconnect();
       throw new Error("Native Host 返回无效端口。");
     }
-    const state = { port, runtime, pending: new Map() };
+    const state = { port, runtime, pending: new Map(), handshakePending: 0 };
     const onMessage = reply => onReply(state, reply);
     const onDisconnect = () => {
       const reason = runtime.lastError || "Native port disconnected";
@@ -332,6 +341,7 @@ export function createNativeRpcTransport({
             request.connection = connection;
             request.reused = true;
             request.callId = `rpc_${++nextCallId}`;
+            request.chunks = undefined;
             request.sentEnvelope = true;
             reuseHits++;
             connection.pending.set(request.callId, request);
@@ -359,6 +369,7 @@ export function createNativeRpcTransport({
         request.connection = state;
         request.reused = reused;
         request.callId = `rpc_${++nextCallId}`;
+        request.chunks = undefined;
         if (reused) reuseHits++;
         state.pending.set(request.callId, request);
         const frame = protocolMode === "serial" ? request.message : {
