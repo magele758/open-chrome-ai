@@ -236,7 +236,7 @@ skill 里的 CLI（`gh`、`mcporter`、`curl`、`yt-dlp`、agent-reach 等）要
 
 ### 本机 Shell（Native Messaging）
 
-扩展自己不能 `spawn`。装好本机 host 之后，Agent 可以用 `run_shell` 在你的登录环境里跑一条命令（超时默认 60 秒，输出截断）。只在本机，Chrome 按需拉起 host。
+扩展自己不能 `spawn`。装好本机 host 之后，Agent 可以用 `run_shell` 在你的登录环境里跑一条命令（超时默认 60 秒，输出截断）。`exec` 走隔离的一次性 Native Messaging 调用；普通 Native Host RPC 请求则惰性复用持久 `connectNative` 端口。Agent Gateway 与 External Agent Hub 使用各自独立的常驻 Native Port。只在本机，Chrome 按需拉起 host。
 
 在仓库根目录：
 
@@ -421,8 +421,11 @@ flowchart TB
   SP -->|BYOK chat/completions| LLM[OpenAI 兼容模型]
   SP -->|File System Access| Folders[(文稿夹 / Skill 目录)]
   SP -->|storage + IndexedDB| Local[(设置 / 对话 / 转写缓存)]
-  SP -->|sendNativeMessage| Host[native/pagelens-host]
-  Host -->|exec| CLI[本机 CLI]
+  SP -->|惰性复用 RPC；不可用时 sendNativeMessage| NativeRPC[Native Host RPC 传输]
+  SW -->|独立常驻 Native Port| Gateway[Agent Gateway]
+  SW -->|独立常驻 Native Port| Hub[External Agent Hub]
+  NativeRPC --> Host[native/pagelens-host]
+  Host -->|exec 隔离的一次性车道| CLI[本机 CLI]
   Host -->|fs| Disk[(本机文件)]
   SP -->|HTTP 回环| Media[tools/media_helper.py]
   Media --> YT[yt-dlp / ffmpeg]
@@ -522,7 +525,7 @@ flowchart LR
 | 视频 | `captions` `full-transcript` `interpret*` `tab-audio*` | 文稿、完整音轨、当前页同传 |
 | 模型 | `openai` `asr` `tts` `summarize-transcript` | 聊天、转写、配音、长文汇总 |
 | 磁盘 | `library` `skill-folder` `sessions` `idb-kv` | 文稿夹、Skill 目录、对话、大缓存 |
-| 本机桥 | `native-host` + `native/pagelens-host` | `ping` / `exec` / `fs` |
+| 本机桥 | `native-host` + `native/pagelens-host` | 普通 Native Host 请求惰性复用单一 `connectNative` RPC 端口（新 Host 并发多路复用，旧 Host 串行兼容；缺少 `connectNative` 时退回 `sendNativeMessage`）；`exec` 使用隔离的一次性车道。Agent Gateway 与 External Agent Hub 各自使用独立常驻 Native Port，不与普通 RPC 车道复用 |
 | 助手 | `tools/media_helper.py` | 下载完整音轨，不是 Agent 进程 |
 
 ### 对话与侧栏按钮
