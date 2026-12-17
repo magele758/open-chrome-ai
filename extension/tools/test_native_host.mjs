@@ -512,4 +512,27 @@ await withFakeNative(async ({ createTransport, runtime, oneShots, timers }) => {
   strict.equal(timers.size, 0, "failed setup clears the request deadline");
 });
 
+await withFakeNative(async ({ createTransport, ports }) => {
+  const transport = createTransport();
+  const pending = transport.send({ op: "fs", action: "readText", path: "/job.json" });
+  await flushDispatch();
+  const port = ports.at(-1);
+  const request = port.sent.at(-1);
+  const payload = { ok: true, op: "fs", action: "readText", text: '{"id":"job-1","title":"可读任务"}', bytes: 28 };
+  const json = JSON.stringify(payload);
+  const mid = Math.ceil(json.length / 2);
+  port.onMessage.emit({ type: "rpc.chunk", callId: request.callId, index: 0, data: json.slice(0, mid) });
+  port.onMessage.emit({ type: "rpc.chunk", callId: request.callId, index: 1, data: json.slice(mid) });
+  port.onMessage.emit({ type: "rpc.result", callId: request.callId, ok: true, chunked: true, count: 2 });
+  strict.deepEqual(await pending, payload);
+  strict.equal(JSON.parse((await pending).text).id, "job-1");
+
+  const broken = transport.send({ op: "fs", action: "readText", path: "/broken.json" });
+  await flushDispatch();
+  const brokenRequest = port.sent.at(-1);
+  port.onMessage.emit({ type: "rpc.chunk", callId: brokenRequest.callId, index: 0, data: "{\"ok\":true" });
+  port.onMessage.emit({ type: "rpc.result", callId: brokenRequest.callId, ok: true, chunked: true, count: 2 });
+  strict.equal((await broken).ok, false);
+});
+
 console.log("PASS native-host RPC transport");

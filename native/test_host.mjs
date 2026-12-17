@@ -11,6 +11,7 @@ import {
   handleFs,
   handleRequest,
   createHostMessageHandler,
+  emitRpcResult,
   isUnderAgentRoot,
   prepareOutboundHubFrame,
   safeJoinRoot,
@@ -213,10 +214,14 @@ const FRAME_LIMIT = 1024 * 1024;
   const wrapped = { type: "rpc.result", callId: "file-read", ok: true, result: bare };
   assert(Buffer.byteLength(JSON.stringify(wrapped)) === target + wrapper, "rpc envelope is what pushes the read over the limit");
   assert(Buffer.byteLength(JSON.stringify(wrapped)) >= FRAME_LIMIT, "wrapped read must cross the frame limit");
-  const errFrame = prepareOutboundHubFrame(wrapped, null);
-  assert(errFrame.type === "rpc.result" && errFrame.callId === "file-read", "oversized rpc error keeps type and callId");
-  assert(errFrame.ok === false && errFrame.code === "PAYLOAD_TOO_LARGE", "oversized rpc error is PAYLOAD_TOO_LARGE");
-  assert(Buffer.byteLength(JSON.stringify(errFrame)) < FRAME_LIMIT, "the correlated error itself must fit in one frame");
+  const frames = [];
+  emitRpcResult((message) => frames.push(message), "file-read", bare);
+  assert(frames.length > 1 && frames.every((frame) => Buffer.byteLength(JSON.stringify(frame)) < FRAME_LIMIT), "borderline read is split into native frames");
+  assert(!frames.some((frame) => frame.code === "PAYLOAD_TOO_LARGE"), "a bare read under 1 MiB must not become PAYLOAD_TOO_LARGE");
+  const done = frames.at(-1);
+  assert(done?.type === "rpc.result" && done.callId === "file-read" && done.ok === true && done.chunked === true, "chunked result keeps the call");
+  const joined = JSON.parse(frames.slice(0, -1).map((frame) => frame.data).join(""));
+  assert(joined.text === bare.text && joined.ok === true, "chunks reassemble to the original read");
 }
 
 {
@@ -251,9 +256,14 @@ const FRAME_LIMIT = 1024 * 1024;
         host.onMessage({ type: "rpc.call", callId, payload: { op: "fs", action: "readText", path: file } }),
         host.onMessage({ type: "rpc.call", callId: "ping-beside-big", payload: { op: "ping" } }),
       ]);
-      const big = frames.slice(before).find((message) => message.callId === callId);
+      const related = frames.slice(before).filter((message) => message.callId === callId);
+      const done = related.find((message) => message.type === "rpc.result");
       const ping = frames.slice(before).find((message) => message.callId === "ping-beside-big");
-      assert(big?.type === "rpc.result" && big.callId === callId && big.ok === false && big.code === "PAYLOAD_TOO_LARGE", "host keeps callId when the rpc envelope crosses 1 MiB");
+      assert(done?.type === "rpc.result" && done.callId === callId && done.ok === true && done.chunked === true, "borderline read is delivered with its callId");
+      assert(!related.some((message) => message.code === "PAYLOAD_TOO_LARGE"), "readable file must not be marked too large");
+      assert(related.every((message) => Buffer.byteLength(JSON.stringify(message)) < FRAME_LIMIT), "every rpc frame stays under 1 MiB");
+      const delivered = JSON.parse(related.filter((message) => message.type === "rpc.chunk").sort((a, b) => a.index - b.index).map((message) => message.data).join(""));
+      assert(delivered.ok === true && delivered.text === bare.text, "caller receives the original file text");
       assert(ping?.type === "rpc.result" && ping.ok === true && ping.result?.ok === true, "concurrent ping on the same host still returns");
     } finally {
       await host.close();
@@ -326,6 +336,93 @@ if (process.platform !== "win32") {
     }
     await host.close().catch(() => {});
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+
+  const writeStubborn = (root) => {
+    const script = path.join(root, "ignore-term.mjs");
+    const pidFile = path.join(root, "child.pid");
+    fs.writeFileSync(script, [
+      "import fs from 'node:fs';",
+      "process.on('SIGTERM', () => {});",
+      "process.on('SIGHUP', () => {});",
+      "fs.writeFileSync(process.argv[2], String(process.pid));",
+      "setInterval(() => {}, 1000);",
+      "",
+    ].join("\n"));
+    return {
+      pidFile,
+      command: `${JSON.stringify(process.execPath)} ${JSON.stringify(script)} ${JSON.stringify(pidFile)} & wait`,
+    };
+  };
+  const killPid = (pid) => {
+    if (!pid) return;
+    try { process.kill(pid, "SIGKILL"); } catch { /* already gone */ }
+  };
+
+  {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "pagelens-reap-"));
+    const shellFile = path.join(root, "shell.pid");
+    const { pidFile, command: childCommand } = writeStubborn(root);
+    const command = `echo $$ > ${JSON.stringify(shellFile)}; ${childCommand}`;
+    let shellPid = 0;
+    let childPid = 0;
+    try {
+      // The shell's stdio stays open while the child ignores SIGTERM, so the
+      // exec promise resolves only after the forced kill. Check the grace window first.
+      const timeoutMs = 1200;
+      const started = Date.now();
+      const pending = execCommand({ command, cwd: root, timeoutMs });
+      shellPid = await waitForPid(shellFile);
+      childPid = await waitForPid(pidFile);
+      await new Promise((resolve) => setTimeout(resolve, Math.max(0, timeoutMs - (Date.now() - started)) + 500));
+      assert(!alive(shellPid), "login shell exits on SIGTERM");
+      assert(alive(childPid), "a descendant that ignores SIGTERM is still alive after the shell exits");
+      let gone = false;
+      const deadline = Date.now() + 2000;
+      while (Date.now() < deadline) {
+        if (!alive(childPid)) { gone = true; break; }
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      assert(gone, `timeout left SIGTERM-ignoring descendant ${childPid} alive`);
+      const result = await pending;
+      assert(result.timedOut === true, "timeout path still reports the command as timed out");
+    } finally {
+      killPid(childPid);
+      killPid(shellPid);
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "pagelens-reap-"));
+    const { pidFile, command } = writeStubborn(root);
+    const hostProc = spawn(process.execPath, [hostPath], { stdio: ["pipe", "pipe", "pipe"] });
+    let stderr = "";
+    hostProc.stdout.on("data", () => {});
+    hostProc.stderr.on("data", (chunk) => { stderr += chunk; });
+    hostProc.stdin.on("error", () => {});
+    let childPid = 0;
+    try {
+      hostProc.stdin.write(encodeMessage({ op: "exec", command, cwd: root, timeoutMs: 30000 }));
+      childPid = await waitForPid(pidFile);
+      hostProc.stdin.end();
+      const code = await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          hostProc.kill("SIGKILL");
+          reject(new Error(`host stayed up after stdin EOF\n${stderr}`));
+        }, 12000);
+        hostProc.once("exit", (status) => {
+          clearTimeout(timer);
+          resolve(status);
+        });
+      });
+      assert(code === 0, `host exit ${code} ${stderr}`);
+      assert(!alive(childPid), `pid ${childPid} survived host exit`);
+    } finally {
+      killPid(childPid);
+      try { hostProc.kill("SIGKILL"); } catch { /* already gone */ }
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   }
 }
 

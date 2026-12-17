@@ -170,18 +170,53 @@ export function createNativeRpcTransport({
     }
   }
 
+  function joinedChunks(request, count) {
+    if (!Number.isInteger(count) || count < 1 || count > 1024) return null;
+    const chunks = request.chunks;
+    if (!Array.isArray(chunks) || chunks.length !== count) return null;
+    let out = "";
+    for (let i = 0; i < count; i += 1) {
+      if (typeof chunks[i] !== "string") return null;
+      out += chunks[i];
+    }
+    return out;
+  }
+
   function onReply(state, reply) {
     if (connection !== state) return;
+    if (reply?.type === "rpc.chunk") {
+      if (protocolMode === "serial") return;
+      const request = state.pending.get(reply.callId);
+      if (!request || !Number.isInteger(reply.index) || reply.index < 0 || reply.index > 1024 || typeof reply.data !== "string") return;
+      protocolMode = "multiplex";
+      if (!request.chunks) request.chunks = [];
+      request.chunks[reply.index] = reply.data;
+      drain();
+      return;
+    }
     if (reply?.type === "rpc.result") {
       if (protocolMode === "serial") return;
       const request = state.pending.get(reply.callId);
       if (!request) return;
       protocolMode = "multiplex";
-      finish(request, reply.ok ? reply.result : {
-        ok: false,
-        error: reply.error || "Native Host 调用失败。",
-        ...(reply.code ? { code: reply.code } : {}),
-      });
+      if (reply.chunked === true && reply.ok) {
+        let parsed = null;
+        let invalid = false;
+        try {
+          const joined = joinedChunks(request, reply.count);
+          if (joined == null) invalid = true;
+          else parsed = JSON.parse(joined);
+        } catch {
+          invalid = true;
+        }
+        finish(request, invalid ? failure("Native Host 返回无效。") : parsed);
+      } else {
+        finish(request, reply.ok ? reply.result : {
+          ok: false,
+          error: reply.error || "Native Host 调用失败。",
+          ...(reply.code ? { code: reply.code } : {}),
+        });
+      }
     } else {
       if (protocolMode === "multiplex" || (protocolMode === "unknown" && reply?.type)) return;
       const request = state.pending.values().next().value;

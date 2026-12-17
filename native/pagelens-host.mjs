@@ -16,6 +16,8 @@ const require = createRequire(import.meta.url);
 const MAX_NATIVE_FRAME_BYTES = 1024 * 1024;
 
 const activeExecChildren = new Set();
+const stubbornPids = new Map();
+const FORCE_KILL_GRACE_MS = 1500;
 
 export const HOST_NAME = "com.pagelens.host";
 export const HOST_VERSION = "1.4.0";
@@ -99,30 +101,119 @@ function descendantPids(pid, seen = new Set()) {
   return out;
 }
 
-// A direct SIGTERM only reaps the login shell. Commands it starts (sleep, pipelines)
-// otherwise stay behind, reparented and still running.
-function signalChildTree(child, signal) {
-  const pid = child?.pid;
-  if (!Number.isInteger(pid) || pid <= 0) return;
+function alivePid(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function pidIdentity(pid) {
+  if (process.platform === "win32") return "";
+  try {
+    const out = require("node:child_process").spawnSync("ps", ["-p", String(pid), "-o", "lstart="], { encoding: "utf8" });
+    if (out.status !== 0) return "";
+    return String(out.stdout || "").trim();
+  } catch {
+    return "";
+  }
+}
+
+function snapshotTree(leader) {
+  const pids = new Set([leader]);
+  for (const pid of descendantPids(leader)) pids.add(pid);
+  return [...pids];
+}
+
+function signalTree(leader, pids, signal) {
+  if (!Number.isInteger(leader) || leader <= 0) return;
   if (process.platform === "win32") {
     try {
-      const args = ["/PID", String(pid), "/T"];
+      const args = ["/PID", String(leader), "/T"];
       if (signal === "SIGKILL") args.push("/F");
       require("node:child_process").spawnSync("taskkill", args, { stdio: "ignore", windowsHide: true });
     } catch {
       /* ignore */
     }
-    try { child.kill(signal); } catch { /* ignore */ }
     return;
   }
-  const descendants = descendantPids(pid);
   try {
-    process.kill(-pid, signal);
+    process.kill(-leader, signal);
   } catch {
-    /* not a process-group leader */
+    /* group already gone */
   }
-  for (const descendant of descendants) signalPid(descendant, signal);
-  signalPid(pid, signal);
+  for (const pid of pids) signalPid(pid, signal);
+}
+
+function sameProcess(pid, item) {
+  if (!item || !alivePid(pid)) return false;
+  if (!item.identity) return true;
+  const nowId = pidIdentity(pid);
+  return !nowId || nowId === item.identity;
+}
+
+// Snapshot descendants before SIGTERM. Once the login shell exits, pgrep can no
+// longer see reparented children, and a later exitCode check must not skip them.
+function beginTerminate(child) {
+  const leader = child?.pid;
+  if (!Number.isInteger(leader) || leader <= 0) return;
+  const pids = snapshotTree(leader);
+  const deadline = Date.now() + FORCE_KILL_GRACE_MS;
+  let added = false;
+  for (const pid of pids) {
+    if (stubbornPids.has(pid)) continue;
+    stubbornPids.set(pid, { leader, deadline, identity: pidIdentity(pid) });
+    added = true;
+  }
+  signalTree(leader, pids, "SIGTERM");
+  if (!added) return;
+  const tracked = pids.slice();
+  const timer = setTimeout(() => {
+    const live = [];
+    for (const pid of tracked) {
+      const item = stubbornPids.get(pid);
+      if (!sameProcess(pid, item)) {
+        stubbornPids.delete(pid);
+        continue;
+      }
+      live.push(pid);
+    }
+    if (live.length) signalTree(leader, live, "SIGKILL");
+    for (const pid of tracked) stubbornPids.delete(pid);
+  }, FORCE_KILL_GRACE_MS);
+  timer.unref?.();
+}
+
+async function reapExecProcesses() {
+  for (const child of [...activeExecChildren]) beginTerminate(child);
+  const watched = [...stubbornPids.entries()];
+  if (!watched.length) return;
+  const until = Math.max(...watched.map(([, item]) => item.deadline));
+  while (Date.now() < until) {
+    if (watched.every(([pid]) => !alivePid(pid))) {
+      for (const [pid] of watched) stubbornPids.delete(pid);
+      return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 40));
+  }
+  const byLeader = new Map();
+  for (const [pid, item] of watched) {
+    if (!sameProcess(pid, item)) {
+      stubbornPids.delete(pid);
+      continue;
+    }
+    if (!byLeader.has(item.leader)) byLeader.set(item.leader, []);
+    byLeader.get(item.leader).push(pid);
+  }
+  for (const [leader, pids] of byLeader) signalTree(leader, pids, "SIGKILL");
+  const killUntil = Date.now() + 500;
+  while (Date.now() < killUntil) {
+    if (watched.every(([pid]) => !alivePid(pid))) break;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  for (const [pid] of watched) stubbornPids.delete(pid);
 }
 
 export async function execCommand({ command, cwd, timeoutMs } = {}) {
@@ -179,11 +270,7 @@ export async function execCommand({ command, cwd, timeoutMs } = {}) {
 
     const timer = setTimeout(() => {
       timedOut = true;
-      signalChildTree(child, "SIGTERM");
-      setTimeout(() => {
-        if (child.exitCode !== null || child.signalCode) return;
-        signalChildTree(child, "SIGKILL");
-      }, 1500);
+      beginTerminate(child);
     }, timeout);
 
     child.stdout.setEncoding("utf8");
@@ -724,6 +811,61 @@ export function prepareOutboundHubFrame(frame, payloadStore) {
     code: HUB_ERROR_CODES.PAYLOAD_TOO_LARGE,
     error: errorObj.message,
   };
+}
+
+function frameBytes(frame) {
+  return Buffer.byteLength(JSON.stringify(frame), "utf8");
+}
+
+function writeChunkedRpcResult(write, callId, result) {
+  let json;
+  try {
+    json = JSON.stringify(result);
+  } catch {
+    return false;
+  }
+  if (typeof json !== "string") return false;
+  const parts = [];
+  let offset = 0;
+  while (offset < json.length) {
+    let size = Math.min(json.length - offset, 512 * 1024);
+    let frame = null;
+    while (size > 0) {
+      const candidate = { type: "rpc.chunk", callId, index: parts.length, data: json.slice(offset, offset + size) };
+      if (frameBytes(candidate) < MAX_NATIVE_FRAME_BYTES) {
+        frame = candidate;
+        break;
+      }
+      size = Math.floor(size * 0.75);
+    }
+    if (!frame) return false;
+    parts.push(frame);
+    offset += frame.data.length;
+  }
+  const done = { type: "rpc.result", callId, ok: true, chunked: true, count: parts.length };
+  if (!parts.length || frameBytes(done) >= MAX_NATIVE_FRAME_BYTES) return false;
+  for (const part of parts) write(part);
+  write(done);
+  return true;
+}
+
+// A bare result under 1 MiB used to fit in one native frame. Wrapping it in
+// rpc.result can cross that limit; deliver the same result in chunks instead
+// of turning a successful read into PAYLOAD_TOO_LARGE.
+export function emitRpcResult(write, callId, result) {
+  const frame = { type: "rpc.result", callId, ok: true, result };
+  let encoded;
+  try {
+    encoded = JSON.stringify(frame);
+  } catch {
+    write(prepareOutboundHubFrame(frame, null));
+    return;
+  }
+  if (typeof encoded === "string" && Buffer.byteLength(encoded, "utf8") < MAX_NATIVE_FRAME_BYTES) {
+    write(frame);
+    return;
+  }
+  if (!writeChunkedRpcResult(write, callId, result)) write(prepareOutboundHubFrame(frame, null));
 }
 
 export async function handleRequest(req, { pickDirectory, hubRegistry } = {}) {
@@ -1467,7 +1609,7 @@ export function createHostMessageHandler({
         try {
           const opts = msg.payload.op === "hub" ? { hubRegistry: await getHubRegistry() } : {};
           const result = await handleRequest(msg.payload, opts);
-          safeWrite({ type: "rpc.result", callId: msg.callId, ok: true, result });
+          emitRpcResult(write, msg.callId, result);
         } catch (err) {
           safeWrite({
             type: "rpc.result",
@@ -1518,14 +1660,7 @@ export function createHostMessageHandler({
     async close() {
       closed = true;
       draft?.close();
-      for (const child of [...activeExecChildren]) {
-        signalChildTree(child, "SIGTERM");
-        const killTimer = setTimeout(() => {
-          if (child.exitCode !== null || child.signalCode) return;
-          signalChildTree(child, "SIGKILL");
-        }, 1500);
-        killTimer.unref?.();
-      }
+      await reapExecProcesses();
       pendingRead?.reject(Error("Native port closed"));
       await loadingRegistry?.catch(() => {});
       if (registryInstance) {

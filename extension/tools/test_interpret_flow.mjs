@@ -633,3 +633,111 @@ const tab = { id: 7, url: 'https://video.test/watch?v=flow', title: 'Flow' };
   }
   console.log('PASS production shared route keeps fatal errors and unrelated settings off the host relaunch path');
 }
+
+// Production forwards must not cap a 25s exec at 15s, and must keep the offscreen
+// 20s media-helper budget for a helper that becomes ready between 15s and 20s.
+{
+  const offscreen = { url: BASE + AUDIO_PAGE };
+  const previousChrome = globalThis.chrome;
+  const previousSetTimeout = globalThis.setTimeout;
+  const previousClearTimeout = globalThis.clearTimeout;
+  const queue = [];
+  let seq = 1;
+  globalThis.setTimeout = (fn, ms = 0) => {
+    const id = seq++;
+    queue.push({ id, fn, ms: Number(ms) || 0 });
+    return id;
+  };
+  globalThis.clearTimeout = (id) => {
+    const index = queue.findIndex((timer) => timer.id === id);
+    if (index >= 0) queue.splice(index, 1);
+  };
+  const fireUpTo = (limit) => {
+    for (let guard = 0; guard < 20; guard += 1) {
+      const due = queue.filter((timer) => timer.ms <= limit);
+      if (!due.length) return;
+      for (const timer of due) {
+        const index = queue.indexOf(timer);
+        if (index < 0) continue;
+        queue.splice(index, 1);
+        timer.fn();
+      }
+    }
+  };
+  const flush = async () => {
+    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => setImmediate(resolve));
+  };
+  try {
+    closeNativeTransport('test_cleanup');
+    globalThis.chrome = {
+      runtime: {
+        id: 'ext',
+        getURL: (p) => BASE + p,
+        lastError: undefined,
+        sendNativeMessage: () => new Promise((resolve) => {
+          queue.push({ id: seq++, ms: 16000, fn: () => resolve({ ok: true, code: 0 }) });
+        }),
+        connectNative: () => {
+          const listeners = new Set();
+          return {
+            onMessage: { addListener: (fn) => listeners.add(fn), removeListener: (fn) => listeners.delete(fn) },
+            onDisconnect: { addListener() {}, removeListener() {} },
+            postMessage(message) {
+              queue.push({
+                id: seq++,
+                ms: 16000,
+                fn: () => {
+                  for (const fn of listeners) fn({ type: 'rpc.result', callId: message.callId, ok: true, result: { ok: true, op: message.payload?.op } });
+                },
+              });
+            },
+            disconnect() {},
+          };
+        },
+      },
+      permissions: {
+        contains: async () => true,
+        request: async () => true,
+        onRemoved: { addListener() {}, removeListener() {} },
+      },
+    };
+    const router = createInterpretRouter();
+    const execPromise = router.handle({
+      type: INTERPRET_NATIVE,
+      message: { op: 'exec', command: 'true', timeoutMs: 25000 },
+    }, offscreen);
+    await flush();
+    const execArmed = queue.map((timer) => timer.ms);
+    assert.ok(execArmed.includes(30000), `25s exec was capped: ${execArmed.join(',')}`);
+    assert.ok(!execArmed.includes(15000), `25s exec still arms 15s: ${execArmed.join(',')}`);
+    fireUpTo(15000);
+    let settled = false;
+    execPromise.then(() => { settled = true; }, () => { settled = true; });
+    await flush();
+    assert.equal(settled, false, '25s exec must not time out at 15s');
+    fireUpTo(16000);
+    const execRes = await execPromise;
+    assert.equal(execRes.result?.ok, true);
+
+    const mediaPromise = router.handle({ type: INTERPRET_NATIVE, message: { op: 'media.ensure' } }, offscreen);
+    await flush();
+    const mediaArmed = queue.map((timer) => timer.ms);
+    assert.ok(mediaArmed.includes(20000), `media helper wait was capped: ${mediaArmed.join(',')}`);
+    assert.ok(!mediaArmed.includes(15000), `media helper still arms 15s: ${mediaArmed.join(',')}`);
+    fireUpTo(15000);
+    settled = false;
+    mediaPromise.then(() => { settled = true; }, () => { settled = true; });
+    await flush();
+    assert.equal(settled, false, 'media helper success between 15s and 20s must not be failed early');
+    fireUpTo(16000);
+    const mediaRes = await mediaPromise;
+    assert.equal(mediaRes.result?.ok, true);
+  } finally {
+    closeNativeTransport('test_cleanup');
+    globalThis.setTimeout = previousSetTimeout;
+    globalThis.clearTimeout = previousClearTimeout;
+    globalThis.chrome = previousChrome;
+  }
+  console.log('PASS production native forwards keep exec and media-helper budgets');
+}

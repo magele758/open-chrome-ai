@@ -170,6 +170,15 @@ export function createInterpretRouter({
     return forward(msg);
   }
 
+  function interpretNativeTimeout(message) {
+    const requested = Number(message?.timeoutMs);
+    const budget = Number.isFinite(requested) && requested > 0 ? Math.min(Math.floor(requested), 300_000) : 0;
+    // Isolated exec keeps the caller's budget. Other forwards match the offscreen
+    // proxy, which waits up to 20s for the media helper to start.
+    if (message?.op === "exec") return (budget || 60_000) + 5_000;
+    return Math.max(20_000, budget);
+  }
+
   async function nativeCall(message) {
     if (message?.op === "events.append" && typeof chromeApi?.permissions?.contains === "function") {
       let granted = false;
@@ -181,7 +190,7 @@ export function createInterpretRouter({
       if (granted !== true) return { ok: true, result: { ok: false, error: "nativeMessaging_not_granted" } };
     }
     if (chromeApi === globalThis.chrome && !nativePortOptions && typeof chromeApi?.runtime?.connectNative === "function") {
-      return { ok: true, result: await nativeSend(message, { interactive: false, timeoutMs: 15000 }) };
+      return { ok: true, result: await nativeSend(message, { interactive: false, timeoutMs: interpretNativeTimeout(message) }) };
     }
     if (message?.op === "events.append" && typeof chromeApi?.runtime?.connectNative === "function") {
       eventPort ||= createNativeEventPort(chromeApi, nativePortOptions);

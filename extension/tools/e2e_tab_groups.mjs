@@ -194,6 +194,42 @@ let chrome = null;
 let conn = null;
 let bridge = null;
 
+async function wrapExistingNativePorts(conn, sessionId) {
+  await conn.send("Runtime.enable", {}, sessionId).catch(() => {});
+  const kind = await conn.send("Runtime.evaluate", {
+    expression: `(() => {
+      const proto = globalThis.__plPortProto;
+      return Boolean(proto && proto !== Object.prototype && typeof proto.postMessage === "function");
+    })()`,
+    returnByValue: true,
+  }, sessionId);
+  if (kind.result?.value !== true) return false;
+  const proto = await conn.send("Runtime.evaluate", {
+    expression: "globalThis.__plPortProto",
+    returnByValue: false,
+  }, sessionId);
+  const prototypeObjectId = proto.result?.objectId;
+  if (!prototypeObjectId) return false;
+  try {
+    const found = await conn.send("Runtime.queryObjects", { prototypeObjectId }, sessionId);
+    const objectsId = found.objects?.objectId;
+    if (!objectsId) return false;
+    await conn.send("Runtime.callFunctionOn", {
+      objectId: objectsId,
+      functionDeclaration: `function() {
+        const wrap = globalThis.__plWrapNativePort;
+        if (typeof wrap !== "function") return 0;
+        for (const port of this) wrap(port);
+        return this.length;
+      }`,
+      returnByValue: true,
+    }, sessionId);
+    return true;
+  } finally {
+    await conn.send("Runtime.releaseObject", { objectId: prototypeObjectId }, sessionId).catch(() => {});
+  }
+}
+
 try {
   const launched = await launchChrome(profile);
   chrome = launched.child;
@@ -638,33 +674,85 @@ try {
 
     await panelAction("#sg-use-helper");
     await waitFor(async () => (await helperPref()) === false, 10000, "Helper 关闭设置已保存");
-    const manual = await evalPanel(`(async () => {
+    await evalPanel(`(() => {
       const runtime = chrome.runtime;
-      const { sendMessage, sendNativeMessage } = runtime;
       const helperRequests = [];
+      globalThis.__plHelperRequests = helperRequests;
+      const note = (message) => {
+        const payload = message?.type === "rpc.call" ? message.payload : message;
+        if (payload?.op === "saved_tab_groups" && payload.action !== "list") helperRequests.push(payload.action);
+      };
+      globalThis.__plNoteNative = note;
+      const wrapPort = (port) => {
+        if (!port || typeof port.postMessage !== "function" || port.postMessage.__plWrapped) return port;
+        const post = port.postMessage;
+        const wrapped = function(message) {
+          note(message);
+          return post.call(this, message);
+        };
+        wrapped.__plWrapped = true;
+        try { port.postMessage = wrapped; } catch { return port; }
+        return port;
+      };
+      globalThis.__plWrapNativePort = wrapPort;
+      const { sendMessage, sendNativeMessage, connectNative } = runtime;
       runtime.sendMessage = function(message, ...args) {
         if (message?.type?.startsWith("pl.savedGroups.")) helperRequests.push(message.type);
         return sendMessage.call(this, message, ...args);
       };
-      runtime.sendNativeMessage = function(host, message, ...args) {
-        if (message?.op === "saved_tab_groups" && message.action !== "list") helperRequests.push(message.action);
-        return sendNativeMessage.call(this, host, message, ...args);
-      };
-      try {
-        document.querySelector("#btn-sg-batch-delete").click();
-        await new Promise(resolve => setTimeout(resolve, 250));
-        const guide = document.querySelector("#sg-manual-target");
-        return {
-          guide: guide.textContent,
-          visible: guide.checkVisibility(),
-          dialogOpen: document.querySelector("#sg-dialog").open,
-          resume: document.querySelector("#btn-sg-manual-refresh").textContent,
-          helperRequests,
+      if (typeof sendNativeMessage === "function") {
+        runtime.sendNativeMessage = function(host, message, ...args) {
+          note(message);
+          return sendNativeMessage.call(this, host, message, ...args);
         };
-      } finally {
-        runtime.sendMessage = sendMessage;
-        runtime.sendNativeMessage = sendNativeMessage;
       }
+      if (typeof connectNative === "function") {
+        runtime.connectNative = function(host, ...args) {
+          return wrapPort(connectNative.call(this, host, ...args));
+        };
+        try {
+          const probe = runtime.connectNative("com.pagelens.host");
+          globalThis.__plPortProto = Object.getPrototypeOf(probe);
+          probe.disconnect();
+        } catch {
+          globalThis.__plPortProto = null;
+        }
+      }
+      return true;
+    })()`);
+    let sawExistingPorts = false;
+    try {
+      sawExistingPorts = await wrapExistingNativePorts(conn, panelSession);
+    } catch {
+      sawExistingPorts = false;
+    }
+    if (!sawExistingPorts) {
+      await evalPanel(`(() => {
+        const proto = globalThis.__plPortProto;
+        const note = globalThis.__plNoteNative;
+        if (!proto || proto === Object.prototype || typeof proto.postMessage !== "function" || proto.postMessage.__plWrapped || typeof note !== "function") return false;
+        const post = proto.postMessage;
+        const wrapped = function(message) {
+          note(message);
+          return post.call(this, message);
+        };
+        wrapped.__plWrapped = true;
+        proto.postMessage = wrapped;
+        return true;
+      })()`);
+    }
+    const manual = await evalPanel(`(async () => {
+      globalThis.__plHelperRequests.length = 0;
+      document.querySelector("#btn-sg-batch-delete").click();
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      const guide = document.querySelector("#sg-manual-target");
+      return {
+        guide: guide.textContent,
+        visible: guide.checkVisibility(),
+        dialogOpen: document.querySelector("#sg-dialog").open,
+        resume: document.querySelector("#btn-sg-manual-refresh").textContent,
+        helperRequests: globalThis.__plHelperRequests.slice(),
+      };
     })()`);
     assert.equal(manual.visible, true);
     assert.match(manual.guide, /请在 Chrome 中打开/);
