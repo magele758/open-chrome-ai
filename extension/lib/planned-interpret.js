@@ -900,10 +900,28 @@ export async function runPlannedInterpret(opts) {
   let reusedArchiveAt;
   let configuredKey = 'none';
   const archiveLinesReused = new WeakSet();
+  const ttsOn = isTtsReady(settings.tts);
   async function archiveCompletedAudio(gen = archiveGeneration) {
     const superseded = () => Boolean(opts.signal?.aborted || gen !== archiveGeneration);
     try {
       const snapshot = [...plan.lines];
+      if (!ttsOn) {
+        if (!superseded() && fullyPrepared && !plan.incompleteRecognition && !plan.incompleteTranslation && videoId && snapshot.length > 0) {
+          const archive = await saveFullMediaArchive({
+            videoId,
+            title: opts.title || '视频同传',
+            url: opts.sourceUrl,
+            duration: source?.duration || 0,
+            lines: snapshot,
+            cues: linesToCaptions(snapshot).cues,
+            timelineMode: 'subtitle-only',
+            processingVersion: dubArchiveVersion(settings.asr),
+            complete: true,
+          });
+          if (!superseded()) opts.onEvent?.({ type: 'archive_saved', mode: 'subtitle', archive });
+        }
+        return;
+      }
       const dubbedSegments = [];
       for (const line of snapshot) {
         const item = ready.get(line.id);
@@ -963,7 +981,6 @@ export async function runPlannedInterpret(opts) {
     }
   }
   let emittedDubComplete = false;
-  const ttsOn = isTtsReady(settings.tts);
   const read = async () => { const s = await video('state'); if (!s?.ok) throw new Error('播放器已关闭'); return s; };
   const hold = async currentState => {
     if (isStreamMode) {
@@ -1448,7 +1465,7 @@ export async function runPlannedInterpret(opts) {
         fullyPrepared = true;
         if (!plan.incompleteRecognition && !plan.incompleteTranslation && !plan.incompleteAudio) await cacheSet(savedPlanKey, plan);
       }
-      if (ttsOn && ready.size >= lines.length && lines.length && !archiveJob) {
+      if (ready.size >= lines.length && lines.length && !archiveJob) {
         const gen = ++archiveGeneration;
         archiveJob = archiveCompletedAudio(gen);
       }
@@ -1760,7 +1777,7 @@ export async function runPlannedInterpret(opts) {
     if (signal.aborted) abortProduction(); else signal.addEventListener('abort', abortProduction, { once: true });
     production = (async () => {
       // Offline full-audio generation can wait for opening diarization. Live playback and streaming startup do not.
-      if (audioOnly && opts.generateFull && progressive && !plan.spans.length) {
+      if (ttsOn && audioOnly && opts.generateFull && progressive && !plan.spans.length) {
         const waitMs = opts.diarizationWaitMs ?? 20000;
         let timer;
         let onAbort;
@@ -1809,7 +1826,12 @@ export async function runPlannedInterpret(opts) {
           const candidates = lines.filter(l => pending.has(l.id));
           const line = candidates.find(l => l.end > currentPlayhead) ?? candidates[0];
           pending.delete(line.id);
-          if (!ttsOn) { ready.set(line.id, { ...line, slotEnd: line.end }); continue; }
+          if (!ttsOn) {
+            ready.set(line.id, { ...line, slotEnd: line.end });
+            generated++;
+            emit({ type: 'generation_progress', reused, generated, ready: ready.size, total: lines.length, covered: progressive ? coveredUntil(0) : source.duration, duration: source.duration });
+            continue;
+          }
           if (line.translationStatus === 'failed') {
             ready.set(line.id, { ...line, slotEnd: line.end, fallbackOriginal: true });
             emit({ type: 'dub_gap', start: line.start, end: line.end, reason: line.failureReason });
@@ -1843,7 +1865,12 @@ export async function runPlannedInterpret(opts) {
         const candidates = lines.filter(l => pending.has(l.id));
         const line = candidates.find(l => l.end > currentPlayhead) ?? candidates[0];
         pending.delete(line.id);
-        if (!ttsOn) { ready.set(line.id, { ...line, slotEnd: line.end }); continue; }
+        if (!ttsOn) {
+          ready.set(line.id, { ...line, slotEnd: line.end });
+          generated++;
+          emit({ type: 'generation_progress', reused, generated, ready: ready.size, total: lines.length, covered: progressive ? coveredUntil(0) : source.duration, duration: source.duration });
+          continue;
+        }
         if (line.translationStatus === 'failed') {
           ready.set(line.id, { ...line, slotEnd: line.end, fallbackOriginal: true });
           emit({ type: 'dub_gap', start: line.start, end: line.end, reason: line.failureReason });
