@@ -1528,6 +1528,210 @@ try {
       if (crashes.length) throw crashes[0];
     }
   });
+  console.log("\n6) Local subprocess reap");
+
+  const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  function makeHungCliChild() {
+    const child = new EventEmitter();
+    child.signals = [];
+    child.stdin = { end() {}, on() { return this; }, once() { return this; } };
+    child.stdout = new EventEmitter();
+    child.stderr = new EventEmitter();
+    child.kill = (sig = "SIGTERM") => {
+      child.signals.push(sig);
+      if (sig === "SIGKILL") {
+        child.signalCode = "SIGKILL";
+        child.emit("exit", null, "SIGKILL");
+      }
+      return true;
+    };
+    return child;
+  }
+
+  function makeScriptedHcSpawn(onHello) {
+    const children = [];
+    const spawnImpl = () => {
+      const child = makeHungCliChild();
+      const stdin = new EventEmitter();
+      stdin.write = (frame) => {
+        const req = JSON.parse(String(frame).trim());
+        if (typeof onHello === "function") onHello(child, req);
+        return true;
+      };
+      stdin.end = () => {};
+      child.stdin = stdin;
+      child.stdout.write = (chunk) => {
+        child.stdout.emit("data", Buffer.from(String(chunk)));
+        return true;
+      };
+      children.push(child);
+      return child;
+    };
+    return { spawnImpl, children };
+  }
+
+  await test("Herdr concurrent open() shares one hc connect child", async () => {
+    const mockHc = createMockHcEnvironment({
+      "terminal.list": () => ({ terminals: [] }),
+      "templates.list": () => ({ templates: [] }),
+    });
+    const adapter = createHerdrAdapter({
+      binResolver: { resolve: (name) => (name === "hc" ? "/mock/hc" : null) },
+      spawnImpl: mockHc.spawnImpl,
+    });
+    try {
+      const [first, second] = await Promise.all([adapter.probe(), adapter.probe()]);
+      assert.equal(first.available, true);
+      assert.equal(second.available, true);
+      assert.equal(mockHc.spawns.length, 1, "concurrent open() must reuse one hc connect child");
+      assert.equal(mockHc.connections.length, 1);
+    } finally {
+      adapter.close();
+    }
+  });
+
+  await test("Herdr hello failure and timeout reap the hc connect child", async () => {
+    const failed = makeScriptedHcSpawn((child, req) => {
+      child.stdout.write(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: req.id,
+          error: { code: -32000, message: "hello failed" },
+        }) + "\n",
+      );
+    });
+    const failAdapter = createHerdrAdapter({
+      binResolver: { resolve: (name) => (name === "hc" ? "/mock/hc" : null) },
+      spawnImpl: failed.spawnImpl,
+    });
+    const failProbe = await failAdapter.probe();
+    assert.equal(failProbe.available, false);
+    assert.equal(failed.children.length, 1, "hello failure must not spawn a replacement hc connect");
+    assert.equal(failed.children[0].signals[0], "SIGTERM");
+    failAdapter.close();
+
+    const timed = makeScriptedHcSpawn(() => {});
+    const timeoutAdapter = createHerdrAdapter({
+      binResolver: { resolve: (name) => (name === "hc" ? "/mock/hc" : null) },
+      spawnImpl: timed.spawnImpl,
+      helloTimeoutMs: 40,
+    });
+    const timeoutProbe = await timeoutAdapter.probe();
+    assert.equal(timeoutProbe.available, false);
+    assert.match(String(timeoutProbe.reason || ""), /timed out|hello/i);
+    assert.equal(timed.children.length, 1, "hello timeout must not leave an extra hc connect");
+    assert.equal(timed.children[0].signals[0], "SIGTERM");
+    await delay(700);
+    assert.ok(timed.children[0].signals.includes("SIGKILL"), "hung hc connect escalates to SIGKILL");
+    timeoutAdapter.close();
+    assert.equal(timed.children.length, 1);
+  });
+
+  await test("Herdr close() SIGTERMs a hung hc connect and escalates to SIGKILL", async () => {
+    const scripted = makeScriptedHcSpawn(() => {});
+    const adapter = createHerdrAdapter({
+      binResolver: { resolve: (name) => (name === "hc" ? "/mock/hc" : null) },
+      spawnImpl: scripted.spawnImpl,
+      helloTimeoutMs: 30_000,
+    });
+    const pending = adapter.probe();
+    await delay(20);
+    assert.equal(scripted.children.length, 1);
+    adapter.close();
+    const res = await pending;
+    assert.equal(res.available, false);
+    assert.equal(scripted.children[0].signals[0], "SIGTERM");
+    await delay(700);
+    assert.ok(scripted.children[0].signals.includes("SIGKILL"));
+    assert.equal(scripted.children.length, 1, "close() must not spawn another hc connect");
+  });
+
+  await test("Herdr close() reaps a hung herdr-app focus child and does not spawn another CLI", async () => {
+    const calls = [];
+    const child = makeHungCliChild();
+    const execFileImpl = (file, args) => {
+      calls.push({ file, args: [...args] });
+      return child;
+    };
+    const adapter = createHerdrAdapter({
+      binResolver: { resolve: (name) => (name === "herdr-app" ? "/mock/herdr-app" : null) },
+      execFileImpl,
+    });
+    const focusPromise = adapter.focus("term-hung");
+    focusPromise.catch(() => {});
+    await delay(20);
+    assert.equal(calls.length, 1);
+    assert.deepEqual(calls[0].args, ["do", "agent.focus", "--terminal", "term-hung"]);
+    adapter.close();
+    assert.equal(child.signals[0], "SIGTERM");
+    await delay(700);
+    assert.ok(child.signals.includes("SIGKILL"));
+    assert.equal(calls.length, 1, "close() must not spawn another herdr-app CLI");
+  });
+
+  await test("Orca close() reaps a hung local CLI child and never issues a remote cancel", async () => {
+    const calls = [];
+    const child = makeHungCliChild();
+    const execFileImpl = (file, args) => {
+      calls.push([...args]);
+      return child;
+    };
+    const adapter = createOrcaAdapter({
+      bin: "/mock/orca",
+      execFileImpl,
+    });
+    assert.equal(typeof adapter.close, "function");
+    const pending = adapter.probe();
+    pending.catch(() => {});
+    await delay(20);
+    assert.ok(calls.length >= 1);
+    assert.ok(calls[0].includes("status"));
+    assert.equal(
+      calls.some((args) => args.includes("worker-stop") || (args[0] === "terminal" && args.includes("close"))),
+      false,
+    );
+    adapter.close();
+    assert.equal(child.signals[0], "SIGTERM");
+    const callsAtClose = calls.length;
+    await delay(700);
+    assert.ok(child.signals.includes("SIGKILL"));
+    assert.equal(calls.length, callsAtClose, "close() must not issue a remote cancel CLI");
+    assert.equal(
+      calls.some((args) => args.includes("worker-stop") || args.includes("open")),
+      false,
+    );
+  });
+
+  await test("OPC OS close() reaps a hung local CLI child and never releases the remote stage", async () => {
+    const calls = [];
+    const child = makeHungCliChild();
+    const execFileImpl = (file, args) => {
+      calls.push([...args]);
+      return child;
+    };
+    const adapter = createOpcZoomAdapter({
+      bin: "/mock/opc-os",
+      endpoint: "http://127.0.0.1:9",
+      execFileImpl,
+    });
+    assert.equal(typeof adapter.close, "function");
+    const pending = adapter.probe();
+    pending.catch(() => {});
+    await delay(20);
+    assert.ok(calls.length >= 1);
+    assert.deepEqual(calls[0].slice(0, 2), ["stage", "list"]);
+    adapter.close();
+    assert.equal(child.signals[0], "SIGTERM");
+    const callsAtClose = calls.length;
+    await delay(700);
+    assert.ok(child.signals.includes("SIGKILL"));
+    assert.equal(calls.length, callsAtClose, "close() must not spawn stage release");
+    assert.equal(
+      calls.some((args) => args.includes("release")),
+      false,
+    );
+  });
 } finally {
   fs.rmSync(tmpRoot, { recursive: true, force: true });
 }

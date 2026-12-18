@@ -1,3 +1,4 @@
+import { deepStrictEqual } from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -7,6 +8,8 @@ import { fileURLToPath } from "node:url";
 import {
   DEFAULT_TIMEOUT_MS,
   HOST_NAME,
+  HOST_VERSION,
+  attachMcpStdio,
   encodeMessage,
   execCommand,
   handleFs,
@@ -21,6 +24,7 @@ import {
   safeJoinRoot,
   tryReadMessage,
 } from "./pagelens-host.mjs";
+import { pickProductDirectory, reapPickerProcesses } from "./product-directory-picker.mjs";
 
 function assert(cond, msg) {
   if (!cond) throw new Error(msg);
@@ -64,6 +68,66 @@ function assert(cond, msg) {
   }
   assert(exitCode === 0, `delayed hub config.get exit ${exitCode}`);
   assert(written.some((frame) => frame.op === "hub" && frame.ok === true && frame.result?.defaultHub === "opc-os"), "EOF dropped the in-flight hub reply");
+}
+
+// Delayed hub.attach (>1500ms) on stdin EOF must still emit hub.ready before registry.close().
+{
+  const stdin = new PassThrough();
+  const profileMarker = "eof-attach";
+  const config = { defaultHub: "opc-os", repoMappings: [], hubEndpoints: {} };
+  const listed = {
+    defaultHub: config.defaultHub,
+    defaultAvailable: true,
+    fallbackHub: null,
+    fallbackReason: null,
+    hubs: [{ id: config.defaultHub, available: true }],
+  };
+  const written = [];
+  const shutdownEvents = [];
+  const registry = {
+    attachTransport() {},
+    detachTransport() {},
+    async listHubs({ profileMarker: marker }) {
+      assert(marker === profileMarker, "hub.attach must list the requested profile");
+      await new Promise((resolve) => setTimeout(resolve, 1600));
+      assert(stdin.readableEnded, "the probe must still be running at stdin EOF");
+      return listed;
+    },
+    async call(method, _args, { profileMarker: marker }) {
+      assert(method === "config.get" && marker === profileMarker, "hub.config.get must use the requested profile");
+      return config;
+    },
+    async close() {
+      shutdownEvents.push("registry.close");
+    },
+  };
+  const exited = new Promise((resolve) => {
+    attachStdio(stdin, (frame) => {
+      written.push(frame);
+      if (frame.type === "hub.ready") shutdownEvents.push(frame.type);
+    }, { makeHubRegistry: () => registry, exit: resolve });
+  });
+  stdin.write(encodeMessage({ type: "hub.attach", protocol: 1, profileMarker }));
+  stdin.end(encodeMessage({ op: "hub", method: "config.get", profileMarker }));
+  const exitCode = await Promise.race([
+    exited,
+    new Promise((_, reject) => setTimeout(() => reject(new Error("delayed hub.attach host did not exit")), 4500)),
+  ]);
+  assert(exitCode === 0, `delayed hub.attach host exit ${exitCode}`);
+  deepStrictEqual(written.find((frame) => frame.type === "hub.ready"), {
+    type: "hub.ready",
+    protocol: 1,
+    hostVersion: HOST_VERSION,
+    profileMarker,
+    ...listed,
+  }, "EOF must preserve the complete hub.ready frame from the slow probe");
+  deepStrictEqual(written.find((frame) => frame.op === "hub"), {
+    ok: true,
+    op: "hub",
+    method: "config.get",
+    result: config,
+  }, "EOF must preserve the complete config.get reply");
+  deepStrictEqual(shutdownEvents, ["hub.ready", "registry.close"], "close the owned registry after writing hub.ready");
 }
 
 const ping = await handleRequest({ op: "ping" });
@@ -965,6 +1029,97 @@ if (process.platform !== "win32") {
     } finally {
       killPid(childPid);
       if (!childPid && fs.existsSync(pidFile)) killPid(Number(fs.readFileSync(pidFile, "utf8").trim()));
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  // Active directory picker process groups must be reaped by reapPickerProcesses and host.close().
+  {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "pagelens-picker-"));
+    const pidFile = path.join(root, "picker.pid");
+    const fakeZenity = path.join(root, "zenity");
+    fs.writeFileSync(
+      fakeZenity,
+      `#!/bin/sh\necho $$ > ${JSON.stringify(pidFile)}\ntrap '' TERM\nwhile true; do sleep 1; done\n`,
+      { mode: 0o755 },
+    );
+    const previousPath = process.env.PATH;
+    const host = createHostMessageHandler({ write: () => {} });
+    let directPid = 0;
+    let hostPid = 0;
+    try {
+      process.env.PATH = root + path.delimiter + (previousPath || "");
+      const startPicker = () => pickProductDirectory({ platform: "linux" }).catch((err) => err);
+      const directPicker = startPicker();
+      directPid = await waitForPid(pidFile);
+      await Promise.race([
+        reapPickerProcesses({ graceMs: 100 }),
+        new Promise((_, reject) => setTimeout(() => reject(new Error("picker reaper did not finish")), 1500)),
+      ]);
+      assert(!alive(directPid), "directory picker survived standalone reaping");
+      await Promise.race([
+        directPicker,
+        new Promise((_, reject) => setTimeout(() => reject(new Error("picker request still pending after standalone reaping")), 1000)),
+      ]);
+
+      fs.unlinkSync(pidFile);
+      const hostPicker = process.platform === "linux"
+        ? host.onMessage({ type: "rpc.call", callId: "choose-directory", payload: { op: "chooseProductDirectory" } })
+        : startPicker();
+      hostPid = await waitForPid(pidFile);
+      await Promise.race([
+        host.close(),
+        new Promise((_, reject) => setTimeout(() => reject(new Error("directory picker delayed host shutdown")), 2000)),
+      ]);
+      assert(!alive(hostPid), "active directory picker survived host.close");
+      await Promise.race([
+        hostPicker,
+        new Promise((_, reject) => setTimeout(() => reject(new Error("picker request still pending after host.close")), 1000)),
+      ]);
+    } finally {
+      process.env.PATH = previousPath;
+      killPid(directPid);
+      killPid(hostPid);
+      await host.close().catch(() => {});
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  // attachMcpStdio must close gateway and reap active exec children on stdin EOF.
+  {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "pagelens-mcp-reap-"));
+    const { pidFile, command } = writeStubborn(root);
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    let gatewayClosed = false;
+    let execPid = 0;
+    try {
+      const exited = new Promise((resolve) => {
+        attachMcpStdio(
+          stdin,
+          stdout,
+          async () => {
+            await execCommand({ command, cwd: root, timeoutMs: 20000 });
+            return { jsonrpc: "2.0", id: 1, result: {} };
+          },
+          {
+            close: () => { gatewayClosed = true; },
+            exit: resolve,
+          },
+        );
+      });
+      stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call" }) + "\n");
+      execPid = await waitForPid(pidFile);
+      stdin.end();
+      const code = await Promise.race([
+        exited,
+        new Promise((_, reject) => setTimeout(() => reject(new Error("MCP stdio did not exit on EOF")), 2500)),
+      ]);
+      assert(code === 0, `MCP stdio exit ${code}`);
+      assert(gatewayClosed, "MCP stdio must call close() on EOF");
+      assert(!alive(execPid), `MCP exec child ${execPid} survived stdin EOF`);
+    } finally {
+      killPid(execPid);
       fs.rmSync(root, { recursive: true, force: true });
     }
   }
