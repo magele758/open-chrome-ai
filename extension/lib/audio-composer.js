@@ -44,7 +44,8 @@ const sizeOf = (buffer, blob) => buffer?.byteLength ?? blob?.size ?? 0;
 function archiveInfo(record) {
   const audioSize = sizeOf(record.audioBuffer, record.audioBlob);
   const compactSize = sizeOf(record.compactAudioBuffer, record.compactAudioBlob);
-  const playable = audioSize > 100 || compactSize > 100;
+  const subtitleOnly = record.timelineMode === "subtitle-only" && Array.isArray(record.lines) && record.lines.length > 0;
+  const playable = audioSize > 100 || compactSize > 100 || subtitleOnly;
   return { id: record.videoId, url: record.url, title: record.title, added: record.createdAt || 0,
     expireAt: record.expireAt, status: "ready", playable: Boolean(playable && record.complete !== false),
     complete: record.complete !== false, processingVersion: record.processingVersion ?? null,
@@ -322,6 +323,7 @@ async function encodeCompactAudioForStorage(blob) {
  *
  * Preferred layout is a single compressed compact track (`timelineMode: 'compact-mapped'`) that the
  * player maps onto the video timeline via `compactCues`; the full-length video-synced track is not stored.
+ * A `subtitle-only` archive stores timed lines and cues without an audio track.
  */
 export async function saveFullMediaArchive({
   videoId,
@@ -348,6 +350,7 @@ export async function saveFullMediaArchive({
   const lineList = Array.isArray(lines) ? lines : [];
   const hasMapping = cueList.length > 0 && lineList.length > 0;
   const singleTrack = Boolean(compactAudioBlob) && (hasMapping || timelineMode === 'compact-mapped');
+  const subtitleOnly = timelineMode === 'subtitle-only' && !audioBlob && !compactAudioBlob && lineList.length > 0;
 
   let audioBuffer = null;
   let compactAudioBuffer = null;
@@ -357,7 +360,7 @@ export async function saveFullMediaArchive({
   if (compactAudioBlob) ({ buffer: compactAudioBuffer, mime: compactAudioMime } = await encodeCompactAudioForStorage(compactAudioBlob));
 
   const hasCompactAudio = Boolean(compactAudioBuffer && compactAudioBuffer.byteLength > 100);
-  const mode = singleTrack ? 'compact-mapped' : 'direct';
+  const mode = subtitleOnly ? 'subtitle-only' : singleTrack ? 'compact-mapped' : 'direct';
   const hasAudio = singleTrack
     ? hasCompactAudio && hasMapping
     : Boolean(audioBuffer && audioBuffer.byteLength > 100);
@@ -449,7 +452,7 @@ export async function loadFullMediaArchive(videoId) {
       compactAudioBlob = new Blob([compactAudioBuffer], { type: item.compactAudioMime || 'audio/wav' });
     }
 
-    // Purge corrupted/empty archive entries
+    // Only archives that claim to have audio can be corrupt because a track is missing.
     if (!audioBlob && !compactAudioBlob && (item.hasAudio || item.hasCompactAudio)) {
       console.warn('[audio-composer] All archive audio blobs are unreadable/missing, purging key:', key);
       await idbDel(archiveKeys(videoId));
@@ -654,6 +657,7 @@ export async function enforceArchiveStorageBudget(maxBytes = DEFAULT_ARCHIVE_MAX
       if (removed) deleted.push(id);
       continue;
     }
+    if (row.timelineMode === "subtitle-only" && row.byteLength === 0) continue;
     entries.push({ id, bytes: row.byteLength || 0, added: Number(row.added) || 0, expireAt: Number(row.expireAt) || 0 });
   }
   let total = entries.reduce((sum, entry) => sum + entry.bytes, 0);

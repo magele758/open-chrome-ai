@@ -43,7 +43,7 @@ function indexTimelineLines(lines) {
   };
 }
 
-export async function loadTimelineArchive(url) {
+export async function loadTimelineArchive(url, { requireAudio = false } = {}) {
   const id = videoIdentity(url);
   const archive = await loadFullMediaArchive(id);
   if (!archive || archive.complete === false) return null;
@@ -54,6 +54,11 @@ export async function loadTimelineArchive(url) {
   }
   // Keep only the playing track alive, not its sibling buffers.
   const { duration, lines, cues } = archive;
+  if (archive.timelineMode === "subtitle-only") {
+    if (archive.audioBlob || archive.compactAudioBlob || archive.audioBuffer || archive.compactAudioBuffer) return null;
+    if (requireAudio || !Array.isArray(lines) || !lines.length) return null;
+    return { audioBlob: null, duration, lines, cues, compactMapped: false, subtitleOnly: true };
+  }
   if (archive.audioBlob) {
     if (!(await hasValidAudio(archive.audioBlob))) return null;
     return { audioBlob: archive.audioBlob, duration, lines, cues, compactMapped: false };
@@ -66,11 +71,42 @@ export async function loadTimelineArchive(url) {
   return { audioBlob: compactAudioBlob, compactAudioBlob, compactMapped: true, duration, lines, cues, compactCues };
 }
 
+async function playSubtitleTimeline(lines, lineAt, { video, signal, onEvent }) {
+  signal.throwIfAborted();
+  await video("watch", { initiallyPlaying: true });
+  try {
+    signal.throwIfAborted();
+    const playing = await video("control", { action: "play", system: true });
+    signal.throwIfAborted();
+    if (!playing?.ok || playing.paused) throw Error("无法恢复视频播放");
+    const message = "正在显示已缓存的中文字幕";
+    onEvent({ type: "status", message });
+    let shown;
+    for (;;) {
+      signal.throwIfAborted();
+      const live = await video("state");
+      signal.throwIfAborted();
+      if (!live?.ok) throw Error("播放器已关闭");
+      if (live.ended) break;
+      const line = lineAt(live.currentTime || 0);
+      if (line !== shown) {
+        shown = line;
+        onEvent(line ? { ...line, type: "line", editable: false } : { type: "status", message, clearLine: true });
+      }
+      await new Promise(resolve => setTimeout(resolve, live.paused ? 400 : 100));
+    }
+    return { mode: "audio", lines, captions: linesToCaptions(lines), complete: true };
+  } finally {
+    await video("unwatch").catch(() => {});
+  }
+}
+
 // This runs in the same offscreen task as generated interpretation. The tab's
 // player remains the clock, including after the side panel closes or reopens.
 export async function playTimelineArchive(archive, { video, signal, onEvent, wantOriginalAudio, createAudio = url => new Audio(url) }) {
   const lines = archive.lines?.length ? archive.lines : (archive.cues || []).map(cue => ({ ...cue, zh: cue.text }));
   const lineAt = indexTimelineLines(lines);
+  if (archive.subtitleOnly || !archive.audioBlob) return playSubtitleTimeline(lines, lineAt, { video, signal, onEvent });
   const url = URL.createObjectURL(archive.audioBlob);
   const mappedAt = time => mapTimelineToCompact(lines, archive.compactCues, time);
   let audio, shown, revision, watching = false, mappedCue;
