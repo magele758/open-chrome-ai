@@ -7,6 +7,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { build } from "esbuild";
 import { JSDOM, VirtualConsole } from "jsdom";
 import { INTERPRET_CMD, INTERPRET_EVENT } from "../lib/interpret-messages.js";
+import { installMemoryIndexedDB } from "./idb_mem.mjs";
 
 const sidepanel = new URL("../sidepanel/", import.meta.url);
 const VIDEO_A = { id: 17, windowId: 1, title: "Fixture video A", url: "https://www.youtube.com/watch?v=AAAAAAAAAAA" };
@@ -27,7 +28,25 @@ async function buildPanelHtml() {
   const bundle = await build({
     stdin: {
       resolveDir: fileURLToPath(sidepanel),
-      contents: "import { state } from './state.js'; import './app.js'; globalThis.__pl = { state };",
+      contents: [
+        "import { state } from './state.js';",
+        "import './app.js';",
+        "import { ARCHIVE_PREFIX } from '../lib/audio-composer.js';",
+        "import { idbSet } from '../lib/idb-kv.js';",
+        "import * as compactPlayer from './compact-player.js';",
+        "const interpretStarts = [];",
+        "const nativeStart = compactPlayer.interpretController.start.bind(compactPlayer.interpretController);",
+        "compactPlayer.interpretController.start = (options) => { interpretStarts.push(options); return nativeStart(options); };",
+        "globalThis.__pl = {",
+        "  state,",
+        "  ARCHIVE_PREFIX,",
+        "  idbSet,",
+        "  interpretStarts,",
+        "  get compactPlayerAudio() { return compactPlayer.compactPlayerAudio; },",
+        "  get compactPlaying() { return compactPlayer.compactPlaying; },",
+        "  startCompactArchivePlayback: (blob, archive) => compactPlayer.startCompactArchivePlayback(blob, archive),",
+        "};",
+      ].join("\n"),
     },
     define: { "import.meta.url": "location.href" },
     external: ["../vendor/pdfjs/pdf.min.mjs"],
@@ -579,6 +598,139 @@ test("queue delete works for in-progress and finished rows, and subtitle-only re
     assert.equal(dom.window.__pl.state.dubPlaying, false, "deleting the playing archive clears dub playback");
     assert.equal(dom.window.__pl.state.pack.archive, null);
     assert.ok($("queue-items"));
+  } finally { ctx.close(); }
+});
+
+function installFixtureAudio(win) {
+  if (typeof win.URL.createObjectURL !== "function") {
+    win.URL.createObjectURL = () => "blob:compact-fixture";
+  }
+  if (typeof win.URL.revokeObjectURL !== "function") win.URL.revokeObjectURL = () => {};
+  win.Audio = function FixtureAudio(src) {
+    const el = win.document.createElement("audio");
+    let paused = true;
+    Object.defineProperty(el, "paused", { configurable: true, get: () => paused });
+    el.play = () => {
+      paused = false;
+      return Promise.resolve();
+    };
+    el.pause = () => { paused = true; };
+    try { if (src) el.src = src; } catch { /* jsdom may reject blob URLs */ }
+    return el;
+  };
+}
+
+test("deleting the playing compact product stops only that player", async () => {
+  const expireAt = Date.now() + 7 * 24 * 3600 * 1000;
+  const jobs = [
+    { id: "yt:AAAAAAAAAAA", url: VIDEO_A.url, title: "当前纯享", status: "ready", hasAudio: true, timelineMode: "compact-mapped", expireAt },
+    { id: "yt:BBBBBBBBBBB", url: VIDEO_B.url, title: "其他成品", status: "ready", hasAudio: true, timelineMode: "compact-mapped", expireAt },
+  ];
+  const ctx = await mount({ queueJobs: jobs });
+  try {
+    const { host, document, dom, click } = ctx;
+    await waitForTab(ctx, 17);
+    const win = dom.window;
+    installFixtureAudio(win);
+    click("btn-dock-dub-queue");
+    click("btn-dub-tab-queue");
+    await until(() => document.querySelectorAll("#queue-items [data-action='remove']").length === jobs.length, "compact queue rows");
+
+    const blob = new win.Blob([new Uint8Array(64)], { type: "audio/wav" });
+    await win.__pl.startCompactArchivePlayback(blob, { videoId: "yt:AAAAAAAAAAA", url: VIDEO_A.url, compactCues: [] });
+    const audio = win.__pl.compactPlayerAudio;
+    assert.ok(audio, "compact player element exists");
+    assert.equal(audio.paused, false, "compact audio is playing");
+    assert.equal(win.__pl.compactPlaying, true);
+
+    const listsBefore = host.ops("queueList").length;
+    const deletesBefore = host.ops("queueDelete").length;
+    document.querySelector("[data-action-key='yt:BBBBBBBBBBB:remove']").click();
+    await until(() => host.ops("queueDelete").length > deletesBefore && host.ops("queueList").length > listsBefore, "unrelated delete finished");
+    assert.equal(host.ops("queueDelete").at(-1).msg.id, "yt:BBBBBBBBBBB");
+    assert.equal(win.__pl.compactPlaying, true, "deleting another video keeps compact playback");
+    assert.equal(win.__pl.compactPlayerAudio, audio, "unrelated delete does not drop the player");
+    assert.equal(audio.paused, false);
+
+    const listsAfter = host.ops("queueList").length;
+    document.querySelector("[data-action-key='yt:AAAAAAAAAAA:remove']").click();
+    await until(() => host.ops("queueDelete").length > deletesBefore + 1 && host.ops("queueList").length > listsAfter, "playing product deleted");
+    assert.equal(host.ops("queueDelete").at(-1).msg.id, "yt:AAAAAAAAAAA");
+    assert.equal(win.__pl.compactPlaying, false, "deleting the playing product stops compact playback");
+    assert.equal(win.__pl.compactPlayerAudio, null, "compact audio element is cleared");
+    assert.equal(audio.paused, true, "compact audio element was paused");
+    assert.equal(audio.getAttribute("src") ?? "", "", "compact audio src was cleared");
+  } finally { ctx.close(); }
+});
+
+test("subtitle stop and idle restore the original-audio button to on", async () => {
+  const ctx = await mount();
+  try {
+    const { host, $, dom } = ctx;
+    await waitForTab(ctx, 17);
+    const muted = taskFor(VIDEO_A, { originalAudioOn: false, zh: "纯字幕" });
+    await host.emit({ type: "started", tabId: 17 }, muted, [muted]);
+    await host.emit({ type: "line", tabId: 17, line: { zh: "纯字幕" } }, muted, [muted]);
+    assert.equal(dom.window.__pl.state.originalAudioOn, false, "manual mute is mirrored while subtitle playback runs");
+    assert.match($("btn-original-audio").textContent, /原音：关/);
+
+    const restored = { tabId: 17, url: VIDEO_A.url, title: VIDEO_A.title, fsmState: "idle", status: "idle", originalAudioOn: true, zh: "", src: "" };
+    await host.emit({ type: "stopped", tabId: 17, result: { complete: true } }, restored, []);
+    assert.equal(dom.window.__pl.state.originalAudioOn, true);
+    assert.match($("btn-original-audio").textContent, /原音：开/);
+
+    await host.emit({ type: "started", tabId: 17 }, muted, [muted]);
+    assert.equal(dom.window.__pl.state.originalAudioOn, false);
+    await host.emit({ type: "idle", tabId: 17 }, restored, []);
+    assert.equal(dom.window.__pl.state.originalAudioOn, true);
+    assert.match($("btn-original-audio").textContent, /原音：开/);
+  } finally { ctx.close(); }
+});
+
+test("align subtitles starts subtitle-only playback without ASR or text model", async () => {
+  const expireAt = Date.now() + 7 * 24 * 3600 * 1000;
+  const jobs = [
+    { id: "yt:AAAAAAAAAAA", url: VIDEO_A.url, title: "仅字幕成品", status: "ready", hasAudio: false, timelineMode: "subtitle-only", detail: "字幕已对齐", expireAt },
+  ];
+  const ctx = await mount({ queueJobs: jobs });
+  try {
+    const { host, $, document, dom, click } = ctx;
+    await waitForTab(ctx, 17);
+    const win = dom.window;
+    installMemoryIndexedDB(win);
+    const saved = await win.__pl.idbSet(win.__pl.ARCHIVE_PREFIX + "yt:AAAAAAAAAAA", {
+      videoId: "yt:AAAAAAAAAAA",
+      complete: true,
+      timelineMode: "subtitle-only",
+      url: VIDEO_A.url,
+      title: "仅字幕成品",
+      duration: 2,
+      lines: [{ start: 0, end: 2, zh: "已缓存字幕" }],
+      cues: [],
+      compactCues: [],
+      hasAudio: false,
+      hasCompactAudio: false,
+      expireAt,
+    });
+    assert.equal(saved, true, "subtitle archive stored");
+    const settings = win.__pl.state.settings;
+    settings.tts = { baseUrl: "https://tts.invalid" };
+    settings.asr = { baseUrl: "", model: "" };
+    settings.text = { baseUrl: "", model: "" };
+
+    click("btn-dock-dub-queue");
+    click("btn-dub-tab-queue");
+    await until(() => document.querySelector("[data-action-key='yt:AAAAAAAAAAA:sync']"), "align-subtitles button");
+    const startsBefore = win.__pl.interpretStarts.length;
+    document.querySelector("[data-action-key='yt:AAAAAAAAAAA:sync']").click();
+    await until(() => win.__pl.interpretStarts.length > startsBefore, "subtitleOnly start");
+    const call = win.__pl.interpretStarts.at(-1);
+    assert.equal(call.subtitleOnly, true);
+    assert.equal(call.tab.id, 17);
+    assert.equal(host.ops("start").length, 1);
+    const noise = [$("queue-status"), $("save-status"), $("msgs")].map((el) => el?.textContent || "").join("\n");
+    assert.equal(/语音转写|ASR|未配置文本模型/.test(noise), false, noise);
+    assert.equal(/缓存已清除或过期/.test(noise), false, noise);
   } finally { ctx.close(); }
 });
 

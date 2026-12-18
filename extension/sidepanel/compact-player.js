@@ -109,7 +109,9 @@ interpretController.subscribe((event, taskState) => {
   if (event?.type === "generation_progress") {
     taskState.hint = `已复用 ${event.reused} 段 · 新生成 ${event.generated} 段`;
   }
-  if (taskState?.status === "running") state.originalAudioOn = taskState.originalAudioOn;
+  if (typeof taskState?.originalAudioOn === "boolean") {
+    state.originalAudioOn = taskState.originalAudioOn;
+  }
   scheduleRemoteRender(event);
 });
 
@@ -196,6 +198,7 @@ let compactPendingAutoplay = false;
 let compactRate = 1.0;
 let compactSessionOpen = false;
 let compactGenerationComplete = false;
+let compactVideoId = null;
 let compactActionPending = false;
 let compactRevision = 0;
 let compactFullGenerating = false;
@@ -224,6 +227,7 @@ function stopCompactAudioElement() {
 
 function stopCompactPlayback() {
   compactRevision++;
+  compactVideoId = null;
   compactSessionOpen = false;
   compactFullGenerating = false;
   compactGenerationMessage = "";
@@ -405,8 +409,26 @@ async function startCompactStreamPlayback() {
   renderTranscribeAction();
 }
 
+function stopCompactPlaybackForVideo(videoId) {
+  if (!videoId) return false;
+  const tasks = compactController.getRunningTasks();
+  const runningHit = tasks.some(t => videoIdentity(t?.url) === videoId);
+  const tab = state.mediaTab || (typeof mediaActionTab === "function" ? mediaActionTab() : null) || state.tab;
+  const playbackLive = Boolean(compactPlaying || compactPlayerAudio || compactStreamPlayer || compactPendingAutoplay);
+  const activeHit = playbackLive && videoIdentity(tab?.url) === videoId;
+  if (compactVideoId !== videoId && !runningHit && !activeHit) return false;
+  for (const task of tasks) {
+    if (videoIdentity(task?.url) === videoId && task?.tabId != null) void compactController.stop(task.tabId);
+  }
+  compactSegments = [];
+  compactGenerationComplete = false;
+  stopCompactPlayback();
+  return true;
+}
+
 async function startCompactArchivePlayback(audioBlob, archive) {
   const revision = compactRevision;
+  compactVideoId = archive?.videoId || videoIdentity(archive?.url || (typeof mediaActionTab === "function" ? mediaActionTab()?.url : null) || state.mediaTab?.url || state.tab?.url) || null;
   if (compactStreamPlayer) {
     try { compactStreamPlayer.stop(); } catch {}
     compactStreamPlayer = null;
@@ -577,6 +599,7 @@ async function performCompactToggle() {
   }
 
   if (compactSegments.length > 0) {
+    compactVideoId = videoIdentity(compactTab?.url) || compactVideoId;
     await startCompactStreamPlayback();
     return;
   }
@@ -613,6 +636,7 @@ async function performCompactToggle() {
     await compactController.stop(compactTab.id);
     if (revision !== compactRevision) return;
     if (typeof bindMediaSource === "function") bindMediaSource(compactTab, state.mediaPack || state.pack);
+    compactVideoId = videoIdentity(compactTab?.url) || compactVideoId;
     void compactController.start({ tab: { ...compactTab }, settings: state.settings }).catch(err => {
       if (revision !== compactRevision) return;
       stopCompactPlayback();
@@ -935,6 +959,7 @@ export {
   COMPACT_RATES,
   stopCompactAudioElement,
   stopCompactPlayback,
+  stopCompactPlaybackForVideo,
   getCompactDuration,
   getCompactCurrentTime,
   renderCompactPlayer,

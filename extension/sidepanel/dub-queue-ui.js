@@ -4,7 +4,7 @@ import { INTERPRET_CMD } from "../lib/interpret-messages.js";
 import { loadFullMediaArchive } from "../lib/audio-composer.js";
 import { videoIdentity } from "../lib/library.js";
 import { loadTimelineArchive } from "../lib/timeline-archive.js";
-import { stopDubPlayback } from "./compact-player.js";
+import { stopCompactPlaybackForVideo, stopDubPlayback } from "./compact-player.js";
 import { bindMediaSource, isVideoPack, isVideoUrl, packForMediaWrite, mediaActionTab } from "./tab-context.js";
 import { state } from "./state.js";
 import { $ } from "./dom.js";
@@ -155,7 +155,7 @@ export function bindDubQueue(toggleDubPlayback, startInterpret = null) {
     const archive = await loadTimelineArchive(tab.url);
     if (!archive?.subtitleOnly) throw Error("缓存已清除或过期，请重新加入队列");
     if (mediaActionTab()?.id !== tab.id || mediaActionTab()?.url !== tab.url) return;
-    await startInterpret();
+    await startInterpret({ subtitleOnly: true });
   }
   function playingThisArchive(row) {
     if (!state.dubPlaying) return false;
@@ -171,6 +171,7 @@ export function bindDubQueue(toggleDubPlayback, startInterpret = null) {
       if (pack?.archive?.videoId === row.id) pack.archive = null;
     }
     if (playingThis) stopDubPlayback();
+    stopCompactPlaybackForVideo(row.id);
     missing.delete(row.id);
     status.textContent = "已删除";
   }

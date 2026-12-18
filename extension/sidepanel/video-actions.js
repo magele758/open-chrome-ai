@@ -292,7 +292,12 @@ async function toggleOriginalAudio() {
   }
 }
 
-async function canStartInterpret(tab) {
+async function canStartInterpret(tab, { subtitleOnly = false } = {}) {
+  if (subtitleOnly) {
+    if (await loadTimelineArchive(tab.url, { requireAudio: false })) return true;
+    pushError("缓存已清除或过期，请重新加入队列");
+    return false;
+  }
   const asrReady = isAsrReady(state.settings.asr);
   if (asrReady && isModelReady(state.settings.text)) return true;
   if (await loadTimelineArchive(tab.url, { requireAudio: isTtsReady(state.settings.tts) })) return true;
@@ -339,7 +344,8 @@ function noInterpretTargetNotice() {
   pushError(message);
 }
 
-async function startInterpret() {
+async function startInterpret(options = {}) {
+  const subtitleOnly = Boolean(options?.subtitleOnly);
   const shownId = state.mediaTab?.id;
   if (shownId && interpretController.isRunning(shownId)) {
     // The panel shows this video as running: the button means "stop" for exactly this tab.
@@ -370,7 +376,7 @@ async function startInterpret() {
   renderContext();
   clearCompactSegments();
   try {
-    if (!await canStartInterpret(target)) {
+    if (!await canStartInterpret(target, { subtitleOnly })) {
       clearInterpretPending(target.id);
       renderContext();
       return;
@@ -381,6 +387,7 @@ async function startInterpret() {
     await interpretController.start({
       tab: target,
       settings: state.settings,
+      subtitleOnly,
       onCaptionsReady: (captions) => {
         const id = captions.tabId ?? target.id;
         const pack = state.tab?.id === id ? state.pack : (state.mediaTab?.id === id ? state.mediaPack : state.pack);
