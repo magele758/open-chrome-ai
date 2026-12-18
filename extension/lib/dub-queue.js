@@ -1,5 +1,5 @@
-import { archiveKeys } from "./audio-composer.js";
-import { idbDel, idbSet, idbSetAll, idbValuesWithPrefix } from "./idb-kv.js";
+import { deleteMediaArchive } from "./audio-composer.js";
+import { idbSet, idbSetAll, idbValuesWithPrefix } from "./idb-kv.js";
 
 // Queue rows and dub archives are local-only (see isSyncableIdbKey), so queue
 // writes do not notify cross-extension sync.
@@ -142,8 +142,7 @@ export class DubQueue {
   remove(id) {
     return this.update(async () => {
       await this.stopBackground(id);
-      const keys = [prefix + id, ...archiveKeys(id)];
-      if (!await idbDel(keys)) throw Error("删除配音失败");
+      if (!await deleteMediaArchive(id, [prefix + id])) throw Error("删除配音失败");
       this.rows.delete(id);
     });
   }

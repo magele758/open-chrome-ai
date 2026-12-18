@@ -1,11 +1,6 @@
 id: unified-dub-priority
-status: partially-implemented
-notes: >-
-  assumedApproval: standing-order-2026-10-22
-  AC-4 remains unmet for queue deletion during legacy migration. The queue
-  delete action bypasses the per-video archive lock, so a concurrent migration
-  can restore the deleted archive in IndexedDB and make it reappear in the
-  queue. The legacy migration regression passes for direct archive deletion.
+status: implemented
+notes: "assumedApproval: standing-order-2026-10-22"
 criteria:
   - id: AC-1
     then: >-

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { DubQueue, loadDubJobs, unifiedDubList } from "../lib/dub-queue.js";
-import { archiveKeys, listDubArchives, saveFullMediaArchive } from "../lib/audio-composer.js";
+import { ARCHIVE_PREFIX, archiveKeys, listDubArchives, loadFullMediaArchive, saveFullMediaArchive } from "../lib/audio-composer.js";
 import { loadTimelineArchive, playTimelineArchive } from "../lib/timeline-archive.js";
 import { encodeMonoWav } from "../lib/tts.js";
 import { installMemoryIndexedDB } from "./idb_mem.mjs";
@@ -514,4 +514,59 @@ test("unifiedDubList and remove(id) handle in-progress jobs and completed audio 
   assert.equal(queue.worker, null);
   assert.equal(queue.background, null);
   assert.equal(queue.isBusy(), false);
+});
+
+test("[AC:unified-dub-priority#AC-4] queue.remove(id) prevents concurrent legacy archive migration from resurrecting deleted records", async () => {
+  const db = installMemoryIndexedDB();
+  const id = "legacy-queue-delete";
+  const wav = encodeMonoWav(new Float32Array(1200), 8000);
+  const bytes = await wav.arrayBuffer();
+  const readStarted = Promise.withResolvers();
+  const gate = Promise.withResolvers();
+  const now = Date.now();
+  const expireAt = now + 60_000;
+  assert.ok(await idbSet(ARCHIVE_PREFIX + id, {
+    videoId: id,
+    title: "Legacy Queued Archive",
+    url: "https://youtu.be/legacyDel",
+    createdAt: now,
+    expireAt,
+    complete: true,
+    hasAudio: true,
+    audioMime: "audio/wav",
+    audioBlob: wav,
+    lines: [{ id: "l1", start: 0, end: 1, zh: "测试" }],
+  }));
+  db.get(ARCHIVE_PREFIX + id).audioBlob.arrayBuffer = () => {
+    readStarted.resolve();
+    return gate.promise.then(() => bytes.slice(0));
+  };
+  await idbSet("dub-queue:" + id, {
+    id,
+    url: "https://youtu.be/legacyDel",
+    title: "Legacy Queued Archive",
+    status: "ready",
+    expireAt,
+    added: now,
+    order: 0,
+  });
+
+  const queue = new DubQueue({});
+  const migrating = loadFullMediaArchive(id);
+  await readStarted.promise;
+
+  try {
+    await queue.remove(id);
+  } finally {
+    gate.resolve();
+  }
+  const migrated = await migrating;
+
+  assert.equal(migrated, null, "aborted legacy migration returns null once deleted via queue.remove");
+  assert.equal(await idbGet("dub-queue:" + id), undefined, "queue row stays deleted");
+  for (const key of archiveKeys(id)) {
+    assert.equal(await idbGet(key), undefined, `${key} stays deleted after migration settles`);
+  }
+  assert.deepEqual(await listDubArchives(), [], "deleted legacy archive does not reappear in listDubArchives");
+  assert.deepEqual(unifiedDubList(await queue.list(), await listDubArchives(), []), [], "unified queue stays empty");
 });

@@ -64,11 +64,11 @@ function archiveDeleteEpoch(videoId) {
 }
 
 // Call while holding the lock for this archive.
-function deleteArchiveRecords(videoId) {
+function deleteArchiveRecords(videoId, extraKeys = []) {
   const id = String(videoId);
   archiveDeleteEpochs.set(id, archiveDeleteEpoch(id) + 1);
   legacyInfo.delete(id);
-  return idbDel(archiveKeys(id));
+  return idbDel([...extraKeys, ...archiveKeys(id)]);
 }
 
 export async function listDubArchives() {
@@ -586,9 +586,9 @@ export async function cleanExpiredMediaArchives() {
 /**
  * Deletes media archive for a specific video (local-only; not synced to peers).
  */
-export async function deleteMediaArchive(videoId) {
-  if (!videoId) return;
-  await withArchiveLock(videoId, () => deleteArchiveRecords(videoId));
+export async function deleteMediaArchive(videoId, extraKeys = []) {
+  if (!videoId) return true;
+  return withArchiveLock(videoId, () => deleteArchiveRecords(videoId, extraKeys));
 }
 
 function buildCompactIndex(lines, compactCues) {
