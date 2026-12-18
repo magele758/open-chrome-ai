@@ -15,18 +15,43 @@ export async function saveDubJob(row) {
 }
 export const unfinished = row => ["queued", "running"].includes(row.status);
 
-export function unifiedDubList(jobs, archives, live) {
+export function unifiedDubList(jobs = [], archives = [], live = []) {
   const merged = new Map();
   const playing = new Set(live.map(row => row.id));
   const ready = new Map(archives.map(row => [row.id, row]));
   for (const job of jobs) {
     const archive = ready.get(job.id);
     const stale = job.status === "ready" && !archive;
-    const row = job.status === "ready" && archive ? { ...job, ...archive } : { ...job, status: stale ? "expired" : job.status };
+    const row = job.status === "ready" && archive
+      ? {
+          ...job,
+          ...archive,
+          status: archive.status || "ready",
+          ...(job.url && !archive.url ? { url: job.url } : {}),
+          ...(job.title && !archive.title ? { title: job.title } : {}),
+        }
+      : { ...job, status: stale ? "expired" : job.status };
     merged.set(job.id, playing.has(job.id) ? { ...row, live: true } : row);
   }
-  for (const row of live) if (!merged.has(row.id)) merged.set(row.id, ready.has(row.id) ? { ...ready.get(row.id), live: true } : row);
-  for (const row of archives) if (!merged.has(row.id)) merged.set(row.id, row);
+  for (const row of live) {
+    if (merged.has(row.id)) continue;
+    const archive = ready.get(row.id);
+    merged.set(
+      row.id,
+      archive
+        ? {
+            status: "ready",
+            ...archive,
+            ...(row.url && !archive.url ? { url: row.url } : {}),
+            ...(row.title && !archive.title ? { title: row.title } : {}),
+            live: true,
+          }
+        : row,
+    );
+  }
+  for (const row of archives) {
+    if (!merged.has(row.id)) merged.set(row.id, row.status ? row : { status: "ready", ...row });
+  }
   const group = row => row.status === "live" ? 0 : canMoveDubJob(row) ? 1 : 2;
   return [...merged.values()].sort((a, b) => group(a) - group(b) || (canMoveDubJob(a) && canMoveDubJob(b) ? order(a) - order(b) : 0));
 }
@@ -37,6 +62,9 @@ export class DubQueue {
     this.process = process;
     this.rows = new Map();
     this.live = new Set();
+    this.worker = null;
+    this.background = null;
+    this.drainRequested = false;
     this.writes = load().then(rows => {
       for (const row of rows) {
         if (unfinished(row)) { row.status = "queued"; row.detail = ""; }
@@ -138,11 +166,26 @@ export class DubQueue {
     return [...this.rows.values()].map(({ media, ...row }) => row);
   }
 
-  async drain() {
-    await this.writes;
+  isBusy() {
+    return Boolean(this.worker || this.background || this.live.size > 0);
+  }
+
+  drain() {
+    this.drainRequested = true;
     if (this.worker) return this.worker;
-    this.worker = this.run().finally(() => { this.worker = null; });
-    return this.worker;
+    const loop = (async () => {
+      try {
+        while (this.drainRequested) {
+          this.drainRequested = false;
+          await this.writes;
+          await this.run();
+        }
+      } finally {
+        if (this.worker === loop) this.worker = null;
+      }
+    })();
+    this.worker = loop;
+    return loop;
   }
 
   async run() {
