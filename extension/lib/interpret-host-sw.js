@@ -5,7 +5,7 @@
  *   host   --pl.interpret.native-> SW (native messaging, e.g. media helper start)
  *   host   --pl.interpret.event--> panel (and SW, which closes an idle document)
  */
-import { isTtsReady, loadSettings } from "./storage.js";
+import { loadSettings } from "./storage.js";
 import { listDubArchives } from "./audio-composer.js";
 import { loadDubJobs, unfinished, unifiedDubList } from "./dub-queue.js";
 import { videoIdentity } from "./library.js";
@@ -126,12 +126,13 @@ export function createInterpretRouter({
       if (res.stopped) activeTabs.delete(tabId);
       else activeTabs.set(tabId, videoIdentity(tab.url));
     }
+    if (!res?.ok || res.stopped) void doc.release().catch(() => {});
     return res;
   };
 
   async function command(msg) {
-    const queueLiveAudio = msg.op === "start" && isTtsReady(msg.settings?.tts) && /^https?:\/\//i.test(msg.tab?.url);
-    if (msg.op === "queueAdd" || msg.op === "compactClaim" || queueLiveAudio) {
+    const queueLive = msg.op === "start" && !msg.subtitleOnly && /^https?:\/\//i.test(msg.tab?.url);
+    if (msg.op === "queueAdd" || msg.op === "compactClaim" || queueLive) {
       const { url, title, id: tabId } = msg.tab;
       if (!/^https?:\/\//i.test(url)) throw Error("请选择视频网页");
       let media, poster;
@@ -144,7 +145,7 @@ export function createInterpretRouter({
       }
       await chromeApi.alarms.create("pl.queue.watch", { delayInMinutes: 1 });
       const res = await doc.withDocument(() => forward({ ...msg, job: { url, title, id: videoIdentity(url), media, poster } }));
-      return queueLiveAudio ? trackStart(msg.tab, res) : res;
+      return queueLive ? trackStart(msg.tab, res) : res;
     }
     if (msg.op === "queueList") {
       const archives = await listDubArchives();

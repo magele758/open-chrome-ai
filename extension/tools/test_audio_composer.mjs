@@ -12,14 +12,17 @@ import {
   saveFullMediaArchive,
   loadFullMediaArchive,
   loadArchiveMeta,
+  listDubArchives,
   cleanExpiredMediaArchives,
   deleteMediaArchive,
   mapTimelineToCompact,
   enforceArchiveStorageBudget,
+  ARCHIVE_PREFIX,
   ARCHIVE_TTL_DAYS,
 } from "../lib/audio-composer.js";
 import { AUDIO_STORAGE_BITRATE, muxOpusPacketsToOgg, isValidAudioHeader, encodeAudioForStorage, audioExtensionForMime, oggCrc32 } from "../lib/audio-codec.js";
-import { idbSet, idbGet } from "../lib/idb-kv.js";
+import { idbSet, idbGet, idbDel } from "../lib/idb-kv.js";
+import { loadTimelineArchive, playTimelineArchive } from "../lib/timeline-archive.js";
 
 console.log("--- 1. Testing PCM Extraction & Encoding ---");
 const sampleRate = 16000;
@@ -196,21 +199,137 @@ assert.ok(metadataDb.has("pl.media.archive.still-valid"));
 assert.ok(!metadataDb.has("pl.media.archive.indexed-expired") && !metadataDb.has("pl.media.info.indexed-expired"));
 console.log("PASS: Archive metadata lookup and expiration skip full audio for indexed records");
 
+console.log("--- 3.2 Testing subtitle-only archive ---");
+const archiveTestDb = installMemoryIndexedDB();
+const subtitles = {
+  videoId: "subtitles",
+  title: "Subtitle Archive",
+  url: "https://example.com/subtitles",
+  timelineMode: "subtitle-only",
+  duration: 120,
+  lines: [{ start: 1, end: 3, zh: "你好" }],
+  cues: [{ start: 1, end: 3, text: "Hello" }],
+  complete: true,
+};
+const savedSubtitles = await saveFullMediaArchive(subtitles);
+for (const record of [
+  savedSubtitles,
+  await idbGet("pl.media.archive.subtitles"),
+  await loadFullMediaArchive("subtitles"),
+]) {
+  assert.equal(record.timelineMode, "subtitle-only");
+  assert.equal(record.hasAudio, false);
+  assert.equal(record.hasCompactAudio, false);
+  assert.equal(record.audioBuffer, null);
+  assert.equal(record.compactAudioBuffer, null);
+  assert.deepEqual(record.lines, subtitles.lines);
+  assert.deepEqual(record.cues, subtitles.cues);
+  assert.equal(record.complete, true);
+}
+assert.equal(savedSubtitles.audioBlob, null);
+assert.equal((await loadFullMediaArchive("subtitles")).compactAudioBlob, null);
+
+const subtitleMeta = await loadArchiveMeta("subtitles");
+assert.equal(subtitleMeta.timelineMode, "subtitle-only");
+assert.equal(subtitleMeta.hasAudio, false);
+assert.equal(subtitleMeta.hasCompactAudio, false);
+assert.equal(subtitleMeta.byteLength, 0);
+assert.equal(subtitleMeta.playable, true);
+assert.equal(subtitleMeta.complete, true);
+await saveFullMediaArchive({ ...subtitles, videoId: "incomplete-subtitles", complete: false });
+await saveFullMediaArchive({ ...subtitles, videoId: "empty-subtitles", lines: [] });
+await saveFullMediaArchive({ ...subtitles, videoId: "implicit-subtitles", timelineMode: undefined });
+assert.deepEqual(await listDubArchives(), [subtitleMeta], "Only the complete, explicit subtitle archive is listed");
+assert.equal((await loadArchiveMeta("incomplete-subtitles")).playable, false);
+assert.equal((await loadArchiveMeta("empty-subtitles")).timelineMode, "direct");
+assert.equal((await loadArchiveMeta("implicit-subtitles")).timelineMode, "direct");
+await idbDel("pl.media.info.subtitles");
+assert.deepEqual(await listDubArchives(), [subtitleMeta], "Listing can rederive subtitle metadata");
+assert.deepEqual(await loadArchiveMeta("subtitles"), subtitleMeta, "Missing subtitle metadata is backfilled");
+console.log("PASS: Subtitle-only archives preserve lines and cues, load without audio, and appear in ready lists");
+
+console.log("--- 3.3 Testing subtitle-only timeline playback ---");
+const subtitlePart = "https://www.bilibili.com/video/BV123456?p=1";
+const playbackSubtitles = { ...subtitles, videoId: "bili:BV123456", url: subtitlePart };
+const subtitleKey = "pl.media.archive.bili:BV123456";
+await saveFullMediaArchive(playbackSubtitles);
+const subtitleRecord = await idbGet(subtitleKey);
+const subtitleArchive = await loadTimelineArchive(subtitlePart);
+assert.deepEqual(subtitleArchive, {
+  audioBlob: null, duration: subtitles.duration, lines: subtitles.lines, cues: subtitles.cues,
+  compactMapped: false, subtitleOnly: true,
+});
+assert.equal(await loadTimelineArchive(subtitlePart, { requireAudio: true }), null);
+await idbSet(`${subtitleKey}:p2`, subtitleRecord);
+assert.equal(await loadTimelineArchive(subtitlePart.replace("p=1", "p=2")), null);
+
+const videoCalls = [];
+const subtitleEvents = [];
+const subtitleStates = [
+  { currentTime: 1.5 },
+  { currentTime: 1.5, paused: true },
+  { currentTime: 4 },
+  { currentTime: 2, seekRevision: 1 },
+  { ended: true },
+];
+const subtitleResult = await playTimelineArchive(subtitleArchive, {
+  async video(command, args) {
+    if (command === "state") return { ok: true, ...subtitleStates.shift() };
+    videoCalls.push([command, args]);
+    return { ok: true, paused: false };
+  },
+  signal: new AbortController().signal,
+  onEvent: event => subtitleEvents.push(event),
+  createAudio: () => assert.fail("Subtitle playback must leave audio alone"),
+});
+assert.deepEqual(videoCalls, [["watch", { initiallyPlaying: true }], ["control", { action: "play", system: true }], ["unwatch", undefined]]);
+const subtitleStatus = { type: "status", message: "正在显示已缓存的中文字幕" };
+const subtitleLineEvent = { ...subtitles.lines[0], type: "line", editable: false };
+assert.deepEqual(subtitleEvents, [subtitleStatus, subtitleLineEvent, { ...subtitleStatus, clearLine: true }, subtitleLineEvent]);
+assert.equal(subtitleResult.complete, true);
+assert.equal(subtitleResult.mode, "audio");
+assert.deepEqual(subtitleResult.lines, subtitles.lines);
+assert.deepEqual(subtitleResult.captions.cues.map(cue => cue.text), ["你好"]);
+
+const abortPlayback = new AbortController();
+const abortCommands = [];
+await assert.rejects(playTimelineArchive(subtitleArchive, {
+  async video(command) {
+    abortCommands.push(command);
+    if (command === "state") abortPlayback.abort();
+    return { ok: true, paused: false };
+  },
+  signal: abortPlayback.signal,
+  onEvent() {},
+}), { name: "AbortError" });
+assert.deepEqual(abortCommands, ["watch", "control", "state", "unwatch"]);
+
+for (const change of [
+  { complete: false },
+  { lines: [] },
+  { audioBuffer: new ArrayBuffer(256) },
+  { compactAudioBuffer: arrayBuf },
+  { expireAt: now - 1000 },
+]) {
+  await idbSet(subtitleKey, { ...subtitleRecord, ...change });
+  assert.equal(await loadTimelineArchive(subtitlePart), null);
+}
+console.log("PASS: Subtitle replay follows video and preserves original audio through playback and cancellation");
+
 console.log("--- 4. Testing Stale / Corrupted Blob Handling & Upgrade ---");
 // Simulate a legacy archive containing a corrupted/stale blob (arrayBuffer fails)
-const deadBlob = {
-  size: 1000,
-  arrayBuffer: async () => { throw new Error("net::ERR_FILE_NOT_FOUND"); },
-};
-await idbSet("pl.media.archive.corrupt-video", {
+const corruptKey = ARCHIVE_PREFIX + "corrupt-video";
+assert.ok(await idbSet(corruptKey, {
   videoId: "corrupt-video",
   expireAt: now + 3600 * 1000,
-  compactAudioBlob: deadBlob,
+  compactAudioBlob: wavBlob,
   hasCompactAudio: true,
-});
+}));
+archiveTestDb.get(corruptKey).compactAudioBlob.arrayBuffer = async () => { throw new Error("net::ERR_FILE_NOT_FOUND"); };
 
 const corruptLoad = await loadFullMediaArchive("corrupt-video");
 assert.equal(corruptLoad, null, "Corrupt archive with dead blob is safely purged and returns null");
+assert.equal(await idbGet(corruptKey), undefined, "Corrupt archive key is purged");
 
 // Simulate a legacy archive with readable blob that gets upgraded
 const validLegacyBlob = new Blob([new Uint8Array(200)], { type: "audio/wav" });
@@ -232,6 +351,63 @@ assert.ok(await loadFullMediaArchive("to-delete"), "Archive exists before deleti
 await deleteMediaArchive("to-delete");
 assert.equal(await loadFullMediaArchive("to-delete"), null, "Archive is deleted after deleteMediaArchive");
 console.log("PASS: Delete media archive");
+
+async function pauseLegacyArchiveRead(videoId) {
+  const readStarted = Promise.withResolvers();
+  const audioBytes = Promise.withResolvers();
+  // The memory store clones records on write. Delay the read on the stored Blob.
+  archiveTestDb.get(ARCHIVE_PREFIX + videoId).audioBlob.arrayBuffer = () => {
+    readStarted.resolve();
+    return audioBytes.promise;
+  };
+  const loading = loadFullMediaArchive(videoId);
+  await Promise.race([
+    readStarted.promise,
+    loading.then(() => assert.fail("Legacy archive load finished before reading its Blob")),
+  ]);
+  return { loading, audioBytes };
+}
+
+{
+  const videoId = "delete-during-legacy-upgrade";
+  const archiveKey = ARCHIVE_PREFIX + videoId;
+  const infoKey = `pl.media.info.${videoId}`;
+  const createdAt = Date.now();
+  const expireAt = calculateExpireAt(createdAt);
+  assert.ok(await idbSet(archiveKey, { videoId, createdAt, expireAt, audioBlob: wavBlob, hasAudio: true }));
+  assert.ok(await idbSet(infoKey, { id: videoId, added: createdAt, expireAt, playable: true }));
+
+  const { loading, audioBytes } = await pauseLegacyArchiveRead(videoId);
+  try {
+    await deleteMediaArchive(videoId);
+  } finally {
+    audioBytes.resolve(arrayBuf);
+  }
+  await loading;
+
+  assert.equal(await idbGet(archiveKey), undefined, "Legacy upgrade cannot restore the deleted archive");
+  assert.equal(await idbGet(infoKey), undefined, "Metadata stays deleted after legacy upgrade");
+  assert.ok(!(await listDubArchives()).some(row => row.id === videoId), "Deleted legacy archive stays out of the list");
+  console.log("PASS: Delete media archive during legacy upgrade");
+}
+
+{
+  const videoId = "replace-during-legacy-read";
+  const archiveKey = ARCHIVE_PREFIX + videoId;
+  const infoKey = `pl.media.info.${videoId}`;
+  assert.ok(await idbSet(archiveKey, {
+    videoId, createdAt: 1, expireAt: calculateExpireAt(), audioBlob: wavBlob, hasAudio: true,
+  }));
+
+  const { loading, audioBytes } = await pauseLegacyArchiveRead(videoId);
+  const replacement = await saveFullMediaArchive({ videoId, title: "Replacement", audioBlob: fullTrackBlob, complete: true });
+  audioBytes.reject(new Error("net::ERR_FILE_NOT_FOUND"));
+  assert.equal(await loading, null, "The stale corrupt archive cannot be loaded");
+
+  assert.equal((await idbGet(archiveKey))?.createdAt, replacement.createdAt, "Corrupt cleanup preserves the replacement archive");
+  assert.equal((await idbGet(infoKey))?.added, replacement.createdAt, "Corrupt cleanup preserves the replacement metadata");
+  console.log("PASS: Stale corrupt archive read preserves a concurrent replacement");
+}
 
 console.log("--- 6. Testing Ogg/Opus muxer ---");
 const silence = Uint8Array.from([0xf8, 0xff, 0xfe]); // valid 20 ms CELT silence packet

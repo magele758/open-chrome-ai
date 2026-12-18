@@ -266,3 +266,108 @@ await run({
 });
 assert.equal(ttsCalls, 30, 'different TTS identity must bypass archived clips and synthesize all 30 lines');
 console.log('PASS archive sentence reuse respects TTS identity');
+
+{
+  chatCalls = ttsCalls = 0;
+  const subtitleOnlyUrl = 'https://www.youtube.com/watch?v=subtitle-only-offline';
+  const offline = await run({
+    settings: { text: settings.text },
+    sourceUrl: subtitleOnlyUrl,
+  });
+  assert.equal(offline.result.lines.length, 30);
+  assert.equal(ttsCalls, 0);
+  const progress = offline.events.filter(event => event.type === 'generation_progress');
+  assert.ok(progress.length);
+  assert.equal(progress.at(-1).ready, 30);
+  assert.equal(progress.at(-1).generated, 30);
+  assert.equal(offline.events.find(event => event.type === 'archive_saved').mode, 'subtitle');
+  const archive = await loadFullMediaArchive(videoIdentity(subtitleOnlyUrl));
+  assert.equal(archive.timelineMode, 'subtitle-only');
+  assert.equal(archive.complete, true);
+  assert.equal(archive.lines.length, 30);
+  assert.equal(archive.audioBuffer ?? null, null);
+  assert.equal(archive.compactAudioBuffer ?? null, null);
+  assert.equal(archive.compactAudioBlob ?? null, null);
+  const timeline = await loadTimelineArchive(subtitleOnlyUrl, { requireAudio: false });
+  assert.equal(timeline.subtitleOnly, true);
+  assert.equal(timeline.lines.length, 30);
+  assert.equal(await loadTimelineArchive(subtitleOnlyUrl, { requireAudio: true }), null);
+  console.log('PASS: full generation without TTS saves a subtitle-only archive');
+}
+
+{
+  const liveUrl = 'https://www.youtube.com/watch?v=subtitle-only-live';
+  const live = session({
+    sourceUrl: liveUrl,
+    settings: { text: settings.text },
+    generateFull: true,
+    openSource: async () => source,
+    voiceRef: async () => blob,
+    synthesizeTts: async () => { throw new Error('tts must not run'); },
+  });
+  try {
+    await until(() => live.events.some(event => event.type === 'archive_saved'), 10000);
+    const savedEvents = live.events.filter(event => event.type === 'archive_saved');
+    assert.equal(savedEvents.length, 1);
+    assert.equal(savedEvents[0].mode, 'subtitle');
+    assert.equal(live.state.currentTime, 0);
+    const saved = await loadFullMediaArchive(videoIdentity(liveUrl));
+    assert.equal(saved.timelineMode, 'subtitle-only');
+    assert.equal(saved.complete, true);
+    const timeline = await loadTimelineArchive(liveUrl, { requireAudio: false });
+    assert.ok(timeline);
+    assert.equal(timeline.subtitleOnly, true);
+    assert.equal(await loadTimelineArchive(liveUrl, { requireAudio: true }), null);
+  } finally {
+    await live.stop();
+  }
+  console.log('PASS: live generation without TTS saves subtitles once while playback stays at 0');
+}
+
+{
+  const subtitleUrl = 'https://www.youtube.com/watch?v=subtitle-only-queue';
+  const noTts = { text: settings.text };
+  let subtitleChat = 0, subtitleTts = 0;
+  const hooks = {
+    openSource: async () => source,
+    getTtsRef: async () => null,
+    voiceRef: async () => null,
+    audioDuration: async () => .1,
+    chat: async (_, { messages }) => {
+      subtitleChat++;
+      return JSON.stringify({ lines: JSON.parse(messages[1].content).current.map(c => ({ ids: [c.id], zh: `译文 ${c.src}` })) });
+    },
+    synthesizeTts: async () => { subtitleTts++; return { blob }; },
+  };
+  const messages = [];
+  const id = videoIdentity(subtitleUrl);
+  const row = { id, url: subtitleUrl, title: '纯字幕' };
+  const expiry = await preprocessAudio(row, noTts, message => messages.push(message), undefined, hooks);
+  assert.ok(subtitleChat > 0);
+  assert.equal(subtitleTts, 0);
+  assert.ok(messages.some(message => message.includes('已翻译')));
+  assert.ok(!messages.some(message => message.includes('已配音')));
+  const archive = await loadFullMediaArchive(id);
+  assert.equal(archive.timelineMode, 'subtitle-only');
+  assert.equal(archive.complete, true);
+  assert.equal(expiry, archive.expireAt);
+  const chatsAfterFirst = subtitleChat;
+  const second = await preprocessAudio(row, noTts, () => { throw new Error('reuse must not report progress'); }, undefined, hooks);
+  assert.equal(second, expiry);
+  assert.equal(subtitleChat, chatsAfterFirst);
+  const ttsSettings = { text: settings.text, tts: { baseUrl: 'https://tts.test', preparationMode: 'progressive' } };
+  const upgradedMessages = [];
+  const upgraded = await preprocessAudio(row, ttsSettings, message => upgradedMessages.push(message), undefined, hooks);
+  assert.equal(subtitleChat, chatsAfterFirst);
+  assert.equal(subtitleTts, 30);
+  assert.ok(upgradedMessages.some(message => message.includes('已配音')));
+  const upgradedArchive = await loadFullMediaArchive(id);
+  assert.equal(upgradedArchive.timelineMode, 'compact-mapped');
+  assert.equal(upgradedArchive.complete, true);
+  assert.ok(upgradedArchive.compactAudioBlob.size > 100);
+  assert.equal(typeof upgraded, 'number');
+  const queuedTimeline = await loadTimelineArchive(subtitleUrl);
+  assert.ok(queuedTimeline.audioBlob.size > 0);
+  assert.notEqual(await loadTimelineArchive(subtitleUrl, { requireAudio: true }), null);
+  console.log('PASS: subtitle queue reuses the translation, then dubs all 30 lines after TTS is configured');
+}

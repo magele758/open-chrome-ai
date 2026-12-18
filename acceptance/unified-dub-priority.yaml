@@ -3,6 +3,48 @@ status: implemented
 notes: "assumedApproval: standing-order-2026-10-22"
 criteria:
   - id: AC-1
-    then: Completed historical and new audio archives appear once alongside queued work and can be deleted persistently.
+    then: >-
+      Completed historical and new audio archives and subtitle-only archives
+      appear once per video alongside queued work.
+      A matching complete archive can be reused for up to seven days after it is
+      saved. On the original video page, one click on “对齐字幕” displays cached
+      subtitles at the player position and keeps original audio on. This works
+      after enabling TTS and with no text model configured, without capturing
+      media, calling a model, or creating a queue job.
   - id: AC-2
-    then: Starting live interpretation with audio queues the full video once. Background jobs finish in FIFO order independently of playback, and each video appears once with its queue progress.
+    then: >-
+      Starting live interpretation with or without TTS automatically queues a
+      video that needs generation. On a cache miss, the queue entry is persisted
+      before the offscreen host selects and pauses the player, and each video
+      appears once with its queue progress. Pausing the player leaves full-video
+      processing active. Stopping interpretation or closing the video tab during
+      the startup probe hands unfinished work to the background queue. After
+      live interpretation starts, stopping it, closing the tab, or navigating
+      away also hands off unfinished work. Background jobs run serially in queue
+      order independently of the player and save a complete audio or subtitle-only
+      archive according to the TTS configuration.
+  - id: AC-3
+    then: >-
+      When live interpretation stops or the video tab closes, hold an IndexedDB
+      queue write pending and trigger the service worker's idle release check.
+      The same offscreen document stays open during the pending write and
+      live-to-queue handoff, runs the queued work to completion, and may close
+      only after processing and archive writes settle.
+  - id: AC-4
+    then: >-
+      The queue offers manual deletion for live, queued, processing, and paused
+      jobs and for completed audio and subtitle-only archives. Deleting a video
+      stops its background work, live interpretation, preview, aligned playback,
+      and compact playback, while other jobs can continue. After deletion and
+      refresh, its queue record, archive, and archive index are absent from
+      IndexedDB. An in-flight legacy archive migration or a late write from the
+      cancelled job cannot bring those records back.
+  - id: AC-5
+    then: >-
+      Live interpretation without TTS and cached subtitle-only playback start
+      with original audio on. A manual mute persists during playback. Stopping
+      or reaching the end restores the original audio if muted and resets the
+      side panel audio button to on. When a single-page app switches videos in
+      the same tab, the replacement waits for the previous player's cleanup
+      before probing the new player. Late cleanup from the previous video
+      leaves the replacement's mute state and player listeners intact.

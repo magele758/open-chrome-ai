@@ -158,7 +158,11 @@ export function plVideo(cmd, arg) {
     return { ok: true, video: snapshot(all[i], i, all.length), count: all.length };
   }
   if (cmd === "unwatch") {
-    globalThis.__plLiveWatch?.dispose?.();
+    const watch = globalThis.__plLiveWatch;
+    if (o.watchId && watch?.owner && watch.owner !== o.watchId) {
+      return { ok: true, skipped: true };
+    }
+    watch?.dispose?.();
     delete globalThis.__plLiveWatch;
     return { ok: true };
   }
@@ -249,8 +253,8 @@ export function plVideo(cmd, arg) {
   };
 
   if (cmd === "watch") {
-    globalThis.__plLiveWatch?.dispose();
-    const watch = { el, seekRevision: 0, pauseRevision: 0,
+    globalThis.__plLiveWatch?.dispose?.();
+    const watch = { el, owner: o.watchId || null, seekRevision: 0, pauseRevision: 0,
       userPaused: Boolean(el.paused && !o.initiallyPlaying), ignoredPauses: 0, ignoredPlays: 0 };
     const pause = () => {
       if (watch.ignoredPauses) watch.ignoredPauses--;

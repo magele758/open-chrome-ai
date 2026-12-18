@@ -13,6 +13,7 @@ import { videoIdentity } from "./library.js";
 import { DubQueue } from "./dub-queue.js";
 import { preprocessAudio } from "./preprocess-audio.js";
 import { InterpretController } from "./interpret-controller.js";
+import { isTtsReady } from "./storage.js";
 import { INTERPRET_EVENT, INTERPRET_HOST, INTERPRET_NATIVE, INTERPRET_VIDEO, isActiveState, toMessage } from "./interpret-messages.js";
 
 const errorText = err => err?.message || String(err || "未知错误");
@@ -69,7 +70,9 @@ export function createInterpretHost({
   const queue = new DubQueue({ process: async (row, progress, signal) =>
     preprocess(row, await request({ type: "pl.queue.settings" }), progress, signal) });
 
+  const deleting = new Set();
   const compact = new Map();
+  const pendingStarts = new Map();
   async function stopListeners(id) {
     const listening = compact.get(id);
     if (listening) {
@@ -162,43 +165,100 @@ export function createInterpretHost({
       case "queueList":
         return { ok: true, jobs: await queue.list(), live: liveJobs() };
       case "queueDelete": {
-        await queue.setPaused(msg.id, true);
-        await stopListeners(msg.id);
-        await queue.remove(msg.id);
-        broadcast({ type: "pl.queue.idle" });
+        deleting.add(msg.id);
+        try {
+          await queue.setPaused(msg.id, true);
+          await stopListeners(msg.id);
+          await queue.remove(msg.id);
+        } finally {
+          deleting.delete(msg.id);
+        }
+        resumeQueue();
         return { ok: true };
       }
       case "start": {
-        const tab = msg.tab;
+        const { tab, job } = msg;
         if (!tab?.id) throw new Error("没有可操作的标签页");
-        if (ctrl.isRunning(tab.id)) {
+        if (ctrl.isRunning(tab.id) || pendingStarts.has(tab.id)) {
+          pendingStarts.get(tab.id)?.abort();
           await ctrl.stop(tab.id);
           return { ok: true, stopped: true };
         }
-        if (msg.job) {
-          await queue.claimLive(msg.job.id);
-          resumeQueue();
+        const ttsOn = isTtsReady(msg.settings?.tts);
+        const subtitleOnly = Boolean(msg.subtitleOnly);
+        const requireAudio = !subtitleOnly && ttsOn;
+        const archiveMatches = (archive, duration) => Boolean(archive &&
+          !(archive.duration > 0 && duration > 0 && Math.abs(archive.duration - duration) > 3));
+        let claimedLive = false;
+        let enqueued = false;
+        const releaseLive = () => {
+          if (!claimedLive || !job) return;
+          queue.live.delete(job.id);
+          if (!deleting.has(job.id)) resumeQueue();
+        };
+        const enqueueLive = async () => {
+          if (deleting.has(job.id)) return false;
+          await queue.enqueue(job);
+          enqueued = true;
+          if (deleting.has(job.id)) return false;
+          await queue.setPaused(job.id, false);
+          return !deleting.has(job.id);
+        };
+        const startup = new AbortController();
+        pendingStarts.set(tab.id, startup);
+        try {
+          const preArchive = await loadTimelineArchive(tab.url, { requireAudio });
+          if (subtitleOnly && !preArchive && !startup.signal.aborted) {
+            throw new Error("缓存已清除或过期，请重新加入队列");
+          }
+          const preArchiveMatches = archiveMatches(preArchive, job?.media?.duration);
+          if (job && !subtitleOnly) {
+            if (deleting.has(job.id)) return { ok: true, stopped: true };
+            await queue.claimLive(job.id);
+            claimedLive = true;
+            // Persist new work before probing the player so an early stop can hand it to the queue.
+            if (deleting.has(job.id) || (!preArchiveMatches && !(await enqueueLive()))) {
+              releaseLive();
+              return { ok: true, stopped: true };
+            }
+          }
+          if (startup.signal.aborted) {
+            releaseLive();
+            return { ok: true, stopped: true };
+          }
+          if (claimedLive) resumeQueue();
+        } catch (err) {
+          releaseLive();
+          throw err;
+        } finally {
+          pendingStarts.delete(tab.id);
         }
         ctrl.start({
           tab,
           settings: msg.settings,
+          subtitleOnly,
+          generateFull: !subtitleOnly && Boolean(job || msg.generateFull),
           run: async opts => {
-            const archive = await loadTimelineArchive(tab.url);
+            opts.signal.throwIfAborted();
+            if (job && deleting.has(job.id)) return;
+            const archive = await loadTimelineArchive(tab.url, { requireAudio });
             opts.signal.throwIfAborted();
             if (archive) {
               const player = await opts.video("state");
               opts.signal.throwIfAborted();
-              if (!(archive.duration > 0 && player?.duration > 0 && Math.abs(archive.duration - player.duration) > 3)) {
+              if (job && deleting.has(job.id)) return;
+              if (archiveMatches(archive, player?.duration)) {
+                if (subtitleOnly || (!ttsOn && !archive.subtitleOnly)) {
+                  return playTimelineArchive({ ...archive, audioBlob: null, subtitleOnly: true }, opts);
+                }
                 return playTimelineArchive(archive, opts);
               }
             }
-            if (msg.job) {
-              await queue.enqueue(msg.job);
-              await queue.setPaused(msg.job.id, false);
-            }
+            if (subtitleOnly) throw new Error("缓存已清除或过期，请重新加入队列");
+            if (job && (deleting.has(job.id) || (!enqueued && !(await enqueueLive())))) return;
+            opts.signal.throwIfAborted();
             return runPlannedInterpret(opts);
           },
-          generateFull: Boolean(msg.job || msg.generateFull),
           onCaptionsReady: captions => broadcast({
             type: INTERPRET_EVENT,
             event: { type: "captions_ready", captions: toMessage(captions), tabId: tab.id },
@@ -213,24 +273,24 @@ export function createInterpretHost({
             state: { tabId: tab.id, status: "error", fsmState: "error", error },
             tasks: snapshot(),
           });
-        }).finally(() => {
-          if (msg.job) { queue.live.delete(msg.job.id); resumeQueue(); }
-        });
+        }).finally(releaseLive);
         return { ok: true };
       }
       case "stop":
+        pendingStarts.get(msg.tabId || ctrl.currentTabId)?.abort();
         await ctrl.stop(msg.tabId);
         return { ok: true };
       case "list":
         return { ok: true, tasks: snapshot(), currentTabId: ctrl.currentTabId };
       case "busy":
-        return { ok: true, busy: Boolean(queue.worker) || queue.live.size > 0 || ctrl.listStates().some(isActiveState) || Boolean(isBusy()) };
+        return { ok: true, busy: pendingStarts.size > 0 || queue.isBusy() || ctrl.listStates().some(isActiveState) || Boolean(isBusy()) };
       case "toggleOriginalAudio":
         return { ok: true, originalAudioOn: await ctrl.toggleOriginalAudio(msg.tabId) };
       case "editLine":
         await ctrl.editCurrentLine(msg.tabId, msg.text);
         return { ok: true };
       case "tabRemoved":
+        pendingStarts.get(msg.tabId)?.abort();
         await ctrl.handleTabRemoved(msg.tabId);
         return { ok: true };
       default:

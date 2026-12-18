@@ -9,7 +9,10 @@
 import { debugLog } from "./debug-log.js";
 import { injectVideo } from "./chrome.js";
 import { runPlannedInterpret as runInterpret } from "./planned-interpret.js";
+import { isTtsReady } from "./storage.js";
 import { abortRecording, discardCapture } from "./tab-audio.js";
+
+const OWNED_VIDEO_COMMANDS = new Set(["restore", "unwatch", "silence", "watch", "control", "seek"]);
 
 export const InterpretState = {
   IDLE: "idle",
@@ -211,7 +214,7 @@ export class InterpretController {
     return next;
   }
 
-  async start({ tab, settings, onCaptionsReady, generateFull = false, run = this.run }) {
+  async start({ tab, settings, onCaptionsReady, generateFull = false, subtitleOnly = false, run = this.run }) {
     if (!tab?.id) throw new Error("没有可操作的标签页");
     if (this.isRunning(tab.id)) {
       await this.stop(tab.id);
@@ -220,13 +223,20 @@ export class InterpretController {
 
     this.currentTabId = tab.id;
     // A stopped task may still be settling while this tab starts again.
-    const title = tab.title || this.tasks.get(tab.id)?.title;
+    let prev = this.tasks.get(tab.id);
+    const hadPrev = Boolean(prev);
+    const title = tab.title || prev?.title;
     const task = new InterpretTask({ tabId: tab.id, sourceUrl: tab.url, title });
     this.tasks.set(tab.id, task);
 
     const abort = new AbortController();
     task.abortController = abort;
     const ownsRun = () => task.abortController === abort && this.tasks.get(tab.id) === task;
+    this._watchSeq = (this._watchSeq || 0) + 1;
+    const watchId = `${tab.id}:${Date.now()}:${this._watchSeq}`;
+    const initialOriginalAudioOn = Boolean(subtitleOnly) || !isTtsReady(settings?.tts);
+    let needsInheritedRestore = false;
+    let pendingUnwatchId = null;
     task.settled = new Promise(resolve => { task.resolveSettled = resolve; });
     task.fsmState = InterpretState.PREPARING;
     task.details = {
@@ -243,6 +253,12 @@ export class InterpretController {
       let startAt;
       let openingHold;
       try {
+        if (prev?.settled) {
+          await prev.settled.catch(() => {});
+        }
+        needsInheritedRestore = Boolean(prev?._staleRestore);
+        pendingUnwatchId = prev?._staleUnwatchId || null;
+        prev = null;
         abort.signal.throwIfAborted();
         await this.video(tab.id, "pick", { fresh: true });
         abort.signal.throwIfAborted();
@@ -257,8 +273,13 @@ export class InterpretController {
         if (!held?.ok || !verified?.paused) {
           throw new Error("播放器未能暂停，未开始同传。请重试。");
         }
+        if (hadPrev && initialOriginalAudioOn && (verified?.silenced || st?.silenced || needsInheritedRestore)) {
+          needsInheritedRestore = false;
+          await this.video(tab.id, "restore").catch(() => {});
+          abort.signal.throwIfAborted();
+        }
       } catch (err) {
-        if (!abort.signal.aborted) {
+        if (!abort.signal.aborted && ownsRun()) {
           task.fsmState = InterpretState.ERROR;
           task.details.error = err?.message || String(err);
           this.notify({ type: "error", error: task.details.error, tabId: tab.id }, tab.id);
@@ -267,7 +288,7 @@ export class InterpretController {
       }
 
       task.currentCapture = null;
-      task.originalAudioOn = false;
+      task.originalAudioOn = initialOriginalAudioOn;
       task.streamPlayer = null;
       task.fsmState = InterpretState.RUNNING;
       task.details.message = "同传已开始…";
@@ -286,11 +307,29 @@ export class InterpretController {
         streamPlayback: false,
         audioOnly: this.audioOnly,
         generateFull,
+        subtitleOnly: Boolean(subtitleOnly),
         getAudioPlayhead: () => (this.audioPlayheadProvider ? this.audioPlayheadProvider(tab.id) : 0),
         getAudioScheduledTime: () => (this.audioScheduledTimeProvider ? this.audioScheduledTimeProvider(tab.id) : 0),
         isAudioActive: () => (this.isAudioActiveProvider ? this.isAudioActiveProvider(tab.id) : false),
         signal: abort.signal,
-        video: (cmd, arg) => this.video(tab.id, cmd, arg),
+        video: (cmd, arg) => {
+          if (this.tasks.get(tab.id) !== task && OWNED_VIDEO_COMMANDS.has(cmd)) {
+            if (cmd === "restore") task._staleRestore = true;
+            else if (cmd === "unwatch") task._staleUnwatchId = watchId;
+            return Promise.resolve({ ok: true, stale: true });
+          }
+          if (cmd === "restore") {
+            needsInheritedRestore = false;
+          }
+          if (cmd === "watch" || cmd === "unwatch") {
+            pendingUnwatchId = null;
+            return this.video(tab.id, cmd, {
+              ...(arg && typeof arg === "object" ? arg : {}),
+              watchId,
+            });
+          }
+          return this.video(tab.id, cmd, arg);
+        },
         wantOriginalAudio: () => ownsRun() && task.originalAudioOn,
         onEditable: edit => { task.editLine = edit; },
         onEvent: (ev) => {
@@ -362,6 +401,8 @@ export class InterpretController {
         this.notify({ type: "error", error: task.details.error, tabId: tab.id }, tab.id);
       }
     } finally {
+      prev = null;
+      task.editLine = null;
       if (task.streamPlayer) {
         try { task.streamPlayer.stop(); } catch {}
         task.streamPlayer = null;
@@ -377,6 +418,23 @@ export class InterpretController {
       }
       if (task.fsmState === InterpretState.RUNNING || task.fsmState === InterpretState.PREPARING) {
         task.fsmState = InterpretState.IDLE;
+      }
+      if (needsInheritedRestore) {
+        if (this.tasks.get(tab.id) === task) {
+          needsInheritedRestore = false;
+          await this.video(tab.id, "restore").catch(() => {});
+        } else {
+          task._staleRestore = true;
+        }
+      }
+      if (pendingUnwatchId) {
+        if (this.tasks.get(tab.id) === task) {
+          const staleId = pendingUnwatchId;
+          pendingUnwatchId = null;
+          await this.video(tab.id, "unwatch", { watchId: staleId }).catch(() => {});
+        } else if (!task._staleUnwatchId) {
+          task._staleUnwatchId = pendingUnwatchId;
+        }
       }
       if (this.tasks.get(tab.id) === task) this.notify({ type: "idle", tabId: tab.id }, tab.id);
       if (this.tasks.get(tab.id) === task) this.tasks.delete(tab.id);

@@ -804,10 +804,20 @@ export async function audioDuration(blob, options = {}) {
 /** All expensive work is cached independently from playback and seeking. */
 export async function runPlannedInterpret(opts) {
   const { tabId, settings } = opts;
+  const ttsOn = isTtsReady(settings?.tts);
   const startedAt = Date.now();
   let firstPlay = false;
+  let manuallyMuted = false;
   const controller = new AbortController(), signal = controller.signal;
-  const stop = () => controller.abort();
+  const recordManualMute = () => {
+    if (!ttsOn && typeof opts.wantOriginalAudio === 'function' && !opts.wantOriginalAudio()) {
+      manuallyMuted = true;
+    }
+  };
+  const stop = () => {
+    recordManualMute();
+    controller.abort();
+  };
   opts.signal?.addEventListener('abort', stop, { once: true });
   if (opts.signal?.aborted) stop();
   const video = opts.video || ((cmd, arg) => injectVideo(tabId, cmd, arg));
@@ -904,6 +914,23 @@ export async function runPlannedInterpret(opts) {
     const superseded = () => Boolean(opts.signal?.aborted || gen !== archiveGeneration);
     try {
       const snapshot = [...plan.lines];
+      if (!ttsOn) {
+        if (!superseded() && fullyPrepared && !plan.incompleteRecognition && !plan.incompleteTranslation && videoId && snapshot.length > 0) {
+          const archive = await saveFullMediaArchive({
+            videoId,
+            title: opts.title || '视频同传',
+            url: opts.sourceUrl,
+            duration: source?.duration || 0,
+            lines: snapshot,
+            cues: linesToCaptions(snapshot).cues,
+            timelineMode: 'subtitle-only',
+            processingVersion: dubArchiveVersion(settings.asr),
+            complete: true,
+          });
+          if (!superseded()) opts.onEvent?.({ type: 'archive_saved', mode: 'subtitle', archive });
+        }
+        return;
+      }
       const dubbedSegments = [];
       for (const line of snapshot) {
         const item = ready.get(line.id);
@@ -963,7 +990,6 @@ export async function runPlannedInterpret(opts) {
     }
   }
   let emittedDubComplete = false;
-  const ttsOn = isTtsReady(settings.tts);
   const read = async () => { const s = await video('state'); if (!s?.ok) throw new Error('播放器已关闭'); return s; };
   const hold = async currentState => {
     if (isStreamMode) {
@@ -1015,6 +1041,9 @@ export async function runPlannedInterpret(opts) {
     if (!result?.ok) throw new Error('无法切换原声');
     muted = !original;
   };
+  const wantOriginalAudio = () => (typeof opts.wantOriginalAudio === 'function'
+    ? Boolean(opts.wantOriginalAudio())
+    : !ttsOn);
   const clearBackground = () => {
     if (background) {
       background.pause();
@@ -1448,7 +1477,7 @@ export async function runPlannedInterpret(opts) {
         fullyPrepared = true;
         if (!plan.incompleteRecognition && !plan.incompleteTranslation && !plan.incompleteAudio) await cacheSet(savedPlanKey, plan);
       }
-      if (ttsOn && ready.size >= lines.length && lines.length && !archiveJob) {
+      if (ready.size >= lines.length && lines.length && !archiveJob) {
         const gen = ++archiveGeneration;
         archiveJob = archiveCompletedAudio(gen);
       }
@@ -1760,7 +1789,7 @@ export async function runPlannedInterpret(opts) {
     if (signal.aborted) abortProduction(); else signal.addEventListener('abort', abortProduction, { once: true });
     production = (async () => {
       // Offline full-audio generation can wait for opening diarization. Live playback and streaming startup do not.
-      if (audioOnly && opts.generateFull && progressive && !plan.spans.length) {
+      if (ttsOn && audioOnly && opts.generateFull && progressive && !plan.spans.length) {
         const waitMs = opts.diarizationWaitMs ?? 20000;
         let timer;
         let onAbort;
@@ -1809,7 +1838,12 @@ export async function runPlannedInterpret(opts) {
           const candidates = lines.filter(l => pending.has(l.id));
           const line = candidates.find(l => l.end > currentPlayhead) ?? candidates[0];
           pending.delete(line.id);
-          if (!ttsOn) { ready.set(line.id, { ...line, slotEnd: line.end }); continue; }
+          if (!ttsOn) {
+            ready.set(line.id, { ...line, slotEnd: line.end });
+            generated++;
+            emit({ type: 'generation_progress', reused, generated, ready: ready.size, total: lines.length, covered: progressive ? coveredUntil(0) : source.duration, duration: source.duration });
+            continue;
+          }
           if (line.translationStatus === 'failed') {
             ready.set(line.id, { ...line, slotEnd: line.end, fallbackOriginal: true });
             emit({ type: 'dub_gap', start: line.start, end: line.end, reason: line.failureReason });
@@ -1843,7 +1877,12 @@ export async function runPlannedInterpret(opts) {
         const candidates = lines.filter(l => pending.has(l.id));
         const line = candidates.find(l => l.end > currentPlayhead) ?? candidates[0];
         pending.delete(line.id);
-        if (!ttsOn) { ready.set(line.id, { ...line, slotEnd: line.end }); continue; }
+        if (!ttsOn) {
+          ready.set(line.id, { ...line, slotEnd: line.end });
+          generated++;
+          emit({ type: 'generation_progress', reused, generated, ready: ready.size, total: lines.length, covered: progressive ? coveredUntil(0) : source.duration, duration: source.duration });
+          continue;
+        }
         if (line.translationStatus === 'failed') {
           ready.set(line.id, { ...line, slotEnd: line.end, fallbackOriginal: true });
           emit({ type: 'dub_gap', start: line.start, end: line.end, reason: line.failureReason });
@@ -1884,14 +1923,14 @@ export async function runPlannedInterpret(opts) {
       }
     } else if (isStreamMode && streamPlayer) {
       status('正在流式播报中文译音（已开启无间隔连续播放）…');
-      await speaker(Boolean(opts.wantOriginalAudio?.()) || !ttsOn).catch(() => {});
+      await speaker(wantOriginalAudio()).catch(() => {});
 
       while (!signal.aborted) {
         if (productionError) throw productionError;
         const streamSourceTime = streamPlayer.getCurrentSourceTime();
         playhead = streamSourceTime;
 
-        await speaker(Boolean(opts.wantOriginalAudio?.()) || !ttsOn).catch(() => {});
+        await speaker(wantOriginalAudio()).catch(() => {});
 
         const allProduced = pending.size === 0 && activeWorkers.size === 0 && ready.size >= lines.length && (progressive ? coveredUntil(playhead) >= source.duration : true);
         if (allProduced) await saveCompletedPlan();
@@ -1911,6 +1950,7 @@ export async function runPlannedInterpret(opts) {
     while (!signal.aborted) {
       if (productionError) throw productionError;
       const state = await read();
+      if (signal.aborted) break;
       playhead = state.currentTime;
       if (playbackFrom === undefined || state.seekRevision !== revision) playbackFrom = playhead;
       if (revision !== undefined && state.seekRevision !== revision) {
@@ -1930,7 +1970,7 @@ export async function runPlannedInterpret(opts) {
       if (quietUntil) {
         buffering = false;
         lastWaitText = '';
-        await speaker(true, state);
+        await speaker(ttsOn ? true : wantOriginalAudio(), state);
         if (!state.userPaused && !state.ended) await resume();
         if (stageHint !== '无台词，播放原声') {
           shown = null;
@@ -2015,7 +2055,7 @@ export async function runPlannedInterpret(opts) {
         emit({ type: 'status', clearLine: true, message: '间奏 / 停顿', hint: '' });
       }
       if (!isPureAudio) {
-        await speaker(Boolean(opts.wantOriginalAudio?.()) || !ttsOn, state);
+        await speaker(wantOriginalAudio(), state);
       }
       let controlChanged = false;
       const voice = active;
@@ -2078,7 +2118,7 @@ export async function runPlannedInterpret(opts) {
     if (!fullyPrepared) await saveProgress?.({ force: true });
     if (watching) {
       const state = await read().catch(() => null);
-      if (muted) await video('restore').catch(() => {});
+      if (muted || state?.silenced || manuallyMuted) await video('restore').catch(() => {});
       if (!failed && !audioOnly && !isStreamMode && held && state && !state.userPaused && !state.ended) await video('control', { action: 'play', system: true }).catch(() => {});
       await video('unwatch').catch(() => {});
     }

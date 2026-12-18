@@ -2,22 +2,68 @@
 // -> InterpretController -> runPlannedInterpret, over a JSON-serializing message
 // bus like chrome.runtime. The engine must keep running after the panel closes.
 import assert from 'node:assert/strict';
-import { saveFullMediaArchive } from '../lib/audio-composer.js';
+import { archiveKeys, loadFullMediaArchive, saveFullMediaArchive } from '../lib/audio-composer.js';
 import { saveDubJob } from '../lib/dub-queue.js';
 import { videoIdentity } from '../lib/library.js';
+import { preprocessAudio } from '../lib/preprocess-audio.js';
+import { loadTimelineArchive } from '../lib/timeline-archive.js';
 import { encodeMonoWav } from '../lib/tts.js';
 import { installMemoryIndexedDB } from './idb_mem.mjs';
 import { createInterpretHost } from '../lib/interpret-host.js';
 import { createInterpretRouter, createNativeEventPort } from '../lib/interpret-host-sw.js';
 import { closeNativeTransport } from '../lib/native-host.js';
 import { loadSettings, saveSettings } from '../lib/storage.js';
-import { INTERPRET_EVENT, INTERPRET_NATIVE, INTERPRET_VIDEO, INTERPRET_CMD, toMessage } from '../lib/interpret-messages.js';
+import { INTERPRET_EVENT, INTERPRET_HOST, INTERPRET_NATIVE, INTERPRET_VIDEO, INTERPRET_CMD, toMessage } from '../lib/interpret-messages.js';
 import { AUDIO_PAGE, createOffscreenDoc } from '../lib/offscreen-doc.js';
 import { RemoteInterpretController } from '../sidepanel/interpret-client.js';
 import { blob, chat, settings, sleep, source, until } from './interpret-test-harness.mjs';
 
 console.warn = console.info = () => {};
-installMemoryIndexedDB();
+const memory = installMemoryIndexedDB();
+const openMemoryDb = indexedDB.open;
+let pendingQueueWrite;
+indexedDB.open = (...args) => {
+  const request = openMemoryDb(...args);
+  const db = request.result;
+  const transaction = db.transaction.bind(db);
+  db.transaction = (name, mode) => {
+    const tx = transaction(name, mode);
+    const pending = pendingQueueWrite;
+    if (!pending || mode !== 'readwrite') return tx;
+    const store = tx.objectStore(name);
+    const put = store.put;
+    let held = false;
+    store.put = (value, key) => {
+      if (key === pending.key) held = true;
+      return put(value, key);
+    };
+    return {
+      ...tx,
+      objectStore: () => store,
+      set oncomplete(complete) {
+        tx.oncomplete = () => {
+          if (!held) return complete();
+          pending.started = true;
+          void pending.gate.promise.then(complete);
+        };
+      },
+    };
+  };
+  return request;
+};
+
+function holdQueueWrite(id) {
+  assert.equal(pendingQueueWrite, undefined);
+  const pending = { key: `dub-queue:${id}`, gate: Promise.withResolvers(), started: false };
+  pendingQueueWrite = pending;
+  return {
+    get started() { return pending.started; },
+    release() {
+      if (pendingQueueWrite === pending) pendingQueueWrite = undefined;
+      pending.gate.resolve();
+    },
+  };
+}
 globalThis.chrome = { storage: { local: { get: async () => ({ settings }) } } };
 const BASE = 'chrome-extension://ext/';
 const wire = value => (value === undefined ? undefined : JSON.parse(JSON.stringify(value)));
@@ -58,14 +104,31 @@ function createBus() {
 function createPlayer() {
   const state = { ok: true, currentTime: 0, duration: 38, paused: false, ended: false, readyState: 4, playbackRate: 1, silenced: false, userPaused: false, seekRevision: 0 };
   const commands = [];
+  let watchId = null;
   const video = async (tabId, cmd, arg = {}) => {
-    commands.push({ tabId, cmd, action: arg?.action });
+    commands.push({ tabId, cmd, action: arg?.action, watchId: arg?.watchId });
     if (cmd === 'control') state.paused = arg.action === 'pause';
     if (cmd === 'silence') state.silenced = true;
     if (cmd === 'restore') state.silenced = false;
+    if (cmd === 'watch') watchId = arg?.watchId;
+    if (cmd === 'unwatch' && (!arg?.watchId || arg.watchId === watchId)) watchId = null;
     return { ...state };
   };
-  return { state, commands, video };
+  return { state, commands, video, get watchId() { return watchId; } };
+}
+
+function holdVideoCommand(player, command) {
+  const video = player.video;
+  const gate = Promise.withResolvers();
+  let entered = false;
+  player.video = async (tabId, cmd, arg) => {
+    if (cmd === command && !entered) {
+      entered = true;
+      await gate.promise;
+    }
+    return video(tabId, cmd, arg);
+  };
+  return { get entered() { return entered; }, release: gate.resolve };
 }
 
 const subtitles = Array.from({ length: 9 }, (_, i) => ({ id: `s${i}`, start: 1 + i * 4, end: 5 + i * 4, src: `Sentence ${i}.` }));
@@ -76,11 +139,22 @@ function createExtension({ player, audioSeconds = 3, openSource = async () => so
   const audios = [];
   let offscreen = null, host = null, created = 0;
   const updatedListeners = new Set();
+  const removedListeners = new Set();
+  const busyChecks = [];
   const chromeApi = {
-    tabs: { get: async () => tab, onUpdated: { addListener: fn => updatedListeners.add(fn) } },
+    tabs: {
+      get: async () => tab,
+      onUpdated: { addListener: fn => updatedListeners.add(fn) },
+      onRemoved: { addListener: fn => removedListeners.add(fn) },
+    },
     alarms: { create: async () => {}, onAlarm: { addListener() {} } },
     runtime: {
       ...sw.runtime,
+      sendMessage: async msg => {
+        const reply = await sw.runtime.sendMessage(msg);
+        if (msg.type === INTERPRET_HOST && msg.op === 'busy') busyChecks.push(reply?.busy);
+        return reply;
+      },
       getContexts: async () => (offscreen ? [{ documentUrl: offscreen.url }] : []),
       sendNativeMessage: async (_name, message) => ({ ...nativeReply, echo: message }),
     },
@@ -118,8 +192,9 @@ function createExtension({ player, audioSeconds = 3, openSource = async () => so
     }
   }, 5);
   return {
-    bus, doc, audios, chromeApi,
+    bus, doc, audios, chromeApi, busyChecks,
     updateTab: (tabId, changeInfo) => { for (const fn of updatedListeners) fn(tabId, changeInfo, { id: tabId, ...changeInfo }); },
+    removeTab: tabId => { for (const fn of removedListeners) fn(tabId); },
     get host() { return host; },
     get offscreen() { return offscreen; },
     get created() { return created; },
@@ -295,7 +370,7 @@ const tab = { id: 7, url: 'https://video.test/watch?v=flow', title: 'Flow' };
 {
   const seen = [];
   const gate = Promise.withResolvers();
-  const ext = createExtension({ player: createPlayer(), preprocess: async (row, progress, signal) => {
+  const ext = createExtension({ player: createPlayer(), preprocess: async (row, _options, _progress, signal) => {
     seen.push(row.id);
     if (row.title === 'First') await gate.promise;
     assert.equal(signal.aborted, false);
@@ -323,6 +398,9 @@ const tab = { id: 7, url: 'https://video.test/watch?v=flow', title: 'Flow' };
     assert.deepEqual(await command('queueDelete', { id: live.id }), { ok: true });
     assert(!(await command('queueList')).jobs.some(row => row.id === live.id));
     assert.equal(view.client.isRunning(tab.id), false);
+    await assertQueueDeleted(view.client, live.id);
+    await until(() => memory.get('dub-queue:https://example.org/last')?.status === 'ready');
+    assert.deepEqual(seen, [first.url, 'https://example.org/last'], 'deleted live job stays stopped as the other jobs finish');
   } finally { view.close(); ext.stop(); }
   console.log('PASS deleting a live queue entry stops its interpretation and removes the row');
 }
@@ -443,6 +521,462 @@ const tab = { id: 7, url: 'https://video.test/watch?v=flow', title: 'Flow' };
     assert.equal(jobs, 0, 'completed live archive is not preprocessed again');
   } finally { view.close(); ext.stop(); }
   console.log('PASS completed live archive marks its queue row ready without re-preprocessing');
+}
+
+const noTts = { ...settings, tts: { preset: 'off', baseUrl: '' } };
+const archivedLine = { id: 'archived', start: 1, end: 38, src: 'Previously translated', zh: '已缓存的译文' };
+
+function saveQueueTestArchive(job, timelineMode = 'subtitle-only') {
+  return saveFullMediaArchive({
+    videoId: job.id, url: job.url, title: job.title, duration: 38, lines: [archivedLine],
+    complete: true, timelineMode,
+    audioBlob: timelineMode === 'direct' ? encodeMonoWav(new Float32Array(38 * 8000), 8000) : null,
+  });
+}
+
+async function assertQueueDeleted(client, id) {
+  assert(!(await client.command('queueList')).jobs.some(row => row.id === id), `deleted row ${id} is absent from queueList`);
+  for (const key of [`dub-queue:${id}`, ...archiveKeys(id)]) {
+    assert(!memory.has(key), `deleted key ${key} is absent from IndexedDB`);
+  }
+}
+
+// A paused player must not limit subtitle-only generation to its playback buffer.
+{
+  const duration = 180;
+  const captions = Array.from({ length: 30 }, (_, i) => ({ id: `caption-${i}`, start: i * 6, end: i * 6 + 5, src: `Sentence ${i}.` }));
+  const player = createPlayer();
+  Object.assign(player.state, { duration, paused: true, userPaused: true });
+  const liveTab = { ...tab, url: 'https://video.test/watch?v=paused-subtitles' };
+  const audioTab = { ...tab, url: 'https://video.test/watch?v=cached-audio-with-tts-off' };
+  const id = videoIdentity(liveTab.url);
+  const audioId = videoIdentity(audioTab.url);
+  await saveQueueTestArchive({ ...audioTab, id: audioId }, 'direct');
+  const calls = { openSource: 0, preprocess: 0, chat: 0, tts: 0 };
+  const open = Promise.withResolvers();
+  const ext = createExtension({ player,
+    openSource: async () => { calls.openSource++; await open.promise; return source(captions, duration); },
+    preprocess: async () => { calls.preprocess++; throw Error('completed live archive should not need preprocessing'); },
+    engine: {
+      chat: async (...args) => { calls.chat++; return chat(...args); },
+      synthesizeTts: async () => { calls.tts++; throw Error('TTS is off'); },
+    },
+  });
+  const view = ext.openPanel();
+  try {
+    await view.client.ready;
+    await view.client.start({ tab: liveTab, settings: noTts });
+    await until(() => memory.get(`dub-queue:${id}`)?.status === 'queued');
+    const live = (await view.client.command('queueList')).jobs.find(row => row.id === id);
+    assert.equal(live?.live, true, 'starting with TTS off claims a live queue entry');
+    open.resolve();
+    await until(() => memory.get(`dub-queue:${id}`)?.status === 'ready', 10000);
+    const saved = await loadFullMediaArchive(id);
+    assert.equal(saved.complete, true);
+    assert.equal(saved.timelineMode, 'subtitle-only');
+    assert.equal(saved.audioBlob, null);
+    assert.equal(saved.compactAudioBlob, null);
+    assert.equal(saved.lines.at(-1).end, captions.at(-1).end, 'paused generation reaches the final caption');
+    assert.equal(saved.duration, duration);
+    assert.equal(player.state.currentTime, 0);
+    assert.equal(player.state.paused, true);
+    assert.equal(player.state.userPaused, true);
+    assert.equal(view.client.isRunning(liveTab.id), true, 'archive is ready before playback finishes');
+    const ready = (await view.client.command('queueList')).jobs.find(row => row.id === id);
+    assert.equal(ready?.status, 'ready');
+    assert.equal(ready?.timelineMode, 'subtitle-only');
+    assert.equal(calls.openSource, 1);
+    assert(calls.chat > 0);
+    assert.equal(calls.preprocess, 0);
+    assert.equal(calls.tts, 0);
+
+    await view.client.stop(liveTab.id);
+    await until(() => !ext.offscreen);
+    const callsBeforeReplay = { ...calls };
+    for (const replay of [
+      { tab: liveTab, duration, line: saved.lines[0] },
+      { tab: audioTab, duration: 38, line: archivedLine },
+    ]) {
+      Object.assign(player.state, { duration: replay.duration, currentTime: replay.line.start, userPaused: false });
+      const eventsBeforeReplay = view.events.length;
+      const commandsBeforeReplay = player.commands.length;
+      await view.client.start({ tab: replay.tab, settings: noTts });
+      await until(() => view.events.slice(eventsBeforeReplay).some(({ event, state }) => event.type === 'line' && state.zh === replay.line.zh));
+      assert.equal(player.state.silenced, false);
+      assert(!player.commands.slice(commandsBeforeReplay).some(cmd => cmd.cmd === 'silence'));
+      assert.equal(ext.audios.length, 0, 'TTS-off playback displays the cached captions without starting an audio track');
+      await view.client.stop(replay.tab.id);
+      await until(() => !ext.offscreen);
+    }
+    assert.deepEqual(calls, callsBeforeReplay, 'both kinds of archive replay need no source, model, TTS or preprocessing calls');
+  } finally { open.resolve(); view.close(); ext.stop(); }
+  console.log('PASS TTS-off starts queue a full translation while paused and replay cached subtitles with original audio');
+}
+
+// Explicit alignment replays a subtitle archive even when TTS is configured.
+{
+  const replayTab = { ...tab, url: 'https://video.test/watch?v=align-subtitles' };
+  const id = videoIdentity(replayTab.url);
+  await saveQueueTestArchive({ ...replayTab, id });
+  const player = createPlayer();
+  player.state.currentTime = archivedLine.start;
+  const calls = { openSource: 0, chat: 0, preprocess: 0 };
+  const ext = createExtension({ player,
+    openSource: async () => { calls.openSource++; throw Error('cached playback requested a source'); },
+    preprocess: async () => { calls.preprocess++; throw Error('cached playback started preprocessing'); },
+    engine: { chat: async () => { calls.chat++; throw Error('cached playback requested translation'); } },
+  });
+  ext.chromeApi.tabs.get = async () => replayTab;
+  const view = ext.openPanel();
+  try {
+    await view.client.ready;
+    await view.client.start({ tab: replayTab, settings, subtitleOnly: true });
+    await until(() => view.events.some(({ event, state }) => event.type === 'line' && state.zh === archivedLine.zh));
+    assert.equal(view.events.find(({ event }) => event.type === 'started')?.state.originalAudioOn, true);
+    assert.equal(view.client.getState(replayTab.id).originalAudioOn, true);
+    assert.equal(player.state.silenced, false);
+    assert(!player.commands.some(({ cmd }) => cmd === 'silence' || cmd === 'media'), 'alignment skips muting and media capture');
+    assert.equal(ext.audios.length, 0);
+    await view.client.stop(replayTab.id);
+    await until(() => !ext.offscreen);
+    const missingTab = { ...tab, url: 'https://video.test/watch?v=missing-aligned-subtitles' };
+    ext.chromeApi.tabs.get = async () => missingTab;
+    const commandsBeforeMissing = player.commands.length;
+    await assert.rejects(view.client.start({ tab: missingTab, settings, subtitleOnly: true }), /缓存已清除或过期，请重新加入队列/);
+    await until(() => !ext.offscreen);
+    assert.equal(player.commands.length, commandsBeforeMissing, 'a missing archive fails before touching the player');
+    assert(!memory.has(`dub-queue:${videoIdentity(missingTab.url)}`));
+    assert.deepEqual(calls, { openSource: 0, chat: 0, preprocess: 0 });
+    assert(!memory.has(`dub-queue:${id}`), 'alignment does not create a queue job');
+  } finally { view.close(); ext.stop(); }
+  console.log('PASS explicit subtitle alignment with TTS configured replays cached lines with original audio');
+}
+
+// SPA navigation reaches the SW while the previous subtitle playback still owns a pending restore.
+{
+  const oldTab = { ...tab, url: 'https://video.test/watch?v=spa-cached-subtitles' };
+  const nextTab = { ...tab, url: 'https://video.test/watch?v=spa-live-tts' };
+  await saveQueueTestArchive({ ...oldTab, id: videoIdentity(oldTab.url) });
+  const player = createPlayer();
+  player.state.currentTime = archivedLine.start;
+  const restore = holdVideoCommand(player, 'restore');
+  const sources = [];
+  const ext = createExtension({ player, openSource: async ({ url }) => {
+    sources.push(url);
+    return source(subtitles, 38);
+  } });
+  let activeTab = oldTab;
+  ext.chromeApi.tabs.get = async () => activeTab;
+  const view = ext.openPanel();
+  try {
+    await view.client.ready;
+    await view.client.start({ tab: oldTab, settings, subtitleOnly: true });
+    await until(() => view.events.some(({ event, state }) => event.type === 'line' && state.zh === archivedLine.zh));
+    const oldWatchId = player.watchId;
+    assert(oldWatchId, 'subtitle playback owns the initial player listeners');
+    assert.equal(await view.client.toggleOriginalAudio(oldTab.id), false);
+    assert.equal(player.state.silenced, true);
+
+    activeTab = nextTab;
+    player.state.currentTime = 0;
+    ext.updateTab(oldTab.id, { url: nextTab.url });
+    await until(() => restore.entered);
+    const commandCount = player.commands.length;
+    const document = ext.offscreen;
+    await view.client.start({ tab: nextTab, settings });
+    assert(view.events.some(({ event, state }) => event.type === 'preparing' && state.url === nextTab.url));
+    assert(!player.commands.slice(commandCount).some(({ cmd }) => cmd === 'pick' || cmd === 'watch'), 'replacement waits for old cleanup');
+    assert.equal(player.watchId, oldWatchId);
+    assert.equal(player.state.silenced, true);
+
+    restore.release();
+    await until(() => ext.audios.some(audio => audio.played), 5000);
+    assert.deepEqual(sources, [nextTab.url], 'source generation starts only for the new video');
+    assert.equal(ext.offscreen, document);
+    assert.equal(view.client.getState(nextTab.id).originalAudioOn, false);
+    assert.equal(player.state.silenced, true);
+    const nextWatchId = player.watchId;
+    assert(nextWatchId && nextWatchId !== oldWatchId, 'the new player listeners remain active');
+    const nextWatch = player.commands.findIndex(({ cmd, watchId }) => cmd === 'watch' && watchId === nextWatchId);
+    const restored = player.commands.findIndex(({ cmd }) => cmd === 'restore');
+    assert(restored >= 0 && restored < nextWatch, 'the delayed restore completes before the new watch');
+    const nextCommands = player.commands.slice(nextWatch + 1);
+    assert(nextCommands.some(({ cmd }) => cmd === 'silence'), 'the new task mutes after inheriting the player');
+    assert(!nextCommands.some(({ cmd }) => cmd === 'restore' || cmd === 'unwatch'));
+    assert(!player.commands.some(({ cmd, watchId }) => cmd === 'unwatch' && watchId === oldWatchId));
+    await view.client.stop(nextTab.id);
+    assert.equal(player.watchId, null, 'stopping the new task releases its own listeners');
+    assert.equal(player.state.silenced, false);
+    await until(() => !ext.offscreen);
+  } finally { restore.release(); view.close(); ext.stop(); }
+  console.log('PASS same-tab SPA replacement keeps new TTS mute and player listeners despite delayed subtitle cleanup');
+}
+
+// A stop or tab close during the startup probe hands durable work to preprocessing.
+{
+  const getSettings = chrome.storage.local.get;
+  const wav = encodeMonoWav(new Float32Array(8000), 8000);
+  for (const { ttsOn, endLive } of [
+    { ttsOn: true, endLive: 'stop' }, { ttsOn: true, endLive: 'tab-close' },
+    { ttsOn: false, endLive: 'stop' }, { ttsOn: false, endLive: 'tab-close' },
+  ]) {
+    const config = ttsOn ? settings : noTts;
+    const liveTab = { ...tab, url: `https://video.test/watch?v=startup-${endLive}-${ttsOn}` };
+    const id = videoIdentity(liveTab.url);
+    const player = createPlayer();
+    const opening = holdVideoCommand(player, 'pick');
+    const processing = Promise.withResolvers();
+    const started = [];
+    let sources = 0;
+    chrome.storage.local.get = async () => ({ settings: config });
+    const ext = createExtension({ player,
+      openSource: async () => { sources++; throw Error('stopped live startup opened the source'); },
+      preprocess: async (row, options, progress, signal) => {
+        started.push(row.id);
+        await processing.promise;
+        return preprocessAudio(row, options, progress, signal, {
+          openSource: async () => source(subtitles, 38), chat,
+          voiceRef: async () => wav, getTtsRef: async () => null,
+          synthesizeTts: async () => ({ blob: wav }), audioDuration: async () => 1,
+          diarizationWaitMs: 0,
+        });
+      },
+    });
+    ext.chromeApi.tabs.get = async () => liveTab;
+    const view = ext.openPanel();
+    try {
+      await view.client.ready;
+      await view.client.start({ tab: liveTab, settings: config });
+      await until(() => opening.entered);
+      const document = ext.offscreen;
+      assert.equal(memory.get(`dub-queue:${id}`)?.status, 'queued', 'start persisted its own queue row before pick completed');
+      assert.deepEqual(started, [], 'preprocessing waits for the live owner');
+      const busyBeforeStop = ext.busyChecks.length;
+      const stopped = endLive === 'stop' ? view.client.stop(liveTab.id) : ext.removeTab(liveTab.id);
+      await until(() => view.events.some(({ event }) => event.type === 'stopped'));
+      assert.equal(ext.offscreen, document);
+      assert.deepEqual(started, [], 'handoff waits for the live startup to settle');
+
+      opening.release();
+      await stopped;
+      await until(() => started.length > 0 && ext.busyChecks.length > busyBeforeStop);
+      assert.deepEqual(started, [id]);
+      assert(ext.busyChecks.slice(busyBeforeStop).every(Boolean), 'automatic idle release sees the queue busy across handoff');
+      assert.equal(ext.offscreen, document, 'the original document carries the job into preprocessing');
+      assert.equal(await ext.doc.release(), false, 'offscreen stays alive throughout preprocessing');
+      assert.equal(sources, 0);
+
+      processing.resolve();
+      await until(() => !ext.offscreen, 10000);
+      const saved = await loadFullMediaArchive(id);
+      assert.equal(memory.get(`dub-queue:${id}`)?.status, 'ready');
+      assert.equal(saved?.complete, true);
+      assert.equal(saved.duration, 38);
+      assert.equal(saved.lines.at(-1).end, subtitles.at(-1).end, 'the background archive covers the final line');
+      if (ttsOn) {
+        const timeline = await loadTimelineArchive(liveTab.url, { requireAudio: true });
+        assert(timeline?.audioBlob?.size > 100, 'TTS produces playable aligned audio');
+      } else {
+        assert.equal(saved.timelineMode, 'subtitle-only');
+        assert.equal(saved.audioBlob, null);
+        assert.equal(saved.compactAudioBlob, null);
+      }
+      assert.deepEqual(started, [id], 'handoff preprocesses the job exactly once');
+      assert.equal(ext.created, 1, 'offscreen closes only after saving the final archive');
+    } finally {
+      opening.release(); processing.resolve(); view.close(); ext.stop();
+      chrome.storage.local.get = getSettings;
+    }
+  }
+  console.log('PASS startup stop and tab close hand off durable audio and subtitle jobs before offscreen release');
+}
+
+// A stop sent even earlier, during the initial IndexedDB write, must skip pick and retain the job.
+{
+  const liveTab = { ...tab, url: 'https://video.test/watch?v=stop-during-startup-write' };
+  const id = videoIdentity(liveTab.url);
+  const write = holdQueueWrite(id);
+  const player = createPlayer();
+  const started = [];
+  const ext = createExtension({ player, preprocess: async row => {
+    started.push(row.id);
+    return (await saveQueueTestArchive(row, 'direct')).expireAt;
+  } });
+  ext.chromeApi.tabs.get = async () => liveTab;
+  const view = ext.openPanel();
+  try {
+    await view.client.ready;
+    const starting = view.client.start({ tab: liveTab, settings, onCaptionsReady: () => {} });
+    await until(() => write.started);
+    await view.client.stop(liveTab.id);
+    assert(ext.offscreen, 'offscreen remains alive while the startup write is pending');
+    assert.deepEqual(started, []);
+    write.release();
+    await starting;
+    assert.equal(view.client.captionHandlers.has(liveTab.id), false, 'the cancelled start releases its captions callback');
+    await until(() => !ext.offscreen);
+    assert.deepEqual(started, [id]);
+    assert.equal(memory.get(`dub-queue:${id}`)?.status, 'ready');
+    assert(!player.commands.some(({ cmd }) => cmd === 'pick' || cmd === 'control'), 'the cancelled startup never probes or pauses the player');
+  } finally { write.release(); view.close(); ext.stop(); }
+  console.log('PASS stopping before the initial queue write commits skips player probing and finishes the queued job');
+}
+
+// Exercise the router's automatic idle release while a queue write is still pending.
+{
+  for (const endLive of ['stop', 'tab-close']) {
+    const liveTab = { ...tab, url: `https://video.test/watch?v=handoff-${endLive}` };
+    const id = videoIdentity(liveTab.url);
+    const following = { url: `https://video.test/watch?v=after-handoff-${endLive}`, title: 'Following job' };
+    following.id = videoIdentity(following.url);
+    const started = [];
+    const processGate = Promise.withResolvers();
+    const wav = encodeMonoWav(new Float32Array(8000), 8000);
+    const ext = createExtension({ player: createPlayer(), preprocess: async (row, options, progress, signal) => {
+      started.push(row.id);
+      if (row.id !== id) return (await saveQueueTestArchive(row)).expireAt;
+      await processGate.promise;
+      return preprocessAudio(row, options, progress, signal, {
+        openSource: async () => source(subtitles, 38), chat,
+        voiceRef: async () => wav, getTtsRef: async () => null,
+        synthesizeTts: async () => ({ blob: wav }), audioDuration: async () => 1,
+        diarizationWaitMs: 0,
+      });
+    } });
+    const view = ext.openPanel();
+    const write = holdQueueWrite(following.id);
+    try {
+      await view.client.ready;
+      await view.client.start({ tab: liveTab, settings });
+      await until(() => view.events.some(({ event }) => event.type === 'line'), 5000);
+      assert(!await loadFullMediaArchive(id), 'live has not saved an archive yet');
+      const document = ext.offscreen;
+      // Stage an unrelated write without holding the SW document lock, as with a host-side progress write.
+      const queued = ext.host.handle({ op: 'queueAdd', job: following });
+      await until(() => write.started);
+      const busyBeforeStop = ext.busyChecks.length;
+      if (endLive === 'stop') await view.client.stop(liveTab.id);
+      else ext.removeTab(liveTab.id);
+      await until(() => view.events.some(({ event }) => event.type === 'idle') && ext.busyChecks.length > busyBeforeStop);
+      assert(ext.busyChecks.slice(busyBeforeStop).every(Boolean), 'the SW idle release sees the host busy while the write is held');
+      assert.equal(ext.offscreen, document);
+      assert.deepEqual(started, [], 'the handoff waits for the pending write before preprocessing');
+      write.release();
+      await queued;
+      await until(() => started.length > 0);
+      assert.deepEqual(started, [id]);
+      assert.equal(await ext.doc.release(), false, 'preprocessing keeps the same document open');
+      assert.equal(ext.offscreen, document);
+      processGate.resolve();
+      await until(() => !ext.offscreen, 10000);
+      assert.deepEqual(started, [id, following.id]);
+      assert.equal(ext.created, 1, 'the original document runs both jobs before release');
+      const saved = await loadFullMediaArchive(id);
+      assert(saved?.complete && saved.compactAudioBlob?.size > 100);
+      assert.equal(memory.get(`dub-queue:${id}`)?.status, 'ready');
+    } finally { processGate.resolve(); write.release(); view.close(); ext.stop(); }
+  }
+  console.log('PASS SW idle release preserves the offscreen document across pending writes and live-to-queue handoff');
+}
+
+// Deleting while live startup waits for the player must prevent a late enqueue.
+{
+  for (const addAgain of [false, true]) {
+    const lateTab = { ...tab, url: `https://video.test/watch?v=delete-during-startup-${addAgain}` };
+    const id = videoIdentity(lateTab.url);
+    const player = createPlayer();
+    const opening = holdVideoCommand(player, 'pick');
+    let sources = 0, jobs = 0;
+    const ext = createExtension({ player,
+      openSource: async () => { sources++; throw Error('deleted live start reopened the source'); },
+      preprocess: async () => { jobs++; throw Error('deleted job restarted'); },
+    });
+    const view = ext.openPanel();
+    let pausedWrite;
+    try {
+      await view.client.ready;
+      await view.client.start({ tab: lateTab, settings });
+      await until(() => opening.entered);
+      if (addAgain) await view.client.command('queueAdd', { tab: lateTab });
+      assert.equal(memory.get(`dub-queue:${id}`)?.status, 'queued');
+      pausedWrite = holdQueueWrite(id);
+      const deleting = view.client.command('queueDelete', { id });
+      await until(() => pausedWrite.started);
+      opening.release();
+      await until(() => view.events.some(({ event }) => event.type === 'idle'), 1000);
+      assert.equal(view.client.isRunning(lateTab.id), false, 'live startup exits while deletion still waits for its pause write');
+      assert.equal(sources, 0);
+      assert(!player.commands.some(({ cmd }) => cmd === 'watch'), 'deletion prevents the engine from taking over playback');
+      pausedWrite.release();
+      await deleting;
+      await assertQueueDeleted(view.client, id);
+      await until(() => !ext.offscreen);
+      assert.equal(jobs, 0);
+    } finally { pausedWrite?.release(); opening.release(); view.close(); ext.stop(); }
+  }
+  console.log('PASS deleting during live startup prevents late enqueue and preprocessing');
+}
+
+// Deleting queued, running and completed rows leaves siblings able to finish.
+{
+  const makeJob = name => {
+    const url = `https://video.test/watch?v=delete-${name}`;
+    return { url, id: videoIdentity(url), title: name };
+  };
+  const running = makeJob('running');
+  const waiting = makeJob('waiting');
+  const following = makeJob('following');
+  const completedAudio = makeJob('completed-audio');
+  const completedSubtitle = makeJob('completed-subtitle');
+  const started = [];
+  let aborted = false;
+  const cleanup = Promise.withResolvers();
+  const ext = createExtension({ player: createPlayer(), preprocess: async (row, _options, _progress, signal) => {
+    started.push(row.id);
+    if (row.id === running.id) {
+      await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+      aborted = true;
+      await cleanup.promise;
+      // Simulate an archive write already underway when cancellation arrives.
+      await saveQueueTestArchive(row);
+      signal.throwIfAborted();
+    }
+    return (await saveQueueTestArchive(row)).expireAt;
+  } });
+  const view = ext.openPanel();
+  try {
+    for (const [row, mode] of [[completedAudio, 'direct'], [completedSubtitle, 'subtitle-only']]) {
+      const archive = await saveQueueTestArchive(row, mode);
+      await saveDubJob({ ...row, status: 'ready', expireAt: archive.expireAt });
+    }
+    await view.client.ready;
+    await view.client.command('queueAdd', { tab: running });
+    await until(() => started.includes(running.id));
+    await view.client.command('queueAdd', { tab: waiting });
+    await view.client.command('queueAdd', { tab: following });
+    const { jobs } = await view.client.command('queueList');
+    assert.equal(jobs.find(row => row.id === running.id)?.status, 'running');
+    assert.equal(jobs.find(row => row.id === waiting.id)?.status, 'queued');
+    assert.equal(jobs.find(row => row.id === completedAudio.id)?.timelineMode, 'direct');
+    assert.equal(jobs.find(row => row.id === completedSubtitle.id)?.timelineMode, 'subtitle-only');
+    for (const row of [waiting, completedAudio, completedSubtitle]) {
+      assert(memory.has(`dub-queue:${row.id}`));
+      if (row !== waiting) assert(archiveKeys(row.id).every(key => memory.has(key)));
+      await view.client.command('queueDelete', { id: row.id });
+      await assertQueueDeleted(view.client, row.id);
+    }
+    const deleting = view.client.command('queueDelete', { id: running.id });
+    await until(() => aborted);
+    assert.deepEqual(started, [running.id], 'sibling processing waits for the cancelled run to settle');
+    cleanup.resolve();
+    await deleting;
+    await until(() => memory.get(`dub-queue:${following.id}`)?.status === 'ready');
+    await until(() => !ext.offscreen);
+    for (const row of [waiting, running, completedAudio, completedSubtitle]) await assertQueueDeleted(view.client, row.id);
+    assert.deepEqual(started, [running.id, following.id], 'deleted jobs do not restart and the remaining job completes');
+    assert.equal((await view.client.command('queueList')).jobs.find(row => row.id === following.id)?.status, 'ready');
+  } finally { cleanup.resolve(); view.close(); ext.stop(); }
+  console.log('PASS deleting queued, running and completed jobs removes IDB rows and archives while sibling work finishes');
 }
 
 // Event-log batches reuse one idle-closing native port; failures fall back to one-shot messages.

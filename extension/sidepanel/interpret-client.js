@@ -133,16 +133,18 @@ export class RemoteInterpretController {
     return [...this.tasks.values()].filter(isActiveState);
   }
 
-  async start({ tab, settings, onCaptionsReady, generateFull = false }) {
+  async start({ tab, settings, onCaptionsReady, generateFull = false, subtitleOnly = false }) {
     if (!tab?.id) throw new Error("没有可操作的标签页");
     this.currentTabId = tab.id;
     if (onCaptionsReady) this.captionHandlers.set(tab.id, onCaptionsReady);
     try {
-      await this.command("start", {
+      const res = await this.command("start", {
         tab: { id: tab.id, url: tab.url || "", title: tab.title || "" },
         settings,
         generateFull,
+        subtitleOnly: Boolean(subtitleOnly),
       });
+      if (res.stopped && this.captionHandlers.get(tab.id) === onCaptionsReady) this.captionHandlers.delete(tab.id);
     } catch (err) {
       if (this.captionHandlers.get(tab.id) === onCaptionsReady) this.captionHandlers.delete(tab.id);
       throw err;

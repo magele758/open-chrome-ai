@@ -174,16 +174,18 @@ YouTube 以及页里带 `<video>` 的站点：
 - 识别时长、当前进度和音频文稿状态
 - 不读取 YouTube timedtext、HTML5 textTracks 或下载字幕；旧的来源不明缓存不再复用
 - **一键总结**：卡片「一键总结」/ 输入框旁「总」。优先复用完整文稿或获取一种语言的完整字幕；拿到字幕就直接总结，不下载、切分音频。字幕不可用时才下载完整音轨并用 ASR 生成全文。总结以核心观点、论据和结论为主，时间索引仅作末尾补充；默认约 20 万 token 以内的文稿整篇一次总结，超过后才分段阅读（最多并发两项），最终总结逐步显示。可在设置的文本模型区域调整「视频总结：单次正文上限」，范围 1,000–2,000,000 token，保存后生效。正文预算使用中英文 token 估算，不含提示词和输出，未自动识别所选模型的真实上下文上限。不会跟随视频播放或移动播放进度；可与同声传译同时运行，停止其中一项不影响另一项
-- **同声传译**：卡片「同声传译」/ 输入框旁「译」。始终在当前观看页进行，不新开标签。优先转写当前位置并组织中文口播稿，后台持续准备后续内容（需 ASR），不读取字幕。翻译走设置里的**文本模型**。配了 TTS 则用当前原声切片当临时音色，队列配音在合成时取最新样本；截取失败才退回设置里的参考音。失败时仍显示译文。处理积压时会暂停画面等待。没配 TTS 只出中文字幕。侧栏「开原声 / 关原声」只切页面喇叭，不影响中文配音和识别
+- **同声传译**：卡片「同声传译」/ 输入框旁「译」。在当前观看页播放。有可复用的成品时直接播放。需要生成时，无论是否配置 TTS，点击即自动加入同传预处理队列。任务会在后台同传宿主选取播放器并尝试暂停画面前保存。用 ASR 优先转写当前位置，交给设置里的**文本模型**翻译，继续处理整片。暂停视频后仍继续翻译。停止同传、离开视频页或关闭标签页后，后台队列接力完成整片，保存 7 天可复用的配音归档或仅字幕归档。
+
+  配了 TTS 则用当前原声切片当临时音色，队列配音在合成时取最新样本，截取失败才用设置里的参考音。配音失败时仍显示译文。无 TTS 时显示中文字幕并默认保留原音。侧栏「开原声 / 关原声」只切页面喇叭。仅字幕成品可在原视频页点击「对齐字幕」，直接播放缓存字幕并保留原音。可在预处理队列手动删除进行中及已完成的任务。
 - 同一页有多个 `<video>` 时，自动选主播放器（YouTube 的 `html5-main-video`、正在播的、面积最大的）。多于一个会显示「画面 1/N」，可点切换
 - 只要文稿、不总结：点「只要文稿」
 - 答案里的 `12:04` 可点，播放器跳到该秒
 
-侧栏同传默认异步起播：下载音轨后优先处理当前位置，首段转写、翻译与配音就绪即可播放，后台持续准备后续内容。全文说话人/音乐分析不再阻塞起播，完成后用于未来片段；未处理区域或配音不足时暂停画面。拖动优先处理新位置并复用缓存，可修改当前句子的口播稿。仍需等待完整音轨下载；完整配音后播放仅作为可选模式。详细行为、模型安装及边界见 [点播中文配音 v2](docs/planned-interpret.md)。
+生成新同传内容时，默认在完整音轨下载后优先处理当前位置，首段就绪即可播放，后台持续准备后续内容。全文说话人/音乐分析在后台完成，结果用于未来片段。未处理区域或配音不足时暂停画面。拖动优先处理新位置并复用缓存，可修改当前句子的口播稿。完整配音后播放仍可选。详细行为、模型安装及边界见 [点播中文配音 v2](docs/planned-interpret.md)。
 
-视频总结和同声传译需要在设置里配 **语音转写（ASR）**：`base_url` + `model`（如 `whisper-1` / `whisper-large-v3`），云端填 `api_key`，本地 `http://127.0.0.1:端口` 可以不填。自建走 `POST {base_url}/v1/transcribe`，也可走 Groq / OpenAI 的 `/audio/transcriptions`。扩展不内置 Whisper，也不去解析视频直链。
+从音轨转写视频文稿或生成同传内容前，在设置里配 **语音转写（ASR）**：`base_url` + `model`（如 `whisper-1` / `whisper-large-v3`），云端填 `api_key`，本地 `http://127.0.0.1:端口` 可以不填。自建走 `POST {base_url}/v1/transcribe`，也可走 Groq / OpenAI 的 `/audio/transcriptions`。扩展不内置 Whisper，也不去解析视频直链。
 
-完整文稿提取需要保持侧栏打开；提取完整音轨需要启动本机媒体服务（见下文）。音轨按约 5 分钟分段转写，没有原先 30 分钟的录制上限。直播、受保护媒体或下载失败会明确报错，不会把片段当全文。同传仍从当前进度开始，点「停止同传」结束。
+完整文稿提取需要保持侧栏打开；提取完整音轨需要启动本机媒体服务（见下文）。音轨按约 5 分钟分段转写，没有原先 30 分钟的录制上限。直播、受保护媒体或下载失败会明确报错，不会把片段当全文。同传从当前进度开始，点「停止同传」结束当前页播放，剩余生成交给队列。
 
 完整媒体服务使用本机 `yt-dlp`、`ffmpeg`、`ffprobe`，只监听回环地址，不自动读取浏览器 Cookie：
 
@@ -260,12 +262,12 @@ node native/install-native-host.mjs --extension-id <扩展ID>
 
 ### 高级：自建转写与配音（可选）
 
-不配也能用读页、问答、点选。视频转写、同声传译需要 ASR，朗读或配音需要 TTS。
+不配也能用读页、问答、点选。视频转写和生成新同传内容需要 ASR，朗读或配音需要 TTS。
 
 设置里：
 
 - **语音转写**：预设「自建 /v1/transcribe」，`base_url` 填你的转写根地址（示例 `http://127.0.0.1:8002`）。扩展调用 `POST {base_url}/v1/transcribe`，用返回的 `segments[].start/end/text`。也仍支持 OpenAI 形态的 `/audio/transcriptions`。
-- **配音**：Index-TTS 2.5 Gradio（示例 `http://127.0.0.1:7860`）。`/gen_single` 用 `Same as the voice reference` + 参考 wav 克隆音色。同传截取原声当临时参考；上传或设置里「从当前视频截取音色」供试听／朗读，也是截取失败时的退路。同传期间会关掉原片声音，停止后恢复。
+- **配音**：Index-TTS 2.5 Gradio（示例 `http://127.0.0.1:7860`）。`/gen_single` 用 `Same as the voice reference` + 参考 wav 克隆音色。同传截取原声当临时参考；上传或设置里「从当前视频截取音色」供试听／朗读，也是截取失败时的退路。带配音的同传默认关闭原音，停止后恢复。仅字幕同传默认保留原音。
 
 接口说明、curl 示例见 [docs/advanced-asr-tts.md](docs/advanced-asr-tts.md)。不要把内网 IP 或机器路径写进仓库。翻译专用端口先不接。
 
@@ -367,7 +369,7 @@ python3 extension/tools/mock_llm.py
 
 ## 它怎么跑（给开发者）
 
-侧栏是唯一编排中心。`sw.js` 只做开栏、右键选区、录音转发。模型、工具、同传都在 side panel 里跑。本机能力走 Native Host 或 `127.0.0.1` 助手。没有独立后端；密钥和对话在本机。
+对话模型调用和对话工具在侧栏（side panel）中运行。视频同传调度、配音播放与后台预处理队列在 `offscreen` 文档中运行。关闭侧栏后，同传和预处理继续运行。离开视频页后，后台队列接力完成生成。`sw.js` 路由同传、页面控制等消息，并管理 `offscreen` 文档的生命周期。本机能力走 Native Host 或 `127.0.0.1` 助手。密钥和对话保存在本机。
 
 主循环走 npm `@mage-ai-lab/agent-loop/mini`（`createMiniAssembledLoop`），Chrome 工具仍由本扩展 host 执行：`prepare → model → tools`，不另起进程、没有 Node daemon。最多 12 轮。发给模型前会修补残缺的 `tool_calls`，并结合 **Tool Guardian** 治理长工具返回，配合 **Micro-Compact** 与 **Safe Session Cut** 控制上下文。构建：`npm run bundle:agent-loop`。
 
@@ -405,13 +407,15 @@ flowchart TB
 
   subgraph chrome [Chrome 进程]
     SP
+    Client[sidepanel/interpret-client.js]
     SW[sw.js]
-    Off[offscreen/audio]
+    Off[offscreen 同传与预处理]
     Tab[当前标签 DOM / video]
     SP <-->|开栏 / pending 选区| SW
     SW -->|pl.audio.* / pl.interpret.host| Off
-    SP -->|pl.interpret.cmd| SW
-    Off -.->|pl.interpret.event| SP
+    SP --> Client
+    Client -->|pl.interpret.cmd| SW
+    Off -.->|pl.interpret.event| Client
     Off -->|pl.interpret.video| SW
     SW -->|scripting.inject| Tab
     SP -->|scripting.inject| Tab
@@ -432,6 +436,9 @@ flowchart TB
   SP --> ASR[ASR]
   SP --> TTS[Index-TTS Gradio]
   Media --> ASR
+  Off -->|同传翻译| LLM
+  Off --> ASR
+  Off --> TTS
 ```
 
 ### 模块分层
@@ -440,6 +447,7 @@ flowchart TB
 flowchart LR
   subgraph ui [界面]
     App[sidepanel/app.js]
+    Client[interpret-client.js]
     Slash[slash.js]
     Md[markdown.js]
   end
@@ -466,7 +474,8 @@ flowchart LR
   subgraph media [视频与声音]
     Pick[video-pick.js]
     Audio[tab-audio]
-    Interp[interpret]
+    Interp[offscreen 同传宿主]
+    Source[downloaded-audio-source.js]
     Asr[asr.js]
     Tts[tts.js]
     Full[full-transcript.js]
@@ -491,7 +500,7 @@ flowchart LR
   App --> Md
   App --> Loop
   App --> Pack
-  App --> Interp
+  App --> Client --> SW[sw.js] --> Interp
   App --> persist
   Loop --> Ctx
   Loop --> Tools
@@ -509,7 +518,7 @@ flowchart LR
   Pack --> Pdf
   Caps --> Yt
   Caps --> Full
-  Interp --> Audio
+  Interp --> Source
   Interp --> Asr
   Interp --> Tts
   SkillDir --> Fs
@@ -518,8 +527,9 @@ flowchart LR
 
 | 层 | 文件 | 做什么 |
 |---|---|---|
-| 入口 | `sidepanel/app.js` | UI、会话、设置、编排 Agent / 总结 / 同传 |
-| 后台 | `sw.js` | 开侧栏、右键选区、转发 `pl.audio.*` |
+| 入口 | `sidepanel/app.js` | UI、会话、设置、编排 Agent 和总结、连接同传客户端 |
+| 后台 | `sw.js` | 开侧栏、右键选区、路由录音和同传消息、管理 `offscreen` 生命周期 |
+| 离屏文档 | `offscreen/audio.js` | 录音、视频同传调度和配音播放、后台预处理队列 |
 | Agent | `loop` / `context` / `tools` / `tool-guardian` / `artifact-store` / `skills` | `prepare → model → tools`，长工具结果拦截归档与 Agentic 召回 |
 | 读页 | `page-pack` `extract` `pdf-text` | 抽正文 / PDF |
 | 视频 | `captions` `full-transcript` `interpret*` `tab-audio*` | 文稿、完整音轨、当前页同传 |
@@ -546,11 +556,17 @@ flowchart TB
     SumBtn[一键总结] --> Caps2[captions / full-transcript]
     Caps2 -->|提取音频| Helper[media_helper + ASR]
     Caps2 --> Sum[summarize-transcript]
-    SiBtn[同声传译] --> Live[interpret 当前页切片]
+    SiBtn[同声传译] --> Client[interpret-client.js]
+  end
+
+  Client --> SW[sw.js]
+  subgraph background [offscreen]
+    Live[同传宿主]
     Live --> Asr2[音频 ASR]
     Asr2 --> Zh[文本模型翻译]
     Zh -.-> Tts2[可选 TTS 叠音]
   end
+  SW --> Live
 ```
 
 ---
@@ -579,7 +595,7 @@ flowchart TB
   不要做：PageLens 自己常驻 HTTP 网关、公网 A2A、给默认配置文件开 CDP。MV3 扩展也不能在 `127.0.0.1` 上 listen。
 
 - **同传继续打磨**  
-  点播中文配音已落地（见 [docs/planned-interpret.md](docs/planned-interpret.md)）。仍未做：直播 / 不能下载音轨的媒体边播边译；同传依附侧栏，关掉侧栏会中断；真实视频的冷 / 热缓存、1× / 2× 体验基线还没实测。
+  已支持点播中文配音、无 TTS 时入队生成仅字幕归档，以及 `offscreen` 后台续跑。直播和无法下载音轨的媒体仍待支持边播边译。真实视频的冷 / 热缓存、1× / 2× 体验基线仍待实测。见 [点播中文配音 v2](docs/planned-interpret.md)。
 
 ---
 
@@ -587,9 +603,9 @@ flowchart TB
 
 ```
 extension/          可加载的解压扩展（选这个目录）
-  sidepanel/        侧栏 UI（编排中心）
-  sw.js             开栏、右键选区、录音消息
-  offscreen/        tabCapture 录音；视频同传调度与配音播放（关闭侧栏不中断）
+  sidepanel/        侧栏 UI、对话模型调用与工具执行
+  sw.js             开栏、右键选区、录音与同传消息路由、offscreen 生命周期
+  offscreen/        tabCapture 录音、视频同传调度与配音播放、后台预处理队列
   lib/              读页、视频、模型、持久化、本机桥
   lib/agent/        循环、工具、压缩与续跑
   skills/           可选的打包 SKILL.md（默认空）；本机目录在设置里单独授权

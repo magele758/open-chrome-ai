@@ -3,6 +3,8 @@ import { canMoveDubJob } from "../lib/dub-queue.js";
 import { INTERPRET_CMD } from "../lib/interpret-messages.js";
 import { loadFullMediaArchive } from "../lib/audio-composer.js";
 import { videoIdentity } from "../lib/library.js";
+import { loadTimelineArchive } from "../lib/timeline-archive.js";
+import { stopCompactPlaybackForVideo, stopDubPlayback } from "./compact-player.js";
 import { bindMediaSource, isVideoPack, isVideoUrl, packForMediaWrite, mediaActionTab } from "./tab-context.js";
 import { state } from "./state.js";
 import { $ } from "./dom.js";
@@ -57,7 +59,7 @@ function videoCover(row) {
   return box;
 }
 
-export function bindDubQueue(toggleDubPlayback) {
+export function bindDubQueue(toggleDubPlayback, startInterpret = null) {
   const panel = $("dub-queue"), list = $("queue-items"), status = $("queue-status"), player = $("queue-player");
   const queuePane = $("dub-pane-queue");
   let timer, signature, objectUrl, previewId, revision = 0;
@@ -147,12 +149,29 @@ export function bindDubQueue(toggleDubPlayback) {
     bindMediaSource(tab, pack);
     await toggleDubPlayback();
   }
+  async function syncSubtitles(row) {
+    const tab = mediaActionTab();
+    if (!tab?.id || videoIdentity(tab.url) !== row.id) throw Error("请先切回此视频的标签页");
+    const archive = await loadTimelineArchive(tab.url);
+    if (!archive?.subtitleOnly) throw Error("缓存已清除或过期，请重新加入队列");
+    if (mediaActionTab()?.id !== tab.id || mediaActionTab()?.url !== tab.url) return;
+    await startInterpret({ subtitleOnly: true });
+  }
+  function playingThisArchive(row) {
+    if (!state.dubPlaying) return false;
+    if ([state.mediaPack, state.pack].some(pack => pack?.archive?.videoId === row.id)) return true;
+    const tab = state.mediaTab || mediaActionTab() || state.tab;
+    return Boolean(tab?.url && videoIdentity(tab.url) === row.id);
+  }
   async function remove(row) {
+    const playingThis = playingThisArchive(row);
     await command("queueDelete", { id: row.id });
     if (previewId === row.id) releasePreview();
     for (const pack of [state.pack, state.mediaPack]) {
       if (pack?.archive?.videoId === row.id) pack.archive = null;
     }
+    if (playingThis) stopDubPlayback();
+    stopCompactPlaybackForVideo(row.id);
     missing.delete(row.id);
     status.textContent = "已删除";
   }
@@ -215,7 +234,11 @@ export function bindDubQueue(toggleDubPlayback) {
       title.title = title.textContent = row.title || row.url || row.id;
       const meta = document.createElement("div");
       meta.className = "queue-meta";
-      meta.textContent = [row.live ? "边听边生成" : labels[row.status], row.detail].filter(Boolean).join(" · ");
+      const hasAudio = row.hasAudio !== false && row.timelineMode !== "subtitle-only";
+      const metaLabel = row.live
+        ? "边听边生成"
+        : (row.status === "ready" && !hasAudio ? "已完成 · 仅字幕" : labels[row.status]);
+      meta.textContent = [metaLabel, row.detail].filter(Boolean).join(" · ");
       meta.title = meta.textContent;
       const actions = document.createElement("div");
       actions.className = "queue-actions";
@@ -246,8 +269,11 @@ export function bindDubQueue(toggleDubPlayback) {
       if (row.status === "queued" || row.status === "running") button("pause", "暂停后台处理", () => op("queuePause"));
       if (row.status === "paused") button("play", "继续处理", () => op("queueContinue"));
       if (row.status === "ready") {
-        button("play", "试听", () => listen(row));
-        if (row.id === currentId) button("sync", "对齐配音", () => syncPlayback(row));
+        if (hasAudio) button("play", "试听", () => listen(row));
+        if (row.id === currentId) {
+          if (hasAudio) button("sync", "对齐配音", () => syncPlayback(row));
+          else if (typeof startInterpret === "function") button("sync", "对齐字幕", () => syncSubtitles(row));
+        }
       }
       if (["failed", "expired"].includes(row.status)) button("retry", "重新处理", () => add({ url: row.url, title: row.title }));
       {

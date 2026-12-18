@@ -757,7 +757,7 @@ function wire() {
   window.addEventListener("pagelens:persist-session", () => {
     persistSession();
   });
-  bindDubQueue(toggleDubPlayback);
+  bindDubQueue(toggleDubPlayback, startInterpret);
   bindSavedGroupsPanel();
   bindStorageSettingsUi();
   utilityDock?.sync?.();

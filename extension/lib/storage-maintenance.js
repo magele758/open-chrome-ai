@@ -181,7 +181,7 @@ function isLegacyDualTrack(record) {
 function archiveInfoOf(record) {
   const audioSize = bufferBytes(record.audioBuffer);
   const compactSize = bufferBytes(record.compactAudioBuffer);
-  const playable = audioSize > 100 || compactSize > 100;
+  const subtitleOnly = record.timelineMode === "subtitle-only" && nonEmpty(record.lines);
   return {
     id: record.videoId,
     url: record.url || "",
@@ -191,7 +191,7 @@ function archiveInfoOf(record) {
     complete: record.complete !== false,
     processingVersion: record.processingVersion ?? null,
     status: "ready",
-    playable: Boolean(playable && record.complete !== false),
+    playable: Boolean((audioSize > 100 || compactSize > 100 || subtitleOnly) && record.complete !== false),
     byteLength: audioSize + compactSize,
     timelineMode: record.timelineMode || "direct",
     hasAudio: record.hasAudio ?? audioSize > 100,
@@ -350,7 +350,7 @@ async function slimDubAudio(stats) {
   const completed = new Set();
   for (const key of await listKeys(ARCHIVE_PREFIX)) {
     const value = await idbGet(key);
-    // Never delete fresh sentence caches behind an expired or unplayable archive.
+    // Sentence audio is disposable only when a current archive preserves playable audio.
     if (value?.complete !== true || isArchiveExpired(value.expireAt) || !hasPlayableArchiveAudio(value)) continue;
     const videoId = key.slice(ARCHIVE_PREFIX.length);
     if (videoId) completed.add(videoId);

@@ -553,6 +553,58 @@ assert.ok((await idbGet("pl.media.archive.bad-compact")).audioBuffer, "truncated
 assert.ok(await idbGet("pl.art.fresh_live"), "recent artifact within grace window survives orphan sweep");
 assert.equal(await idbGet("pl.art.stale_orphan"), undefined, "stale orphan artifact is removed");
 
+console.log("subtitle-only archive maintenance");
+installMemoryIndexedDB();
+clearBag(bag);
+const subtitleArchive = {
+  videoId: "subtitle",
+  complete: true,
+  expireAt: future,
+  createdAt: 1,
+  timelineMode: "subtitle-only",
+  hasAudio: false,
+  hasCompactAudio: false,
+  audioBuffer: null,
+  compactAudioBuffer: null,
+  lines: [{ id: "subtitle-line", start: 0, end: 1, zh: "保留字幕" }],
+  cues: [{ start: 0, end: 1, text: "原字幕" }],
+};
+const subtitleKey = "pl.media.archive.subtitle";
+const subtitleInfoKey = "pl.media.info.subtitle";
+const subtitleDubKey = "dub-v2:video:subtitle:0";
+await idbSet(subtitleKey, subtitleArchive);
+await idbSet("pl.media.archive.subtitle-expired", {
+  ...subtitleArchive, videoId: "subtitle-expired", expireAt: 1,
+});
+await idbSet("pl.media.info.subtitle-expired", { id: "subtitle-expired", byteLength: 0, expireAt: 1 });
+await idbSet(subtitleDubKey, {
+  expires: future, byteLength: wavHead.byteLength, value: { blobBuffer: wavHead.slice(0), mime: "audio/wav" },
+});
+const subtitleMigration = await runStorageMigrationOnce({ force: true });
+assert.equal(subtitleMigration.incomplete, undefined);
+assert.equal(subtitleMigration.slimmedArchives, 0);
+assert.equal(subtitleMigration.deletedDubAudioKeys, 0);
+assert.deepEqual(await idbGet(subtitleKey), subtitleArchive);
+assert.equal((await idbGet(subtitleDubKey)).value.blobBuffer.byteLength, wavHead.byteLength);
+assert.equal(await idbGet("pl.media.archive.subtitle-expired"), undefined);
+assert.equal(await idbGet("pl.media.info.subtitle-expired"), undefined);
+const subtitleInfo = await idbGet(subtitleInfoKey);
+assert.equal(subtitleInfo.playable, true);
+assert.equal(subtitleInfo.timelineMode, "subtitle-only");
+assert.equal(subtitleInfo.hasAudio, false);
+assert.equal(subtitleInfo.hasCompactAudio, false);
+assert.equal(subtitleInfo.byteLength, 0);
+
+await idbSet("pl.media.archive.audio-over-budget", {
+  videoId: "audio-over-budget", complete: true, expireAt: future, createdAt: 2,
+  audioBuffer: wavHead.slice(0),
+});
+const subtitlePrune = await pruneOversizedStorage({ maxArchiveBytes: 128 });
+assert.equal(subtitlePrune.prunedArchives, 1);
+assert.equal(await idbGet("pl.media.archive.audio-over-budget"), undefined);
+assert.deepEqual(await idbGet(subtitleKey), subtitleArchive);
+assert.deepEqual(await idbGet(subtitleInfoKey), subtitleInfo);
+
 // Existing alarm preserved when alarms.get reports it already scheduled.
 const existingAlarms = {
   created: [],
