@@ -804,10 +804,20 @@ export async function audioDuration(blob, options = {}) {
 /** All expensive work is cached independently from playback and seeking. */
 export async function runPlannedInterpret(opts) {
   const { tabId, settings } = opts;
+  const ttsOn = isTtsReady(settings?.tts);
   const startedAt = Date.now();
   let firstPlay = false;
+  let manuallyMuted = false;
   const controller = new AbortController(), signal = controller.signal;
-  const stop = () => controller.abort();
+  const recordManualMute = () => {
+    if (!ttsOn && typeof opts.wantOriginalAudio === 'function' && !opts.wantOriginalAudio()) {
+      manuallyMuted = true;
+    }
+  };
+  const stop = () => {
+    recordManualMute();
+    controller.abort();
+  };
   opts.signal?.addEventListener('abort', stop, { once: true });
   if (opts.signal?.aborted) stop();
   const video = opts.video || ((cmd, arg) => injectVideo(tabId, cmd, arg));
@@ -900,7 +910,6 @@ export async function runPlannedInterpret(opts) {
   let reusedArchiveAt;
   let configuredKey = 'none';
   const archiveLinesReused = new WeakSet();
-  const ttsOn = isTtsReady(settings.tts);
   async function archiveCompletedAudio(gen = archiveGeneration) {
     const superseded = () => Boolean(opts.signal?.aborted || gen !== archiveGeneration);
     try {
@@ -1032,6 +1041,9 @@ export async function runPlannedInterpret(opts) {
     if (!result?.ok) throw new Error('无法切换原声');
     muted = !original;
   };
+  const wantOriginalAudio = () => (typeof opts.wantOriginalAudio === 'function'
+    ? Boolean(opts.wantOriginalAudio())
+    : !ttsOn);
   const clearBackground = () => {
     if (background) {
       background.pause();
@@ -1911,14 +1923,14 @@ export async function runPlannedInterpret(opts) {
       }
     } else if (isStreamMode && streamPlayer) {
       status('正在流式播报中文译音（已开启无间隔连续播放）…');
-      await speaker(Boolean(opts.wantOriginalAudio?.()) || !ttsOn).catch(() => {});
+      await speaker(wantOriginalAudio()).catch(() => {});
 
       while (!signal.aborted) {
         if (productionError) throw productionError;
         const streamSourceTime = streamPlayer.getCurrentSourceTime();
         playhead = streamSourceTime;
 
-        await speaker(Boolean(opts.wantOriginalAudio?.()) || !ttsOn).catch(() => {});
+        await speaker(wantOriginalAudio()).catch(() => {});
 
         const allProduced = pending.size === 0 && activeWorkers.size === 0 && ready.size >= lines.length && (progressive ? coveredUntil(playhead) >= source.duration : true);
         if (allProduced) await saveCompletedPlan();
@@ -1938,6 +1950,7 @@ export async function runPlannedInterpret(opts) {
     while (!signal.aborted) {
       if (productionError) throw productionError;
       const state = await read();
+      if (signal.aborted) break;
       playhead = state.currentTime;
       if (playbackFrom === undefined || state.seekRevision !== revision) playbackFrom = playhead;
       if (revision !== undefined && state.seekRevision !== revision) {
@@ -1957,7 +1970,7 @@ export async function runPlannedInterpret(opts) {
       if (quietUntil) {
         buffering = false;
         lastWaitText = '';
-        await speaker(true, state);
+        await speaker(ttsOn ? true : wantOriginalAudio(), state);
         if (!state.userPaused && !state.ended) await resume();
         if (stageHint !== '无台词，播放原声') {
           shown = null;
@@ -2042,7 +2055,7 @@ export async function runPlannedInterpret(opts) {
         emit({ type: 'status', clearLine: true, message: '间奏 / 停顿', hint: '' });
       }
       if (!isPureAudio) {
-        await speaker(Boolean(opts.wantOriginalAudio?.()) || !ttsOn, state);
+        await speaker(wantOriginalAudio(), state);
       }
       let controlChanged = false;
       const voice = active;
@@ -2105,7 +2118,7 @@ export async function runPlannedInterpret(opts) {
     if (!fullyPrepared) await saveProgress?.({ force: true });
     if (watching) {
       const state = await read().catch(() => null);
-      if (muted) await video('restore').catch(() => {});
+      if (muted || state?.silenced || manuallyMuted) await video('restore').catch(() => {});
       if (!failed && !audioOnly && !isStreamMode && held && state && !state.userPaused && !state.ended) await video('control', { action: 'play', system: true }).catch(() => {});
       await video('unwatch').catch(() => {});
     }

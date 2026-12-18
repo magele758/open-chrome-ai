@@ -627,3 +627,195 @@ for (const race of ['ended-during-resume', 'error-during-background-read']) {
  assert.equal(match.requests.length, 0, 'matching speaker and text still reuse the archived clip');
  console.log('PASS cached speaker-less plans diarize in the background and archive reuse checks speaker');
 }
+
+// No-TTS live interpretation respects manual original-audio mute across ticks and restores on abort.
+{
+  const state = {
+    ok: true,
+    currentTime: 0,
+    duration: 20,
+    paused: true,
+    userPaused: false,
+    seekRevision: 0,
+    readyState: 4,
+    playbackRate: 1,
+    silenced: false,
+  };
+  let wantOriginal = true;
+  let stateTicks = 0;
+  const commands = [];
+  const events = [];
+  const abort = new AbortController();
+  const subtitles = [
+    { id: 's0', start: 0, end: 8, src: 'First sentence.' },
+    { id: 's1', start: 8, end: 16, src: 'Second sentence.' },
+  ];
+  const running = runPlannedInterpret({
+    tabId: 1,
+    settings: {
+      ...settings,
+      tts: { preset: 'off', baseUrl: '', preparationMode: 'progressive', contextMode: 'sentence' },
+    },
+    signal: abort.signal,
+    wantOriginalAudio: () => wantOriginal,
+    onEvent: e => events.push(e),
+    video: async (cmd, arg = {}) => {
+      commands.push(cmd);
+      if (cmd === 'state') stateTicks++;
+      if (cmd === 'control') state.paused = arg.action === 'pause';
+      if (cmd === 'silence') state.silenced = true;
+      if (cmd === 'restore') state.silenced = false;
+      return { ...state };
+    },
+    openSource: async () => ({
+      duration: 20,
+      close: async () => {},
+      subtitles,
+      subtitlesComplete: true,
+      analyze: async () => ({
+        duration: 20,
+        fingerprint: 'no-tts-manual-mute',
+        background: false,
+        spans: [
+          { start: 0, end: 16, kind: 'speech', speaker: 'A' },
+          { start: 16, end: 20, kind: 'silence', speaker: null },
+        ],
+      }),
+      slice: async (start, seconds) => ({ start, end: start + seconds, seconds, blob }),
+    }),
+    chat: async (_m, { messages }) => {
+      const input = JSON.parse(messages[1].content);
+      if (!Array.isArray(input?.current)) return '简报';
+      return JSON.stringify({
+        lines: input.current.map(c => ({ ids: [c.id], zh: c.src === 'Second sentence.' ? '第二句译文。' : '第一句译文。' })),
+      });
+    },
+    transcribe: async () => [],
+    cacheGet: async () => null,
+    cacheSet: async () => true,
+    getTtsRef: async () => null,
+    voiceRef: async () => null,
+    audioDuration: async () => 1,
+    createAudio: () => ({ pause() {}, async play() {} }),
+    synthesizeTts: async () => { throw new Error('TTS must not run when off'); },
+  });
+  let aborted = false;
+  try {
+    await until(() => !state.paused && events.some(e => e.type === 'line'));
+    assert.equal(state.silenced, false, 'no-TTS live interpret starts with original audio unmuted');
+    assert.equal(commands.includes('silence'), false, 'no-TTS startup must not silence original audio');
+    assert.equal(commands.includes('restore'), false, 'no-TTS startup must not issue unnecessary restore');
+
+    // Simulate InterpretController.toggleOriginalAudio() muting the player.
+    wantOriginal = false;
+    state.silenced = true;
+    const ticksAtMute = stateTicks;
+
+    for (const t of [1, 3, 5, 9]) {
+      const targetTicks = stateTicks + 2;
+      state.currentTime = t;
+      await until(() => stateTicks >= targetTicks);
+    }
+    await until(() => stateTicks >= ticksAtMute + 6 && events.filter(e => e.type === 'line').length >= 2);
+
+    assert.equal(state.silenced, true, 'manual mute persists across sync ticks and subtitle cues');
+    assert.equal(commands.includes('restore'), false, 'speaker must not auto-restore original audio when user muted it');
+
+    abort.abort();
+    aborted = true;
+    await assert.rejects(running, { name: 'AbortError' });
+  } finally {
+    if (!aborted) {
+      abort.abort();
+      await running.catch(() => {});
+    }
+  }
+  assert.equal(commands.includes('restore'), true, 'abort cleanup restores original audio');
+  assert.ok(commands.lastIndexOf('restore') < commands.lastIndexOf('unwatch'), 'restore runs before unwatch');
+  assert.equal(state.silenced, false, 'final video state is unmuted after abort');
+  console.log('PASS no-TTS manual original-audio mute persists across ticks and restores on abort');
+}
+
+// No-TTS live interpretation: if externally silenced and aborted before speaker(false) flips local muted,
+// finally still observes state.silenced and restores original audio before unwatch.
+{
+  const state = {
+    ok: true,
+    currentTime: 0,
+    duration: 20,
+    paused: true,
+    userPaused: false,
+    seekRevision: 0,
+    readyState: 4,
+    playbackRate: 1,
+    silenced: false,
+  };
+  let wantOriginal = true;
+  let externallySilencedAndAborted = false;
+  const commands = [];
+  const abort = new AbortController();
+  const subtitles = [
+    { id: 's0', start: 0, end: 8, src: 'First sentence.' },
+    { id: 's1', start: 8, end: 16, src: 'Second sentence.' },
+  ];
+  const running = runPlannedInterpret({
+    tabId: 1,
+    settings: {
+      ...settings,
+      tts: { preset: 'off', baseUrl: '', preparationMode: 'progressive', contextMode: 'sentence' },
+    },
+    signal: abort.signal,
+    wantOriginalAudio: () => wantOriginal,
+    video: async (cmd, arg = {}) => {
+      commands.push(cmd);
+      if (cmd === 'control') state.paused = arg.action === 'pause';
+      if (cmd === 'silence') state.silenced = true;
+      if (cmd === 'restore') state.silenced = false;
+      if (cmd === 'state' && !state.paused && !externallySilencedAndAborted) {
+        externallySilencedAndAborted = true;
+        wantOriginal = false;
+        state.silenced = true;
+        abort.abort();
+      }
+      return { ...state };
+    },
+    openSource: async () => ({
+      duration: 20,
+      close: async () => {},
+      subtitles,
+      subtitlesComplete: true,
+      analyze: async () => ({
+        duration: 20,
+        fingerprint: 'no-tts-finally-restore',
+        background: false,
+        spans: [
+          { start: 0, end: 16, kind: 'speech', speaker: 'A' },
+          { start: 16, end: 20, kind: 'silence', speaker: null },
+        ],
+      }),
+      slice: async (start, seconds) => ({ start, end: start + seconds, seconds, blob }),
+    }),
+    chat: async (_m, { messages }) => {
+      const input = JSON.parse(messages[1].content);
+      if (!Array.isArray(input?.current)) return '简报';
+      return JSON.stringify({
+        lines: input.current.map(c => ({ ids: [c.id], zh: c.src === 'Second sentence.' ? '第二句译文。' : '第一句译文。' })),
+      });
+    },
+    transcribe: async () => [],
+    cacheGet: async () => null,
+    cacheSet: async () => true,
+    getTtsRef: async () => null,
+    voiceRef: async () => null,
+    audioDuration: async () => 1,
+    createAudio: () => ({ pause() {}, async play() {} }),
+    synthesizeTts: async () => { throw new Error('TTS must not run when off'); },
+  });
+  await assert.rejects(running, { name: 'AbortError' });
+  assert.equal(externallySilencedAndAborted, true, 'external silence and abort ran on the first playing state tick');
+  assert.equal(commands.includes('silence'), false, 'speaker(false) never ran before abort so local muted stayed false');
+  assert.equal(commands.includes('restore'), true, 'finally restores externally silenced audio via state.silenced');
+  assert.ok(commands.lastIndexOf('restore') < commands.lastIndexOf('unwatch'), 'restore runs before unwatch');
+  assert.equal(state.silenced, false, 'final video state is unmuted after abort');
+  console.log('PASS no-TTS finally restores externally silenced audio before unwatch when local muted is still false');
+}
