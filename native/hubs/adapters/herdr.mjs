@@ -27,6 +27,48 @@ export const HERDR_RESULT_LABEL_KEY = "pagelens.result";
 export const HERDR_INLINE_CONTEXT_BUDGET = 16_000;
 export const HERDR_DEFAULT_RPC_TIMEOUT_MS = 15_000;
 export const HERDR_SEND_TIMEOUT_MS = 75_000; // > 60s to accommodate Herdr draft_wait
+const LOCAL_CHILD_KILL_GRACE_MS = 500;
+const reapingChildren = new WeakSet();
+
+function terminateLocalChild(child) {
+  if (!child || typeof child.kill !== "function") return;
+  if (reapingChildren.has(child)) return;
+  reapingChildren.add(child);
+  let exited = child.exitCode != null || child.signalCode != null;
+  const markExited = () => {
+    exited = true;
+  };
+  if (typeof child.once === "function") child.once("exit", markExited);
+  try {
+    child.stdin?.end?.();
+  } catch {
+    // stdin may already be closed
+  }
+  try {
+    if (!exited) child.kill("SIGTERM");
+  } catch {
+    // process may already be gone
+  }
+  const timer = setTimeout(() => {
+    if (exited || child.exitCode != null || child.signalCode != null) return;
+    try {
+      child.kill("SIGKILL");
+    } catch {
+      // process may already be gone
+    }
+  }, LOCAL_CHILD_KILL_GRACE_MS);
+  timer.unref?.();
+}
+
+function trackActiveChild(activeChildren, child) {
+  if (!activeChildren || !child || typeof child.kill !== "function") return;
+  activeChildren.add(child);
+  const remove = () => activeChildren.delete(child);
+  if (typeof child.once === "function") {
+    child.once("exit", remove);
+    child.once("close", remove);
+  }
+}
 
 const PLK_TOKEN_RE = /\bplk_[A-Za-z0-9_-]{12,}\b/;
 
@@ -107,11 +149,14 @@ function fallbackResolveBin(name, env = process.env) {
 }
 
 function execFileAsync(execFileImpl, file, args, opts = {}) {
+  const activeChildren = opts.activeChildren;
+  const execOpts = { ...opts };
+  delete execOpts.activeChildren;
   return new Promise((resolve, reject) => {
     const wrappedOpts = {
       encoding: "utf8",
       maxBuffer: 4 * 1024 * 1024,
-      ...opts,
+      ...execOpts,
     };
     if (execFileImpl !== execFile) {
       // Support both promise-returning mocks and callback-style mocks.
@@ -129,6 +174,7 @@ function execFileAsync(execFileImpl, file, args, opts = {}) {
       };
       try {
         const ret = execFileImpl(file, args, wrappedOpts, done);
+        trackActiveChild(activeChildren, ret);
         if (ret && typeof ret.then === "function") {
           ret.then(
             (val) => {
@@ -155,7 +201,7 @@ function execFileAsync(execFileImpl, file, args, opts = {}) {
       return;
     }
 
-    execFile(file, args, wrappedOpts, (err, stdout, stderr) => {
+    const child = execFile(file, args, wrappedOpts, (err, stdout, stderr) => {
       if (err) {
         err.stdout = stdout;
         err.stderr = stderr;
@@ -164,6 +210,7 @@ function execFileAsync(execFileImpl, file, args, opts = {}) {
         resolve({ stdout: String(stdout ?? ""), stderr: String(stderr ?? "") });
       }
     });
+    trackActiveChild(activeChildren, child);
   });
 }
 
@@ -417,12 +464,21 @@ function mapRpcError(rpcErr, method) {
 /**
  * Single `hc connect` newline-delimited JSON-RPC 2.0 connection.
  */
-function createHcRpcConnection({ hcBin, spawnImpl, env, role, onNotification, onClose }) {
+function createHcRpcConnection({
+  hcBin,
+  spawnImpl,
+  env,
+  role,
+  onNotification,
+  onClose,
+  helloTimeoutMs = 5_000,
+}) {
   let child = null;
   let nextId = 1;
   let buffer = "";
   let helloResult = null;
   let closed = false;
+  let openingPromise = null;
   const pending = new Map();
 
   function rejectAll(err) {
@@ -463,18 +519,36 @@ function createHcRpcConnection({ hcBin, spawnImpl, env, role, onNotification, on
     }
   }
 
-  async function open() {
-    if (child && !closed) return helloResult;
+  function open() {
+    if (openingPromise) return openingPromise;
+    if (child && !closed) return Promise.resolve(helloResult);
+
+    let settle;
+    const pendingOpen = new Promise((resolve, reject) => {
+      settle = { resolve, reject };
+    });
+    openingPromise = pendingOpen;
     closed = false;
     buffer = "";
 
-    child = spawnImpl(hcBin, ["connect"], {
-      stdio: ["pipe", "pipe", "pipe"],
-      env,
-    });
+    let spawned;
+    try {
+      spawned = spawnImpl(hcBin, ["connect"], {
+        stdio: ["pipe", "pipe", "pipe"],
+        env,
+      });
+    } catch (err) {
+      child = null;
+      helloResult = null;
+      closed = true;
+      if (openingPromise === pendingOpen) openingPromise = null;
+      settle.reject(err);
+      return pendingOpen;
+    }
 
+    child = spawned;
     const stderrChunks = [];
-    child.stdout?.on("data", (chunk) => {
+    spawned.stdout?.on("data", (chunk) => {
       buffer += chunk.toString("utf8");
       let nl = buffer.indexOf("\n");
       while (nl !== -1) {
@@ -484,15 +558,17 @@ function createHcRpcConnection({ hcBin, spawnImpl, env, role, onNotification, on
         nl = buffer.indexOf("\n");
       }
     });
-    child.stderr?.on("data", (chunk) => {
+    spawned.stderr?.on("data", (chunk) => {
       stderrChunks.push(chunk.toString("utf8"));
       if (stderrChunks.length > 20) stderrChunks.shift();
     });
 
     const onTermination = (reason) => {
       if (closed) return;
+      if (child !== spawned) return;
       closed = true;
       const errMsg = reason || stderrChunks.join("").trim() || `hc connect (${role}) closed`;
+      const doomed = child;
       rejectAll(
         createHubError("HUB_UNAVAILABLE", errMsg, {
           retryable: true,
@@ -501,16 +577,49 @@ function createHcRpcConnection({ hcBin, spawnImpl, env, role, onNotification, on
       );
       child = null;
       helloResult = null;
+      terminateLocalChild(doomed);
       if (typeof onClose === "function") onClose(errMsg);
     };
 
-    child.on?.("error", (err) => onTermination(err?.message || "hc connect spawn failed"));
-    child.on?.("exit", (code, sig) =>
+    spawned.stdin?.on?.("error", (err) =>
+      onTermination(err?.message || `hc connect (${role}) stdin error`),
+    );
+    spawned.on?.("error", (err) => onTermination(err?.message || "hc connect spawn failed"));
+    spawned.on?.("exit", (code, sig) =>
       onTermination(`hc connect (${role}) exited (${sig || code})`),
     );
 
-    helloResult = await rawCall("hello", { generation: 1, client: `pagelens-${role}` }, 5_000);
-    return helloResult;
+    const abandonSpawned = () => {
+      if (child === spawned) {
+        child = null;
+        helloResult = null;
+        closed = true;
+        terminateLocalChild(spawned);
+      }
+    };
+
+    rawCall("hello", { generation: 1, client: `pagelens-${role}` }, helloTimeoutMs).then(
+      (result) => {
+        if (openingPromise === pendingOpen) openingPromise = null;
+        if (closed || child !== spawned) {
+          settle.reject(
+            createHubError("HUB_UNAVAILABLE", `hc connect (${role}) closed`, {
+              retryable: true,
+            }),
+          );
+          return;
+        }
+        helloResult = result;
+        settle.resolve(result);
+      },
+      (err) => {
+        if (openingPromise === pendingOpen) openingPromise = null;
+        abandonSpawned();
+        settle.reject(err);
+      },
+    );
+
+    return pendingOpen;
   }
 
   function rawCall(method, params = {}, timeoutMs = HERDR_DEFAULT_RPC_TIMEOUT_MS) {
@@ -555,17 +664,12 @@ function createHcRpcConnection({ hcBin, spawnImpl, env, role, onNotification, on
 
   function close() {
     closed = true;
+    openingPromise = null;
     rejectAll(createHubError("HUB_UNAVAILABLE", `hc connect (${role}) closed`));
-    if (child) {
-      try {
-        child.stdin?.end();
-      } catch {}
-      try {
-        child.kill?.();
-      } catch {}
-      child = null;
-    }
+    const doomed = child;
+    child = null;
     helloResult = null;
+    terminateLocalChild(doomed);
   }
 
   return {
@@ -613,6 +717,7 @@ export function createHerdrAdapter(opts = {}) {
     templatesDir = null,
     sendTimeoutMs = HERDR_SEND_TIMEOUT_MS,
     rpcTimeoutMs = HERDR_DEFAULT_RPC_TIMEOUT_MS,
+    helloTimeoutMs = 5_000,
   } = opts;
 
   const capabilities = Object.freeze({
@@ -640,6 +745,7 @@ export function createHerdrAdapter(opts = {}) {
   let cmdConn = null;
   let evtConn = null;
   let resyncInFlight = null;
+  const activeExecChildren = new Set();
 
   function resolveBin(name) {
     if (opts.bins?.[name]) return opts.bins[name];
@@ -667,6 +773,7 @@ export function createHerdrAdapter(opts = {}) {
         spawnImpl,
         env,
         role: "cmd",
+        helloTimeoutMs,
       });
     }
     return cmdConn;
@@ -884,6 +991,7 @@ export function createHerdrAdapter(opts = {}) {
         env,
         role: "events",
         onNotification: handleEventNotification,
+        helloTimeoutMs,
       });
     }
     await evtConn.open();
@@ -1501,6 +1609,7 @@ export function createHerdrAdapter(opts = {}) {
       await execFileAsync(execFileImpl, herdrAppBin, ["do", "agent.focus", "--terminal", address], {
         env,
         timeout: 5_000,
+        activeChildren: activeExecChildren,
       });
       return {
         ok: true,
@@ -1545,6 +1654,10 @@ export function createHerdrAdapter(opts = {}) {
       cmdConn.close();
       cmdConn = null;
     }
+    for (const execChild of [...activeExecChildren]) {
+      terminateLocalChild(execChild);
+    }
+    activeExecChildren.clear();
     eventListeners.clear();
   }
 

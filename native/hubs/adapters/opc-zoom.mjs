@@ -19,6 +19,48 @@ export const OPC_OS_ID = "opc-os";
 export const OPC_INLINE_CONTEXT_BUDGET = 32_000;
 export const OPC_DEFAULT_TIMEOUT_MS = 15_000;
 export const OPC_PROBE_TIMEOUT_MS = 3_000;
+const LOCAL_CHILD_KILL_GRACE_MS = 500;
+const reapingChildren = new WeakSet();
+
+function terminateLocalChild(child) {
+  if (!child || typeof child.kill !== "function") return;
+  if (reapingChildren.has(child)) return;
+  reapingChildren.add(child);
+  let exited = child.exitCode != null || child.signalCode != null;
+  const markExited = () => {
+    exited = true;
+  };
+  if (typeof child.once === "function") child.once("exit", markExited);
+  try {
+    child.stdin?.end?.();
+  } catch {
+    // stdin may already be closed
+  }
+  try {
+    if (!exited) child.kill("SIGTERM");
+  } catch {
+    // process may already be gone
+  }
+  const timer = setTimeout(() => {
+    if (exited || child.exitCode != null || child.signalCode != null) return;
+    try {
+      child.kill("SIGKILL");
+    } catch {
+      // process may already be gone
+    }
+  }, LOCAL_CHILD_KILL_GRACE_MS);
+  timer.unref?.();
+}
+
+function trackActiveChild(activeChildren, child) {
+  if (!activeChildren || !child || typeof child.kill !== "function") return;
+  activeChildren.add(child);
+  const remove = () => activeChildren.delete(child);
+  if (typeof child.once === "function") {
+    child.once("exit", remove);
+    child.once("close", remove);
+  }
+}
 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
 const PLK_TOKEN_RE = /\bplk_[A-Za-z0-9_-]{12,}\b/;
@@ -133,11 +175,14 @@ function readDynamicUrlFromFiles({ configFile, env = process.env, readFileSyncIm
 }
 
 function execFileAsync(execFileImpl, file, args, opts = {}) {
+  const activeChildren = opts.activeChildren;
+  const execOpts = { ...opts };
+  delete execOpts.activeChildren;
   return new Promise((resolve, reject) => {
     const wrappedOpts = {
       encoding: "utf8",
       maxBuffer: 4 * 1024 * 1024,
-      ...opts,
+      ...execOpts,
     };
     if (execFileImpl !== execFile) {
       let settled = false;
@@ -154,6 +199,7 @@ function execFileAsync(execFileImpl, file, args, opts = {}) {
       };
       try {
         const ret = execFileImpl(file, args, wrappedOpts, done);
+        trackActiveChild(activeChildren, ret);
         if (ret && typeof ret.then === "function") {
           ret.then(
             (val) => {
@@ -186,8 +232,10 @@ function execFileAsync(execFileImpl, file, args, opts = {}) {
         resolve({ stdout: String(stdout ?? ""), stderr: String(stderr ?? "") });
       }
     });
-    if (opts.input !== undefined && child?.stdin) {
-      child.stdin.end(String(opts.input));
+    trackActiveChild(activeChildren, child);
+    if (execOpts.input !== undefined && child?.stdin) {
+      child.stdin.on?.("error", () => {});
+      child.stdin.end(String(execOpts.input));
     }
   });
 }
@@ -300,6 +348,7 @@ export function createOpcZoomAdapter(opts = {}) {
     computerUse: false,
     emulator: false,
   });
+  const activeChildren = new Set();
 
   function resolveCliBin() {
     if (opts.bin) return opts.bin;
@@ -377,6 +426,7 @@ export function createOpcZoomAdapter(opts = {}) {
       const { stdout } = await execFileAsync(execFileImpl, bin, args, {
         env: buildExecEnv(dynamicUrl),
         timeout: callTimeoutMs,
+        activeChildren,
         ...(stdinText !== undefined ? { input: stdinText } : {}),
       });
       return parseJsonOutput(stdout);
@@ -835,6 +885,14 @@ export function createOpcZoomAdapter(opts = {}) {
     }
   }
 
+  function close() {
+    // Local CLI reap only. Never calls cancel() or `stage release`.
+    for (const child of [...activeChildren]) {
+      terminateLocalChild(child);
+    }
+    activeChildren.clear();
+  }
+
   return {
     id: OPC_OS_ID,
     title: "OPC OS / Zoom",
@@ -849,5 +907,6 @@ export function createOpcZoomAdapter(opts = {}) {
     cancel,
     focus,
     configure,
+    close,
   };
 }
