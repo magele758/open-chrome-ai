@@ -23,7 +23,7 @@ import { captureTab as captureVisible } from "../lib/chrome.js";
 import { syncPackToLibrary, videoIdentity } from "../lib/library.js";
 import { completeChat, estimateTokens } from "../lib/openai.js";
 import { loadTimelineArchive } from "../lib/timeline-archive.js";
-import { isAsrReady, isModelReady, resolveModel } from "../lib/storage.js";
+import { isAsrReady, isModelReady, isTtsReady, resolveModel } from "../lib/storage.js";
 import { summarizeTranscript } from "../lib/summarize-transcript.js";
 import { captureFramesViaBrowser } from "../lib/video-article-capture.js";
 import { runVideoToArticle } from "../lib/video-article-pipeline.js";
@@ -295,7 +295,7 @@ async function toggleOriginalAudio() {
 async function canStartInterpret(tab) {
   const asrReady = isAsrReady(state.settings.asr);
   if (asrReady && isModelReady(state.settings.text)) return true;
-  if (await loadTimelineArchive(tab.url)) return true;
+  if (await loadTimelineArchive(tab.url, { requireAudio: isTtsReady(state.settings.tts) })) return true;
   if (!asrReady) needAsrSettings("按声音同传需要先配置语音转写（ASR）");
   else pushError(needModelMessage("text"));
   return false;

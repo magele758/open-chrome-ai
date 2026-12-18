@@ -41,7 +41,7 @@ async function buildPanelHtml() {
   return html;
 }
 
-function createHost({ tabs, activeTabId, surfaceTabId = null, windowId = 1, queueListFails = false }) {
+function createHost({ tabs, activeTabId, surfaceTabId = null, windowId = 1, queueListFails = false, queueJobs = [] }) {
   const cmds = [];
   const calls = { windowsUpdate: [], tabsUpdate: [], executeScript: [] };
   const onMessage = new Set();
@@ -49,7 +49,7 @@ function createHost({ tabs, activeTabId, surfaceTabId = null, windowId = 1, queu
   const onUpdated = new Set();
   const storageListeners = new Set();
   const host = {
-    cmds, calls, tasks: [], activeTabId, startGate: null, startError: "", failTabsUpdate: false, queueListFails,
+    cmds, calls, tasks: [], activeTabId, startGate: null, startError: "", failTabsUpdate: false, queueListFails, queueJobs,
     ops: (name) => cmds.filter((c) => c.op === name),
     async emit(event, state, tasks) {
       host.tasks = tasks ?? host.tasks;
@@ -142,7 +142,7 @@ function createHost({ tabs, activeTabId, surfaceTabId = null, windowId = 1, queu
         const cmd = { op: msg.op, tabId: msg.tabId ?? msg.tab?.id, msg };
         cmds.push(cmd);
         if (msg.op === "list") return { ok: true, tasks: host.tasks };
-        if (msg.op === "queueList") return host.queueListFails ? { ok: false, error: "queue offline" } : { ok: true, jobs: [] };
+        if (msg.op === "queueList") return host.queueListFails ? { ok: false, error: "queue offline" } : { ok: true, jobs: host.queueJobs };
         if (msg.op === "start") {
           if (host.startGate) await host.startGate;
           if (host.startError) return { ok: false, error: host.startError };
@@ -172,8 +172,8 @@ function visible(el) {
 
 const panelHtml = await buildPanelHtml();
 
-async function mount({ mode = "sidepanel", tabs = [VIDEO_A, VIDEO_B, ARTICLE, VIDEO_REMOTE], activeTabId = VIDEO_A.id, queueListFails = false } = {}) {
-  const host = createHost({ tabs, activeTabId, surfaceTabId: mode === "tab" ? 99 : null, queueListFails });
+async function mount({ mode = "sidepanel", tabs = [VIDEO_A, VIDEO_B, ARTICLE, VIDEO_REMOTE], activeTabId = VIDEO_A.id, queueListFails = false, queueJobs = [] } = {}) {
+  const host = createHost({ tabs, activeTabId, surfaceTabId: mode === "tab" ? 99 : null, queueListFails, queueJobs });
   const errors = [];
   const virtualConsole = new VirtualConsole().on("jsdomError", (e) => errors.push(e));
   if (process.env.DEBUG_PANEL) virtualConsole.on("error", (...a) => console.log("[panel error]", ...a.map((x) => x?.stack || x))).on("warn", (...a) => console.log("[panel warn]", ...a));
@@ -529,6 +529,56 @@ test("pagehide restores page audio only when local sidepanel dub playback is act
     await delay(20);
     assert.equal(restoreCalls().length, 1, "closing sidepanel while local aligned dub is active restores page audio");
     assert.equal(restoreCalls()[0].tabId, 17);
+  } finally { ctx.close(); }
+});
+
+test("queue delete works for in-progress and finished rows, and subtitle-only ready can align captions", async () => {
+  const expireAt = Date.now() + 7 * 24 * 3600 * 1000;
+  const jobs = [
+    { id: "yt:LIVEVID00001", url: "https://www.youtube.com/watch?v=LIVEVID00001", title: "实时同传", status: "live", live: true, detail: "正在听" },
+    { id: "yt:RUNNINGVID01", url: "https://www.youtube.com/watch?v=RUNNINGVID01", title: "后台处理", status: "running", detail: "正在准备音轨" },
+    { id: "yt:QUEUEDVID001", url: "https://www.youtube.com/watch?v=QUEUEDVID001", title: "等待处理", status: "queued" },
+    { id: "yt:AUDIOREADY01", url: "https://www.youtube.com/watch?v=AUDIOREADY01", title: "音频成品", status: "ready", hasAudio: true, timelineMode: "compact-mapped", expireAt },
+    { id: "yt:AAAAAAAAAAA", url: VIDEO_A.url, title: "仅字幕成品", status: "ready", hasAudio: false, timelineMode: "subtitle-only", detail: "字幕已对齐", expireAt },
+  ];
+  const ctx = await mount({ queueJobs: jobs });
+  try {
+    const { host, $, click, document, dom } = ctx;
+    await waitForTab(ctx, 17);
+    click("btn-dock-dub-queue");
+    click("btn-dub-tab-queue");
+    await until(() => document.querySelectorAll("#queue-items [data-action='remove']").length === jobs.length, "queue rows rendered");
+
+    const itemFor = (id) => document.querySelector(`[data-action-key="${id}:remove"]`)?.closest("li");
+    for (const job of jobs) {
+      const remove = itemFor(job.id)?.querySelector("[data-action='remove']");
+      assert.ok(remove, job.id + " has remove");
+      assert.equal(remove.getAttribute("aria-label"), job.status === "ready" ? "删除成品" : "删除任务");
+    }
+
+    const audio = itemFor("yt:AUDIOREADY01");
+    assert.match(audio.querySelector(".queue-meta").textContent, /^已完成$/);
+    assert.equal(audio.querySelector("[data-action='play']").getAttribute("aria-label"), "试听");
+    assert.equal(audio.querySelector("[data-action='sync']"), null);
+
+    const subtitles = itemFor("yt:AAAAAAAAAAA");
+    assert.equal(subtitles.querySelector(".queue-meta").textContent, "已完成 · 仅字幕 · 字幕已对齐");
+    assert.equal(subtitles.querySelector("[data-action='play']"), null);
+    assert.equal(subtitles.querySelector("[data-action='sync']").getAttribute("aria-label"), "对齐字幕");
+    assert.equal(subtitles.querySelector("[data-action='remove']").getAttribute("aria-label"), "删除成品");
+
+    dom.window.__pl.state.dubPlaying = true;
+    dom.window.__pl.state.pack.archive = { videoId: "yt:AAAAAAAAAAA", timelineMode: "subtitle-only", lines: [{ zh: "字幕" }] };
+    for (const job of jobs) {
+      const listsBefore = host.ops("queueList").length;
+      const deletesBefore = host.ops("queueDelete").length;
+      itemFor(job.id).querySelector("[data-action='remove']").click();
+      await until(() => host.ops("queueDelete").length > deletesBefore && host.ops("queueList").length > listsBefore, "queueDelete " + job.id);
+      assert.equal(host.ops("queueDelete").at(-1).msg.id, job.id);
+    }
+    assert.equal(dom.window.__pl.state.dubPlaying, false, "deleting the playing archive clears dub playback");
+    assert.equal(dom.window.__pl.state.pack.archive, null);
+    assert.ok($("queue-items"));
   } finally { ctx.close(); }
 });
 
