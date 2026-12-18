@@ -9,6 +9,7 @@
 import { debugLog } from "./debug-log.js";
 import { injectVideo } from "./chrome.js";
 import { runPlannedInterpret as runInterpret } from "./planned-interpret.js";
+import { isTtsReady } from "./storage.js";
 import { abortRecording, discardCapture } from "./tab-audio.js";
 
 export const InterpretState = {
@@ -267,7 +268,7 @@ export class InterpretController {
       }
 
       task.currentCapture = null;
-      task.originalAudioOn = false;
+      task.originalAudioOn = !isTtsReady(settings?.tts);
       task.streamPlayer = null;
       task.fsmState = InterpretState.RUNNING;
       task.details.message = "同传已开始…";

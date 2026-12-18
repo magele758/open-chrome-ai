@@ -71,11 +71,20 @@ export async function loadTimelineArchive(url, { requireAudio = false } = {}) {
   return { audioBlob: compactAudioBlob, compactAudioBlob, compactMapped: true, duration, lines, cues, compactCues };
 }
 
-async function playSubtitleTimeline(lines, lineAt, { video, signal, onEvent }) {
+async function playSubtitleTimeline(lines, lineAt, { video, signal, onEvent, wantOriginalAudio }) {
   signal.throwIfAborted();
-  await video("watch", { initiallyPlaying: true });
+  let silenced = false;
+  let watching = false;
+  const recordSilenced = () => {
+    if (wantOriginalAudio && !wantOriginalAudio()) silenced = true;
+  };
+  const onAbort = () => recordSilenced();
+  signal.addEventListener("abort", onAbort, { once: true });
   try {
+    await video("watch", { initiallyPlaying: true });
+    watching = true;
     signal.throwIfAborted();
+    recordSilenced();
     const playing = await video("control", { action: "play", system: true });
     signal.throwIfAborted();
     if (!playing?.ok || playing.paused) throw Error("无法恢复视频播放");
@@ -84,8 +93,11 @@ async function playSubtitleTimeline(lines, lineAt, { video, signal, onEvent }) {
     let shown;
     for (;;) {
       signal.throwIfAborted();
+      recordSilenced();
       const live = await video("state");
       signal.throwIfAborted();
+      recordSilenced();
+      if (live?.silenced) silenced = true;
       if (!live?.ok) throw Error("播放器已关闭");
       if (live.ended) break;
       const line = lineAt(live.currentTime || 0);
@@ -93,11 +105,24 @@ async function playSubtitleTimeline(lines, lineAt, { video, signal, onEvent }) {
         shown = line;
         onEvent(line ? { ...line, type: "line", editable: false } : { type: "status", message, clearLine: true });
       }
-      await new Promise(resolve => setTimeout(resolve, live.paused ? 400 : 100));
+      if (signal.aborted) continue;
+      await new Promise(resolve => {
+        let timer;
+        const done = () => {
+          clearTimeout(timer);
+          signal.removeEventListener("abort", done);
+          resolve();
+        };
+        timer = setTimeout(done, live.paused ? 400 : 100);
+        signal.addEventListener("abort", done, { once: true });
+      });
     }
     return { mode: "audio", lines, captions: linesToCaptions(lines), complete: true };
   } finally {
-    await video("unwatch").catch(() => {});
+    signal.removeEventListener("abort", onAbort);
+    if (!signal.aborted) recordSilenced();
+    if (silenced) await video("restore").catch(() => {});
+    if (watching) await video("unwatch").catch(() => {});
   }
 }
 
@@ -106,7 +131,7 @@ async function playSubtitleTimeline(lines, lineAt, { video, signal, onEvent }) {
 export async function playTimelineArchive(archive, { video, signal, onEvent, wantOriginalAudio, createAudio = url => new Audio(url) }) {
   const lines = archive.lines?.length ? archive.lines : (archive.cues || []).map(cue => ({ ...cue, zh: cue.text }));
   const lineAt = indexTimelineLines(lines);
-  if (archive.subtitleOnly || !archive.audioBlob) return playSubtitleTimeline(lines, lineAt, { video, signal, onEvent });
+  if (archive.subtitleOnly || !archive.audioBlob) return playSubtitleTimeline(lines, lineAt, { video, signal, onEvent, wantOriginalAudio });
   const url = URL.createObjectURL(archive.audioBlob);
   const mappedAt = time => mapTimelineToCompact(lines, archive.compactCues, time);
   let audio, shown, revision, watching = false, mappedCue;
