@@ -14,6 +14,7 @@
  */
 
 import { execFile } from "node:child_process";
+import { endChildInput } from "../child-stdio.mjs";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -243,10 +244,7 @@ function execFileAsync(execFileImpl, file, args, opts = {}) {
       }
     });
     trackActiveChild(activeChildren, child);
-    if (execOpts.input !== undefined && child?.stdin) {
-      child.stdin.on?.("error", () => {});
-      child.stdin.end(String(execOpts.input));
-    }
+    endChildInput(child, execOpts.input);
   });
 }
 

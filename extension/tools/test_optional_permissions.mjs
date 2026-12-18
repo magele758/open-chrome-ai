@@ -5,7 +5,9 @@ import { fileURLToPath } from "node:url";
 import { JSDOM } from "jsdom";
 import { chromeCall, runJsInTab } from "../lib/chrome.js";
 import { runJs } from "../lib/agent/page-fns.js";
-import { acquireCookiesApi } from "../lib/agent/cookie-tools.js";
+import { acquireCookiesApi, createCookieTools } from "../lib/agent/cookie-tools.js";
+import { createBrowserApiTools } from "../lib/agent/browser-api-tools.js";
+import { createAgentTools } from "../lib/agent/tools.js";
 import {
   ensureOptionalAccess,
   ensureToolPermissions,
@@ -90,15 +92,23 @@ for (const name of PREVIOUS_API) {
 for (const pattern of PREVIOUS_HOSTS) {
   assert.equal(declaredHosts.has(pattern), true, `manifest declares host ${pattern}`);
 }
-assert.deepEqual([...manifest.permissions].sort(), [...INSTALL_API, ...OPTIONAL_API].sort(), "all API permissions are granted by default");
-assert.deepEqual([...(manifest.optional_permissions || [])].sort(), []);
-assert.deepEqual([...(manifest.host_permissions || [])].sort(), [...PREVIOUS_HOSTS].sort(), "host permissions are granted by default");
-assert.deepEqual([...(manifest.optional_host_permissions || [])].sort(), []);
-assert.equal(manifest.permissions.includes("cookies"), true);
+const MOVED_OPTIONAL = ["bookmarks", "cookies", "downloads", "history", "sessions"];
+const MOVED_HOSTS = ["<all_urls>", "file://*/*"];
+const requiredApi = [...INSTALL_API, ...OPTIONAL_API].filter((name) => !MOVED_OPTIONAL.includes(name));
+assert.deepEqual([...manifest.permissions].sort(), [...requiredApi].sort(), "install permissions exclude broad optional APIs");
+assert.deepEqual([...(manifest.optional_permissions || [])].sort(), [...MOVED_OPTIONAL].sort());
+assert.deepEqual([...(manifest.host_permissions || [])].sort(), ["http://*/*", "https://*/*"]);
+assert.deepEqual([...(manifest.optional_host_permissions || [])].sort(), [...MOVED_HOSTS].sort());
+assert.equal(manifest.permissions.includes("cookies"), false);
+assert.equal(manifest.optional_permissions.includes("cookies"), true);
+assert.equal(manifest.permissions.includes("tabCapture"), true, "同传仍在安装时授予 tabCapture");
+assert.equal(manifest.permissions.includes("offscreen"), true);
 assert.equal(manifest.permissions.includes("tabGroups"), true);
 assert.equal(manifest.permissions.includes("tabs"), true);
 assert.equal(manifest.permissions.includes("debugger"), true);
 assert.equal(manifest.permissions.includes("tts"), true);
+assert.equal((manifest.optional_permissions || []).includes("debugger"), false);
+assert.equal((manifest.optional_permissions || []).includes("tts"), false);
 
 assert.equal(originPatternFromUrl("https://example.com/a?q=1"), "https://example.com/*");
 assert.equal(originPatternFromUrl("https://example.com:8443/a"), "https://example.com:8443/*");
@@ -260,10 +270,20 @@ function fakeApi(contains) {
 }
 
 {
-  const jar = { getAll: async () => [] };
   const denyApi = fakeApi(() => false);
+  let reads = 0;
+  const jar = {
+    async getAll() {
+      reads += 1;
+      return [{ name: "sid", value: "secret", domain: "example.com" }];
+    },
+  };
   const denied = await acquireCookiesApi({ cookies: jar }, { permissionsApi: denyApi, prompt: async () => false });
-  assert.match(denied.error, /cookie/);
+  assert.equal(denied.error.title, "需要授权");
+  assert.equal(denied.error.code, "PERMISSION_REQUIRED");
+  assert.equal(denied.error.permission, "cookies");
+  assert.match(denied.error.message, /cookie/);
+  assert.equal(reads, 0, "denied cookies permission does not read the jar");
   assert.equal(denyApi.requests.length, 0, "declined cookie prompt does not request");
   resetPermissionPrompter();
 
@@ -500,6 +520,71 @@ function fakeApi(contains) {
   const allowed = await chromeCall("history.search", [{ text: "pagelens", maxResults: 99 }]);
   assert.equal(allowed.ok, true);
   assert.equal(requests.length, 0, "granted history is not requested again");
+  resetPermissionPrompter();
+}
+
+{
+  resetPermissionPrompter();
+  let cookieReads = 0;
+  let historyReads = 0;
+  let downloadStarts = 0;
+  globalThis.chrome = {
+    permissions: {
+      async contains() {
+        return false;
+      },
+      async request() {
+        throw new Error("optional request must wait for confirmation");
+      },
+    },
+    cookies: {
+      async getAll() {
+        cookieReads += 1;
+        return [{ name: "sid", value: "secret" }];
+      },
+    },
+    history: {
+      async search() {
+        historyReads += 1;
+        return [{ title: "secret", url: "https://secret.example/" }];
+      },
+    },
+    downloads: {
+      async download() {
+        downloadStarts += 1;
+        return 1;
+      },
+    },
+  };
+  setPermissionPrompter(async () => false);
+  const cookieTool = createCookieTools({}, { api: globalThis.chrome }).find((tool) => tool.name === "get_cookies");
+  const cookieText = await cookieTool.execute({ url: "https://example.com/" });
+  const cookieBody = JSON.parse(cookieText);
+  assert.equal(cookieBody.title, "需要授权");
+  assert.equal(cookieBody.ok, false);
+  assert.equal(cookieBody.permission, "cookies");
+  assert.equal(cookieReads, 0, "get_cookies does not read cookies before authorization");
+
+  const historyTool = createAgentTools({ settings: {} }).find((tool) => tool.name === "search_history");
+  const historyText = await historyTool.execute({ query: "secret" });
+  const historyBody = JSON.parse(historyText);
+  assert.equal(historyBody.title, "需要授权");
+  assert.equal(historyBody.permission, "history");
+  assert.equal(historyReads, 0, "search_history does not read history before authorization");
+
+  const downloadTool = createBrowserApiTools({}, { resolveTabId: async () => 1, api: globalThis.chrome })
+    .find((tool) => tool.name === "download_file");
+  const downloadBody = JSON.parse(await downloadTool.execute({ url: "https://example.com/a.pdf" }));
+  assert.equal(downloadBody.title, "需要授权");
+  assert.equal(downloadBody.permission, "downloads");
+  assert.equal(downloadStarts, 0, "download_file does not start a download before authorization");
+
+  setPermissionPrompter(async () => true);
+  globalThis.chrome.permissions.contains = async () => true;
+  const allowed = await historyTool.execute({ query: "secret", days: 1, maxResults: 1 });
+  assert.equal(historyReads, 1, "granted history search still reads");
+  assert.equal(allowed.includes("PERMISSION_REQUIRED"), false);
+  assert.match(allowed, /secret/);
   resetPermissionPrompter();
 }
 

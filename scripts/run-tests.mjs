@@ -57,7 +57,8 @@ for (const file of files) {
   const t0 = Date.now();
   try {
     execFileSync('node', [resolve(dir, file)], {
-      timeout: 30_000,
+      // interpret UI JSDOM can take ~40s; 30s SIGTERM'd a passing run.
+      timeout: 90_000,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     const ms = Date.now() - t0;
