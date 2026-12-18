@@ -19,6 +19,7 @@ export const DEFAULT_ARCHIVE_MAX_BYTES = 500 * 1024 * 1024;
 const infoPrefix = "pl.media.info.";
 const legacyInfo = new Map();
 const archiveLocks = new Map();
+const archiveDeleteEpochs = new Map();
 const compactPcmByBlob = new WeakMap();
 const compactIndexByLines = new WeakMap();
 
@@ -58,6 +59,18 @@ export function archiveKeys(id) {
   return [ARCHIVE_PREFIX + id, infoPrefix + id];
 }
 
+function archiveDeleteEpoch(videoId) {
+  return archiveDeleteEpochs.get(String(videoId)) || 0;
+}
+
+// Call while holding the lock for this archive.
+function deleteArchiveRecords(videoId) {
+  const id = String(videoId);
+  archiveDeleteEpochs.set(id, archiveDeleteEpoch(id) + 1);
+  legacyInfo.delete(id);
+  return idbDel(archiveKeys(id));
+}
+
 export async function listDubArchives() {
   const info = new Map((await idbValuesWithPrefix(infoPrefix)).map(row => [row.id, row]));
   const rows = [];
@@ -65,18 +78,20 @@ export async function listDubArchives() {
   for (const key of keys) {
     if (!String(key).startsWith(ARCHIVE_PREFIX)) continue;
     const id = key.slice(ARCHIVE_PREFIX.length);
+    const epoch = archiveDeleteEpoch(id);
     let row = info.get(id) || legacyInfo.get(id);
     if (!row) {
       // Old archives lack a metadata record. Read those one at a time and
       // retain only the lightweight fields for subsequent panel refreshes.
       const archive = await idbGet(key);
-      if (!archive) continue;
+      if (!archive || archiveDeleteEpoch(id) !== epoch) continue;
       row = archiveInfo({ ...archive, videoId: id });
       legacyInfo.set(id, row);
     }
-    if (row.playable && !isArchiveExpired(row.expireAt)) rows.push(row);
+    if (row.playable && !isArchiveExpired(row.expireAt)) rows.push({ row, epoch });
   }
-  return rows.sort((a, b) => b.added - a.added);
+  return rows.filter(({ row, epoch }) => archiveDeleteEpoch(row.id) === epoch)
+    .map(({ row }) => row).sort((a, b) => b.added - a.added);
 }
 
 export function calculateExpireAt(fromTime = Date.now()) {
@@ -407,13 +422,31 @@ export async function saveFullMediaArchive({
  * Loads media archive for a video, automatically enforcing 7-day TTL expiration.
  */
 export async function loadFullMediaArchive(videoId) {
+  return readMediaArchive(videoId);
+}
+
+async function readMediaArchive(videoId, { lockHeld = false } = {}) {
   if (!videoId) return null;
   const key = ARCHIVE_PREFIX + videoId;
+  const epoch = archiveDeleteEpoch(videoId);
   const item = await idbGet(key);
   if (!item) return null;
 
+  function updateCurrent(action) {
+    const update = async () => {
+      const latest = await idbGet(key);
+      if (!latest || archiveDeleteEpoch(videoId) !== epoch ||
+          (latest.createdAt || 0) !== (item.createdAt || 0) ||
+          (latest.expireAt || 0) !== (item.expireAt || 0)) return false;
+      await action(latest);
+      return true;
+    };
+    return lockHeld ? update() : withArchiveLock(videoId, update);
+  }
+  const deleteCurrent = () => updateCurrent(() => deleteArchiveRecords(videoId));
+
   if (isArchiveExpired(item.expireAt)) {
-    await idbDel(archiveKeys(videoId));
+    await deleteCurrent();
     return null;
   }
 
@@ -455,23 +488,28 @@ export async function loadFullMediaArchive(videoId) {
     // Only archives that claim to have audio can be corrupt because a track is missing.
     if (!audioBlob && !compactAudioBlob && (item.hasAudio || item.hasCompactAudio)) {
       console.warn('[audio-composer] All archive audio blobs are unreadable/missing, purging key:', key);
-      await idbDel(archiveKeys(videoId));
+      await deleteCurrent();
       return null;
     }
 
     // Upgrade legacy stored record in IDB
     if ((!item.audioBuffer && audioBuffer) || (!item.compactAudioBuffer && compactAudioBuffer)) {
-      await idbSet(key, {
-        ...item,
-        audioBlob: undefined,
-        compactAudioBlob: undefined,
-        audioBuffer,
-        compactAudioBuffer,
+      const current = await updateCurrent(async latest => {
+        // Storage maintenance may have compressed or removed a track while we read the Blob.
+        const upgradeAudio = !item.audioBuffer && audioBuffer && !latest.audioBuffer && latest.audioBlob;
+        const upgradeCompact = !item.compactAudioBuffer && compactAudioBuffer && !latest.compactAudioBuffer && latest.compactAudioBlob;
+        if (!upgradeAudio && !upgradeCompact) return;
+        await idbSet(key, {
+          ...latest,
+          ...(upgradeAudio ? { audioBlob: undefined, audioBuffer } : {}),
+          ...(upgradeCompact ? { compactAudioBlob: undefined, compactAudioBuffer } : {}),
+        });
       });
+      if (!current) return null;
     }
   } catch (err) {
     console.warn('[audio-composer] Failed to process archive blobs:', err);
-    await idbDel(archiveKeys(videoId));
+    await deleteCurrent();
     return null;
   }
 
@@ -506,7 +544,8 @@ export async function loadArchiveMeta(videoId) {
     const latest = await idbGet(key);
     if (isArchiveExpired(latest?.expireAt)) return null;
     if (hasStatus(latest)) return latest;
-    const archive = await loadFullMediaArchive(videoId);
+    // Keep the archive validation and metadata write under the same lock.
+    const archive = await readMediaArchive(videoId, { lockHeld: true });
     if (!archive) return null;
     const row = archiveInfo({ ...archive, videoId });
     await idbSet(key, row);
@@ -537,9 +576,7 @@ export async function cleanExpiredMediaArchives() {
       // A fresh archive may have been saved since the scan started.
       const indexed = await idbGet(infoPrefix + id);
       const latest = indexed?.expireAt ? indexed : await idbGet(key);
-      if (!needsRemoval(latest) || !await idbDel(archiveKeys(id))) return false;
-      legacyInfo.delete(id);
-      return true;
+      return needsRemoval(latest) && deleteArchiveRecords(id);
     });
     if (removed) deleted.push(key);
   }
@@ -551,8 +588,7 @@ export async function cleanExpiredMediaArchives() {
  */
 export async function deleteMediaArchive(videoId) {
   if (!videoId) return;
-  legacyInfo.delete(videoId);
-  await idbDel(archiveKeys(videoId));
+  await withArchiveLock(videoId, () => deleteArchiveRecords(videoId));
 }
 
 function buildCompactIndex(lines, compactCues) {
@@ -641,18 +677,23 @@ export async function enforceArchiveStorageBudget(maxBytes = DEFAULT_ARCHIVE_MAX
     let row = info.get(id);
     if (!row || typeof row.byteLength !== "number") {
       // Unindexed or pre-budget record: derive and backfill its metadata once.
-      const archive = await idbGet(key);
-      if (!archive) { await idbDel(infoPrefix + id); continue; }
-      row = archiveInfo({ ...archive, videoId: id });
-      if (!isArchiveExpired(row.expireAt)) await idbSet(infoPrefix + id, row);
+      row = await withArchiveLock(id, async () => {
+        const archive = await idbGet(key);
+        if (!archive) {
+          await idbDel(infoPrefix + id);
+          return null;
+        }
+        const latest = archiveInfo({ ...archive, videoId: id });
+        if (!isArchiveExpired(latest.expireAt)) await idbSet(infoPrefix + id, latest);
+        return latest;
+      });
+      if (!row) continue;
     }
     if (isArchiveExpired(row.expireAt)) {
       const removed = await withArchiveLock(id, async () => {
         const latest = await idbGet(ARCHIVE_PREFIX + id);
         if (!latest || !isArchiveExpired(latest.expireAt)) return false;
-        await idbDel(archiveKeys(id));
-        legacyInfo.delete(id);
-        return true;
+        return deleteArchiveRecords(id);
       });
       if (removed) deleted.push(id);
       continue;
@@ -669,9 +710,7 @@ export async function enforceArchiveStorageBudget(maxBytes = DEFAULT_ARCHIVE_MAX
       if (!latest) return false;
       // Do not evict a newer replacement saved concurrently after our scan.
       if ((Number(latest.createdAt) || 0) !== entry.added || (Number(latest.expireAt) || 0) !== entry.expireAt) return false;
-      await idbDel(archiveKeys(entry.id));
-      legacyInfo.delete(entry.id);
-      return true;
+      return deleteArchiveRecords(entry.id);
     });
     if (removed) {
       deleted.push(entry.id);

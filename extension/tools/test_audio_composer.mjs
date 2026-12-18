@@ -17,6 +17,7 @@ import {
   deleteMediaArchive,
   mapTimelineToCompact,
   enforceArchiveStorageBudget,
+  ARCHIVE_PREFIX,
   ARCHIVE_TTL_DAYS,
 } from "../lib/audio-composer.js";
 import { AUDIO_STORAGE_BITRATE, muxOpusPacketsToOgg, isValidAudioHeader, encodeAudioForStorage, audioExtensionForMime, oggCrc32 } from "../lib/audio-codec.js";
@@ -199,7 +200,7 @@ assert.ok(!metadataDb.has("pl.media.archive.indexed-expired") && !metadataDb.has
 console.log("PASS: Archive metadata lookup and expiration skip full audio for indexed records");
 
 console.log("--- 3.2 Testing subtitle-only archive ---");
-installMemoryIndexedDB();
+const archiveTestDb = installMemoryIndexedDB();
 const subtitles = {
   videoId: "subtitles",
   title: "Subtitle Archive",
@@ -317,19 +318,18 @@ console.log("PASS: Subtitle replay follows video and preserves original audio th
 
 console.log("--- 4. Testing Stale / Corrupted Blob Handling & Upgrade ---");
 // Simulate a legacy archive containing a corrupted/stale blob (arrayBuffer fails)
-const deadBlob = {
-  size: 1000,
-  arrayBuffer: async () => { throw new Error("net::ERR_FILE_NOT_FOUND"); },
-};
-await idbSet("pl.media.archive.corrupt-video", {
+const corruptKey = ARCHIVE_PREFIX + "corrupt-video";
+assert.ok(await idbSet(corruptKey, {
   videoId: "corrupt-video",
   expireAt: now + 3600 * 1000,
-  compactAudioBlob: deadBlob,
+  compactAudioBlob: wavBlob,
   hasCompactAudio: true,
-});
+}));
+archiveTestDb.get(corruptKey).compactAudioBlob.arrayBuffer = async () => { throw new Error("net::ERR_FILE_NOT_FOUND"); };
 
 const corruptLoad = await loadFullMediaArchive("corrupt-video");
 assert.equal(corruptLoad, null, "Corrupt archive with dead blob is safely purged and returns null");
+assert.equal(await idbGet(corruptKey), undefined, "Corrupt archive key is purged");
 
 // Simulate a legacy archive with readable blob that gets upgraded
 const validLegacyBlob = new Blob([new Uint8Array(200)], { type: "audio/wav" });
@@ -351,6 +351,63 @@ assert.ok(await loadFullMediaArchive("to-delete"), "Archive exists before deleti
 await deleteMediaArchive("to-delete");
 assert.equal(await loadFullMediaArchive("to-delete"), null, "Archive is deleted after deleteMediaArchive");
 console.log("PASS: Delete media archive");
+
+async function pauseLegacyArchiveRead(videoId) {
+  const readStarted = Promise.withResolvers();
+  const audioBytes = Promise.withResolvers();
+  // The memory store clones records on write. Delay the read on the stored Blob.
+  archiveTestDb.get(ARCHIVE_PREFIX + videoId).audioBlob.arrayBuffer = () => {
+    readStarted.resolve();
+    return audioBytes.promise;
+  };
+  const loading = loadFullMediaArchive(videoId);
+  await Promise.race([
+    readStarted.promise,
+    loading.then(() => assert.fail("Legacy archive load finished before reading its Blob")),
+  ]);
+  return { loading, audioBytes };
+}
+
+{
+  const videoId = "delete-during-legacy-upgrade";
+  const archiveKey = ARCHIVE_PREFIX + videoId;
+  const infoKey = `pl.media.info.${videoId}`;
+  const createdAt = Date.now();
+  const expireAt = calculateExpireAt(createdAt);
+  assert.ok(await idbSet(archiveKey, { videoId, createdAt, expireAt, audioBlob: wavBlob, hasAudio: true }));
+  assert.ok(await idbSet(infoKey, { id: videoId, added: createdAt, expireAt, playable: true }));
+
+  const { loading, audioBytes } = await pauseLegacyArchiveRead(videoId);
+  try {
+    await deleteMediaArchive(videoId);
+  } finally {
+    audioBytes.resolve(arrayBuf);
+  }
+  await loading;
+
+  assert.equal(await idbGet(archiveKey), undefined, "Legacy upgrade cannot restore the deleted archive");
+  assert.equal(await idbGet(infoKey), undefined, "Metadata stays deleted after legacy upgrade");
+  assert.ok(!(await listDubArchives()).some(row => row.id === videoId), "Deleted legacy archive stays out of the list");
+  console.log("PASS: Delete media archive during legacy upgrade");
+}
+
+{
+  const videoId = "replace-during-legacy-read";
+  const archiveKey = ARCHIVE_PREFIX + videoId;
+  const infoKey = `pl.media.info.${videoId}`;
+  assert.ok(await idbSet(archiveKey, {
+    videoId, createdAt: 1, expireAt: calculateExpireAt(), audioBlob: wavBlob, hasAudio: true,
+  }));
+
+  const { loading, audioBytes } = await pauseLegacyArchiveRead(videoId);
+  const replacement = await saveFullMediaArchive({ videoId, title: "Replacement", audioBlob: fullTrackBlob, complete: true });
+  audioBytes.reject(new Error("net::ERR_FILE_NOT_FOUND"));
+  assert.equal(await loading, null, "The stale corrupt archive cannot be loaded");
+
+  assert.equal((await idbGet(archiveKey))?.createdAt, replacement.createdAt, "Corrupt cleanup preserves the replacement archive");
+  assert.equal((await idbGet(infoKey))?.added, replacement.createdAt, "Corrupt cleanup preserves the replacement metadata");
+  console.log("PASS: Stale corrupt archive read preserves a concurrent replacement");
+}
 
 console.log("--- 6. Testing Ogg/Opus muxer ---");
 const silence = Uint8Array.from([0xf8, 0xff, 0xfe]); // valid 20 ms CELT silence packet
