@@ -13,6 +13,7 @@ import { videoIdentity } from "./library.js";
 import { DubQueue } from "./dub-queue.js";
 import { preprocessAudio } from "./preprocess-audio.js";
 import { InterpretController } from "./interpret-controller.js";
+import { isTtsReady } from "./storage.js";
 import { INTERPRET_EVENT, INTERPRET_HOST, INTERPRET_NATIVE, INTERPRET_VIDEO, isActiveState, toMessage } from "./interpret-messages.js";
 
 const errorText = err => err?.message || String(err || "未知错误");
@@ -69,6 +70,7 @@ export function createInterpretHost({
   const queue = new DubQueue({ process: async (row, progress, signal) =>
     preprocess(row, await request({ type: "pl.queue.settings" }), progress, signal) });
 
+  const deleting = new Set();
   const compact = new Map();
   async function stopListeners(id) {
     const listening = compact.get(id);
@@ -162,10 +164,15 @@ export function createInterpretHost({
       case "queueList":
         return { ok: true, jobs: await queue.list(), live: liveJobs() };
       case "queueDelete": {
-        await queue.setPaused(msg.id, true);
-        await stopListeners(msg.id);
-        await queue.remove(msg.id);
-        broadcast({ type: "pl.queue.idle" });
+        deleting.add(msg.id);
+        try {
+          await queue.setPaused(msg.id, true);
+          await stopListeners(msg.id);
+          await queue.remove(msg.id);
+        } finally {
+          deleting.delete(msg.id);
+        }
+        resumeQueue();
         return { ok: true };
       }
       case "start": {
@@ -179,22 +186,35 @@ export function createInterpretHost({
           await queue.claimLive(msg.job.id);
           resumeQueue();
         }
+        const ttsOn = isTtsReady(msg.settings?.tts);
         ctrl.start({
           tab,
           settings: msg.settings,
           run: async opts => {
-            const archive = await loadTimelineArchive(tab.url);
+            const archive = await loadTimelineArchive(tab.url, { requireAudio: ttsOn });
             opts.signal.throwIfAborted();
             if (archive) {
               const player = await opts.video("state");
               opts.signal.throwIfAborted();
+              if (msg.job && deleting.has(msg.job.id)) return;
               if (!(archive.duration > 0 && player?.duration > 0 && Math.abs(archive.duration - player.duration) > 3)) {
+                if (!ttsOn && !archive.subtitleOnly) {
+                  return playTimelineArchive({ ...archive, audioBlob: null, subtitleOnly: true }, opts);
+                }
                 return playTimelineArchive(archive, opts);
               }
             }
             if (msg.job) {
+              const { id } = msg.job;
+              // A delete can be waiting for the queued pause write before it aborts the live run.
+              if (deleting.has(id)) {
+                opts.signal.throwIfAborted();
+                return;
+              }
               await queue.enqueue(msg.job);
-              await queue.setPaused(msg.job.id, false);
+              if (deleting.has(id)) return;
+              await queue.setPaused(id, false);
+              if (deleting.has(id)) return;
             }
             return runPlannedInterpret(opts);
           },
@@ -214,7 +234,10 @@ export function createInterpretHost({
             tasks: snapshot(),
           });
         }).finally(() => {
-          if (msg.job) { queue.live.delete(msg.job.id); resumeQueue(); }
+          if (msg.job) {
+            queue.live.delete(msg.job.id);
+            if (!deleting.has(msg.job.id)) resumeQueue();
+          }
         });
         return { ok: true };
       }
@@ -224,7 +247,7 @@ export function createInterpretHost({
       case "list":
         return { ok: true, tasks: snapshot(), currentTabId: ctrl.currentTabId };
       case "busy":
-        return { ok: true, busy: Boolean(queue.worker) || queue.live.size > 0 || ctrl.listStates().some(isActiveState) || Boolean(isBusy()) };
+        return { ok: true, busy: queue.isBusy() || ctrl.listStates().some(isActiveState) || Boolean(isBusy()) };
       case "toggleOriginalAudio":
         return { ok: true, originalAudioOn: await ctrl.toggleOriginalAudio(msg.tabId) };
       case "editLine":
