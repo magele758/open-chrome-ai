@@ -126,11 +126,12 @@ export function createInterpretRouter({
       if (res.stopped) activeTabs.delete(tabId);
       else activeTabs.set(tabId, videoIdentity(tab.url));
     }
+    if (!res?.ok || res.stopped) void doc.release().catch(() => {});
     return res;
   };
 
   async function command(msg) {
-    const queueLive = msg.op === "start" && /^https?:\/\//i.test(msg.tab?.url);
+    const queueLive = msg.op === "start" && !msg.subtitleOnly && /^https?:\/\//i.test(msg.tab?.url);
     if (msg.op === "queueAdd" || msg.op === "compactClaim" || queueLive) {
       const { url, title, id: tabId } = msg.tab;
       if (!/^https?:\/\//i.test(url)) throw Error("请选择视频网页");
