@@ -23,6 +23,48 @@ export const ORCA_DEFAULT_ENVIRONMENT = "local";
 export const ORCA_INLINE_CONTEXT_BUDGET = 32_000;
 export const ORCA_DEFAULT_TIMEOUT_MS = 30_000;
 export const ORCA_PROBE_TIMEOUT_MS = 4_000;
+const LOCAL_CHILD_KILL_GRACE_MS = 500;
+const reapingChildren = new WeakSet();
+
+function terminateLocalChild(child) {
+  if (!child || typeof child.kill !== "function") return;
+  if (reapingChildren.has(child)) return;
+  reapingChildren.add(child);
+  let exited = child.exitCode != null || child.signalCode != null;
+  const markExited = () => {
+    exited = true;
+  };
+  if (typeof child.once === "function") child.once("exit", markExited);
+  try {
+    child.stdin?.end?.();
+  } catch {
+    // stdin may already be closed
+  }
+  try {
+    if (!exited) child.kill("SIGTERM");
+  } catch {
+    // process may already be gone
+  }
+  const timer = setTimeout(() => {
+    if (exited || child.exitCode != null || child.signalCode != null) return;
+    try {
+      child.kill("SIGKILL");
+    } catch {
+      // process may already be gone
+    }
+  }, LOCAL_CHILD_KILL_GRACE_MS);
+  timer.unref?.();
+}
+
+function trackActiveChild(activeChildren, child) {
+  if (!activeChildren || !child || typeof child.kill !== "function") return;
+  activeChildren.add(child);
+  const remove = () => activeChildren.delete(child);
+  if (typeof child.once === "function") {
+    child.once("exit", remove);
+    child.once("close", remove);
+  }
+}
 
 export const COMPUTER_ALLOWED_ACTIONS = Object.freeze([
   "capabilities",
@@ -139,11 +181,14 @@ function fallbackResolveOrca(env = process.env) {
 }
 
 function execFileAsync(execFileImpl, file, args, opts = {}) {
+  const activeChildren = opts.activeChildren;
+  const execOpts = { ...opts };
+  delete execOpts.activeChildren;
   return new Promise((resolve, reject) => {
     const wrappedOpts = {
       encoding: "utf8",
       maxBuffer: 8 * 1024 * 1024,
-      ...opts,
+      ...execOpts,
     };
 
     if (execFileImpl !== execFile) {
@@ -161,6 +206,7 @@ function execFileAsync(execFileImpl, file, args, opts = {}) {
       };
       try {
         const ret = execFileImpl(file, args, wrappedOpts, done);
+        trackActiveChild(activeChildren, ret);
         if (ret && typeof ret.then === "function") {
           ret.then(
             (val) => {
@@ -196,8 +242,10 @@ function execFileAsync(execFileImpl, file, args, opts = {}) {
         resolve({ stdout: String(stdout ?? ""), stderr: String(stderr ?? "") });
       }
     });
-    if (opts.input !== undefined && child?.stdin) {
-      child.stdin.end(String(opts.input));
+    trackActiveChild(activeChildren, child);
+    if (execOpts.input !== undefined && child?.stdin) {
+      child.stdin.on?.("error", () => {});
+      child.stdin.end(String(execOpts.input));
     }
   });
 }
@@ -483,6 +531,7 @@ export function createOrcaAdapter(opts = {}) {
     computerUse: true,
     emulator: true,
   });
+  const activeChildren = new Set();
 
   function resolveOrcaBin() {
     if (opts.bin) return opts.bin;
@@ -540,6 +589,7 @@ export function createOrcaAdapter(opts = {}) {
       const { stdout } = await execFileAsync(execFileImpl, bin, finalArgs, {
         env,
         timeout: callTimeoutMs,
+        activeChildren,
         ...(stdinText !== undefined ? { input: stdinText } : {}),
       });
       return unwrapOrcaEnvelope(parseJsonOutput(stdout));
@@ -1472,6 +1522,14 @@ export function createOrcaAdapter(opts = {}) {
     return runOrca(args, { envSelector: params?.environment || environment });
   }
 
+  function close() {
+    // Local CLI reap only. Never calls cancel(), worker-stop, or terminal close.
+    for (const child of [...activeChildren]) {
+      terminateLocalChild(child);
+    }
+    activeChildren.clear();
+  }
+
   return {
     id: ORCA_ID,
     title: "Orca",
@@ -1489,5 +1547,6 @@ export function createOrcaAdapter(opts = {}) {
     focus,
     computerAction,
     emulatorAction,
+    close,
   };
 }

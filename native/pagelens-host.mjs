@@ -11,6 +11,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { appendEventBatch } from "./event-log.mjs";
+import { pickProductDirectory, reapPickerProcesses } from "./product-directory-picker.mjs";
 
 // Node 22's synchronous ESM loader lets these public helpers load their dependencies on demand.
 const require = createRequire(import.meta.url);
@@ -18,6 +19,7 @@ const MAX_NATIVE_FRAME_BYTES = 1024 * 1024;
 
 const activeExecChildren = new Set();
 const stubbornPids = new Map();
+let activePickerRequests = 0;
 // Timeout snapshots the group before SIGTERM. The shell can fork a replacement
 // in that handler and exit, which drops it from activeExecChildren. The leader
 // pid stays here so a later close can still see pgrep -g.
@@ -614,6 +616,7 @@ export async function execCommand({ command, cwd, timeoutMs } = {}) {
       const cut = () => {
         armHolders();
         releasePipes();
+        activeExecChildren.delete(child);
         finish({ code: 124 });
       };
       if (child.exitCode != null || child.signalCode != null) cut();
@@ -622,6 +625,7 @@ export async function execCommand({ command, cwd, timeoutMs } = {}) {
         for (const pid of new Set([...holders, ...pipeHolderPids([child])])) {
           const item = stubbornPids.get(pid);
           if (!item || sameProcess(pid, item)) signalPid(pid, "SIGKILL");
+          stubbornPids.delete(pid);
         }
       }, FORCE_KILL_GRACE_MS);
       killHolders.unref?.();
@@ -1246,6 +1250,15 @@ export function writeClipboardScript(script) {
   throw new Error("clipboard script path collided");
 }
 
+async function pickTrackedProductDirectory() {
+  activePickerRequests += 1;
+  try {
+    return await pickProductDirectory();
+  } finally {
+    activePickerRequests -= 1;
+  }
+}
+
 export async function handleRequest(req, { pickDirectory, hubRegistry } = {}) {
   const op = String(req?.op || "").trim();
   if (op === "learn_clip") {
@@ -1301,9 +1314,7 @@ export async function handleRequest(req, { pickDirectory, hubRegistry } = {}) {
   if (op === "chooseProductDirectory") {
     if (req.scope === "agent") return { ok: false, error: "请在 PageLens 中手动选择商品目录。" };
     try {
-      const pick = pickDirectory === undefined
-        ? (await import("./product-directory-picker.mjs")).pickProductDirectory
-        : pickDirectory;
+      const pick = pickDirectory === undefined ? pickTrackedProductDirectory : pickDirectory;
       const selected = await pick();
       if (selected === null) return { ok: true, cancelled: true };
       if (typeof selected !== "string" || !path.isAbsolute(selected) || /[\0\r\n]/u.test(selected)) {
@@ -1735,23 +1746,40 @@ export function resolveMcpToken({ argv = process.argv, env = process.env, home =
   return token ? { token, source: "PAGELENS_TOKEN" } : { token: "", source: "" };
 }
 
-export function attachMcpStdio(stdin = process.stdin, stdout = process.stdout, handler = handleMcpRequest) {
+export function attachMcpStdio(
+  stdin = process.stdin,
+  stdout = process.stdout,
+  handler = handleMcpRequest,
+  { close = () => {}, exit = (code) => process.exit(code) } = {},
+) {
   let lineBuf = "";
+  let finishing = false;
+  function finish(code) {
+    if (finishing) return;
+    finishing = true;
+    execEpoch += 1;
+    const gateway = Promise.resolve().then(close);
+    const children = waitForExecSetup().then(() => reapExecProcesses({ graceMs: SHUTDOWN_GRACE_MS }));
+    Promise.allSettled([gateway, children]).then(() => exit(code));
+  }
   stdin.setEncoding("utf8");
   stdin.on("data", async (chunk) => {
+    if (finishing) return;
     lineBuf += chunk;
     const lines = lineBuf.split("\n");
     lineBuf = lines.pop();
     for (const line of lines) {
+      if (finishing) return;
       const trimmed = line.trim();
       if (!trimmed) continue;
       try {
         const parsed = JSON.parse(trimmed);
         const reply = await handler(parsed);
-        if (reply) {
+        if (reply && !finishing) {
           stdout.write(JSON.stringify(reply) + "\n");
         }
       } catch (err) {
+        if (finishing) return;
         stdout.write(
           JSON.stringify({
             jsonrpc: "2.0",
@@ -1762,8 +1790,9 @@ export function attachMcpStdio(stdin = process.stdin, stdout = process.stdout, h
       }
     }
   });
-  stdin.on("end", () => process.exit(0));
-  stdin.on("error", () => process.exit(1));
+  stdin.on("end", () => finish(0));
+  stdin.on("error", () => finish(1));
+  if (stdout === process.stdout) stdout.on("error", (err) => finish(brokenPipe(err) ? 0 : 1));
 }
 
 function brokenPipe(err) {
@@ -1804,6 +1833,7 @@ export function createHostMessageHandler({
   makeBroker,
   log = () => {},
   hubRegistry,
+  makeHubRegistry,
   payloadStore,
   binResolver,
   tasksDir,
@@ -1818,7 +1848,11 @@ export function createHostMessageHandler({
 
   function getHubRegistry() {
     if (registryInstance) return registryInstance;
-    loadingRegistry ||= loadHubRegistry({ payloadStore, binResolver, tasksDir })
+    loadingRegistry ||= (
+      typeof makeHubRegistry === "function"
+        ? Promise.resolve(makeHubRegistry({ payloadStore, binResolver, tasksDir }))
+        : loadHubRegistry({ payloadStore, binResolver, tasksDir })
+    )
       .then((registry) => { registryInstance = registry; return registry; })
       .finally(() => { loadingRegistry = null; });
     return loadingRegistry;
@@ -1858,6 +1892,8 @@ export function createHostMessageHandler({
 
   let draft;
   let closed = false;
+  let closing;
+  let reaping;
   let pendingRead;
   let inspecting = false;
 
@@ -1879,9 +1915,43 @@ export function createHostMessageHandler({
     return starting;
   }
 
+  function reapChildren() {
+    if (reaping) return reaping;
+    execEpoch += 1;
+    const exec = waitForExecSetup().then(() => reapExecProcesses({ graceMs: SHUTDOWN_GRACE_MS }));
+    const picker = reapPickerProcesses({ graceMs: SHUTDOWN_GRACE_MS });
+    reaping = Promise.allSettled([exec, picker]).then((results) => {
+      const failure = results.find((result) => result.status === "rejected");
+      if (failure) throw failure.reason;
+    });
+    return reaping;
+  }
+
+  async function closeTransports() {
+    draft?.close();
+    pendingRead?.reject(Error("Native port closed"));
+    await loadingRegistry?.catch(() => {});
+    if (registryInstance) {
+      for (const [marker, sink] of attachedProfiles.entries()) {
+        try {
+          registryInstance.detachTransport(marker, sink);
+        } catch {
+          /* ignore */
+        }
+      }
+      if (ownsRegistry) {
+        await registryInstance.close();
+      }
+    }
+    attachedProfiles.clear();
+    await starting?.catch(() => {});
+    await broker?.close();
+    broker = null;
+  }
+
   return {
     async onMessage(msg) {
-      if (closed) return;
+      if (closed || reaping) return;
       if (msg?.type === "mx.create" || msg?.type === "mx.repair" || msg?.type === "mx.seller") {
         try {
           const { draftPort } = await import("./mx-draft-port.mjs");
@@ -1897,7 +1967,12 @@ export function createHostMessageHandler({
         inspecting = true;
         try {
           const { inspectWithPtc } = await import("./mx-ptc-inspect.mjs");
+          if (closed) return;
           const result = await inspectWithPtc(msg, () => new Promise((resolve, reject) => {
+            if (closed) {
+              reject(Error("Native port closed"));
+              return;
+            }
             pendingRead = { resolve, reject };
             safeWrite({ type: "ptc.read_saved" });
           }));
@@ -2058,30 +2133,26 @@ export function createHostMessageHandler({
         safeWrite({ ok: false, error: err.message || String(err) });
       }
     },
-    async close() {
+    close() {
+      if (closing) return closing;
       closed = true;
-      execEpoch += 1;
-      draft?.close();
-      await waitForExecSetup();
-      await reapExecProcesses({ graceMs: SHUTDOWN_GRACE_MS });
-      pendingRead?.reject(Error("Native port closed"));
-      await loadingRegistry?.catch(() => {});
-      if (registryInstance) {
-        for (const [marker, sink] of attachedProfiles.entries()) {
-          try {
-            registryInstance.detachTransport(marker, sink);
-          } catch {
-            /* ignore */
-          }
-        }
-        if (ownsRegistry) {
-          registryInstance.close();
-        }
+      closing = Promise.allSettled([reapChildren(), closeTransports()]).then((results) => {
+        const failure = results.find((result) => result.status === "rejected");
+        if (failure) throw failure.reason;
+      });
+      return closing;
+    },
+    reapChildren,
+    hasActiveChildren: () => {
+      for (const [pid, item] of stubbornPids) {
+        if (!sameProcess(pid, item)) stubbornPids.delete(pid);
       }
-      attachedProfiles.clear();
-      await starting?.catch(() => {});
-      await broker?.close();
-      broker = null;
+      for (const leader of [...liveGroups.keys()]) {
+        if (!groupAlive(leader)) liveGroups.delete(leader);
+      }
+      return Boolean(
+        execSetup || activeExecChildren.size || liveGroups.size || stubbornPids.size || activePickerRequests,
+      );
     },
     isBroker: () => Boolean(broker),
     isHubAttached: () => attachedProfiles.size > 0,
@@ -2094,39 +2165,54 @@ export function attachStdio(
   {
     log = (m) => process.stderr.write(`[pagelens-host] ${m}\n`),
     hubRegistry,
+    makeHubRegistry,
     payloadStore,
     binResolver,
     tasksDir,
     exit = (code) => process.exit(code),
   } = {},
 ) {
-  const host = createHostMessageHandler({ write: stdoutWrite, log, hubRegistry, payloadStore, binResolver, tasksDir });
+  const host = createHostMessageHandler({ write: stdoutWrite, log, hubRegistry, makeHubRegistry, payloadStore, binResolver, tasksDir });
   let buf = Buffer.alloc(0);
   let finishing = false;
+  let stopWaitingForReplies;
   const inFlight = new Set();
-  const finish = (code) => {
-    if (finishing) return;
+  const finish = (code, { pipeBroken = false } = {}) => {
+    if (finishing) {
+      if (pipeBroken) stopWaitingForReplies?.();
+      return;
+    }
     finishing = true;
+    const replyWaitMs = pipeBroken ? 0 : host.hasActiveChildren() ? 1500 : 3500;
     // Chrome force-kills the host about 2s after the port closes, so child
-    // cleanup starts immediately. Calls already read from stdin still get to
-    // write their reply; a hung one cannot hold the process open past that window.
+    // cleanup starts immediately. Keep the registry and transports alive until
+    // in-flight requests already read from stdin finish writing their reply.
+    host.reapChildren().catch(() => {});
+    let replyTimeout;
+    const replies = pipeBroken
+      ? Promise.resolve()
+      : Promise.race([
+          (async () => {
+            await Promise.allSettled([...inFlight]);
+            // The handler can return as soon as write() queues the frame. Wait
+            // until that frame is in the kernel before exiting.
+            await Promise.allSettled([...stdoutFlushes]);
+          })(),
+          new Promise((resolve) => {
+            stopWaitingForReplies = resolve;
+            replyTimeout = setTimeout(resolve, replyWaitMs);
+          }),
+        ]).finally(() => {
+          clearTimeout(replyTimeout);
+          stopWaitingForReplies = undefined;
+        });
     log("stdio shutdown");
-    const replies = Promise.race([
-      (async () => {
-        await Promise.allSettled([...inFlight]);
-        // The handler can return as soon as write() queues the frame. Wait
-        // until that frame is in the kernel before exiting.
-        await Promise.allSettled([...stdoutFlushes]);
-      })(),
-      new Promise((resolve) => setTimeout(resolve, 1500)),
-    ]);
-    const closed = host.close().catch(() => {});
-    Promise.all([replies, closed]).finally(() => exit(code));
+    replies.then(() => host.close().catch(() => {})).then(() => exit(code));
   };
   if (stdoutWrite === writeReply) {
     process.stdout.on("error", (err) => {
       if (brokenPipe(err)) {
-        finish(0);
+        finish(0, { pipeBroken: true });
         return;
       }
       try { process.stderr.write(`[pagelens-host] stdout: ${err?.stack || err}\n`); } catch { /* stderr may be gone too */ }
@@ -2180,7 +2266,7 @@ function startMcp() {
     agentName,
     notify: (msg) => process.stdout.write(`${JSON.stringify(msg)}\n`),
   });
-  attachMcpStdio(process.stdin, process.stdout, (req) => gateway.handle(req));
+  attachMcpStdio(process.stdin, process.stdout, (req) => gateway.handle(req), { close: gateway.close });
 }
 
 if (isMain) {

@@ -646,10 +646,19 @@ try {
       eventRingSize: 5,
     });
 
-    // Standalone lazy-load test: omitting adapters catches missing ./adapters/index.mjs cleanly
-    const standaloneReg = createHubRegistry({ payloadStore: store, tasksDir: path.join(tmpRoot, "standalone-tasks") });
-    const emptyList = await standaloneReg.listHubs({ profileMarker: profileA });
-    assert.ok(Array.isArray(emptyList.hubs));
+    // Exercise lazy adapter loading without contacting installed hubs.
+    const standaloneReg = createHubRegistry({
+      payloadStore: store,
+      tasksDir: path.join(tmpRoot, "standalone-tasks"),
+      binResolver: { resolve: () => null },
+      env: { HOME: tmpRoot, AGENT_HOME_URL: "http://offline.invalid" },
+    });
+    try {
+      const list = await standaloneReg.listHubs({ profileMarker: profileA });
+      assert.deepEqual(list.hubs.map(({ id }) => id), ["opc-os", "agent-home", "herdr", "orca"]);
+    } finally {
+      standaloneReg.close();
+    }
 
     // Idempotent dispatch (sequential + concurrent)
     const [d1, d2] = await Promise.all([
