@@ -48,8 +48,12 @@ assert(asrProtocol({ preset: "openai", baseUrl: "https://api.openai.com/v1" }) =
 assert(transcribeUrl({ preset: "v1-transcribe", baseUrl: "http://127.0.0.1:8002" }) === "http://127.0.0.1:8002/v1/transcribe", "v1 url");
 assert(transcribeUrl({ preset: "v1-transcribe", baseUrl: "http://127.0.0.1:8002/v1" }) === "http://127.0.0.1:8002/v1/transcribe", "v1 suffix");
 assert(asrHealthUrl({ baseUrl: "http://127.0.0.1:8002/v1" }) === "http://127.0.0.1:8002/health", "health url");
-assert(asrLanguageValue({ language: "zh-CN" }) === "zh", "lang map");
-assert(asrLanguageValue({ language: "" }) === "", "lang auto");
+for (const language of ["zh", "zh-CN", "zh-SG", "zh-Hans", "zh-Hant", "zh-TW", "zh-HK", "zh_CN", "zh_TW", "zh-sg", "ZH-hAnT", "ZH"]) {
+  assert(asrLanguageValue({ language }) === "zh", `normalize Chinese ASR language ${language}`);
+}
+for (const [language, expected] of [["auto", ""], ["", ""], ["en", "en"], ["pt-BR", "pt-BR"], ["zho", "zho"]]) {
+  assert(asrLanguageValue({ language }) === expected, `preserve ASR handling for ${JSON.stringify(language)}`);
+}
 assert(isAsrReady({ preset: "v1-transcribe", baseUrl: "http://127.0.0.1:8002", model: "" }), "v1 ready without model");
 assert(!isAsrReady({ preset: "openai", baseUrl: "https://api.openai.com/v1", model: "" }), "openai needs model");
 assert(!isTtsReady(defaultSettings().tts), "tts off by default");
@@ -73,9 +77,22 @@ assert(formatted.text.includes("[0:01] hello"), "cue 1: " + formatted.text);
 assert(formatted.text.includes("[0:04] world"), "cue 2");
 const shifted = formatTranscript(segs, 60);
 assert(shifted.text.includes(`[${formatTime(64)}] world`), "offset");
+const chineseTranscript = formatTranscript([
+  { start: 0.3, end: 3.2, text: " 大家好，今天聊聊旧城里的公共空间。 " },
+  { start: 690.8, end: 693.5, text: "今天就聊到这里，我们下次见。" },
+  { start: 695.2, end: 696.4, text: "我们下次见。" },
+]);
+assert(chineseTranscript.status === "ready", "Chinese transcript is ready");
+assert(chineseTranscript.text === [
+  "[0:00] 大家好，今天聊聊旧城里的公共空间。",
+  "[11:30] 今天就聊到这里，我们下次见。",
+  "[11:35] 我们下次见。",
+].join("\n"), `Chinese transcript preserves timestamped segments: ${chineseTranscript.text}`);
 assert(rollingDelta("", "团队成员以及 招聘") === "团队成员以及 招聘", "first window");
 assert(rollingDelta("团队成员以及 招聘", "团队成员以及 招聘人员都谈论") === "人员都谈论", "cjk tail");
 assert(rollingDelta("团队成员以及 招聘人员都谈论", "招聘人员都谈论对") === "对", "cjk slide");
+assert(rollingDelta("沿着河岸", "河岸种了不少柳树。") === "种了不少柳树。", "rolling Chinese windows overlap without spaces");
+assert(rollingDelta("我们下次见。", "我们下次见。") === "", "identical rolling windows add no text");
 assert(rollingDelta("hello everyone welcome", "everyone welcome to the show") === "to the show", "en slide");
 const rolled = collapseRollingCues([
   { start: 1, text: "团队成员以及 招聘" },
@@ -84,8 +101,8 @@ const rolled = collapseRollingCues([
 ]);
 assert(rolled.map((c) => c.text).join("|") === "团队成员以及 招聘|人员都谈论|对", "collapse rolling youtube windows");
 const rolledFmt = formatTranscript([
-  { start: 1, text: "hello everyone welcome" },
-  { start: 3, text: "hello everyone welcome to the show" },
+  { start: 1, end: 3.5, text: "hello everyone welcome" },
+  { start: 3, end: 5, text: "hello everyone welcome to the show" },
 ]);
 assert(!rolledFmt.text.includes("[0:03] hello everyone welcome to the show"), rolledFmt.text);
 assert(rolledFmt.text.includes("[0:03] to the show"), rolledFmt.text);
@@ -132,10 +149,12 @@ assert(/transcribe_video/.test(missing), "hint transcribe");
 
 let fetchUrl = "";
 let fetchFile = "";
+let fetchLanguage;
 globalThis.fetch = async (url, opts) => {
   fetchUrl = url;
   const form = opts.body;
   fetchFile = form.get("file")?.name || "";
+  fetchLanguage = form.get("language");
   return {
     ok: true,
     headers: { get: () => "application/json" },
@@ -157,6 +176,8 @@ const out = await transcribeAudio(
 assert(fetchUrl.endsWith("/audio/transcriptions"), "posted transcriptions " + fetchUrl);
 assert(fetchFile === "silent.wav", "filename " + fetchFile);
 assert(out[0].text === "hello" && out[1].start === 1.5, "transcribeAudio segments");
+await transcribeAudio({ baseUrl: "http://127.0.0.1:8002", preset: "v1-transcribe", language: "ZH_hant" }, wav);
+assert(fetchUrl.endsWith("/v1/transcribe") && fetchLanguage === "zh", "faster-whisper receives the Chinese language code");
 
 console.log("PASS asr");
 

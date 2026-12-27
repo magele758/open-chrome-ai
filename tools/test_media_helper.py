@@ -78,6 +78,7 @@ class MediaTest(unittest.TestCase):
             event = log.call_args.args[0]
             self.assertEqual(event['event'], 'media.command-error')
             self.assertEqual(event['exit'], 1)
+            self.assertEqual(event['errorClass'], 'analysis')
             self.assertEqual(event['detail'], 'Model load failed: [redacted] [redacted] RuntimeError: invalid token [redacted]')
 
             proc.communicate.return_value = (b'', (('x' * 280) + '\nRuntimeError: failed').encode())
@@ -90,6 +91,7 @@ class MediaTest(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 helper.run(job, ['yt-dlp', 'https://example.test/audio_analysis.py'])
             self.assertNotIn('detail', log.call_args.args[0])
+            self.assertEqual(log.call_args.args[0]['errorClass'], 'other')
 
     def test_analyze_job_failure_logs_sanitized_analysis_error(self):
         job = {
@@ -356,6 +358,19 @@ class TranscriptTest(unittest.TestCase):
             self.assertEqual(helper.fetch_subtitles({'cancel': threading.Event()}, 'https://fixture.test', {}, Path('/unused')), [])
             run.assert_not_called()
 
+    def test_chinese_video_without_caption_tracks_returns_empty(self):
+        info = {'language': 'zh-Hans', 'subtitles': {}, 'automatic_captions': {}}
+        with patch.object(helper, 'run') as run, patch.object(helper.urllib.request, 'urlopen') as urlopen:
+            cues = helper.fetch_subtitles(
+                {'cancel': threading.Event()},
+                'https://fixture.test/zh-video',
+                info,
+                Path('/unused'),
+            )
+        self.assertEqual(cues, [])
+        run.assert_not_called()
+        urlopen.assert_not_called()
+
     def test_audio_mode_still_downloads_for_dubbing(self):
         with tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as cache:
             job = {'dir': root, 'cancel': threading.Event()}
@@ -505,6 +520,108 @@ class MediaHelperRestartTest(unittest.TestCase):
             self.assertNotIn('youtube.com', message)
             self.assertNotIn(secret_cookie, message)
             self.assertNotIn('http', message.lower())
+
+    def _failed_run(self, stderr, args=None):
+        class FakeProc:
+            returncode = 1
+            pid = 4242
+
+            def communicate(self, timeout=None):
+                payload = stderr if isinstance(stderr, bytes) else stderr.encode()
+                return b'', payload
+
+        job = {'cancel': threading.Event(), 'process': None}
+        command = args or ['yt-dlp', '--', 'https://www.youtube.com/watch?v=LEAKEDID12345']
+        with patch.object(helper.subprocess, 'Popen', return_value=FakeProc()), patch.object(helper, 'log_event') as log:
+            with self.assertRaises(RuntimeError) as caught:
+                helper.run(job, command)
+        return str(caught.exception), log.call_args.args[0]
+
+    def _assert_no_pii(self, message, event, *leaks):
+        blob = message + json.dumps(event, ensure_ascii=False)
+        for leak in leaks:
+            self.assertNotIn(leak, blob)
+        self.assertNotIn('detail', event)
+        self.assertNotIn('http', message.lower())
+
+    def test_cookie_extract_errors_classify_without_leaking_pii(self):
+        secret_url = 'https://www.youtube.com/watch?v=LEAKEDID12345'
+        secret_path = '/Users/someone/Library/Application Support/Google/Chrome/Default/Cookies'
+        cases = (
+            f'ERROR: Could not copy Chrome cookie database from {secret_path} {secret_url}',
+            f'ERROR: Could not find Firefox cookies database in "{secret_path}"',
+            f'ERROR: Failed to load cookies from "{secret_path}" {secret_url}',
+            f'ERROR: cookie database is locked: {secret_path}',
+            f'ERROR: macOS Keychain access denied for Chrome {secret_url}',
+            f'ERROR: cannot decrypt Chrome Safe Storage at {secret_path}',
+            f'ERROR: failed to decrypt cookies with DPAPI {secret_path}',
+            f'ERROR: {secret_path} does not look like a Netscape format cookies file',
+            'ERROR: unsupported browser specified for cookies: "chrome"',
+        )
+        leaks = (
+            secret_url, 'LEAKEDID12345', 'youtube.com', secret_path, '/Users/someone',
+            'Chrome', 'Firefox', 'chrome', 'firefox',
+        )
+        expected = (
+            '读取浏览器登录态（Cookies）失败。请确认终端有权访问浏览器钥匙串或 Cookie 数据库，'
+            '或改用 PAGELENS_COOKIES_FILE=cookies.txt 后在本仓库根目录用 --restart 重启媒体服务。'
+        )
+        for stderr in cases:
+            message, event = self._failed_run(stderr)
+            self.assertEqual(event['event'], 'media.command-error')
+            self.assertEqual(event['errorClass'], 'cookies')
+            self.assertEqual(message, expected)
+            self._assert_no_pii(message, event, *leaks)
+
+    def test_bot_check_with_cookies_from_browser_stays_login(self):
+        stderr = 'Sign in to confirm you are not a bot. Use --cookies-from-browser chrome'
+        message, event = self._failed_run(stderr)
+        self.assertEqual(event['errorClass'], 'login')
+        self.assertNotEqual(event['errorClass'], 'cookies')
+        self.assertIn('--restart', message)
+        self.assertNotIn('detail', event)
+
+    def test_youtube_reload_error_classifies_without_leaking_id(self):
+        secret_url = 'https://www.youtube.com/watch?v=LEAKEDID12345'
+        stderr = f'ERROR: [youtube] LEAKEDID12345: The page needs to be reloaded. {secret_url}'
+        message, event = self._failed_run(stderr)
+        expected = (
+            'YouTube 要求刷新页面校验，请更新 yt-dlp 及 yt-dlp-ejs 后重试；'
+            '若已启用浏览器 Cookies，请确认运行的是本仓库最新媒体服务（--restart）。'
+        )
+        self.assertEqual(event['errorClass'], 'reload')
+        self.assertEqual(message, expected)
+        self._assert_no_pii(message, event, secret_url, 'LEAKEDID12345', 'youtube.com')
+        exact, exact_event = self._failed_run('ERROR: [youtube] id: The page needs to be reloaded.')
+        self.assertEqual(exact_event['errorClass'], 'reload')
+        self.assertEqual(exact, expected)
+
+    def test_command_error_classes_are_tagged(self):
+        cases = (
+            ('ERROR: unable to download video data: HTTP Error 403: Forbidden', 'http_403', 'HTTP 403'),
+            ('ERROR: Sign in to confirm your age', 'login', '--restart'),
+            ('ERROR: nsig extraction failed; javascript challenge required', 'js_challenge', 'JavaScript'),
+            ('yt_dlp.networking.exceptions.CertificateVerifyError: [SSL: CERTIFICATE_VERIFY_FAILED]', 'tls', 'HTTPS 证书校验失败'),
+            ("ERROR: Unknown encoder 'libwebp'", 'libwebp', 'libwebp'),
+            ('ERROR: Unsupported URL or extractor failed', 'other', '媒体提取失败'),
+        )
+        for stderr, error_class, needle in cases:
+            message, event = self._failed_run(stderr)
+            self.assertEqual(event['event'], 'media.command-error')
+            self.assertEqual(event['errorClass'], error_class, stderr)
+            self.assertIn(needle, message)
+            self.assertNotIn('detail', event)
+
+        job = {'cancel': threading.Event(), 'process': None}
+        with patch.object(helper.subprocess, 'Popen') as popen, patch.object(helper, 'log_event') as log:
+            proc = popen.return_value
+            proc.returncode = 1
+            proc.communicate.return_value = (b'', b'RuntimeError: speaker model missing')
+            with self.assertRaisesRegex(RuntimeError, '说话人分析失败'):
+                helper.run(job, [sys.executable, 'audio_analysis.py'])
+        event = log.call_args.args[0]
+        self.assertEqual(event['errorClass'], 'analysis')
+        self.assertIn('detail', event)
 
     def test_restart_cli_is_advertised(self):
         proc = subprocess.run(

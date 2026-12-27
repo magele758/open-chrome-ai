@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { acquireFullTranscript, ensureMediaHelper, helperRequestInit, mediaHelperStartHint, probeMediaHelper } from '../lib/full-transcript.js';
+import { acquireFullTranscript, ensureMediaHelper, helperRequestInit, isStaleMediaHelper, mediaHelperStartHint, probeMediaHelper } from '../lib/full-transcript.js';
 import { summarizeTranscript, splitTranscript } from '../lib/summarize-transcript.js';
 import { getCachedTranscript, setCachedTranscript, videoIdentity } from '../lib/captions.js';
 import { formatTranscript } from '../lib/asr.js';
@@ -96,6 +96,15 @@ for (let i = 0; i < 7; i++) assert(seen.some(s => s.includes(`MARKER_${i}`)));
 
 assert.match(mediaHelperStartHint(), /conda run -n pagelens-media python tools\/media_helper.py --ensure/);
 assert.match(mediaHelperStartHint(), /不会改为跟随播放录音/);
+assert.match(mediaHelperStartHint(), /--restart/);
+assert.equal(isStaleMediaHelper({ ok: true, service: 'pagelens-media' }), false);
+assert.equal(isStaleMediaHelper({ ok: true, service: 'pagelens-media', audioAnalysis: true }), true);
+assert.equal(isStaleMediaHelper({ ok: true, service: 'pagelens-media', audioAnalysis: true, frames: true }), false);
+assert.equal(isStaleMediaHelper({ service: 'other', audioAnalysis: true }), false);
+assert.equal(isStaleMediaHelper(null), false);
+assert.equal((await probeMediaHelper({ fetchImpl: async () => Response.json({ ok: true, service: 'pagelens-media' }) })).stale, false);
+assert.equal((await probeMediaHelper({ fetchImpl: async () => Response.json({ ok: true, service: 'pagelens-media', audioAnalysis: true }) })).stale, true);
+assert.equal((await probeMediaHelper({ fetchImpl: async () => Response.json({ ok: true, service: 'pagelens-media', audioAnalysis: true, frames: true }) })).stale, false);
 assert.equal(helperRequestInit({ method: 'POST' }).targetAddressSpace, 'loopback');
 assert.equal(helperRequestInit({ method: 'POST' }).method, 'POST');
 assert.equal((await probeMediaHelper({ fetchImpl: async () => { throw new TypeError('Failed to fetch'); } })).ok, false);
@@ -178,6 +187,34 @@ assert.equal((await ensureMediaHelper({ fetchImpl: stillDown, startImpl: async (
     acquireFullTranscript({ url: 'https://video.test/no-sub', asr: noAsr, fetchImpl: noSubFetch }),
     /当前视频未检测到字幕，请在设置中配置语音识别（ASR）后重新提取。/,
   );
+}
+
+// Stale foreign helper guidance only on error paths.
+{
+  const makeFetch = (health, jobs) => {
+    const calls = { health: 0 };
+    const impl = async (url, options = {}) => {
+      if (String(url).endsWith('/health')) { calls.health++; return Response.json(health); }
+      if (options.method === 'POST') return Response.json({ id });
+      if (options.method === 'DELETE') return Response.json({ ok: true });
+      return jobs();
+    };
+    return { impl, calls };
+  };
+  const staleHealth = { ok: true, service: 'pagelens-media', audioAnalysis: true };
+  const freshHealth = { ...staleHealth, frames: true };
+  const errJob = () => Response.json({ status: 'error', error: 'download failed' });
+  const stale = makeFetch(staleHealth, errJob);
+  await assert.rejects(acquireFullTranscript({ url: 'https://video.test', asr, fetchImpl: stale.impl }), (e) => /download failed/.test(e.message) && /media_helper\.py --restart/.test(e.message) && /旧版媒体服务/.test(e.message));
+  assert.equal(stale.calls.health, 1);
+  const fresh = makeFetch(freshHealth, errJob);
+  await assert.rejects(acquireFullTranscript({ url: 'https://video.test', asr, fetchImpl: fresh.impl }), (e) => /download failed/.test(e.message) && !/--restart/.test(e.message));
+  const httpErr = makeFetch(staleHealth, () => Response.json({ error: 'boom' }, { status: 500 }));
+  await assert.rejects(acquireFullTranscript({ url: 'https://video.test', asr, fetchImpl: httpErr.impl }), (e) => /boom/.test(e.message) && /--restart/.test(e.message));
+  const happy = makeFetch(staleHealth, () => Response.json({ status: 'ready', duration: 10, subtitles: [{ start: 0, end: 2, src: 'hello world' }], parts: [] }));
+  const ok = await acquireFullTranscript({ url: 'https://video.test', asr, fetchImpl: happy.impl });
+  assert.equal(ok.source, 'subtitles');
+  assert.equal(happy.calls.health, 0, 'happy path never probes /health');
 }
 
 console.log('PASS full acquisition, silent segments, offsets, failure/cancel cleanup, reject subtitle-only, untruncated cache, whole-document summary, helper auto-start, subtitle-first priority');

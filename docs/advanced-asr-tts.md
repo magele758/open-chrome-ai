@@ -49,6 +49,28 @@ conda run -n pagelens-media python tools/media_helper.py --ensure
 curl -sS http://127.0.0.1:18789/health
 ```
 
+### 无字幕视频总结与媒体服务排查
+
+中文视频或其他没有字幕 / 自动字幕的视频，总结时**不需要**配置 TTS，也不需要开启「同声传译」：只需配置 ASR（如 `language=zh` 或 `auto`），然后点击「一键总结」。
+
+`yt-dlp` / `media_helper` 常见故障与恢复：
+
+- **旧版或非本仓 `pagelens-media` 进程占用 `127.0.0.1:18789`**：检查 `http://127.0.0.1:18789/health` 的返回；若缺少 `frames` 能力（不含 `"frames": true`），请在当前仓库根目录重启（若占用方并非 `pagelens-media`，需先停止该进程）：
+
+  ```bash
+  conda run -n pagelens-media python tools/media_helper.py --restart
+  ```
+
+- **YouTube 登录 / 人机验证或 Cookie 读取失败**：在允许读取 Chrome Keychain / cookies 的终端传入浏览器 Cookie 重启，或改用导出的 Cookie 文件（两者同时设置时优先 `PAGELENS_COOKIES_FILE`）：
+
+  ```bash
+  PAGELENS_COOKIES_FROM_BROWSER=chrome conda run -n pagelens-media python tools/media_helper.py --restart
+  # 或改用 Cookie 文件
+  PAGELENS_COOKIES_FILE=/path/to/cookies.txt conda run -n pagelens-media python tools/media_helper.py --restart
+  ```
+
+  `/health` 的 `cookiesConfigured` 仅返回布尔值，不回显浏览器名、路径或 Cookie 内容。
+
 装了 Native Host 时，再写成 `~/.cache/pagelens-docs` 下的 `original.vtt` / `transcript.md`，不写入 Obsidian 文稿文件夹。长文稿分段阅读后汇总，不截取开头代替全文。「同声传译」始终按声音约 5 秒一片走同一接口。两项可以同时运行，取消各自独立。
 
 也兼容 Groq / OpenAI 形态：`POST {base_url}/audio/transcriptions`。按预设切换即可。
