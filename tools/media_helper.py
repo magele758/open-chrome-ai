@@ -199,6 +199,8 @@ def cookie_extract_failed(detail):
         or ('could not find' in text and 'cookie' in text)
         or 'failed to load cookies' in text
         or 'cookie database' in text
+        or 'does not look like a netscape format cookies file' in text
+        or 'unsupported browser specified for cookies' in text
         or 'keychain' in text
         or 'safe storage' in text
         or ('decrypt' in text and 'cookie' in text)

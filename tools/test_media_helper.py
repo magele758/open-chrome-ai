@@ -555,6 +555,8 @@ class MediaHelperRestartTest(unittest.TestCase):
             f'ERROR: macOS Keychain access denied for Chrome {secret_url}',
             f'ERROR: cannot decrypt Chrome Safe Storage at {secret_path}',
             f'ERROR: failed to decrypt cookies with DPAPI {secret_path}',
+            f'ERROR: {secret_path} does not look like a Netscape format cookies file',
+            'ERROR: unsupported browser specified for cookies: "chrome"',
         )
         leaks = (
             secret_url, 'LEAKEDID12345', 'youtube.com', secret_path, '/Users/someone',
