@@ -192,6 +192,20 @@ def probe(port, timeout=1.5):
         return False
 
 
+def cookie_extract_failed(detail):
+    text = str(detail or '').lower()
+    return (
+        ('could not copy' in text and 'cookie' in text)
+        or ('could not find' in text and 'cookie' in text)
+        or 'failed to load cookies' in text
+        or 'cookie database' in text
+        or 'keychain' in text
+        or 'safe storage' in text
+        or ('decrypt' in text and 'cookie' in text)
+        or 'dpapi' in text
+    )
+
+
 def run(job, args, env=None):
     sanitize_tls_env()
     with LOCK:
@@ -215,23 +229,41 @@ def run(job, args, env=None):
         stderr = err.decode('utf-8', errors='replace')
         detail = stderr.lower()
         if '403' in detail and ('forbidden' in detail or 'http' in detail):
+            error_class = 'http_403'
             reason = '下载音轨被站点拒绝（HTTP 403）。请更新 yt-dlp 及 yt-dlp-ejs，并确认 Node.js 或 Deno 可用。'
         elif 'sign in' in detail or 'login' in detail:
+            error_class = 'login'
             reason = ('站点要求登录或人机验证，当前下载服务无法获取该视频。'
                       '如需携带本机登录态，可用环境变量重启服务：'
                       'PAGELENS_COOKIES_FROM_BROWSER=chrome conda run -n pagelens-media python tools/media_helper.py --restart'
                       '（或改用 PAGELENS_COOKIES_FILE=cookies.txt）。')
+        elif cookie_extract_failed(detail):
+            error_class = 'cookies'
+            reason = '读取浏览器登录态（Cookies）失败。请确认终端有权访问浏览器钥匙串或 Cookie 数据库，或改用 PAGELENS_COOKIES_FILE=cookies.txt 后在本仓库根目录用 --restart 重启媒体服务。'
+        elif 'page needs to be reloaded' in detail:
+            error_class = 'reload'
+            reason = 'YouTube 要求刷新页面校验，请更新 yt-dlp 及 yt-dlp-ejs 后重试；若已启用浏览器 Cookies，请确认运行的是本仓库最新媒体服务（--restart）。'
         elif 'javascript' in detail or 'challenge' in detail or 'ejs' in detail:
+            error_class = 'js_challenge'
             reason = 'YouTube JavaScript 解析失败。请更新 yt-dlp[default]，并安装 Node.js 或 Deno。'
         elif 'certificate verify failed' in detail or 'sslerror' in detail or 'certificateverifyerror' in detail:
+            error_class = 'tls'
             reason = '下载服务 HTTPS 证书校验失败（通常是本机代理或环境变量导致）。请重启本机媒体服务后重试。'
         elif 'unknown encoder' in detail and 'libwebp' in detail:
+            error_class = 'libwebp'
             reason = 'ffmpeg 缺少 libwebp 编码器。'
         else:
+            error_class = 'other'
             reason = '媒体提取失败：链接已失效或格式不受支持。请更新 yt-dlp 后重试。'
-        event = {'event': 'media.command-error', 'tool': Path(args[0]).name, 'exit': proc.returncode}
+        event = {
+            'event': 'media.command-error',
+            'tool': Path(args[0]).name,
+            'exit': proc.returncode,
+            'errorClass': error_class,
+        }
         if len(args) > 1 and '://' not in str(args[1]) and Path(args[1]).name == 'audio_analysis.py':
             reason = '说话人分析失败，同传会继续，音色可能不按说话人分开。'
+            event['errorClass'] = 'analysis'
             tail = ' '.join(line.strip() for line in stderr.strip().splitlines()[-2:])
             event['detail'] = re.sub(r'https?://\S+|hf_[a-z0-9_-]+', '[redacted]', tail, flags=re.IGNORECASE)[-240:]
         log_event({**event, 'reason': reason})
