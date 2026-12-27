@@ -44,7 +44,7 @@ export function asrHealthUrl(model) {
 export function asrLanguageValue(model) {
   const raw = String(model?.language || "").trim();
   if (!raw || raw === "auto") return "";
-  if (raw === "zh-CN" || raw === "zh-Hans") return "zh";
+  if (/^zh(?:[-_]|$)/i.test(raw)) return "zh";
   return raw;
 }
 
@@ -133,13 +133,17 @@ export function rollingDelta(prev, next) {
   return b;
 }
 
-export function collapseRollingCues(cues) {
+export function collapseRollingCues(cues, { respectGaps = false } = {}) {
   const out = [];
-  let prev = "";
+  let prev;
   for (const cue of Array.isArray(cues) ? cues : []) {
     const raw = normLine(cue?.text);
-    const added = rollingDelta(prev, raw);
-    if (raw) prev = raw;
+    if (!raw) continue;
+    // Match the media helper's 50 ms tolerance for continuous rolling captions.
+    const hasGap = respectGaps && Number.isFinite(prev?.end) && prev.end > prev.start
+      && cue.start >= prev.end + 0.05;
+    const added = rollingDelta(hasGap ? "" : prev?.text, raw);
+    prev = cue;
     if (!added) continue;
     out.push({ ...cue, text: added });
   }
@@ -158,7 +162,7 @@ export function formatTranscript(segments, offset = 0) {
         text: String(s.text || "").replace(/\s+/g, " ").trim(),
       };
     })
-    .filter((c) => c.text));
+    .filter((c) => c.text), { respectGaps: true });
   const text = cues.map((c) => `[${formatTime(c.start)}] ${c.text}`).join("\n");
   return {
     status: cues.length ? "ready" : "missing",
