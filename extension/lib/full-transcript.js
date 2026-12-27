@@ -29,6 +29,7 @@ export function mediaHelperStartHint() {
     `请在仓库根目录执行：conda run -n ${MEDIA_HELPER_CONDA_ENV} python tools/media_helper.py --ensure`,
     `若尚未建环境：conda create -n ${MEDIA_HELPER_CONDA_ENV} -c conda-forge python=3.12 ffmpeg yt-dlp -y`,
     '若本机服务已在跑：chrome://extensions → PageLens → 详细信息 → 网站设置，将「本地网络」设为允许。',
+    `若 127.0.0.1:18789 被其他目录的旧版服务占用，请在当前仓库根目录执行：conda run -n ${MEDIA_HELPER_CONDA_ENV} python tools/media_helper.py --restart`,
   ].join('\n');
 }
 
@@ -46,13 +47,18 @@ async function wait(signal, ms = 750) {
   });
 }
 
+// Older helper builds (e.g. from a sibling checkout) advertise audioAnalysis but lack frames.
+export function isStaleMediaHelper(data) {
+  return Boolean(data && typeof data === 'object' && data.service === 'pagelens-media' && 'audioAnalysis' in data && data.frames !== true);
+}
+
 export async function probeMediaHelper({ fetchImpl = fetch, origin = MEDIA_HELPER } = {}) {
   try {
     const response = await fetchImpl(origin + '/health', helperRequestInit({ method: 'GET', signal: AbortSignal.timeout(1500) }));
     if (!response.ok) return { ok: false };
     const data = await response.json().catch(() => ({}));
     if (data?.service && data.service !== 'pagelens-media') return { ok: false, data };
-    return { ok: true, data };
+    return { ok: true, data, stale: isStaleMediaHelper(data) };
   } catch {
     return { ok: false };
   }
@@ -86,6 +92,17 @@ export async function ensureMediaHelper({ fetchImpl = fetch, startImpl, signal, 
   return { ok: false, started: true };
 }
 
+const STALE_HELPER_HINT = '\n检测到 127.0.0.1:18789 运行的是旧版媒体服务（缺少 frames 能力，可能来自其他仓库）。请在本仓库根目录执行：conda run -n pagelens-media python tools/media_helper.py --restart（如需登录态，前置 PAGELENS_COOKIES_FROM_BROWSER=chrome）。';
+
+// Error paths only: fail-open probe that appends --restart guidance when a stale foreign helper answers.
+async function appendStaleHelperHint(message, fetchImpl) {
+  try {
+    const probe = await probeMediaHelper({ fetchImpl });
+    if (probe.ok && probe.stale) return message + STALE_HELPER_HINT;
+  } catch {}
+  return message;
+}
+
 function helperDownError(error) {
   return error instanceof TypeError || /Failed to fetch|NetworkError|Load failed/i.test(String(error?.message || error || ''));
 }
@@ -98,7 +115,10 @@ export async function acquireFullTranscript({ url, mediaUrl, asr, signal, onProg
   const request = async (path, options = {}) => {
     checkAbort(signal);
     const response = await fetchImpl(MEDIA_HELPER + path, helperRequestInit({ ...options, signal }));
-    if (!response.ok) throw new Error((await response.json().catch(() => ({}))).error || `媒体服务错误 ${response.status}`);
+    if (!response.ok) {
+      const message = (await response.json().catch(() => ({}))).error || `媒体服务错误 ${response.status}`;
+      throw new Error(await appendStaleHelperHint(message, fetchImpl));
+    }
     return response;
   };
   const createJob = async () => request('/jobs', {
@@ -134,7 +154,7 @@ export async function acquireFullTranscript({ url, mediaUrl, asr, signal, onProg
         debugLog('transcript.status', { runId, jobId: id, status: job.status, duration: job.duration, parts: job.parts?.length });
         lastStatus = job.status;
       }
-      if (job.status === 'error') throw new Error(job.error || '完整音轨提取失败');
+      if (job.status === 'error') throw new Error(await appendStaleHelperHint(job.error || '完整音轨提取失败', fetchImpl));
 
       if (Array.isArray(job.subtitles) && job.subtitles.length > 0) {
         onProgress?.({ status: 'extracting', hint: '检测到视频字幕，正在使用字幕优先生成文稿（免 ASR）…' });
