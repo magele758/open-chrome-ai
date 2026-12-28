@@ -166,6 +166,16 @@ export function buildJevRequest(snap, goal, history = []) {
 }
 
 export function validateChoice(answer, ids) {
+  if (
+    answer
+    && typeof answer === "object"
+    && answer.error !== undefined
+    && answer.error !== null
+    && answer.error !== false
+    && answer.error !== ""
+  ) {
+    throw new Error("JEV 返回了问题错误，选择不合法，未执行任何操作。");
+  }
   const probabilities = answer?.probabilities;
   const ok =
     probabilities &&

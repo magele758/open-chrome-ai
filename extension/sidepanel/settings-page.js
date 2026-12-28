@@ -164,7 +164,7 @@ export function createSettingsPage({ root, getSettings, onModelChange }) {
       if (JSON.stringify(config) !== JSON.stringify(getSettings().jev)) {
         status.textContent = "配置已更改，请重新测试。";
       } else {
-        status.textContent = `连接可用 · ${result.ms}ms（循环待接入）`;
+        status.textContent = `连接可用 · ${result.ms}ms`;
         status.className = "status ok";
       }
     } catch (error) {

@@ -1,6 +1,7 @@
 // Connection settings only. Decision policies belong to the new agent-loop adapter.
 export const JEV_ENDPOINT = "https://api.typesafe.ai/v1/systemone";
 export const JEV_MODEL = "jev-latest";
+export const JEV_MAX_CONCURRENCY = 4;
 
 export function normalizeJevSettings(raw = {}) {
   return {
@@ -12,13 +13,32 @@ export function normalizeJevSettings(raw = {}) {
   };
 }
 
-function isLocalHost(hostname) {
-  const h = hostname.replace(/^\[|\]$/g, "").toLowerCase();
-  return h === "localhost" || h === "::1" || h.endsWith(".local")
-    || /^127\./.test(h) || /^10\./.test(h) || /^192\.168\./.test(h) || /^172\.(1[6-9]|2\d|3[01])\./.test(h);
+function parseIpv4(hostname) {
+  const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(hostname);
+  if (!match) return null;
+  const octets = match.slice(1).map(Number);
+  return octets.every((n) => n >= 0 && n <= 255) ? octets : null;
 }
 
-// 本机/内网自托管服务（如 Laya）常无需模型名与密钥，只在这类地址上放宽。
+function isLocalHost(hostname) {
+  const h = String(hostname || "").replace(/^\[|\]$/g, "").replace(/\.$/, "").toLowerCase();
+  if (!h) return false;
+  if (h === "localhost" || h === "::1" || h.startsWith("fd7a:115c:a1e0:")) return true;
+  if ((h.endsWith(".local") && h.length > 6 && !h.startsWith("."))
+    || (h.endsWith(".ts.net") && h.length > 7 && !h.startsWith("."))) {
+    return true;
+  }
+  const octets = parseIpv4(h);
+  if (!octets) return false;
+  const [a, b] = octets;
+  return a === 127
+    || a === 10
+    || (a === 192 && b === 168)
+    || (a === 172 && b >= 16 && b <= 31)
+    || (a === 100 && b >= 64 && b <= 127);
+}
+
+// 本机、内网或 Tailscale（100.64.0.0/10、*.ts.net）自托管服务常无需模型名与密钥，只在这类地址上放宽。
 export function isJevConfigured(config) {
   let url;
   try { url = new URL(config?.baseUrl); } catch { return false; }
@@ -33,32 +53,123 @@ function jevHeaders(settings) {
   return headers;
 }
 
+function hasErrorValue(value) {
+  return value !== undefined && value !== null && value !== false && value !== "";
+}
+
+function findAnswerErrorKeys(answers) {
+  if (!answers || typeof answers !== "object" || Array.isArray(answers)) return [];
+  const failed = [];
+  for (const [key, value] of Object.entries(answers)) {
+    if (value && typeof value === "object" && hasErrorValue(value.error)) failed.push(key);
+  }
+  return failed;
+}
+
+function createConcurrencyLimiter(limit) {
+  let active = 0;
+  const queue = [];
+
+  function acquire(signal) {
+    if (signal?.aborted) {
+      const err = new Error("Aborted");
+      err.name = "AbortError";
+      return Promise.reject(err);
+    }
+    if (active < limit) {
+      active += 1;
+      return Promise.resolve();
+    }
+    return new Promise((resolve, reject) => {
+      const entry = { resolve, reject, signal, onAbort: null };
+      if (signal) {
+        entry.onAbort = () => {
+          const idx = queue.indexOf(entry);
+          if (idx !== -1) queue.splice(idx, 1);
+          const err = new Error("Aborted");
+          err.name = "AbortError";
+          reject(err);
+        };
+        signal.addEventListener("abort", entry.onAbort, { once: true });
+      }
+      queue.push(entry);
+    });
+  }
+
+  function release() {
+    while (queue.length > 0) {
+      const next = queue.shift();
+      if (next.onAbort && next.signal) {
+        next.signal.removeEventListener("abort", next.onAbort);
+      }
+      next.resolve();
+      return;
+    }
+    active = Math.max(0, active - 1);
+  }
+
+  return async function run(fn, signal) {
+    await acquire(signal);
+    try {
+      if (signal?.aborted) {
+        const err = new Error("Aborted");
+        err.name = "AbortError";
+        throw err;
+      }
+      return await fn();
+    } finally {
+      release();
+    }
+  };
+}
+
+const runJevSlot = createConcurrencyLimiter(JEV_MAX_CONCURRENCY);
+
 export async function testJevConnection(config, { fetchImpl = fetch, timeoutMs = 15000 } = {}) {
   const settings = normalizeJevSettings(config);
-  if (!isJevConfigured(settings)) throw new Error("请填写有效的 HTTP(S) 服务地址；非本机/内网地址还需填写模型名称和 API Key。");
+  if (!isJevConfigured(settings)) {
+    throw new Error("请填写有效的 HTTP(S) 服务地址；非本机/内网/Tailscale 地址还需填写模型名称和 API Key。");
+  }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   const start = Date.now();
   try {
-    const response = await fetchImpl(settings.baseUrl, {
-      method: "POST",
-      headers: jevHeaders(settings),
-      redirect: "error",
-      signal: controller.signal,
-      body: JSON.stringify({
-        ...(settings.model ? { model: settings.model } : {}),
-        state: "PageLens connection test. The status is ready.",
-        questions: { ready: { type: "noul", instructions: "Does the state say the status is ready?" } },
-      }),
-    });
-    // Don't reflect arbitrary response bodies: they can contain echoed credentials.
-    if (!response.ok) throw new Error(`连接失败（HTTP ${response.status}），请检查地址、密钥和模型。`);
-    const data = await response.json();
-    const probability = data?.answers?.ready?.noul;
-    if (typeof probability !== "number" || !Number.isFinite(probability) || probability < 0 || probability > 1) {
-      throw new Error("服务未返回有效的 JEV 结构化判断，请检查接口地址。");
-    }
-    return { ms: Date.now() - start };
+    return await runJevSlot(async () => {
+      const response = await fetchImpl(settings.baseUrl, {
+        method: "POST",
+        headers: jevHeaders(settings),
+        redirect: "error",
+        signal: controller.signal,
+        body: JSON.stringify({
+          ...(settings.model ? { model: settings.model } : {}),
+          state: "PageLens connection test. The status is ready.",
+          questions: { ready: { type: "noul", instructions: "Does the state say the status is ready?" } },
+        }),
+      });
+      // Don't reflect arbitrary response bodies: they can contain echoed credentials.
+      if (!response.ok) throw new Error(`连接失败（HTTP ${response.status}），请检查地址、密钥和模型。`);
+      const data = await response.json();
+      if (!data || typeof data !== "object" || Array.isArray(data)) {
+        throw new Error("服务未返回有效的 JEV 结构化判断，请检查接口地址。");
+      }
+      if (hasErrorValue(data.error)) {
+        throw new Error("JEV 服务返回了结构化判断错误，请检查地址、密钥和模型。");
+      }
+      const ready = data.answers && typeof data.answers === "object" && !Array.isArray(data.answers)
+        ? data.answers.ready
+        : null;
+      if (ready && typeof ready === "object" && hasErrorValue(ready.error)) {
+        throw new Error("JEV 服务返回了结构化判断错误（ready），请检查模型名称和接口地址。");
+      }
+      if (findAnswerErrorKeys(data.answers).length) {
+        throw new Error("JEV 服务返回了结构化判断错误，请检查模型名称和接口地址。");
+      }
+      const probability = ready?.noul;
+      if (typeof probability !== "number" || !Number.isFinite(probability) || probability < 0 || probability > 1) {
+        throw new Error("服务未返回有效的 JEV 结构化判断，请检查接口地址。");
+      }
+      return { ms: Date.now() - start };
+    }, controller.signal);
   } catch (error) {
     if (controller.signal.aborted) throw new Error("连接超时，请检查服务后重试。");
     if (error instanceof TypeError) throw new Error("无法连接 JEV 服务，请检查网络和接口地址。");
@@ -81,28 +192,49 @@ export async function askJev(config, { state, questions }, { fetchImpl = fetch, 
   for (let attempt = 0; ; attempt += 1) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
+    let shouldRetry = false;
     try {
-      const response = await fetchImpl(settings.baseUrl, {
-        method: "POST",
-        headers: jevHeaders(settings),
-        redirect: "error",
-        signal: controller.signal,
-        body: JSON.stringify({ ...(settings.model ? { model: settings.model } : {}), state, questions }),
-      });
-      if (RETRY_STATUS.has(response.status) && attempt < retries) {
-        await new Promise((r) => setTimeout(r, 400 * 2 ** attempt));
-        continue;
+      const outcome = await runJevSlot(async () => {
+        const response = await fetchImpl(settings.baseUrl, {
+          method: "POST",
+          headers: jevHeaders(settings),
+          redirect: "error",
+          signal: controller.signal,
+          body: JSON.stringify({ ...(settings.model ? { model: settings.model } : {}), state, questions }),
+        });
+        if (RETRY_STATUS.has(response.status) && attempt < retries) {
+          return { retry: true };
+        }
+        if (!response.ok) throw new Error(`JEV 请求失败（HTTP ${response.status}）。`);
+        const data = await response.json();
+        if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error("JEV 返回了无效数据。");
+        if (hasErrorValue(data.error)) throw new Error("JEV 服务返回了错误，请检查模型名称、密钥和服务状态。");
+        if (!data.answers || typeof data.answers !== "object" || Array.isArray(data.answers)) {
+          throw new Error("JEV 返回了无效数据。");
+        }
+        const errorKeys = findAnswerErrorKeys(data.answers);
+        if (errorKeys.length) {
+          const knownKeys = errorKeys.filter((k) => questions && typeof questions === "object" && Object.hasOwn(questions, k));
+          const detail = knownKeys.length ? `（${knownKeys.join(", ")}）` : "";
+          throw new Error(`JEV 问题处理失败${detail}，请检查模型名称或请求参数。`);
+        }
+        return { retry: false, answers: data.answers };
+      }, controller.signal);
+      if (outcome.retry) {
+        shouldRetry = true;
+      } else {
+        return outcome.answers;
       }
-      if (!response.ok) throw new Error(`JEV 请求失败（HTTP ${response.status}）。`);
-      const data = await response.json();
-      if (!data?.answers || typeof data.answers !== "object") throw new Error("JEV 返回了无效数据。");
-      return data.answers;
     } catch (error) {
       if (controller.signal.aborted) throw new Error("JEV 请求超时。");
       if (error instanceof TypeError) throw new Error("无法连接 JEV 服务。");
+      if (error instanceof SyntaxError) throw new Error("JEV 返回了无效数据。");
       throw error;
     } finally {
       clearTimeout(timer);
+    }
+    if (shouldRetry) {
+      await new Promise((r) => setTimeout(r, 400 * 2 ** attempt));
     }
   }
 }

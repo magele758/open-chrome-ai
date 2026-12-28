@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createAgentTools } from "../lib/agent/tools.js";
 import { runJsInTab } from "../lib/chrome.js";
 import { runJs } from "../lib/agent/page-fns.js";
-import { askJev, isJevActive } from "../lib/jev.js";
+import { JEV_MAX_CONCURRENCY, askJev, isJevActive, isJevConfigured, testJevConnection } from "../lib/jev.js";
 import {
   buildJevRequest,
   formatSnapshot,
@@ -80,12 +80,68 @@ assert.throws(
   /不合法/,
   "target outside the offered set is rejected",
 );
+assert.throws(
+  () => interpretJevAnswers({ operation: { ...uniform(opIds, "CLICK"), error: "sk-choice-secret" } }, req.space),
+  (err) => /不合法/.test(err.message) && !/sk-choice-secret/.test(err.message),
+  "choice carrying an error field must be rejected without echoing the server payload",
+);
 
 const jev = { enabled: true, apiKey: "k", model: "jev-latest", baseUrl: "https://jev.example/v1" };
 assert.equal(isJevActive({ jev }), true);
 assert.equal(isJevActive({ jev: { ...jev, enabled: false } }), false);
 assert.equal(isJevActive({ jev: { ...jev, apiKey: "" } }), false);
 assert.equal(isJevActive({}), false);
+
+// Tailscale CGNAT (100.64.0.0/10) & *.ts.net allow self-hosted keyless connections; out-of-range & spoofed hosts do not.
+for (const baseUrl of [
+  "http://100.64.0.1:8023/v1/systemone",
+  "http://100.100.100.100:8023/v1/systemone",
+  "http://100.127.255.254:8023/v1/systemone",
+  "http://demo.ts.net/v1/systemone",
+  "https://box.tailnet.ts.net/v1/systemone",
+  "http://demo.ts.net./v1/systemone",
+  "http://[fd7a:115c:a1e0::1]:8023/v1/systemone",
+  "http://127.0.0.1:8023/v1/systemone",
+  "http://localhost:8023/v1/systemone",
+  "http://[::1]:8023/v1/systemone",
+  "http://192.168.1.20:8023/v1/systemone",
+  "http://172.16.0.5:8023/v1/systemone",
+  "http://10.0.0.5:8023/v1/systemone",
+  "http://box.local:8023/v1/systemone",
+]) {
+  assert.equal(isJevConfigured({ baseUrl, model: "mobius-1", apiKey: "" }), true, `keyless allowed: ${baseUrl}`);
+  assert.equal(isJevConfigured({ baseUrl, model: "", apiKey: "" }), true, `keyless+modelless allowed: ${baseUrl}`);
+}
+for (const baseUrl of [
+  "http://100.63.255.254:8023/v1/systemone",
+  "http://100.128.0.1:8023/v1/systemone",
+  "http://100.64.example.com/v1/systemone",
+  "http://10.example.com/v1/systemone",
+  "https://ts.net/v1/systemone",
+  "https://notts.net/v1/systemone",
+  "https://ts.net.example.com/v1/systemone",
+]) {
+  assert.equal(isJevConfigured({ baseUrl, model: "mobius-1", apiKey: "" }), false, `keyless rejected: ${baseUrl}`);
+  assert.equal(isJevConfigured({ baseUrl, model: "mobius-1", apiKey: "k" }), true, `with key allowed: ${baseUrl}`);
+}
+const tailscaleJev = { enabled: true, baseUrl: "http://100.64.0.1:8023/v1/systemone", model: "mobius-1", apiKey: "" };
+assert.equal(isJevActive({ jev: tailscaleJev }), true);
+
+let tailscaleHeaders;
+let tailscaleBody;
+await askJev(
+  tailscaleJev,
+  { state: { page: {} }, questions: { ready: { type: "noul" } } },
+  {
+    fetchImpl: async (_url, init) => {
+      tailscaleHeaders = init.headers;
+      tailscaleBody = JSON.parse(init.body);
+      return { ok: true, status: 200, json: async () => ({ answers: { ready: { noul: 0.9 } } }) };
+    },
+  },
+);
+assert.equal(tailscaleHeaders.Authorization, undefined, "no Authorization header when apiKey is empty");
+assert.equal(tailscaleBody.model, "mobius-1");
 
 let attempts = 0;
 const answers = await askJev(
@@ -105,6 +161,95 @@ await assert.rejects(
   askJev(jev, { state: {}, questions: {} }, { fetchImpl: async () => ({ ok: false, status: 401, text: async () => "sk-secret" }) }),
   (err) => /401/.test(err.message) && !/sk-secret/.test(err.message),
 );
+await assert.rejects(
+  askJev(
+    tailscaleJev,
+    { state: {}, questions: { operation: { type: "choice" } } },
+    { fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({ answers: { operation: { error: "sk-leaked-secret" } } }) }) },
+  ),
+  (err) => /operation/.test(err.message) && !/sk-leaked-secret/.test(err.message),
+  "per-question error on HTTP 200 must reject clearly without echoing response body",
+);
+await assert.rejects(
+  askJev(
+    tailscaleJev,
+    { state: {}, questions: { operation: { type: "choice" } } },
+    { fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({ error: { message: "sk-top-secret" } }) }) },
+  ),
+  (err) => /错误/.test(err.message) && !/sk-top-secret/.test(err.message),
+  "top-level error on HTTP 200 must reject clearly without echoing response body",
+);
+await assert.rejects(
+  askJev(
+    tailscaleJev,
+    { state: {}, questions: { operation: { type: "choice" } } },
+    { fetchImpl: async () => ({ ok: true, status: 200, json: async () => { throw new SyntaxError('Unexpected token s in "sk-raw-secret"'); } }) },
+  ),
+  (err) => /无效数据/.test(err.message) && !/sk-raw-secret/.test(err.message),
+  "invalid JSON error must not leak raw body snippets",
+);
+await assert.rejects(
+  askJev(tailscaleJev, { state: {}, questions: {} }, { fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({ answers: [] }) }) }),
+  /无效数据/,
+);
+
+// Concurrency limiter caps simultaneous in-flight JEV requests at JEV_MAX_CONCURRENCY (4) and releases slots on failure/timeout.
+assert.equal(JEV_MAX_CONCURRENCY, 4);
+{
+  let inFlight = 0;
+  let maxInFlight = 0;
+  let seq = 0;
+  const slowFetch = async () => {
+    const id = ++seq;
+    inFlight += 1;
+    maxInFlight = Math.max(maxInFlight, inFlight);
+    await new Promise((r) => setTimeout(r, 25));
+    inFlight -= 1;
+    if (id === 2) return { ok: false, status: 500 };
+    return { ok: true, status: 200, json: async () => ({ answers: { ready: { noul: 0.99 } } }) };
+  };
+  const settled = await Promise.allSettled([
+    askJev(tailscaleJev, { state: {}, questions: { ready: {} } }, { fetchImpl: slowFetch, retries: 0 }),
+    askJev(tailscaleJev, { state: {}, questions: { ready: {} } }, { fetchImpl: slowFetch, retries: 0 }),
+    testJevConnection(tailscaleJev, { fetchImpl: slowFetch }),
+    askJev(tailscaleJev, { state: {}, questions: { ready: {} } }, { fetchImpl: slowFetch, retries: 0 }),
+    askJev(tailscaleJev, { state: {}, questions: { ready: {} } }, { fetchImpl: slowFetch, retries: 0 }),
+    testJevConnection(tailscaleJev, { fetchImpl: slowFetch }),
+    askJev(tailscaleJev, { state: {}, questions: { ready: {} } }, { fetchImpl: slowFetch, retries: 0 }),
+  ]);
+  assert.equal(maxInFlight, JEV_MAX_CONCURRENCY, "in-flight requests must stay capped at 4");
+  assert.equal(inFlight, 0, "all slots released");
+  assert.equal(settled.filter((r) => r.status === "fulfilled").length, 6);
+  assert.equal(settled.filter((r) => r.status === "rejected").length, 1);
+
+  const blockers = [];
+  let queuedFetched = false;
+  const blockingFetch = () => new Promise((resolve) => {
+    blockers.push(() => resolve({ ok: true, status: 200, json: async () => ({ answers: { ready: { noul: 1 } } }) }));
+  });
+  const activeFour = Array.from({ length: JEV_MAX_CONCURRENCY }, () =>
+    askJev(tailscaleJev, { state: {}, questions: { ready: {} } }, { fetchImpl: blockingFetch, retries: 0 }),
+  );
+  await new Promise((r) => setTimeout(r, 5));
+  await assert.rejects(
+    askJev(tailscaleJev, { state: {}, questions: { ready: {} } }, {
+      timeoutMs: 15,
+      retries: 0,
+      fetchImpl: async () => {
+        queuedFetched = true;
+        return { ok: true, status: 200, json: async () => ({ answers: { ready: { noul: 1 } } }) };
+      },
+    }),
+    /超时/,
+  );
+  assert.equal(queuedFetched, false, "timed-out queued request must not fire fetch");
+  for (const release of blockers) release();
+  await Promise.all(activeFour);
+  const afterDrain = await askJev(tailscaleJev, { state: {}, questions: { ready: {} } }, {
+    fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({ answers: { ready: { noul: 0.88 } } }) }),
+  });
+  assert.equal(afterDrain.ready.noul, 0.88, "limiter remains healthy after queued timeout");
+}
 
 // ---- 工具接线 ----
 const calls = [];
@@ -126,6 +271,10 @@ for (const n of ["snapshot_controls", "act_element", "jev_next_action"]) assert.
 const plain = createAgentTools({ getTabId: () => 5, settings: { jev: { ...jev, enabled: false } } });
 assert.ok(!plain.some((t) => t.name === "snapshot_controls"), "Jev tools stay hidden until Jev is configured");
 assert.ok(plain.some((t) => t.name === "click"));
+const tailscaleTools = createAgentTools({ getTabId: () => 5, settings: { jev: tailscaleJev } });
+for (const n of ["snapshot_controls", "act_element", "jev_next_action"]) {
+  assert.ok(tailscaleTools.some((t) => t.name === n), `Tailscale keyless JEV exposes ${n}`);
+}
 
 scriptHandler = (opts) =>
   opts.func.name === "snapshotControls"
