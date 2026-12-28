@@ -260,9 +260,10 @@ export async function applyOptionalLocalSettings() {
     if (plLocalApplied === extra.rev) return null;
     const saved = await modifySettings((cur) => {
       const next = { ...cur };
-      if (extra.asr && typeof extra.asr === "object") next.asr = { ...cur.asr, ...extra.asr };
-      if (extra.tts && typeof extra.tts === "object") next.tts = { ...cur.tts, ...extra.tts };
-      if (extra.langfuse && typeof extra.langfuse === "object") next.langfuse = { ...cur.langfuse, ...extra.langfuse };
+      if (extra.asr && typeof extra.asr === "object" && !Array.isArray(extra.asr)) next.asr = { ...cur.asr, ...extra.asr };
+      if (extra.tts && typeof extra.tts === "object" && !Array.isArray(extra.tts)) next.tts = { ...cur.tts, ...extra.tts };
+      if (extra.langfuse && typeof extra.langfuse === "object" && !Array.isArray(extra.langfuse)) next.langfuse = { ...cur.langfuse, ...extra.langfuse };
+      if (extra.jev && typeof extra.jev === "object" && !Array.isArray(extra.jev)) next.jev = { ...cur.jev, ...extra.jev };
       return next;
     });
     await chrome.storage.local.set({ plLocalApplied: extra.rev });

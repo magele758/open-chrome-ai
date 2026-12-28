@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
-import { loadSettings, saveSettings, normalizeSettings, TTS_PRESETS } from '../lib/storage.js';
-import { normalizeJevSettings, testJevConnection } from '../lib/jev.js';
+import { applyOptionalLocalSettings, loadSettings, saveSettings, normalizeSettings, TTS_PRESETS } from '../lib/storage.js';
+import { isJevConfigured, normalizeJevSettings, testJevConnection } from '../lib/jev.js';
 
 // Use populated legacy settings, including disabled providers and optional fields.
 const legacy = {
@@ -71,8 +71,80 @@ await assert.rejects(testJevConnection({ ...jev, baseUrl: 'file:///tmp/test' }),
 await assert.rejects(testJevConnection({ ...jev, baseUrl: 'https://user:password@example.com' }), /请填写/);
 await assert.rejects(testJevConnection(jev, { fetchImpl: async () => ({ ok: false, status: 401 }) }), /HTTP 401/);
 await assert.rejects(testJevConnection(jev, { fetchImpl: async () => ({ ok: true, json: async () => ({ choices: [] }) }) }), /结构化判断/);
+await assert.rejects(
+  testJevConnection(jev, { fetchImpl: async () => ({ ok: true, json: async () => ({ answers: { ready: { error: 'sk-secret-body' } } }) }) }),
+  (err) => /结构化判断/.test(err.message) && /ready/.test(err.message) && !/sk-secret-body/.test(err.message),
+);
+await assert.rejects(
+  testJevConnection(jev, { fetchImpl: async () => ({ ok: true, json: async () => ({ error: 'sk-secret-body' }) }) }),
+  (err) => /结构化判断/.test(err.message) && !/sk-secret-body/.test(err.message),
+);
 await assert.rejects(testJevConnection(jev, { fetchImpl: async () => { throw new TypeError('network'); } }), /无法连接/);
 await assert.rejects(testJevConnection(jev, { timeoutMs: 5, fetchImpl: async (_, { signal }) => new Promise((_, reject) => signal.addEventListener('abort', () => reject(new Error('aborted')))) }), /超时/);
+
+// Tailscale CGNAT (100.64.0.0/10) & *.ts.net work without API key; out-of-range IPs still require API key.
+for (const baseUrl of [
+  'http://100.64.0.1:8023/v1/systemone',
+  'http://100.100.100.100:8023/v1/systemone',
+  'http://100.127.255.254:8023/v1/systemone',
+  'http://demo.ts.net/v1/systemone',
+]) {
+  let tsReq;
+  await testJevConnection({ enabled: true, baseUrl, model: 'mobius-1', apiKey: '' }, {
+    fetchImpl: async (url, options) => {
+      tsReq = { url, options };
+      return { ok: true, json: async () => ({ answers: { ready: { noul: 0.99 } } }) };
+    },
+  });
+  assert.equal(tsReq.url, baseUrl);
+  assert.equal(tsReq.options.headers.Authorization, undefined);
+  assert.equal(JSON.parse(tsReq.options.body).model, 'mobius-1');
+}
+for (const outside of ['http://100.63.255.254:8023/v1/systemone', 'http://100.128.0.1:8023/v1/systemone']) {
+  await assert.rejects(
+    testJevConnection({ enabled: true, baseUrl: outside, model: 'mobius-1', apiKey: '' }, {
+      fetchImpl: () => { throw Error('must not fetch'); },
+    }),
+    /请填写/,
+  );
+}
+
+// applyOptionalLocalSettings merges jev alongside asr/tts/langfuse and honors rev idempotency.
+{
+  const prevRuntime = globalThis.chrome.runtime;
+  const prevFetch = globalThis.fetch;
+  const overlay = {
+    rev: 4,
+    asr: { preset: 'v1-transcribe', baseUrl: 'http://100.64.0.2:8002', language: 'zh' },
+    tts: { preset: 'index-tts-v1', baseUrl: 'http://100.64.0.1:8022/v1', model: 'IndexTTS-2.5' },
+    jev: { enabled: true, baseUrl: 'http://100.64.0.1:8023/v1/systemone', model: 'mobius-1', apiKey: '' },
+  };
+  globalThis.chrome.runtime = { getURL: (p) => `chrome-extension://test/${p}` };
+  globalThis.fetch = async () => ({ ok: true, json: async () => structuredClone(overlay) });
+  try {
+    const applied = await applyOptionalLocalSettings();
+    assert.ok(applied, 'new rev should apply overlay');
+    assert.equal(stored.plLocalApplied, 4);
+    assert.equal(applied.jev.enabled, true);
+    assert.equal(applied.jev.baseUrl, 'http://100.64.0.1:8023/v1/systemone');
+    assert.equal(applied.jev.model, 'mobius-1');
+    assert.equal(applied.jev.apiKey, '');
+    assert.deepEqual(applied.jev.futurePolicy, { untouched: true }, 'existing unknown jev fields survive overlay');
+    assert.equal(isJevConfigured(applied.jev), true);
+    assert.equal(applied.asr.baseUrl, 'http://100.64.0.2:8002');
+    assert.equal(applied.tts.baseUrl, 'http://100.64.0.1:8022/v1');
+
+    // User manually disables JEV afterwards; re-running overlay at same rev must not overwrite.
+    const disabled = await loadSettings();
+    disabled.jev.enabled = false;
+    await saveSettings(disabled);
+    assert.equal(await applyOptionalLocalSettings(), null, 'same rev is a no-op');
+    assert.equal((await loadSettings()).jev.enabled, false, 'manual toggle off is preserved');
+  } finally {
+    globalThis.chrome.runtime = prevRuntime;
+    globalThis.fetch = prevFetch;
+  }
+}
 
 const legacyTtsKeys = ['model', 'voice', 'speed', 'apiKey', 'consent', 'textNormalization', 'concurrency'];
 for (const extra of legacyTtsKeys) {
