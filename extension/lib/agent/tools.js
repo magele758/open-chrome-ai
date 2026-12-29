@@ -2524,9 +2524,14 @@ export function createAgentTools(ctx) {
       return { url: "", readable: true };
     }
   };
+  const requiresBatchPolicy = typeof ctx.getBatchEgressPolicy === "function";
   const checkUrlAllowed = (url, label = "目标页面", { requireUrl = false } = {}) => {
-    const policy = typeof ctx.getEgressPolicy === "function" ? ctx.getEgressPolicy() : null;
-    if (!policy) return null;
+    const policy = requiresBatchPolicy ? ctx.getBatchEgressPolicy() : ctx.getEgressPolicy?.();
+    if (!policy) {
+      return requiresBatchPolicy
+        ? { allow: false, needsConfirmation: true, reason: "无法读取批次的出站授权策略。" }
+        : null;
+    }
     if (!url) {
       if (!requireUrl) return null;
       return {
@@ -2546,7 +2551,7 @@ export function createAgentTools(ctx) {
   };
   const checkPageSafety = async ({ op, tabId }) => {
     const { url: targetUrl, readable } = await readTabUrl(tabId);
-    const egressBlock = checkUrlAllowed(targetUrl, "目标页面", { requireUrl: readable });
+    const egressBlock = checkUrlAllowed(targetUrl, "目标页面", { requireUrl: readable || requiresBatchPolicy });
     if (egressBlock) return egressBlock;
     const mappedTool = BATCH_OP_TO_TOOL[op] || op;
     const hit = matchIrreversible(mappedTool, {}, ctx.settings || {}, { targetUrl });
@@ -2562,6 +2567,7 @@ export function createAgentTools(ctx) {
     tabId,
     frameId = 0,
     frameUrl = "",
+    documentUrl = "",
     inFrame = false,
     unknownFrame = false,
     unverifiedTarget = false,
@@ -2569,8 +2575,11 @@ export function createAgentTools(ctx) {
     editable,
   }) => {
     const { url: targetUrl, readable } = await readTabUrl(tabId);
-    const topEgressBlock = checkUrlAllowed(targetUrl, "目标页面", { requireUrl: readable });
+    const topEgressBlock = checkUrlAllowed(targetUrl, "目标页面", { requireUrl: readable || requiresBatchPolicy });
     if (topEgressBlock) return topEgressBlock;
+    if (documentUrl && documentUrl !== targetUrl) {
+      return { allow: false, needsConfirmation: true, reason: "探测后目标页面地址已变化，需要人工确认。" };
+    }
     const needsFrameCheck = inFrame || frameId > 0 || Boolean(frameUrl);
     const frameLabel = frameId > 0 ? `子帧(${frameId})页面` : "目标子帧页面";
     if (needsFrameCheck && frameUrl) {
@@ -2650,7 +2659,8 @@ export function createAgentTools(ctx) {
   tools.push(...createSavedTabGroupTools({ ...ctx, isHelperEnabled: isSavedGroupsHelperEnabled }));
   tools.push(...createCookieTools(ctx));
   tools.push(...createSettingsTools(ctx));
-  const guarded = withDialogGuard(tools, { cdp, resolveTabId: resolveForGuard, enabled: cdpEnabled });
+  const dialogGuard = { cdp, resolveTabId: resolveForGuard, enabled: cdpEnabled };
+  const guarded = withDialogGuard(tools, { ...dialogGuard, include: (name) => name !== "input_batch" });
   const gated = tabGate.wrapTools(guarded, {
     getWindowId: async (args) => {
       try {
@@ -2665,10 +2675,12 @@ export function createAgentTools(ctx) {
     getAbortSignal: () => ctx.getAbortSignal?.(),
     onWaitState: ctx.onTabWaitState,
   });
+  // Let the model see the dialog while the inner batch still owns its tab lock.
+  const ready = withDialogGuard(gated, { ...dialogGuard, include: (name) => name === "input_batch" });
   if (ctx.enableSkills === false || ctx.settings?.skillsEnabled === false) {
-    return gated.filter((t) => t.name !== "load_skill");
+    return ready.filter((t) => t.name !== "load_skill");
   }
-  return gated;
+  return ready;
 
   function createJevTools() {
     const sleep = (ms) => new Promise((r) => setTimeout(r, ms));

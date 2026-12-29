@@ -7,7 +7,7 @@ import { dragMoveDelays, dragMoveEvents, keyEvents, mouseClickEvents } from "../
 import { inject, injectFrames, toToolText } from "../chrome.js";
 import { requireOptionalFeature } from "../optional-permissions.js";
 import { checkStates } from "./page-fns.js";
-import { iframeRect, inspectActiveTarget, inspectPointTarget, locateElement } from "./page-snapshot.js";
+import { iframeRect, inspectActiveTarget, inspectPointTarget, isChildFrameAt, locateElement } from "./page-snapshot.js";
 
 const MAX_SHOT_HEIGHT = 16000;
 const MAX_BATCH_STEPS = 60;
@@ -45,6 +45,13 @@ const CDP_INPUT_TOOLS = new Set([
   "input_batch",
   "upload_file",
 ]);
+
+class BatchSafetyStop extends Error {
+  constructor(safety) {
+    super(safety.reason);
+    this.needsConfirmation = safety.needsConfirmation ?? true;
+  }
+}
 
 function isDebuggerBusy(err) {
   return err?.code === "DEBUGGER_BUSY" || /already attached|已被 DevTools 或其他调试器占用|Another debugger is already attached/i.test(err?.message || "");
@@ -87,7 +94,7 @@ export function readFocusedField(spec) {
   while (el?.shadowRoot?.activeElement) {
     el = el.shadowRoot.activeElement;
   }
-  if (!el || el === document.body || el === document.documentElement) {
+  if ((o.requireDocumentFocus && !document.hasFocus()) || !el || el === document.body || el === document.documentElement) {
     return { focused: false, valueLength: 0, textLength: 0, matchesTarget: false, valueMatches: false };
   }
   const hasValue = "value" in el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT");
@@ -266,10 +273,10 @@ export function dialogNote(dialog) {
 }
 
 /** 给会触发页面行为的工具加上对话框保护：alert/confirm 会卡住注入的脚本，这里抢先返回。 */
-export function withDialogGuard(tools, { cdp, resolveTabId, enabled, eagerAttach = false }) {
+export function withDialogGuard(tools, { cdp, resolveTabId, enabled, eagerAttach = false, include = () => true }) {
   if (!enabled) return tools;
   return tools.map((tool) => {
-    if (!DIALOG_GUARDED.has(tool.name)) return tool;
+    if (!DIALOG_GUARDED.has(tool.name) || !include(tool.name)) return tool;
     const cdpTool = CDP_INPUT_TOOLS.has(tool.name);
     return {
       ...tool,
@@ -285,6 +292,7 @@ export function withDialogGuard(tools, { cdp, resolveTabId, enabled, eagerAttach
         const explicit = tool.name !== "input_batch" && (eagerAttach || args?.expectDialog === true || multiStep);
         // 普通 DOM 工具不再预先 ensure。只有可信输入、多步快循环、会话已经挂着，或调用方点名要听弹窗时才监听。
         if (!cdpTool && !attached && !explicit) return tool.execute(args, runtime);
+        if (tool.name === "input_batch") args = { ...args, tabId };
         const existing = cdp.pendingDialog?.(tabId);
         if (existing) return dialogNote(existing);
         let dialogLease = null;
@@ -370,130 +378,80 @@ export async function cdpScreenshot(cdp, tabId, { fullPage = false, selector = "
 export function createCdpTools(ctx, { cdp, resolveTabId, getRefItem, captureGridShot, checkStepSafety, checkPageSafety }) {
   const webNavigation = () => globalThis.chrome?.webNavigation;
 
-  async function resolveSubframeTarget(tabId, hit) {
-    if (hit?.nested) {
-      return { frameId: -1, inFrame: true, unknownFrame: true, frameUrl: String(hit.frameSrc || "") };
+  async function resolveSubframeTarget(tabId, parentId, hit, parentUrl) {
+    if (!Number.isInteger(hit.frameIndex) || hit.frameIndex < 0) return null;
+    const denied = await requireOptionalFeature("webNavigation");
+    if (denied) return null;
+    const frames = await webNavigation()?.getAllFrames?.({ tabId });
+    const children = (frames || []).filter((info) => info.parentFrameId === parentId && info.frameId > 0);
+    // Prefer the declared source for lookup order only. Redirects and duplicate src values are valid.
+    children.sort((a, b) => Number(b.url === hit.frameSrc) - Number(a.url === hit.frameSrc));
+    for (const { frameId, url } of children) {
+      const identity = await inject(tabId, isChildFrameAt, [hit.frameIndex], { frameId }).catch(() => null);
+      if (!identity || identity.url !== url) continue;
+      const inherited = url === "about:blank" || url === "about:srcdoc";
+      const inheritsParentOrigin = inherited && parentUrl && new URL(parentUrl).origin === identity.origin;
+      return { frameId, documentUrl: url, frameUrl: inheritsParentOrigin ? parentUrl : url };
     }
-    const frameSrc = String(hit?.frameSrc || "");
-    try {
-      const denied = await requireOptionalFeature("webNavigation");
-      if (denied) return { frameId: -1, inFrame: true, unknownFrame: true, frameUrl: frameSrc };
-      const allFrames = await webNavigation()?.getAllFrames?.({ tabId });
-      if (!Array.isArray(allFrames) || !frameSrc) {
-        return { frameId: -1, inFrame: true, unknownFrame: true, frameUrl: frameSrc };
-      }
-      const matches = allFrames.filter(
-        (info) => info && info.parentFrameId === 0 && info.frameId > 0 && String(info.url || "") === frameSrc,
-      );
-      if (matches.length !== 1) {
-        return { frameId: -1, inFrame: true, unknownFrame: true, frameUrl: frameSrc };
-      }
-      const info = matches[0];
-      return {
-        frameId: info.frameId,
-        inFrame: true,
-        unknownFrame: false,
-        frameUrl: String(info.url || ""),
-        localX: hit.localX,
-        localY: hit.localY,
-      };
-    } catch {
-      return { frameId: -1, inFrame: true, unknownFrame: true, frameUrl: frameSrc };
-    }
+    return null;
   }
 
-  async function inspectTargetSafety(tabId, probeFn, argsFor, { op, step, defaultMatch, skipWhenUnfocused = false }) {
+  async function inspectTargetSafety(tabId, probeFn, args, { op, step, defaultMatch }) {
     let frameId = 0;
     let frameUrl = "";
-    let inFrame = false;
-    let curArgs = argsFor(null);
-    for (let depth = 0; depth < 3; depth += 1) {
-      let hit;
-      try {
-        hit = await inject(tabId, probeFn, curArgs, { frameId });
-      } catch (err) {
-        return checkStepSafety({
-          op,
-          step,
-          match: defaultMatch,
-          tabId,
-          frameId,
-          ...(inFrame ? { inFrame: true, frameUrl, unknownFrame: true } : { unverifiedTarget: true }),
-          probeError: err?.message || String(err),
-        });
-      }
-      const validProbe =
-        hit && typeof hit === "object" && (typeof hit.found === "boolean" || typeof hit.focused === "boolean");
-      if (!validProbe) {
-        if (inFrame) {
-          return checkStepSafety({
-            op,
-            step,
-            match: defaultMatch,
-            tabId,
-            frameId,
-            inFrame: true,
-            frameUrl,
-            unknownFrame: true,
-            probeError: "无法读取子帧内的目标控件",
-          });
-        }
-        return { allow: true };
-      }
-      if (hit.isFrame) {
-        const sub = inFrame
-          ? { frameId: -1, inFrame: true, unknownFrame: true, frameUrl: String(hit.frameSrc || "") }
-          : await resolveSubframeTarget(tabId, hit);
-        const frameSafety = await checkStepSafety({
-          op,
-          step,
-          match: hit.match || defaultMatch,
-          tabId,
-          frameId: sub.frameId,
-          frameUrl: sub.frameUrl,
-          inFrame: true,
-          unknownFrame: sub.unknownFrame,
-        });
-        if (frameSafety?.allow === false) return frameSafety;
-        if (sub.unknownFrame) {
-          return {
-            allow: false,
-            needsConfirmation: true,
-            reason: "无法确认操作目标所在子帧的页面地址或控件，需要人工确认。",
-          };
-        }
-        frameId = sub.frameId;
-        frameUrl = sub.frameUrl;
-        inFrame = true;
-        curArgs = argsFor(sub);
-        continue;
-      }
-      if (skipWhenUnfocused && hit.focused === false && !hit.inFrame && !inFrame) {
-        return { allow: true };
-      }
-      const effectiveInFrame = Boolean(inFrame || hit.inFrame);
-      const effectiveFrameUrl = String(hit.frameUrl || frameUrl || "");
-      return checkStepSafety({
-        op,
-        step,
-        match: hit.match || defaultMatch,
-        tabId,
-        frameId,
-        ...(effectiveInFrame ? { inFrame: true, frameUrl: effectiveFrameUrl } : {}),
-        ...(typeof hit.editable === "boolean" ? { editable: hit.editable } : {}),
-      });
-    }
-    return checkStepSafety({
+    let documentUrl = "";
+    const payload = () => ({
       op,
       step,
       match: defaultMatch,
       tabId,
       frameId,
-      inFrame: true,
-      frameUrl,
-      unknownFrame: true,
-      probeError: "嵌套子帧过深",
+      ...(frameId > 0 ? { inFrame: true, frameUrl } : {}),
     });
+    const unverified = (probeError) => checkStepSafety({
+      ...payload(),
+      ...(frameId > 0 ? { unknownFrame: true } : { unverifiedTarget: true }),
+      probeError,
+    });
+    for (let depth = 0; depth < 6; depth += 1) {
+      let hit;
+      try {
+        hit = await inject(tabId, probeFn, args, { frameId });
+      } catch (err) {
+        return unverified(err?.message || String(err));
+      }
+      const validProbe = hit?.found === true || typeof hit?.focused === "boolean";
+      if (!validProbe || (frameId > 0 && hit.documentUrl !== documentUrl)) {
+        return unverified(hit?.error || "未命中可验证的操作目标");
+      }
+      if (!hit.isFrame) {
+        return checkStepSafety({
+          ...payload(),
+          match: hit.match || defaultMatch,
+          documentUrl: frameId === 0 ? hit.documentUrl : "",
+          editable: hit.editable,
+        });
+      }
+      let sub;
+      try {
+        sub = await resolveSubframeTarget(tabId, frameId, hit, frameUrl || hit.documentUrl);
+      } catch {
+        // The navigation tree or the parent document can change during lookup.
+      }
+      if (!sub) {
+        return checkStepSafety({
+          ...payload(),
+          inFrame: true,
+          unknownFrame: true,
+          probeError: "无法确认命中的子帧",
+        });
+      }
+      ({ frameId, frameUrl, documentUrl } = sub);
+      const safety = await checkStepSafety(payload());
+      if (safety?.allow === false) return safety;
+      if (probeFn === inspectPointTarget) args = [{ x: hit.localX, y: hit.localY }];
+    }
+    return unverified("嵌套子帧过深");
   }
 
   async function frameOffset(tabId, frameId) {
@@ -679,9 +637,9 @@ export function createCdpTools(ctx, { cdp, resolveTabId, getRefItem, captureGrid
     }
   }
 
-  async function readPreFocus(tabId, point) {
+  async function readPreFocus(tabId, point, { requireDocumentFocus = false } = {}) {
     try {
-      const read = await inject(tabId, readFocusedField, [{ ...(point.verifyTarget || {}) }], { frameId: point.frameId || 0 });
+      const read = await inject(tabId, readFocusedField, [{ ...point.verifyTarget, requireDocumentFocus }], { frameId: point.frameId || 0 });
       if (read && typeof read.focused === "boolean") return read;
     } catch {
       /* 极简环境无回读时不阻断 */
@@ -736,27 +694,38 @@ export function createCdpTools(ctx, { cdp, resolveTabId, getRefItem, captureGrid
         if (typeof cdp.sendIfAttached === "function") await cdp.sendIfAttached(tabId, method, params);
         else await cdp.send(tabId, method, params);
       };
-      const dispatch = async (method, events, delays) => {
+      const batchMouse = async (events, delays) => {
+        const method = "Input.dispatchMouseEvent";
         let release;
         try {
           for (const [i, event] of events.entries()) {
             if (delays?.[i]) await sleepUntilAborted(delays[i], signal);
             assertActive();
             if (event.type === "mousePressed") release = { ...event, type: "mouseReleased", buttons: 0 };
-            if (event.type === "keyDown" || event.type === "rawKeyDown") release = events[i + 1];
             await send(method, event);
             if (event.type === "mouseMoved" && release) release = { ...release, x: event.x, y: event.y };
-            if (event.type === "mouseReleased" || event.type === "keyUp") release = null;
+            if (event.type === "mouseReleased") release = null;
             assertActive();
           }
         } finally {
           if (release) await cleanupSend(tabId, method, release);
         }
       };
-      const batchMouse = (events, delays) => dispatch("Input.dispatchMouseEvent", events, delays);
-      const batchKeys = (events) => dispatch("Input.dispatchKeyEvent", events);
+      const batchKeys = async (events, authorize) => {
+        for (const event of events) {
+          // Key-up handlers can act on a different element after a focus-changing key-down.
+          await authorize();
+          assertActive();
+          await send("Input.dispatchKeyEvent", event);
+          assertActive();
+        }
+      };
       const batchClick = (point, opts) => batchMouse(mouseClickEvents(point.x, point.y, opts));
       const justCoordinates = ({ x, y }) => ({ x, y });
+      const assertAllowed = (safety) => {
+        assertActive();
+        if (safety?.allow === false) throw new BatchSafetyStop(safety);
+      };
 
       return toToolText(await withInputScope(tabId, { pageEvents: true, emulateFocus: true, signal }, async () => {
         for (const [i, { step, hasTarget, keyInput, ms }] of plan.entries()) {
@@ -767,12 +736,7 @@ export function createCdpTools(ctx, { cdp, resolveTabId, getRefItem, captureGrid
           assertActive();
 
           if (op !== "wait" && checkPageSafety) {
-            assertActive();
-            const pageSafety = await checkPageSafety({ op, step, tabId });
-            assertActive();
-            if (pageSafety?.allow === false) {
-              return { ok: false, stopReason: "safety_brake", needsConfirmation: pageSafety.needsConfirmation ?? true, safetyReason: pageSafety.reason, ...progress() };
-            }
+            assertAllowed(await checkPageSafety({ op, step, tabId }));
           }
 
           const needsPoint = hasTarget || op === "click" || op === "hover";
@@ -787,19 +751,6 @@ export function createCdpTools(ctx, { cdp, resolveTabId, getRefItem, captureGrid
             points[0] = await resolvePoint(tabId, step.from, { noScroll: true });
           }
           if (checkStepSafety) {
-            if (targets.length === 0 && (op === "keys" || op === "type")) {
-              assertActive();
-              const activeSafety = await inspectTargetSafety(tabId, inspectActiveTarget, () => [], {
-                op,
-                step,
-                defaultMatch: "焦点",
-                skipWhenUnfocused: true,
-              });
-              assertActive();
-              if (activeSafety?.allow === false) {
-                return { ok: false, stopReason: "safety_brake", needsConfirmation: activeSafety.needsConfirmation ?? true, safetyReason: activeSafety.reason, ...progress() };
-              }
-            }
             for (const [targetIndex, target] of targets.entries()) {
               assertActive();
               const pt = points[targetIndex];
@@ -808,7 +759,7 @@ export function createCdpTools(ctx, { cdp, resolveTabId, getRefItem, captureGrid
                 safety = await inspectTargetSafety(
                   tabId,
                   inspectPointTarget,
-                  (sub) => [{ x: sub ? sub.localX : pt.x, y: sub ? sub.localY : pt.y }],
+                  [{ x: pt.x, y: pt.y }],
                   { op, step, defaultMatch: pt.match },
                 );
               } else {
@@ -822,10 +773,7 @@ export function createCdpTools(ctx, { cdp, resolveTabId, getRefItem, captureGrid
                 };
                 safety = await checkStepSafety(safetyPayload);
               }
-              assertActive();
-              if (safety?.allow === false) {
-                return { ok: false, stopReason: "safety_brake", needsConfirmation: safety.needsConfirmation ?? true, safetyReason: safety.reason, ...progress() };
-              }
+              assertAllowed(safety);
             }
           }
 
@@ -854,43 +802,35 @@ export function createCdpTools(ctx, { cdp, resolveTabId, getRefItem, captureGrid
                   throw new Error("目标不是可输入控件，未点击或写入文字。");
                 }
                 await batchClick(point);
-                if (checkPageSafety) {
-                  assertActive();
-                  const postClickSafety = await checkPageSafety({ op, step, tabId });
-                  assertActive();
-                  if (postClickSafety?.allow === false) {
-                    return { ok: false, stopReason: "safety_brake", needsConfirmation: postClickSafety.needsConfirmation ?? true, safetyReason: postClickSafety.reason, ...progress() };
-                  }
-                }
-                if (isPurePoint(step) && checkStepSafety) {
-                  assertActive();
-                  const postClickActive = await inspectTargetSafety(tabId, inspectActiveTarget, () => [], {
+              }
+              const authorizeReceiver = async () => {
+                assertActive();
+                if (checkPageSafety) assertAllowed(await checkPageSafety({ op, step, tabId }));
+                if (checkStepSafety) {
+                  assertAllowed(await inspectTargetSafety(tabId, inspectActiveTarget, [], {
                     op,
                     step,
                     defaultMatch: "焦点",
-                    skipWhenUnfocused: true,
-                  });
-                  assertActive();
-                  if (postClickActive?.allow === false) {
-                    return { ok: false, stopReason: "safety_brake", needsConfirmation: postClickActive.needsConfirmation ?? true, safetyReason: postClickActive.reason, ...progress() };
+                  }));
+                }
+                if (point && !isPurePoint(step)) {
+                  const preFocus = await readPreFocus(tabId, point, { requireDocumentFocus: true });
+                  if (preFocus?.matchesTarget !== true) {
+                    throw new Error("当前焦点不在目标控件上，未继续发送按键或写入文字。");
                   }
                 }
-                if (!isPurePoint(step)) {
-                  assertActive();
-                  const preFocus = await readPreFocus(tabId, point);
-                  if (preFocus?.focused === false || preFocus?.matchesTarget === false) {
-                    throw new Error("当前焦点不在目标控件上，未发送按键或写入文字。");
-                  }
-                }
-              }
+                assertActive();
+              };
               if (op === "keys") {
-                await batchKeys(keyInput);
+                await batchKeys(keyInput, authorizeReceiver);
                 result.keyCount = keyInput.length / 2;
               } else {
-                if (step.clear) await batchKeys(["Mod+A", "Delete"].flatMap((combo) => keyEvents(combo)));
-                assertActive();
+                if (step.clear) {
+                  await batchKeys(["Mod+A", "Delete"].flatMap((combo) => keyEvents(combo)), authorizeReceiver);
+                }
+                await authorizeReceiver();
                 await send("Input.insertText", { text: step.value });
-                if (step.submit) await batchKeys(keyEvents("Enter"));
+                if (step.submit) await batchKeys(keyEvents("Enter"), authorizeReceiver);
                 result.length = step.value.length;
               }
               break;
@@ -911,11 +851,7 @@ export function createCdpTools(ctx, { cdp, resolveTabId, getRefItem, captureGrid
           await sleepUntilAborted(220, signal);
           assertActive();
           if (checkPageSafety) {
-            const shotSafety = await checkPageSafety({ op: "screenshot", step: null, tabId });
-            assertActive();
-            if (shotSafety?.allow === false) {
-              return { ok: false, stopReason: "safety_brake", needsConfirmation: shotSafety.needsConfirmation ?? true, safetyReason: shotSafety.reason, ...progress() };
-            }
+            assertAllowed(await checkPageSafety({ op: "screenshot", step: null, tabId }));
           }
           grid = await captureGridShot(
             tabId,
@@ -931,6 +867,11 @@ export function createCdpTools(ctx, { cdp, resolveTabId, getRefItem, captureGrid
       }));
     } catch (err) {
       if (signal?.aborted) return toToolText({ ok: false, aborted: true, ...progress() });
+      if (err instanceof BatchSafetyStop) {
+        return toToolText({
+          ok: false, stopReason: "safety_brake", needsConfirmation: err.needsConfirmation, safetyReason: err.message, ...progress(),
+        });
+      }
       if (isDebuggerBusy(err)) throw err;
       return toToolText({ ok: false, error: err?.message || String(err), ...progress(), ...(failedStep ? { failedStep } : {}) });
     } finally {

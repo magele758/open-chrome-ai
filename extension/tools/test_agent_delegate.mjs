@@ -84,6 +84,28 @@ function makeManager({ script = [], storage = memoryTaskStorage(), approvals = c
 const ran = (log, name) => log.some(([n]) => n === name);
 const toolMessages = (seen) => seen.flatMap((s) => s.messages.filter((m) => m.role === "tool").map((m) => String(m.content)));
 
+// The background tool factory receives the same egress inputs as the delegate interceptor.
+{
+  let destinations;
+  const manager = createDelegateManager({
+    storage: memoryTaskStorage(),
+    loadSettings: async () => ({}),
+    createRun: async ({ getBatchEgressPolicy }) => {
+      destinations = ["https://source.example", "https://embed.example", "https://token.example", "https://denied.example"]
+        .map((url) => getBatchEgressPolicy().isAllowed(url));
+      return { tools: [], model: scriptedModel([], []) };
+    },
+  });
+  const task = await manager.start({
+    prompt: "编辑画布",
+    sourceUrl: "https://source.example/board",
+    capsule: { actions: ["input"], origins: ["embed.example"] },
+    session: { egress: ["https://token.example"] },
+  });
+  await manager.wait(task.id);
+  assert.deepEqual(destinations, [true, true, true, false]);
+}
+
 // Retry a panel tool call (e.g. a restored checkpoint) without starting another worker.
 {
   const { manager, seen } = makeManager();

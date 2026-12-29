@@ -690,7 +690,7 @@ const canvasType = { op: "type", value: "白板内容" };
   assert.deepEqual(screenshots[0].options, { region, gridStep: 50 });
   assert.equal(screenshots[0].lastInput.params.type, "keyUp", "capture sees the completed final input");
   assert.deepEqual(result.grid, grid);
-  assert.ok(checked.length >= 4 && checked.every((c) => c.match === "canvas"), "coordinate targets are still probed for safety checks");
+  assert.ok(checked.filter((c) => c.match === "canvas").length === 4, "coordinate targets are still probed for safety checks");
 }
 
 for (const source of ["context", "runtime"]) {
@@ -727,9 +727,12 @@ for (const source of ["context", "runtime"]) {
 {
   const checked = [];
   const blockedStep = { op: "click", selector: "#publish" };
-  scriptHandler = (opts) => [{ result: opts.func.name === "locateElement" ? located() : null }];
+  scriptHandler = (opts) => [{
+    result: opts.func.name === "locateElement" ? located() : { found: true, match: "canvas" },
+  }];
   const batch = createBatchHarness({
     checkStepSafety: async (target) => {
+      if (target.match === "canvas") return { allow: true };
       checked.push(target);
       return { allow: false, reason: "需要检查发布操作" };
     },
@@ -757,7 +760,7 @@ for (const matchesTarget of [false, true]) {
   scriptHandler = (opts) => [{
     result: opts.func.name === "readFocusedField"
       ? { focused: true, matchesTarget, valueMatches: false }
-      : located(),
+      : opts.func.name === "inspectActiveTarget" ? { focused: true, match: "input" } : located(),
   }];
   const batch = createBatchHarness({ checkStepSafety: async () => ({ allow: true }) });
   const result = JSON.parse(await batch.inputBatch.execute({

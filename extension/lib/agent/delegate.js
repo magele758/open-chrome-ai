@@ -15,7 +15,7 @@ import { resolveModelContext } from "../model-context.js";
 import { withWindowTask } from "../window-scope.js";
 import { createKernelAgentLoop } from "./loop-kernel.js";
 import { authorizeLibraryOverwrite, libraryFileExists } from "../library.js";
-import { urlCarriesPayload } from "./egress.js";
+import { buildEgressPolicy, urlCarriesPayload } from "./egress.js";
 import { resolveHitlTargetUrl, resolveHitlTargetUrls } from "./tools.js";
 import { describeCapsule, extractCapsule, hostMatchesDomain, normalizeCapsule, normalizeDomain } from "./trust/capsule.js";
 import { CONFIRMATION_REQUIRED, NEEDS_WIDER_AUTHORIZATION, decideToolCall, formatTrustDenial } from "./trust/decide.js";
@@ -485,7 +485,17 @@ export function createDelegateManager({
     }
     try {
       const settings = await loadSettings();
-      const run = await createRun({ task, settings, signal });
+      const run = await createRun({
+        task,
+        settings,
+        signal,
+        getBatchEgressPolicy: () => buildEgressPolicy({
+          capsule: task.capsule,
+          sourceUrl: task.sourceUrl,
+          tokenEgress: Array.isArray(session?.egress) ? session.egress : [],
+          taint: taintLevel(taint),
+        }),
+      });
       if (signal.aborted || task.status !== TASK_STATUS.RUNNING) {
         await cleanupRun(run.cleanup);
         await finish(task, TASK_STATUS.CANCELLED, { endReason: "abort" });

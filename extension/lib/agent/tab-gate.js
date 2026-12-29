@@ -44,7 +44,7 @@ const EXCLUSIVE_TAB_TOOLS = new Set([
 ]);
 
 /** 原子批次工具不能与同会话的其他标签操作交错重入。 */
-const NON_REENTRANT_TAB_TOOLS = new Set(["input_batch"]);
+const NON_REENTRANT_TAB_TOOLS = new Set(["input_batch", "handle_dialog"]);
 
 /** Listed with the shared tools even though trust marks cookie reads as privileged. */
 const SHARED_TAB_TOOLS = new Set(["get_cookies"]);
@@ -478,7 +478,8 @@ export function createTabGate({
     }
     if (mode.tabMode !== "none" && presentId(request.tabId)) {
       stages.push({
-        name: tabLockKey(request.tabId),
+        // A pending dialog can block a CDP command while input_batch holds the tab.
+        name: request.toolName === "handle_dialog" ? `${tabLockKey(request.tabId)}-dialog` : tabLockKey(request.tabId),
         mode: mode.tabMode,
         kind: "tab",
         reentrant: !NON_REENTRANT_TAB_TOOLS.has(request.toolName),

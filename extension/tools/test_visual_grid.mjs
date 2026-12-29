@@ -4,8 +4,8 @@ import { computeGridSpec, overlayCoordinateGrid } from "../lib/agent/visual-grid
 function multiplesInRange(step, start, end) {
   const out = [];
   const first = Math.ceil(start / step) * step;
-  for (let v = first; v <= end; v += step) {
-    if (v >= start && v <= end) out.push(v);
+  for (let v = first; v < end; v += step) {
+    if (v >= start && v < end) out.push(v);
   }
   return out;
 }
@@ -114,9 +114,9 @@ function mockLoader(width, height) {
   assert.ok(spec.verticalLines.includes(0));
   assert.ok(spec.verticalLines.includes(1200));
   assert.ok(!spec.verticalLines.includes(1280), "1280 is not a multiple of 100");
-  assert.ok(spec.horizontalLines.includes(800));
+  assert.ok(!spec.horizontalLines.includes(800), "viewport edges are exclusive");
   assert.ok(spec.verticalLines.every((x) => x >= 0 && x <= 1280));
-  assert.ok(spec.horizontalLines.every((y) => y >= 0 && y <= 800));
+  assert.ok(spec.horizontalLines.every((y) => y >= 0 && y < 800));
 }
 
 // invalid viewport falls back to 1280x800; non-integers round to positive ints
@@ -277,7 +277,7 @@ function mockLoader(width, height) {
   assert.deepEqual(spec.verticalLines, multiplesInRange(50, 50, 250));
   assert.deepEqual(spec.horizontalLines, multiplesInRange(50, 70, 230));
   assert.ok(spec.verticalLines.includes(50));
-  assert.ok(spec.verticalLines.includes(250));
+  assert.ok(!spec.verticalLines.includes(250));
   assert.ok(spec.horizontalLines.includes(100));
   assert.ok(!spec.verticalLines.includes(0), "lines are viewport coords, not crop-local");
 }
@@ -295,8 +295,8 @@ function mockLoader(width, height) {
     assert.ok(spec.horizontalLines.includes(pt.y));
     assert.ok(pt.x >= spec.region.x + 32, `intersection x=${pt.x} too close to left ruler`);
     assert.ok(pt.y >= spec.region.y + 32, `intersection y=${pt.y} too close to top ruler`);
-    assert.ok(pt.x <= spec.region.x + spec.region.width);
-    assert.ok(pt.y <= spec.region.y + spec.region.height);
+    assert.ok(pt.x < spec.region.x + spec.region.width);
+    assert.ok(pt.y < spec.region.y + spec.region.height);
   }
   const xs = [...new Set(spec.intersections.map((p) => p.x))].sort((a, b) => a - b);
   const ys = [...new Set(spec.intersections.map((p) => p.y))].sort((a, b) => a - b);
@@ -427,7 +427,7 @@ function mockLoader(width, height) {
   assert.ok(draw, "source image is drawn first");
   const texts = ops.filter((o) => o.op === "fillText").map((o) => o.text);
   assert.ok(texts.some((t) => t === "100" || t.includes("100")), "top/left rulers use original CSS x/y");
-  assert.ok(texts.some((t) => t === "800" || t.includes("800")));
+  assert.ok(texts.some((t) => t === "700"));
   assert.ok(
     texts.some((t) => /\(?\s*200\s*,\s*200\s*\)?/.test(t)),
     "intersection tags use original viewport CSS coordinates",
@@ -533,33 +533,27 @@ function mockLoader(width, height) {
   assert.ok(texts.filter((t) => t === "125").length >= 2, "must draw ruler labels for both axes");
 }
 
-// edge crop where even step 25 has no multiple on an axis still draws an anchor reference line and label
+// An outer-edge crop has in-bounds anchors but cannot fit readable rulers.
 {
-  const canvases = [];
-  const result = await overlayCoordinateGrid("data:image/png;base64,EDGE1", {
+  const options = {
     viewportWidth: 1280,
     viewportHeight: 800,
     region: { x: 1279, y: 799, width: 1, height: 1 },
     gridStep: 100,
+  };
+  const spec = computeGridSpec(options);
+  assert.deepEqual(spec.verticalLines, [1279]);
+  assert.deepEqual(spec.horizontalLines, [799]);
+  const dataUrl = "data:image/png;base64,EDGE1";
+  const result = await overlayCoordinateGrid(dataUrl, {
+    ...options,
     loadImage: mockLoader(1280, 800),
-    createCanvas: (w, h) => {
-      const canvas = createMockCanvas();
-      canvas.width = w;
-      canvas.height = h;
-      canvases.push(canvas);
-      return canvas;
-    },
+    createCanvas: () => assert.fail("tiny crop cannot fit two usable rulers"),
   });
-  assert.equal(result.annotated, true);
-  assert.equal(result.verticalLines.length, 1);
-  assert.equal(result.horizontalLines.length, 1);
-  assert.deepEqual(result.verticalLines, [1279]);
-  assert.deepEqual(result.horizontalLines, [800]);
-  const ops = canvases[0].ops;
-  assert.ok(ops.filter((o) => o.op === "stroke").length >= 2);
-  const texts = ops.filter((o) => o.op === "fillText").map((o) => o.text);
-  assert.ok(texts.includes("1279"));
-  assert.ok(texts.includes("800"));
+  assert.equal(result.annotated, false);
+  assert.equal(result.isCropped, false);
+  assert.equal(result.dataUrl, dataUrl);
+  assert.deepEqual(result.requestedRegion, spec.region);
 }
 
 console.log(

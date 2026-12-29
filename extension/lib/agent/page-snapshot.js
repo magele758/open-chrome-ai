@@ -630,9 +630,15 @@ export function locateElement(spec) {
  * 探测视口坐标 (x, y) 命中的控件与接收帧信息（供 input_batch 坐标安全刹车使用）。必须自包含。
  */
 export function inspectPointTarget(spec) {
-  const x = Math.round(Number(spec?.x));
-  const y = Math.round(Number(spec?.y));
-  if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+  const x = Number(spec?.x);
+  const y = Number(spec?.y);
+  if (!Number.isFinite(x) || !Number.isFinite(y) || x < 0 || y < 0 || x >= window.innerWidth || y >= window.innerHeight) {
+    return { found: false };
+  }
+  const viewport = window.visualViewport;
+  if (viewport && (viewport.scale !== 1 || viewport.offsetLeft !== 0 || viewport.offsetTop !== 0)) {
+    return { found: false, error: "视口已缩放，无法确认坐标接收者" };
+  }
   const clean = (s) => String(s || "").replace(/\s+/g, " ").trim();
   const isEditable = (el) => {
     if (!el) return false;
@@ -721,101 +727,61 @@ export function inspectPointTarget(spec) {
     return hit;
   };
 
-  let doc = document;
-  let px = x;
-  let py = y;
-  let frameUrl = "";
-  let frameDepth = 0;
-
-  while (frameDepth < 6) {
-    const el = deepFromPoint(doc, px, py);
-    if (!el) return { found: false, inFrame: frameDepth > 0, ...(frameDepth > 0 ? { frameUrl } : {}), tag: "", text: "", match: "坐标" };
-    const tag = String(el.tagName || "").toLowerCase();
-    if (tag === "iframe" || tag === "frame") {
-      const r = el.getBoundingClientRect();
-      const localX = Math.round(px - r.left - (el.clientLeft || 0));
-      const localY = Math.round(py - r.top - (el.clientTop || 0));
-      const frameSrc = String(el.src || el.getAttribute?.("src") || "");
-      let sameOriginDoc = null;
-      let innerUrl = "";
-      try {
-        sameOriginDoc = el.contentDocument || null;
-        innerUrl = String(el.contentWindow?.location?.href || sameOriginDoc?.location?.href || "");
-      } catch {
-        return {
-          found: true,
-          isFrame: true,
-          crossOrigin: true,
-          inFrame: true,
-          nested: frameDepth > 0,
-          frameSrc,
-          localX,
-          localY,
-          tag,
-          text: "",
-          match: `iframe ${frameSrc}`.trim(),
-        };
-      }
-      if (!sameOriginDoc) {
-        return {
-          found: true,
-          isFrame: true,
-          crossOrigin: true,
-          inFrame: true,
-          nested: frameDepth > 0,
-          frameSrc,
-          localX,
-          localY,
-          tag,
-          text: "",
-          match: `iframe ${frameSrc}`.trim(),
-        };
-      }
-      const isInherited = !innerUrl || innerUrl === "about:blank" || innerUrl === "about:srcdoc";
-      frameUrl = isInherited ? (frameUrl || String(doc.location?.href || "")) : innerUrl;
-      doc = sameOriginDoc;
-      px = localX;
-      py = localY;
-      frameDepth += 1;
-      continue;
-    }
-
-    let control = null;
-    for (let cur = el; cur && cur.nodeType === 1; cur = cur.parentNode || cur.host) {
-      if (isInteractive(cur)) {
-        control = cur;
-        break;
+  const el = deepFromPoint(document, x, y);
+  if (!el) return { found: false };
+  const documentUrl = window.location.href;
+  const tag = String(el.tagName || "").toLowerCase();
+  if (tag === "iframe" || tag === "frame") {
+    const view = el.ownerDocument.defaultView;
+    for (let node = el; node; node = node.assignedSlot || node.parentElement || node.getRootNode()?.host) {
+      const style = view.getComputedStyle(node);
+      const transform = style.transform;
+      const matrix = transform && transform !== "none" ? new view.DOMMatrixReadOnly(transform) : null;
+      const flipsAxis = style.scale && style.scale !== "none" && style.scale.split(/\s+/).some((part) => !(parseFloat(part) > 0));
+      if (
+        (matrix && (!matrix.is2D || matrix.b !== 0 || matrix.c !== 0 || matrix.a <= 0 || matrix.d <= 0)) ||
+        (style.rotate && !["none", "0deg"].includes(style.rotate)) || flipsAxis ||
+        (style.perspective && style.perspective !== "none") || (style.offsetPath && style.offsetPath !== "none")
+      ) {
+        return { found: false, error: "无法换算旋转、剪切、翻转或透视子帧的坐标" };
       }
     }
-    const reportEl = control || el;
-    const reportTag = String(reportEl.tagName || "").toLowerCase();
-    const rawText = control
-      ? labelOf(control)
-      : (tag !== "body" && tag !== "html" ? directTextOf(el) : "");
-    return {
-      found: true,
-      isFrame: false,
-      inFrame: frameDepth > 0,
-      ...(frameDepth > 0 ? { frameUrl } : {}),
-      tag: reportTag,
-      text: rawText,
-      match: `${reportTag} ${rawText}`.trim() || "坐标",
-      editable: isEditable(reportEl) || isEditable(el),
-      isInteractive: Boolean(control),
-    };
+    const r = el.getBoundingClientRect();
+    const style = view.getComputedStyle(el);
+    const px = (value) => parseFloat(value) || 0;
+    const left = px(style.borderLeftWidth) + px(style.paddingLeft);
+    const right = px(style.borderRightWidth) + px(style.paddingRight);
+    const top = px(style.borderTopWidth) + px(style.paddingTop);
+    const bottom = px(style.borderBottomWidth) + px(style.paddingBottom);
+    const borderBox = style.boxSizing === "border-box";
+    const width = px(style.width) ? px(style.width) + (borderBox ? 0 : left + right) : el.offsetWidth;
+    const height = px(style.height) ? px(style.height) + (borderBox ? 0 : top + bottom) : el.offsetHeight;
+    const localX = (x - r.left) * width / r.width - left;
+    const localY = (y - r.top) * height / r.height - top;
+    const frameIndex = Array.prototype.indexOf.call(window.frames, el.contentWindow);
+    if (frameIndex < 0 || !(localX >= 0 && localX < width - left - right && localY >= 0 && localY < height - top - bottom)) {
+      return { found: false, error: "坐标未命中子帧的内容区" };
+    }
+    return { found: true, isFrame: true, frameIndex, frameSrc: el.src, localX, localY, documentUrl };
   }
+
+  let control = null;
+  for (let cur = el; cur && cur.nodeType === 1; cur = cur.parentNode || cur.host) {
+    if (isInteractive(cur)) {
+      control = cur;
+      break;
+    }
+  }
+  const reportEl = control || el;
+  const reportTag = String(reportEl.tagName || "").toLowerCase();
+  const rawText = control
+    ? labelOf(control)
+    : (tag !== "body" && tag !== "html" ? directTextOf(el) : "");
   return {
     found: true,
-    isFrame: true,
-    crossOrigin: true,
-    inFrame: true,
-    nested: true,
-    frameSrc: "",
-    localX: px,
-    localY: py,
-    tag: "iframe",
-    text: "",
-    match: "iframe",
+    documentUrl,
+    match: `${reportTag} ${rawText}`.trim() || "坐标",
+    editable: isEditable(reportEl) || isEditable(el),
   };
 }
 
@@ -855,92 +821,32 @@ export function inspectActiveTarget() {
     );
   };
 
-  let doc = document;
-  let frameUrl = "";
-  let frameDepth = 0;
-  while (frameDepth < 6) {
-    let el = doc.activeElement;
-    while (el?.shadowRoot?.activeElement) {
-      el = el.shadowRoot.activeElement;
-    }
-    if (!el || el === doc.body || el === doc.documentElement) {
-      return {
-        focused: false,
-        isFrame: false,
-        inFrame: frameDepth > 0,
-        ...(frameDepth > 0 ? { frameUrl } : {}),
-        tag: "",
-        text: "",
-        match: "",
-        editable: false,
-      };
-    }
-    const tag = String(el.tagName || "").toLowerCase();
-    if (tag === "iframe" || tag === "frame") {
-      const frameSrc = String(el.src || el.getAttribute?.("src") || "");
-      let sameOriginDoc = null;
-      let innerUrl = "";
-      try {
-        sameOriginDoc = el.contentDocument || null;
-        innerUrl = String(el.contentWindow?.location?.href || sameOriginDoc?.location?.href || "");
-      } catch {
-        return {
-          focused: true,
-          isFrame: true,
-          crossOrigin: true,
-          inFrame: true,
-          nested: frameDepth > 0,
-          frameSrc,
-          tag,
-          text: "",
-          match: `iframe ${frameSrc}`.trim(),
-          editable: false,
-        };
-      }
-      if (!sameOriginDoc) {
-        return {
-          focused: true,
-          isFrame: true,
-          crossOrigin: true,
-          inFrame: true,
-          nested: frameDepth > 0,
-          frameSrc,
-          tag,
-          text: "",
-          match: `iframe ${frameSrc}`.trim(),
-          editable: false,
-        };
-      }
-      const isInherited = !innerUrl || innerUrl === "about:blank" || innerUrl === "about:srcdoc";
-      frameUrl = isInherited ? (frameUrl || String(doc.location?.href || "")) : innerUrl;
-      doc = sameOriginDoc;
-      frameDepth += 1;
-      continue;
-    }
-    const text = labelOf(el);
-    return {
-      focused: true,
-      isFrame: false,
-      inFrame: frameDepth > 0,
-      ...(frameDepth > 0 ? { frameUrl } : {}),
-      tag,
-      text,
-      match: `${tag} ${text}`.trim(),
-      editable: isEditable(el),
-    };
+  const documentUrl = window.location.href;
+  let el = document.activeElement;
+  while (el?.shadowRoot?.activeElement) {
+    el = el.shadowRoot.activeElement;
+  }
+  if (!el || el === document.body || el === document.documentElement) {
+    return { focused: false, documentUrl, editable: false };
+  }
+  const tag = String(el.tagName || "").toLowerCase();
+  if (tag === "iframe" || tag === "frame") {
+    const frameIndex = Array.prototype.indexOf.call(window.frames, el.contentWindow);
+    return { focused: true, isFrame: true, frameIndex, frameSrc: el.src, documentUrl };
   }
   return {
     focused: true,
-    isFrame: true,
-    crossOrigin: true,
-    inFrame: true,
-    nested: true,
-    frameSrc: "",
-    tag: "iframe",
-    text: "",
-    match: "iframe",
-    editable: false,
+    documentUrl,
+    match: `${tag} ${labelOf(el)}`.trim(),
+    editable: isEditable(el),
   };
+}
+
+/** 在 isolated world 用 WindowProxy 身份匹配父帧中的嵌入位置，避免按 src 猜测。 */
+export function isChildFrameAt(index) {
+  return window.parent !== window && window.parent.frames[index] === window
+    ? { url: window.location.href, origin: window.origin }
+    : null;
 }
 
 /** 顶层 frame 里找到承载某个 iframe 的元素，返回它内容区左上角在顶层视口的坐标。 */

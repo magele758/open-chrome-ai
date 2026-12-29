@@ -35,12 +35,12 @@ function finiteNumber(value, fallback = 0) {
 
 function majorLines(step, start, end) {
   const out = [];
-  if (!(step > 0) || end < start) return out;
+  if (!(step > 0) || end <= start) return out;
   let v = Math.ceil(start / step) * step;
   if (v < start) v += step;
-  for (; v <= end + 1e-9; v += step) {
+  for (; v < end; v += step) {
     const rounded = Math.round(v);
-    if (rounded >= start && rounded <= end) out.push(rounded);
+    if (rounded >= start && rounded < end) out.push(rounded);
   }
   return out;
 }
@@ -127,10 +127,10 @@ export function computeGridSpec({
   }
   const minorStep = step >= 50 ? Math.round(step / 2) : 0;
   if (verticalLines.length === 0) {
-    verticalLines = [clamp(Math.round(rx + rw / 2), rx, Math.min(width - 1, rx + rw))];
+    verticalLines = [clamp(Math.round(rx + rw / 2), rx, rx + rw - 1)];
   }
   if (horizontalLines.length === 0) {
-    horizontalLines = [clamp(Math.round(ry + rh / 2), ry, Math.min(height - 1, ry + rh))];
+    horizontalLines = [clamp(Math.round(ry + rh / 2), ry, ry + rh - 1)];
   }
 
   const labelXs = pickSparse(verticalLines).filter((x) => x >= rx + RULER_GUTTER);
@@ -264,15 +264,19 @@ function roundRectPath(ctx, x, y, w, h, r) {
   ctx.closePath();
 }
 
-function drawPill(ctx, text, cx, cy, fill, color, fontPx) {
+function drawPill(ctx, text, cx, cy, fill, color, fontPx, bounds) {
   ctx.font = `600 ${fontPx}px sans-serif`;
   const metrics = typeof ctx.measureText === "function" ? ctx.measureText(text) : { width: text.length * fontPx * 0.6 };
   const padX = Math.max(4, Math.round(fontPx * 0.4));
   const padY = Math.max(2, Math.round(fontPx * 0.22));
   const w = Math.ceil(metrics.width) + padX * 2;
   const h = fontPx + padY * 2;
-  const x = Math.round(cx - w / 2);
-  const y = Math.round(cy - h / 2);
+  if (w > bounds.width || h > bounds.height) return false;
+  const x = clamp(Math.round(cx - w / 2), 0, bounds.width - w);
+  const y = clamp(Math.round(cy - h / 2), 0, bounds.height - h);
+  if (bounds.pills.some((pill) =>
+    x < pill.x + pill.w && x + w > pill.x && y < pill.y + pill.h && y + h > pill.y
+  )) return false;
   ctx.fillStyle = fill;
   roundRectPath(ctx, x, y, w, h, Math.round(h / 2));
   if (typeof ctx.fill === "function") ctx.fill();
@@ -280,11 +284,9 @@ function drawPill(ctx, text, cx, cy, fill, color, fontPx) {
   ctx.fillStyle = color;
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
-  ctx.fillText(text, cx, cy);
-}
-
-function clampLabelCoord(val, lo, hi) {
-  return hi < lo ? (lo + hi) / 2 : clamp(val, lo, hi);
+  ctx.fillText(text, x + w / 2, y + h / 2);
+  bounds.pills.push({ x, y, w, h });
+  return true;
 }
 
 function drawGrid(ctx, spec, outW, outH) {
@@ -295,7 +297,7 @@ function drawGrid(ctx, spec, outW, outH) {
   const toY = (cssY) => (cssY - region.y) * scaleY;
   const fontPx = Math.max(10, Math.round(Math.min(outW, outH) / 64));
   let linesDrawn = 0;
-  let labelsDrawn = 0;
+  const bounds = { width: outW, height: outH, pills: [] };
 
   const strokeLine = (x1, y1, x2, y2, color, width) => {
     ctx.strokeStyle = color;
@@ -317,27 +319,22 @@ function drawGrid(ctx, spec, outW, outH) {
   for (const x of verticalLines) strokeLine(toX(x), 0, toX(x), outH, MAJOR_LINE, 1);
   for (const y of horizontalLines) strokeLine(0, toY(y), outW, toY(y), MAJOR_LINE, 1);
 
-  const topY = clampLabelCoord(Math.round(RULER_GUTTER * scaleY * 0.35), fontPx, outH - fontPx);
-  const leftX = clampLabelCoord(Math.round(RULER_GUTTER * scaleX * 0.45), fontPx + 4, outW - fontPx - 4);
+  const topY = Math.round(RULER_GUTTER * scaleY * 0.35);
+  const leftX = Math.round(RULER_GUTTER * scaleX * 0.45);
+  let hasXLabel = false;
+  let hasYLabel = false;
   for (const x of verticalLines) {
-    const px = clampLabelCoord(toX(x), fontPx, outW - fontPx);
-    drawPill(ctx, String(x), px, topY, RULER_PILL, RULER_TEXT, fontPx);
-    labelsDrawn += 1;
+    if (drawPill(ctx, String(x), toX(x), topY, RULER_PILL, RULER_TEXT, fontPx, bounds)) hasXLabel = true;
   }
   for (const y of horizontalLines) {
-    const py = clampLabelCoord(toY(y), fontPx, outH - fontPx);
-    drawPill(ctx, String(y), leftX, py, RULER_PILL, RULER_TEXT, fontPx);
-    labelsDrawn += 1;
+    if (drawPill(ctx, String(y), leftX, toY(y), RULER_PILL, RULER_TEXT, fontPx, bounds)) hasYLabel = true;
   }
 
   const tagFont = Math.max(9, fontPx - 1);
   for (const pt of intersections) {
-    const px = clampLabelCoord(toX(pt.x) + tagFont, tagFont * 2, outW - tagFont * 2);
-    const py = clampLabelCoord(toY(pt.y) + tagFont, tagFont * 2, outH - tagFont * 2);
-    drawPill(ctx, `(${pt.x},${pt.y})`, px, py, TAG_PILL, TAG_TEXT, tagFont);
-    labelsDrawn += 1;
+    drawPill(ctx, `(${pt.x},${pt.y})`, toX(pt.x) + tagFont, toY(pt.y) + tagFont, TAG_PILL, TAG_TEXT, tagFont, bounds);
   }
-  return { linesDrawn, labelsDrawn };
+  return linesDrawn > 0 && hasXLabel && hasYLabel;
 }
 
 function hasPositiveViewport(options) {
@@ -408,6 +405,8 @@ export async function overlayCoordinateGrid(dataUrl, options = {}) {
     if (!img || src.width <= 0 || src.height <= 0) return fallbackResult(dataUrl, spec);
 
     const { outW, outH } = outputSize(spec, img);
+    // Two rulers need room for readable text and distinct labels.
+    if (outW < 64 || outH < 40) return fallbackResult(dataUrl, spec);
     const canvas = createCanvas(outW, outH);
     if (!canvas || typeof canvas.getContext !== "function") return fallbackResult(dataUrl, spec);
     canvas.width = outW;
@@ -433,8 +432,7 @@ export async function overlayCoordinateGrid(dataUrl, options = {}) {
       ctx.drawImage(img, 0, 0, outW, outH);
     }
 
-    const drawn = drawGrid(ctx, spec, outW, outH);
-    if (!drawn || drawn.linesDrawn === 0 || drawn.labelsDrawn === 0) {
+    if (!drawGrid(ctx, spec, outW, outH)) {
       return fallbackResult(dataUrl, spec);
     }
     const outDataUrl = await canvasToDataUrl(canvas, mimeType, quality);

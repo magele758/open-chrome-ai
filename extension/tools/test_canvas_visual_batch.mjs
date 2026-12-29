@@ -164,15 +164,22 @@ async function withHeadlessEnv(fn) {
   }
 }
 
+function canvasProbe(opts) {
+  if (opts.func.name === "inspectPointTarget") return [{ result: { found: true, match: "canvas" } }];
+  if (opts.func.name === "inspectActiveTarget") return [{ result: { focused: false } }];
+  return [{ result: null }];
+}
+
 function createHarness({
   tabs,
   activeTabId = 1,
   windowId = 10,
   settings = { cdpInput: true },
   getEgressPolicy,
+  getBatchEgressPolicy,
   visibleShotDataUrl = "data:image/jpeg;base64,RAW_VISIBLE",
   cdpHandler = () => ({}),
-  scriptHandler = () => [{ result: null }],
+  scriptHandler = canvasProbe,
 } = {}) {
   const tabMap = new Map(
     (
@@ -194,6 +201,7 @@ function createHarness({
   let activeCdpHandler = cdpHandler;
   let activeScriptHandler = scriptHandler;
 
+  let onCdpEvent;
   const cdp = createCdp({
     idleMs: 0,
     shortIdleMs: 0,
@@ -208,7 +216,7 @@ function createHarness({
         cdpCalls.push({ tabId, method, params });
         return activeCdpHandler(method, params, tabId);
       },
-      onEvent: { addListener() {} },
+      onEvent: { addListener(handler) { onCdpEvent = handler; } },
       onDetach: { addListener() {} },
     },
   });
@@ -266,6 +274,7 @@ function createHarness({
     setImage: (url) => images.push(url),
     onToolProgress: (ev) => progressEvents.push(ev),
     ...(getEgressPolicy ? { getEgressPolicy } : {}),
+    ...(getBatchEgressPolicy ? { getBatchEgressPolicy } : {}),
   });
   const by = Object.fromEntries(tools.map((t) => [t.name, t]));
 
@@ -280,6 +289,7 @@ function createHarness({
     tabUpdateCalls,
     images,
     progressEvents,
+    emitCdpEvent(method, params) { onCdpEvent({ tabId: activeTabId }, method, params); },
     setCdpHandler(fn) {
       activeCdpHandler = fn;
     },
@@ -477,7 +487,7 @@ await withMockCanvasEnv({ imageWidth: 2560, imageHeight: 1600 }, async ({ canvas
       if (opts.func.name === "readViewportDimensions") {
         return [{ result: { width: 1280, height: 800 } }];
       }
-      return [{ result: null }];
+      return canvasProbe(opts);
     },
   });
 
@@ -578,7 +588,7 @@ await withMockCanvasEnv({ imageWidth: 2560, imageHeight: 1600 }, async ({ canvas
     if (opts.func.name === "readFocusedField") {
       return [{ result: { focused: true, matchesTarget: true, valueMatches: false } }];
     }
-    return [{ result: null }];
+    return canvasProbe(opts);
   };
 
   // 6a. Irreversible publish_send DOM button halts mid-batch without firing captureGrid
@@ -916,7 +926,7 @@ await withMockCanvasEnv({ imageWidth: 2560, imageHeight: 1600 }, async ({ canvas
         if (opts.func.name === "iframeRect") {
           return [{ frameId: 0, result: { x: 100, y: 200 } }];
         }
-        return [{ result: null }];
+        return canvasProbe(opts);
       },
     });
     globalThis.chrome.permissions = { contains: async () => true };
@@ -943,7 +953,7 @@ await withMockCanvasEnv({ imageWidth: 2560, imageHeight: 1600 }, async ({ canvas
         if (opts.func.name === "locateElement") {
           return [{ frameId: 0, result: { ok: true, x: 300, y: 400, tag: "button", text: "立即发布", count: 1 } }];
         }
-        return [{ result: null }];
+        return canvasProbe(opts);
       },
     });
     const publishRes = JSON.parse(
@@ -963,7 +973,7 @@ await withMockCanvasEnv({ imageWidth: 2560, imageHeight: 1600 }, async ({ canvas
         if (opts.func.name === "locateElement") {
           return [{ frameId: 0, result: { ok: true, x: 300, y: 400, tag: "button", text: "确定", editable: false, count: 1 } }];
         }
-        return [{ result: null }];
+        return canvasProbe(opts);
       },
     });
     const nonEditableRes = JSON.parse(
@@ -1021,7 +1031,7 @@ await withMockCanvasEnv({ imageWidth: 2560, imageHeight: 1600 }, async ({ canvas
         if (method === "Page.captureScreenshot") return { data: "UkFX" };
         return {};
       },
-      scriptHandler: () => [{ result: null }],
+      scriptHandler: canvasProbe,
     });
     const noViewReply = await hNoViewportCanvas.by.screenshot.execute({ grid: true });
     assert.equal(canvases.length, 0, "must not draw fake 1280x800 grid when viewport is unknown");
@@ -1068,7 +1078,7 @@ await withMockCanvasEnv({ imageWidth: 2560, imageHeight: 1600 }, async ({ canvas
         if (opts.func.name === "readViewportDimensions") {
           return [{ result: { width: 800, height: 600 } }];
         }
-        return [{ result: null }];
+        return canvasProbe(opts);
       },
     });
     const headlessRegionReply = await hHeadlessRegion.by.screenshot.execute({
@@ -1118,9 +1128,9 @@ await withMockCanvasEnv({ imageWidth: 2560, imageHeight: 1600 }, async ({ canvas
     const srDel = sr.getElementById("sr-del");
     shadowHost.shadowRoot.elementFromPoint = (x, y) => (x === 350 && y === 350 ? srDel : null);
     evilFrame.getBoundingClientRect = () => ({ left: 400, top: 400, x: 400, y: 400, width: 200, height: 100 });
-    Object.defineProperty(evilFrame, "contentDocument", { get: () => { throw new Error("SecurityError"); } });
+    Object.defineProperties(evilFrame, { offsetWidth: { value: 200 }, offsetHeight: { value: 100 } });
     allowedSub.getBoundingClientRect = () => ({ left: 400, top: 100, x: 400, y: 100, width: 200, height: 100 });
-    Object.defineProperty(allowedSub, "contentDocument", { get: () => { throw new Error("SecurityError"); } });
+    Object.defineProperties(allowedSub, { offsetWidth: { value: 200 }, offsetHeight: { value: 100 } });
     dom.window.document.elementFromPoint = (x, y) => {
       if (x === 300 && y === 400) return pubSpan;
       if (x === 350 && y === 350) return shadowHost;
@@ -1129,13 +1139,18 @@ await withMockCanvasEnv({ imageWidth: 2560, imageHeight: 1600 }, async ({ canvas
       if (x === 100 && y === 100) return canvas;
       return dom.window.document.body;
     };
+    const frameUrls = new Map([
+      [8, "https://denied.example/pay"],
+      [9, "https://allowed.example/widget"],
+    ]);
     const runInDom = (opts) => {
       const targetFrame = opts.target?.frameIds?.[0] || 0;
-      if (targetFrame === 9) {
-        if (opts.func.name === "inspectPointTarget") {
-          return [{ frameId: 9, result: { found: true, isFrame: false, inFrame: true, tag: "button", text: "Delete", match: "button Delete", editable: false } }];
-        }
-        return [{ frameId: 9, result: null }];
+      if (opts.func.name === "isChildFrameAt") {
+        const matchingFrame = opts.args[0] === 0 ? 8 : 9;
+        return [{ result: targetFrame === matchingFrame ? { url: frameUrls.get(targetFrame) } : null }];
+      }
+      if (targetFrame === 9 && opts.func.name === "inspectPointTarget") {
+        return [{ frameId: 9, result: { found: true, documentUrl: frameUrls.get(9), match: "button Delete", editable: false } }];
       }
       if (opts.func.name === "inspectPointTarget" || opts.func.name === "inspectActiveTarget") {
         return [{ frameId: 0, result: opts.func(...(opts.args || [])) }];
@@ -1331,7 +1346,7 @@ await withMockCanvasEnv({ imageWidth: 2560, imageHeight: 1600 }, async ({ canvas
       },
       scriptHandler: (opts) => {
         if (opts.func.name === "readViewportDimensions") return [{ result: { width: 800, height: 600 } }];
-        return [{ result: null }];
+        return canvasProbe(opts);
       },
     });
     const resDuring = JSON.parse(
@@ -1375,7 +1390,7 @@ await withMockCanvasEnv({ imageWidth: 2560, imageHeight: 1600 }, async ({ canvas
         order.push("dom-click");
         return [{ result: { ok: true } }];
       }
-      return [{ result: null }];
+      return canvasProbe(opts);
     });
 
     const batchPromise = byIso.input_batch.execute({
@@ -1396,6 +1411,98 @@ await withMockCanvasEnv({ imageWidth: 2560, imageHeight: 1600 }, async ({ canvas
     assert.deepEqual(order, ["batch-press-10", "batch-press-30", "dom-click"]);
   }
 
+  // A dialog can be handled while the interrupted batch retains the tab lock through cleanup.
+  {
+    const order = [];
+    const h = createHarness({ scriptHandler: (opts) => {
+      if (opts.func.name === "pageAct") {
+        order.push("dom-click");
+        return [{ result: { ok: true } }];
+      }
+      return canvasProbe(opts);
+    } });
+    let resumePress;
+    let resumeRelease;
+    const pressed = new Promise((resolve) => { resumePress = resolve; });
+    const release = new Promise((resolve) => { resumeRelease = resolve; });
+    h.setCdpHandler(async (method, params) => {
+      if (method === "Input.dispatchMouseEvent" && params.type === "mousePressed") {
+        h.emitCdpEvent("Page.javascriptDialogOpening", { type: "confirm", message: "pause" });
+        await pressed;
+      }
+      if (method === "Page.handleJavaScriptDialog") {
+        h.emitCdpEvent("Page.javascriptDialogClosed", {});
+        resumePress();
+      }
+      if (method === "Input.dispatchMouseEvent" && params.type === "mouseReleased") {
+        order.push("cleanup");
+        await release;
+      }
+      return {};
+    });
+    const reply = await h.by.input_batch.execute({ steps: [{ op: "click", x: 10, y: 20 }] });
+    assert.match(reply, /handle_dialog/);
+    const concurrent = h.by.click.execute({ selector: "#next" });
+    try {
+      assert.equal(JSON.parse(await h.by.handle_dialog.execute({ accept: false })).ok, true);
+      await new Promise(setImmediate);
+      assert.deepEqual(order, ["cleanup"]);
+      assert.equal(h.lifecycle.at(-1).action, "attach");
+    } finally {
+      resumeRelease();
+    }
+    assert.equal(JSON.parse(await concurrent).ok, true);
+    assert.deepEqual(order, ["cleanup", "dom-click"]);
+    assert.equal(h.lifecycle.at(-1).action, "release");
+  }
+
+  // A receiver change after any dispatched key or insert is checked before the next event.
+  for (const { step, changeAt, expected } of [
+    { step: { op: "keys", keys: ["Tab", "Enter"] }, changeAt: "keyUp", expected: ["Tab", "Tab"] },
+    { step: { op: "keys", keys: ["Tab", "Enter"] }, changeAt: "rawKeyDown", expected: ["Tab"] },
+    { step: { op: "type", value: "secret", clear: true }, changeAt: "keyUp", expected: ["a", "a"] },
+    { step: { op: "type", value: "text", submit: true }, changeAt: "insertText", expected: ["text"] },
+  ]) {
+    let moved = false;
+    const sent = [];
+    const h = createHarness({
+      scriptHandler: (opts) => opts.func.name === "inspectActiveTarget"
+        ? [{ result: { focused: true, match: moved ? "button Publish" : "input", editable: !moved } }]
+        : canvasProbe(opts),
+      cdpHandler: (method, params) => {
+        if (method.startsWith("Input.")) {
+          sent.push(params.key ?? params.text);
+          if ((params.type ?? method.split(".")[1]) === changeAt) moved = true;
+        }
+        return {};
+      },
+    });
+    const res = JSON.parse(await h.by.input_batch.execute({ steps: [step] }));
+    assert.equal(res.stopReason, "safety_brake", JSON.stringify(res));
+    assert.match(res.safetyReason, /Publish/);
+    assert.deepEqual(sent, expected);
+  }
+
+  // Background batch scope fails closed without a policy and rechecks a redirect mid-batch.
+  for (const hasPolicy of [false, true]) {
+    const h = createHarness({
+      getBatchEgressPolicy: () => hasPolicy ? { isAllowed: (url) => url === "https://excalidraw.com/" } : null,
+      cdpHandler: (method, params, tabId) => {
+        if (method === "Input.dispatchMouseEvent" && params.type === "mouseReleased") {
+          h.tabMap.get(tabId).url = "https://denied.example/redirect";
+        }
+        return {};
+      },
+    });
+    const reply = JSON.parse(await h.by.input_batch.execute({
+      steps: [{ op: "click", x: 10, y: 20 }, { op: "type", value: "secret" }],
+      defaultDelayMs: 0,
+    }));
+    assert.equal(reply.stopReason, "safety_brake");
+    assert.equal(reply.completedSteps, hasPolicy ? 1 : 0);
+    assert.ok(!h.cdpCalls.some(({ method }) => method === "Input.insertText"));
+  }
+
   // 8i. Aborting while post-batch capture is in flight never attaches an image
   await withMockCanvasEnv({ imageWidth: 800, imageHeight: 600 }, async () => {
     const abortInFlight = new AbortController();
@@ -1412,7 +1519,7 @@ await withMockCanvasEnv({ imageWidth: 2560, imageHeight: 1600 }, async ({ canvas
       },
       scriptHandler: (opts) => {
         if (opts.func.name === "readViewportDimensions") return [{ result: { width: 800, height: 600 } }];
-        return [{ result: null }];
+        return canvasProbe(opts);
       },
     });
     const run = h.by.input_batch.execute(
