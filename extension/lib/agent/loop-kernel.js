@@ -36,7 +36,16 @@ import {
   canonicalToolSignature,
   isPaginationActionTool,
   isPaginationProgressCall,
+  MUTATING_TOOLS,
 } from "./shell-policy.js";
+import {
+  REFLECTOR_DEFAULT_TIMEOUT_MS,
+  classifyTurnTier,
+  formatReflectionHint,
+  runPostActionReflection,
+  shouldAcceptReflection,
+} from "./reflector.js";
+import { READ_ONLY_TOOLS } from "./trust/tool-classes.js";
 import { safeJsonStringify } from "./tool-repeat-guard.js";
 import {
   createCjkFoldBudgeter,
@@ -62,6 +71,116 @@ const VISUAL_OBSERVATION = "[visual observation]";
 const VISUAL_OBSERVATION_KEY = "visual-observation";
 const STEER_SKIPPED = "[skipped_due_to_steer] tool did not complete before the steering boundary";
 const WORKING_SUMMARY_HEADER = "[working-memory compact-summary]\n";
+const DEFAULT_MAX_DUPLEX_TURNS = 24;
+const MUTATING_REFLECT_EXTRA_TOOLS = new Set(["run_js", "solve_risk_control"]);
+const DATA_URI_RE = /data:[^\s)]+/gi;
+const Z_T_TOKEN_RE = /"?\bz_t\b"?\s*[:=]?/gi;
+
+function parseNonNegSafeInt(value) {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+function isMutatingVisualOrDomTool(name, host) {
+  if (!name || READ_ONLY_TOOLS.has(name)) return false;
+  if (MUTATING_TOOLS.has(name) || MUTATING_REFLECT_EXTRA_TOOLS.has(name)) return true;
+  const active = Array.isArray(host?.tools) ? host.tools : [];
+  const catalog = Array.isArray(host?.allTools) ? host.allTools : [];
+  const entry = active.find((item) => item?.name === name) || catalog.find((item) => item?.name === name);
+  return entry?.mutating === true;
+}
+
+function summarizeToolBatch(results) {
+  const parts = [];
+  for (const r of Array.isArray(results) ? results : []) {
+    if (!r) continue;
+    const status = r.ok ? "ok" : "err";
+    const name = safeText(r.name || "tool");
+    const snippet = safeText(r.content)
+      .replace(DATA_URI_RE, "[media]")
+      .replace(Z_T_TOKEN_RE, "")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 120);
+    parts.push(snippet ? `${name}:${status} ${snippet}` : `${name}:${status}`);
+  }
+  return parts.join("; ").replace(Z_T_TOKEN_RE, "").trim().slice(0, 500);
+}
+
+function extractLatestFrameMeta(results) {
+  const list = Array.isArray(results) ? results : [];
+  for (let i = list.length - 1; i >= 0; i -= 1) {
+    const result = list[i];
+    const frames = Array.isArray(result?.visualFrames) ? result.visualFrames : [];
+    for (let j = frames.length - 1; j >= 0; j -= 1) {
+      const frame = frames[j];
+      if (!frame) continue;
+      if (typeof frame === "string") {
+        return { frameId: frame, sourceTool: result.name };
+      }
+      const meta = frame.meta && typeof frame.meta === "object" ? frame.meta : frame;
+      const out = {};
+      const frameId = frame.frameId ?? frame.assetId ?? meta.frameId ?? meta.assetId;
+      if (typeof frameId === "string" && frameId) out.frameId = frameId;
+      if (Number.isFinite(meta.seq ?? frame.seq)) out.seq = meta.seq ?? frame.seq;
+      if (Number.isFinite(meta.width ?? frame.width)) out.width = meta.width ?? frame.width;
+      if (Number.isFinite(meta.height ?? frame.height)) out.height = meta.height ?? frame.height;
+      const sourceTool = meta.sourceTool ?? frame.sourceTool ?? result.name;
+      if (typeof sourceTool === "string" && sourceTool) out.sourceTool = sourceTool;
+      if (Number.isFinite(meta.tabId ?? frame.tabId)) out.tabId = meta.tabId ?? frame.tabId;
+      if (Object.keys(out).length) return out;
+    }
+  }
+  return null;
+}
+
+function extractLatestUserText(sessionMessages, fallback = "") {
+  const list = Array.isArray(sessionMessages) ? sessionMessages : [];
+  for (let i = list.length - 1; i >= 0; i -= 1) {
+    const msg = list[i];
+    if (!msg || msg.role !== "user") continue;
+    if (msg.key === VISUAL_OBSERVATION_KEY || msg.key === "compact-summary") continue;
+    if (Array.isArray(msg.parts)) {
+      const text = msg.parts
+        .filter((p) => p && p.type === "text" && typeof p.text === "string")
+        .map((p) => p.text)
+        .join("");
+      if (text.trim()) return text;
+    }
+    if (typeof msg.content === "string" && msg.content.trim()) return msg.content;
+    if (Array.isArray(msg.content)) {
+      const text = msg.content
+        .filter((p) => p && p.type === "text" && typeof p.text === "string")
+        .map((p) => p.text)
+        .join("");
+      if (text.trim()) return text;
+    }
+  }
+  return fallback;
+}
+
+function appendTransientHint(messages, hintText) {
+  if (!hintText) return messages;
+  const next = Array.isArray(messages) ? messages.slice() : [];
+  const lastIdx = next.length - 1;
+  const last = lastIdx >= 0 ? next[lastIdx] : null;
+  if (last && last.role === "user") {
+    if (Array.isArray(last.content)) {
+      next[lastIdx] = {
+        ...last,
+        content: [...last.content, { type: "text", text: hintText }],
+      };
+    } else {
+      const existing = typeof last.content === "string" ? last.content : "";
+      next[lastIdx] = {
+        ...last,
+        content: existing ? `${existing}\n\n${hintText}` : hintText,
+      };
+    }
+  } else {
+    next.push({ role: "user", content: hintText });
+  }
+  return next;
+}
 
 function serializeToolArgs(raw) {
   if (typeof raw === "string") return raw;
@@ -245,6 +364,58 @@ async function runKernelLoop(host, userText, options) {
   let previousFingerprint = "";
   let consecutiveFingerprints = 0;
 
+  const duplexRaw = options.duplex ?? host.duplex;
+  const duplexEnabled = duplexRaw?.enabled === true;
+  const fastVisualThinking = duplexRaw?.fastVisualThinking !== false;
+  const postReflect = duplexRaw?.postReflect !== false;
+  const rawMaxDuplexTurns = Number(duplexRaw?.maxDuplexTurns);
+  const maxDuplexTurns = typeof duplexRaw?.maxDuplexTurns === "number" && Number.isFinite(rawMaxDuplexTurns) && rawMaxDuplexTurns > 0
+    ? Math.max(1, Math.floor(rawMaxDuplexTurns))
+    : DEFAULT_MAX_DUPLEX_TURNS;
+  const jevActive = Boolean(options.jevActive ?? host.jevActive);
+  const rawRunNonce = options.runNonce ?? host.runNonce ?? steering?.getState?.()?.runNonce;
+  const runNonce = typeof rawRunNonce === "string" && rawRunNonce.trim()
+    ? rawRunNonce.trim()
+    : `run-${sessionId}-${startTime}`;
+  const baseIntentRev = parseNonNegSafeInt(options.intentRev) ?? parseNonNegSafeInt(host.intentRev) ?? 1;
+  const initialSteeringEpoch = parseNonNegSafeInt(steering?.getState?.()?.turnEpoch);
+  let localSteerRev = 0;
+  const getIntentRev = () => {
+    const ext = typeof options.getIntentRev === "function"
+      ? options.getIntentRev
+      : typeof host.getIntentRev === "function" ? host.getIntentRev : null;
+    if (ext) {
+      const rev = parseNonNegSafeInt(ext());
+      if (rev !== null) return rev;
+    }
+    if (initialSteeringEpoch !== null) {
+      const epoch = parseNonNegSafeInt(steering?.getState?.()?.turnEpoch);
+      if (epoch !== null && epoch >= initialSteeringEpoch) {
+        return baseIntentRev + (epoch - initialSteeringEpoch);
+      }
+    }
+    return baseIntentRev + localSteerRev;
+  };
+  const reflectorTimeoutMs = options.reflectorTimeoutMs ?? host.reflectorTimeoutMs ?? REFLECTOR_DEFAULT_TIMEOUT_MS;
+
+  let actionSeq = 0;
+  let mutatingActionSeq = 0;
+  let lastBatchToolNames = [];
+  let lastBatchHadMutation = false;
+  let pendingReflectionSnapshot = null;
+  let activeReflectorController = null;
+  let activeReflectorPromise = null;
+  let pendingReflectionHint = "";
+  const cancelActiveReflector = () => {
+    if (activeReflectorController) {
+      activeReflectorController.abort();
+      activeReflectorController = null;
+    }
+    activeReflectorPromise = null;
+    pendingReflectionSnapshot = null;
+    pendingReflectionHint = "";
+  };
+
   const history = cloneHistory(options.history || []);
   const newUserText = !options.resume || !history.length ? userText : "";
   const newUserParts = newUserText ? chromeMessageToParts({ role: "user", content: newUserText }) : [];
@@ -314,8 +485,8 @@ async function runKernelLoop(host, userText, options) {
     };
   };
 
-  const runTools = (toolCalls, signal) =>
-    executeChromeToolCalls({
+  const runTools = async (toolCalls, signal) => {
+    const results = await executeChromeToolCalls({
       host,
       toolCalls,
       foldMessages: foldMessages(),
@@ -326,6 +497,40 @@ async function runKernelLoop(host, userText, options) {
       traceSteps,
       turn: turnsUsed,
     });
+    const names = [];
+    let batchHadMutation = false;
+    let batchAborted = false;
+    for (const r of Array.isArray(results) ? results : []) {
+      if (!r) continue;
+      if (r.name) names.push(r.name);
+      if (!r.ok && (r.content === "aborted" || r.content === STEER_SKIPPED)) {
+        batchAborted = true;
+        continue;
+      }
+      actionSeq += 1;
+      if (isMutatingVisualOrDomTool(r.name, host)) {
+        mutatingActionSeq = actionSeq;
+        batchHadMutation = true;
+      }
+    }
+    lastBatchToolNames = names;
+    lastBatchHadMutation = batchHadMutation;
+    if (
+      duplexEnabled && postReflect && batchHadMutation && !batchAborted &&
+      !signal?.aborted && !isHardStopped() && !steerPending() && !gate.forceAnswer
+    ) {
+      pendingReflectionSnapshot = {
+        actionSeq,
+        mutatingActionSeq,
+        intentRev: getIntentRev(),
+        summary: summarizeToolBatch(results),
+        frameMeta: extractLatestFrameMeta(results),
+      };
+    } else {
+      pendingReflectionSnapshot = null;
+    }
+    return results;
+  };
 
   const steerPending = () => (steering?.getState().pendingCount ?? 0) > 0;
   const isHardStopped = () => {
@@ -366,7 +571,10 @@ async function runKernelLoop(host, userText, options) {
     })),
   );
 
-  const maxTurns = resolveMaxTurns(host.maxTurns);
+  const baseMaxTurns = resolveMaxTurns(host.maxTurns);
+  const maxTurns = duplexEnabled
+    ? (Number.isFinite(baseMaxTurns) ? Math.min(baseMaxTurns, maxDuplexTurns) : maxDuplexTurns)
+    : baseMaxTurns;
   const systemPrompt = agent.instructions;
   const modelName = host.modelName || "";
   // The resolver takes a model descriptor and can resolve a published window by ID.
@@ -576,6 +784,63 @@ async function runKernelLoop(host, userText, options) {
     return { ...result, content, reasoning };
   };
 
+  const maybeRunPostActionReflection = async (turnSignal) => {
+    if (
+      !duplexEnabled || !postReflect || !pendingReflectionSnapshot ||
+      activeReflectorPromise || turnSignal.aborted || isHardStopped() ||
+      steerPending() || gate.forceAnswer
+    ) return;
+    const snap = pendingReflectionSnapshot;
+    pendingReflectionSnapshot = null;
+    if (snap.intentRev !== getIntentRev()) return;
+
+    const reflectController = new AbortController();
+    activeReflectorController = reflectController;
+    const onAbort = () => reflectController.abort();
+    turnSignal.addEventListener("abort", onAbort, { once: true });
+    let promise;
+    try {
+      promise = runPostActionReflection({
+        messages: foldedToChromeHistory(foldMessages()),
+        latestFrameMeta: snap.frameMeta,
+        lastActionSummary: snap.summary,
+        runNonce,
+        intentRev: snap.intentRev,
+        actionSeq: snap.actionSeq,
+        timeoutMs: reflectorTimeoutMs,
+        signal: reflectController.signal,
+        callModel: (req) => host.model.runTurn(req),
+      });
+      activeReflectorPromise = promise;
+      const reflection = await promise;
+      if (turnSignal.aborted || reflectController.signal.aborted || steerPending()) {
+        if (turnSignal.aborted) pendingReflectionHint = "";
+        return;
+      }
+      const steeringState = steering?.getState?.();
+      const accepted = shouldAcceptReflection(reflection, {
+        runNonce,
+        intentRev: getIntentRev(),
+        actionSeq,
+        mutatingActionSeq,
+        aborted: turnSignal.aborted || isHardStopped(),
+        hardStopped: isHardStopped(),
+        phase: steeringState?.phase,
+        signal: turnSignal,
+      });
+      if (accepted) {
+        const hint = formatReflectionHint(reflection.proposal);
+        if (hint) pendingReflectionHint = hint;
+      }
+    } catch {
+      if (turnSignal.aborted) pendingReflectionHint = "";
+    } finally {
+      turnSignal.removeEventListener("abort", onAbort);
+      if (activeReflectorController === reflectController) activeReflectorController = null;
+      if (activeReflectorPromise === promise) activeReflectorPromise = null;
+    }
+  };
+
   const abortControllers = new Map();
   const assembled = createMiniAssembledLoop({
     io: {
@@ -590,21 +855,42 @@ async function runKernelLoop(host, userText, options) {
           const tools = input.tools || [];
           const stripTools = !tools.length;
           input.signal.throwIfAborted();
-          const messages = await toOpenAIMessagesAsync(input.systemPrompt, input.messages, {
+          const baseMessages = await toOpenAIMessagesAsync(input.systemPrompt, input.messages, {
             stripTools,
             lastTurnNudge: stripTools ? CHROME_LAST_TURN_NUDGE : "",
             digestLedger: stripTools ? formatGateDigestLedger(gate) : "",
             resolveImageDataUrl: input.resolveImageDataUrl,
           });
           input.signal.throwIfAborted();
+          if (!stripTools && duplexEnabled && postReflect && pendingReflectionSnapshot) {
+            await maybeRunPostActionReflection(input.signal);
+            input.signal.throwIfAborted();
+          }
+          const turnIndex = Math.max(0, turnsUsed - 1);
+          const tierInfo = classifyTurnTier({
+            userText: extractLatestUserText(input.messages, userText),
+            hasVisualFrames: baseMessages.some((m) => Array.isArray(m?.content) && m.content.some((p) => p?.type === "image_url")),
+            jevActive,
+            duplexEnabled,
+            fastVisualThinking,
+            turnIndex,
+            lastToolNames: lastBatchToolNames,
+            isFollowUpBurst: lastBatchToolNames.length > 0 && turnIndex > 0,
+          });
+          const hintToInject = duplexEnabled && pendingReflectionHint ? pendingReflectionHint : "";
+          pendingReflectionHint = "";
+          const outboundMessages = hintToInject ? appendTransientHint(baseMessages, hintToInject) : baseMessages;
           const modelStart = Date.now();
           let rawResult;
           try {
             rawResult = await host.model.runTurn({
-              messages,
+              messages: outboundMessages,
               tools: toOpenAITools(tools),
               signal: input.signal,
               promptCacheKey: promptCacheEpoch(),
+              reasoningBudget: tierInfo.reasoningBudget,
+              purpose: tierInfo.purpose,
+              tier: tierInfo.tier,
               onTextDelta: (delta) => {
                 if (input.signal.aborted) return;
                 onChunk?.({ type: "text_delta", text: delta });
@@ -630,7 +916,7 @@ async function runKernelLoop(host, userText, options) {
           const durationMs = Date.now() - modelStart;
           rawResult = normalizeResultToolCalls(rawResult);
           const result = cleanModelResult(rawResult, tools);
-          const mapped = recordModelTurn({ messages, tools, result, rawResult, durationMs });
+          const mapped = recordModelTurn({ messages: baseMessages, tools, result, rawResult, durationMs });
           input.signal.throwIfAborted();
           if (probeParts && mapped.assistantParts.some((part) =>
             part.type === "tool_call" || (part.type === "text" && part.text.trim() && part.text !== CHROME_LAST_TURN_FALLBACK))) {
@@ -713,6 +999,9 @@ async function runKernelLoop(host, userText, options) {
       }
       if (steerPending() && !isHardStopped()) pairSkippedCalls();
     } else if (ev.type === "tools_done") {
+      if (gate.forceAnswer || steerPending() || isHardStopped() || epochSignal.aborted) {
+        pendingReflectionSnapshot = null;
+      }
       refreshHistory();
       checkpoint();
     } else if (ev.type === "compacted") {
@@ -730,6 +1019,7 @@ async function runKernelLoop(host, userText, options) {
   };
 
   const finishAnswer = async () => {
+    cancelActiveReflector();
     const folded = foldMessages();
     deliverableText = lastDeliverableAssistantText(runMessages(folded)) || deliverableText;
     const hasToolResults = folded.some((message) => message.parts?.some((part) => part.type === "tool_result"));
@@ -785,6 +1075,10 @@ async function runKernelLoop(host, userText, options) {
   let initialCheckpoint = true;
   while (!isHardStopped()) {
     if (steerPending()) {
+      cancelActiveReflector();
+      if (initialSteeringEpoch === null) localSteerRev += 1;
+      lastBatchToolNames = [];
+      lastBatchHadMutation = false;
       pairSkippedCalls();
       const steers = steering.drainPendingSteers();
       probeParts = null;
@@ -847,6 +1141,7 @@ async function runKernelLoop(host, userText, options) {
     if (!steering || steering.trySealCompletion().sealed) break;
   }
 
+  cancelActiveReflector();
   const folded = checkpointEnabled ? foldMessages() : initialFold;
   refreshHistory(folded);
   if (isHardStopped()) endedReason = "abort";

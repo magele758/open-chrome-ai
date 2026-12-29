@@ -1,6 +1,7 @@
 import { modelsUrl, parseRemoteModelList } from "./text-providers.js";
 import { debugLog } from "./debug-log.js";
 import { requireHostUrl } from "./optional-permissions.js";
+import { resolveReasoningWireFields } from "./reasoning-budget.js";
 
 function trimSlash(url) {
   return String(url || "").trim().replace(/\/+$/, "");
@@ -250,17 +251,80 @@ async function readError(response) {
   return `${response.status} ${detail}`.trim();
 }
 
-async function postChat(model, body, signal) {
+function requestReasoning(model, { reasoningBudget = "default", purpose, tools, modelCapabilities } = {}) {
+  const decision = resolveReasoningWireFields({
+    preset: model.preset,
+    baseUrl: model.baseUrl,
+    model: model.model,
+    budget: reasoningBudget,
+    toolMode: Boolean(tools?.length),
+    modelCapabilities: modelCapabilities ?? model.reasoningSupport,
+  });
+  const fieldNames = Object.keys(decision.fields);
+  let openAiEffort = false;
+  if (fieldNames.includes("reasoning_effort")) {
+    try { openAiEffort = new URL(model.baseUrl).hostname === "api.openai.com"; } catch { /* use legacy parameters */ }
+  }
+  return { ...decision, fieldNames, openAiEffort, purpose };
+}
+
+function reasoningResult(reasoning) {
+  if (reasoning.status === "default") return {};
+  const { requestedBudget, effectiveBudget, status } = reasoning;
+  return { requestedBudget, effectiveBudget, reasoningStatus: status };
+}
+
+function chatWireBody(body, reasoning) {
+  if (!reasoning?.fieldNames.length) return body;
+  const wire = { ...body };
+  if (reasoning.openAiEffort) {
+    // Direct OpenAI reasoning models can reject legacy sampling and token-limit parameters.
+    if (reasoning.fields.reasoning_effort !== "none") delete wire.temperature;
+    if (wire.max_tokens) {
+      wire.max_completion_tokens = wire.max_tokens;
+      delete wire.max_tokens;
+    }
+  }
+  if (reasoning.status === "fallback_stripped") {
+    for (const field of reasoning.fieldNames) delete wire[field];
+  } else {
+    Object.assign(wire, reasoning.fields);
+  }
+  return wire;
+}
+
+function isInvalidChatRequest(status) {
+  return status === 400 || status === 422;
+}
+
+function canStripReasoning(reasoning, status) {
+  return isInvalidChatRequest(status) && reasoning?.fieldNames.length > 0 && reasoning.status !== "fallback_stripped";
+}
+
+function stripReasoning(reasoning, signal) {
+  signal?.throwIfAborted();
+  reasoning.status = "fallback_stripped";
+  reasoning.effectiveBudget = "default";
+  debugLog("model.reasoning_fallback", { purpose: reasoning.purpose, ...reasoningResult(reasoning) });
+}
+
+async function postChat(model, body, signal, reasoning) {
   const denied = await requireHostUrl(model.baseUrl);
   if (denied) throw new Error(denied);
-  const response = await fetch(chatCompletionsUrl(model.baseUrl), {
-    method: "POST",
-    headers: headersFor(model),
-    signal,
-    body: JSON.stringify(body),
-  });
-  if (!response.ok) throw new Error(await readError(response));
-  return response;
+  const url = chatCompletionsUrl(model.baseUrl);
+  for (;;) {
+    const response = await fetch(url, {
+      method: "POST",
+      headers: headersFor(model),
+      signal,
+      body: JSON.stringify(chatWireBody(body, reasoning)),
+    });
+    if (response.ok) return response;
+    const errText = await readError(response);
+    if (!canStripReasoning(reasoning, response.status)) throw new Error(errText);
+    // HTTP rejection happens before any assistant output is returned to the caller.
+    stripReasoning(reasoning, signal);
+  }
 }
 
 function chatBody(model, { messages, temperature, maxTokens, stream, lowLatency }) {
@@ -294,11 +358,19 @@ export function expandChatTokens(maxTokens) {
  * Non-streaming chat completion for short jobs (live translation).
  * Thinking models can spend max_tokens on reasoning and return empty content;
  * retry with a larger budget, then the same streaming path as sidepanel chat.
- * Set retry to false for a single non-streaming request returning assistant text.
+ * Set retry to false to skip length and empty-output recovery.
+ * A recognized non-default reasoningBudget returns content and reasoning metadata.
+ * Default or unknown budgets return assistant text. Purpose is local diagnostics context.
+ * @returns {Promise<string | { content: string, requestedBudget: string, effectiveBudget: string, reasoningStatus: string }>}
  */
-export async function completeChat(model, { messages, temperature = 0.2, maxTokens = 400, signal, rejectTruncated = false, lowLatency = false, retry = true } = {}) {
+export async function completeChat(model, {
+  messages, temperature = 0.2, maxTokens = 400, signal, rejectTruncated = false, lowLatency = false,
+  retry = true, reasoningBudget = "default", purpose, modelCapabilities,
+} = {}) {
+  const reasoning = requestReasoning(model, { reasoningBudget, purpose, modelCapabilities });
   const once = async (tokens) => {
-    const response = await postChat(model, chatBody(model, { messages, temperature, maxTokens: tokens, stream: false, lowLatency }), signal);
+    const body = chatBody(model, { messages, temperature, maxTokens: tokens, stream: false, lowLatency });
+    const response = await postChat(model, body, signal, reasoning);
     return response.json();
   };
   let json = await once(maxTokens);
@@ -308,12 +380,12 @@ export async function completeChat(model, { messages, temperature = 0.2, maxToke
   if (rejectTruncated && maxTokens && isLengthFinish(json.choices?.[0]?.finish_reason)) {
     throw new Error("译文超过输出上限，已跳过本段，避免播放不完整译文。");
   }
-  if (!retry) return assistantText(json.choices?.[0]);
-  let text = assistantText(json.choices?.[0]);
-  if (!text) {
-    text = String(await streamChat(model, { messages, temperature, signal, lowLatency }, () => {}) || "").trim();
+  let content = assistantText(json.choices?.[0]);
+  if (retry && !content) {
+    const input = { messages, temperature, signal, lowLatency };
+    content = (await streamChatText(model, input, undefined, reasoning)).trim();
   }
-  return text;
+  return reasoning.status === "default" ? content : { content, ...reasoningResult(reasoning) };
 }
 
 export async function testConnection(model) {
@@ -387,14 +459,18 @@ export async function listRemoteModels(model, { timeoutMs = 15000 } = {}) {
  * @param {{ messages: any[], jsonMode?: boolean, onReasoningDelta?: (delta: string) => void }} input
  * @param {(delta: string) => void} onDelta
  */
-export async function streamChat(model, input, onDelta) {
+export function streamChat(model, input, onDelta) {
+  return streamChatText(model, input, onDelta);
+}
+
+async function streamChatText(model, input, onDelta, reasoning) {
   const response = await postChat(model, chatBody(model, {
     messages: input.messages,
     temperature: input.temperature ?? 0.3,
     maxTokens: input.maxTokens,
     stream: true,
     lowLatency: input.lowLatency,
-  }), input.signal);
+  }), input.signal, reasoning);
 
   if (!response.body || /application\/json/i.test(response.headers.get('content-type') || '')) {
     const json = await response.json();
@@ -435,13 +511,15 @@ export async function streamChat(model, input, onDelta) {
 
 /**
  * One model turn with optional tools. Distill of ppeng ModelAdapter.runTurn.
- * @returns {{ content: string, toolCalls: Array<{id,name,arguments}>, finishReason: string }}
+ * A recognized non-default reasoningBudget adds reasoning metadata to the result.
+ * @returns {Promise<{ content: string, toolCalls: Array<{id,name,arguments}>, finishReason: string, requestedBudget?: string, effectiveBudget?: string, reasoningStatus?: string }>}
  */
 export async function streamTurn(model, input, onTextDelta) {
   debugLog("model.turn", {
     model: String(model?.model || ""),
     tools: input.tools?.length || 0,
     messages: input.messages?.length || 0,
+    ...(input.purpose ? { purpose: input.purpose } : {}),
   });
   const url = chatCompletionsUrl(model.baseUrl);
   const denied = await requireHostUrl(url);
@@ -461,28 +539,44 @@ export async function streamTurn(model, input, onTextDelta) {
   const promptCacheKey = String(input.promptCacheKey || "").trim();
   if (promptCacheKey) body.prompt_cache_key = promptCacheKey;
 
+  const request = requestReasoning(model, input);
   let response;
   for (;;) {
     response = await fetch(url, {
       method: "POST",
       headers: headersFor(model),
       signal: input.signal,
-      body: JSON.stringify(body),
+      body: JSON.stringify(chatWireBody(body, request)),
     });
     if (response.ok) break;
     const status = response.status;
     const errText = await readError(response);
-    if (body.max_tokens && /max_tokens/i.test(errText) && /max_completion_tokens/i.test(errText)) {
-      body.max_completion_tokens = body.max_tokens;
-      delete body.max_tokens;
-    } else if (body.stream_options && /stream_options|extra_forbidden|unrecognized_field/i.test(errText)) {
-      delete body.stream_options;
-    } else if (body.prompt_cache_key && (status === 400 || status === 422)) {
-      delete body.prompt_cache_key;
-    } else {
-      debugLog("model.error", { errorMessage: errText });
-      throw new Error(errText);
+    if (request.status !== "fallback_stripped") {
+      const allowLegacyGuess = !request.fieldNames.length || !isInvalidChatRequest(status);
+      // An explicitly named legacy field error gets its existing compatibility fix first.
+      if (!request.openAiEffort && body.max_tokens && /max_tokens/i.test(errText) && /max_completion_tokens/i.test(errText)) {
+        body.max_completion_tokens = body.max_tokens;
+        delete body.max_tokens;
+        continue;
+      }
+      if (body.stream_options && (/stream_options/i.test(errText)
+        || (allowLegacyGuess && /extra_forbidden|unrecognized_field/i.test(errText)))) {
+        delete body.stream_options;
+        continue;
+      }
+      if (body.prompt_cache_key && isInvalidChatRequest(status)
+        && (allowLegacyGuess || /prompt_cache_key/i.test(errText))) {
+        delete body.prompt_cache_key;
+        continue;
+      }
+      if (canStripReasoning(request, status)) {
+        // Retry only before entering response parsing and dispatching any output.
+        stripReasoning(request, input.signal);
+        continue;
+      }
     }
+    debugLog("model.error", { errorMessage: errText });
+    throw new Error(errText);
   }
 
   let content = "";
@@ -542,7 +636,7 @@ export async function streamTurn(model, input, onTextDelta) {
       reasoningLen: reasoning.length,
       tools: toolCalls.map((c) => c.name).filter(Boolean),
     });
-    return { content, reasoning, toolCalls, finishReason, usage: turnUsage, outputTokensEstimated };
+    return { content, reasoning, toolCalls, finishReason, usage: turnUsage, outputTokensEstimated, ...reasoningResult(request) };
   };
 
   if (!response.body) {
@@ -573,6 +667,7 @@ export async function streamTurn(model, input, onTextDelta) {
       finishReason: choice.finish_reason || (calls.length ? "tool_calls" : "stop"),
       usage: finalUsage,
       outputTokensEstimated: !(usage?.completionTokens > 0),
+      ...reasoningResult(request),
     };
   }
 
@@ -630,6 +725,7 @@ export async function streamTurn(model, input, onTextDelta) {
         finishReason: choice.finish_reason || (calls.length ? "tool_calls" : "stop"),
         usage,
         outputTokensEstimated: !((json.usage?.completion_tokens ?? json.usage?.output_tokens) > 0),
+        ...reasoningResult(request),
       };
     }
   }

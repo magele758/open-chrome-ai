@@ -1,5 +1,5 @@
 import { enabledModelOptions } from "../lib/text-providers.js";
-import { isModelReady, isAsrReady, isTtsReady } from "../lib/storage.js";
+import { isModelReady, isAsrReady, isTtsReady, normalizeDuplexSettings } from "../lib/storage.js";
 import { normalizeJevSettings, isJevConfigured, testJevConnection } from "../lib/jev.js";
 
 const SETTINGS_DISCLOSURE_PREFIX = "pagelens.settingsDisclosure.";
@@ -65,6 +65,8 @@ export function createSettingsPage({ root, getSettings, onModelChange }) {
     setText("settings-state-shortcuts", `${settings.shortcuts?.length || 0} 条`);
     setText("jev-toggle-label", settings.jev?.enabled ? "已开启" : "已关闭");
     setText("settings-state-jev", isJevConfigured(settings.jev) ? "已填写" : "待配置");
+    const duplexState = find("settings-state-duplex");
+    if (duplexState) duplexState.textContent = settings.duplex?.enabled ? "已开启" : "已关闭";
   }
 
   function refreshModels() {
@@ -102,6 +104,12 @@ export function createSettingsPage({ root, getSettings, onModelChange }) {
     find("jev-model").value = jev.model;
     find("jev-api-key").value = jev.apiKey;
     find("jev-url").value = jev.baseUrl;
+    const duplex = normalizeDuplexSettings(settings.duplex);
+    if (find("duplex-enabled")) find("duplex-enabled").checked = duplex.enabled;
+    if (find("duplex-fast-thinking")) find("duplex-fast-thinking").checked = duplex.fastVisualThinking;
+    if (find("duplex-post-reflect")) find("duplex-post-reflect").checked = duplex.postReflect;
+    if (find("duplex-watchdog")) find("duplex-watchdog").value = duplex.watchdogMode;
+    if (find("duplex-tighten-taint")) find("duplex-tighten-taint").checked = duplex.tightenTaintHighCapsule;
     root.querySelector('[data-k="text.summaryInputTokens"]').value = settings.text?.summaryInputTokens || 200000;
     refreshModels();
   }
@@ -172,6 +180,22 @@ export function createSettingsPage({ root, getSettings, onModelChange }) {
       status.className = "status bad";
     } finally { button.disabled = false; }
   });
+  function writeDuplex() {
+    const settings = getSettings();
+    const current = normalizeDuplexSettings(settings.duplex);
+    settings.duplex = normalizeDuplexSettings({
+      ...current,
+      enabled: find("duplex-enabled") ? find("duplex-enabled").checked : current.enabled,
+      fastVisualThinking: find("duplex-fast-thinking") ? find("duplex-fast-thinking").checked : current.fastVisualThinking,
+      postReflect: find("duplex-post-reflect") ? find("duplex-post-reflect").checked : current.postReflect,
+      watchdogMode: find("duplex-watchdog") ? find("duplex-watchdog").value : current.watchdogMode,
+      tightenTaintHighCapsule: find("duplex-tighten-taint") ? find("duplex-tighten-taint").checked : current.tightenTaintHighCapsule,
+    });
+    refreshSummary();
+  }
+  for (const id of ["duplex-enabled", "duplex-fast-thinking", "duplex-post-reflect", "duplex-watchdog", "duplex-tighten-taint"]) {
+    find(id)?.addEventListener("change", writeDuplex);
+  }
   root.addEventListener("input", (event) => {
     if (!event.target.matches("[data-theme-color], #mx-approval-enabled")) {
       setText("save-status", "有未保存的更改");

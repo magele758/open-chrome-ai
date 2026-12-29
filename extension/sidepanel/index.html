@@ -904,6 +904,34 @@
               </details>
             </section>
 
+            <details class="accordion settings-group" id="block-duplex">
+              <summary>
+                <span class="group-icon">
+                  <svg class="ico"><use href="#i-activity"/></svg>
+                </span>
+                <span class="group-text">
+                  <strong>实时双工实验模式</strong>
+                  <small>视觉快动 · 轻量反思 · 污染收紧</small>
+                </span>
+                <span class="state settings-state" id="settings-state-duplex">已关闭</span>
+                <span class="chev">›</span>
+              </summary>
+              <div class="inner">
+                <label class="check"><input id="duplex-enabled" type="checkbox" /> 开启实时双工实验模式</label>
+                <p class="hint">默认关闭，保持原有 Agent 行为不变。开启后启用分层推理预算与有限轮次上限。</p>
+                <label class="check"><input id="duplex-fast-thinking" type="checkbox" checked /> 视觉快动自动降档推理</label>
+                <label class="check"><input id="duplex-post-reflect" type="checkbox" checked /> 动作后无工具轻量反思校验</label>
+                <label class="field">视觉变更监控（Watchdog）
+                  <select id="duplex-watchdog">
+                    <option value="off">关闭（off）</option>
+                    <option value="canvas">画布模式（canvas）</option>
+                    <option value="form">表单模式（form）</option>
+                  </select>
+                </label>
+                <label class="check"><input id="duplex-tighten-taint" type="checkbox" checked /> 高污染状态下收紧已有胶囊权限</label>
+              </div>
+            </details>
+
             <div class="group-label">模型与音视频</div>
             <details class="accordion settings-group" id="settings-group-audio">
               <summary>

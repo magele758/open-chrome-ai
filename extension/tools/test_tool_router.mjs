@@ -5,6 +5,8 @@ import {
   TOOL_DOMAINS,
 } from "../lib/agent/tools.js";
 
+const MAX_READER_TOOLS = 14;
+
 const allTools = createAgentTools({
   getTabId: () => 1,
   getWindowId: () => 1,
@@ -22,6 +24,7 @@ const readerTools = resolveActiveTools({
 const readerNames = readerTools.map((t) => t.name);
 assert(readerNames.includes("extract_page"), "has extract_page");
 assert(readerNames.includes("screenshot"), "has screenshot");
+assert(readerNames.includes("visual_guide"), "visual coaching is available without requesting interaction tools");
 assert(readerNames.includes("request_toolsets"), "has request_toolsets meta-tool");
 assert(readerNames.includes("extract_pages"), "has extract_pages");
 assert(readerNames.includes("clipboard_read"), "has clipboard_read");
@@ -29,7 +32,7 @@ assert(!readerNames.includes("click"), "does not have click");
 assert(!readerNames.includes("solve_risk_control"), "reader does not have solve_risk_control");
 assert(!readerNames.includes("open_tab"), "does not have open_tab");
 assert(!readerNames.includes("run_shell"), "does not have run_shell");
-assert(readerTools.length <= 13, "reader tools count <= 13 (actual: " + readerTools.length + ")");
+assert(readerTools.length <= MAX_READER_TOOLS, `reader tool count ${readerTools.length} exceeds ${MAX_READER_TOOLS}`);
 
 // 2. DOM interaction intent
 const domTools = resolveActiveTools({
@@ -138,7 +141,6 @@ assert(visitedEn.map((t) => t.name).includes("search_history"), "English visited
 
 assert(!readerNames.includes("search_history"), "plain reading does not load search_history");
 assert(!readerNames.includes("search_bookmarks"), "plain reading does not load search_bookmarks");
-assert(readerTools.length <= 13, "plain current-page query stays minimal");
 
 // 9. Canvas / whiteboard visual coordinate batch routing (input_batch in dom_interact)
 assert(TOOL_DOMAINS.dom_interact.includes("input_batch"), "TOOL_DOMAINS.dom_interact includes input_batch");
@@ -161,7 +163,8 @@ const cdpReaderTools = resolveActiveTools({
 });
 const cdpReaderNames = cdpReaderTools.map((t) => t.name);
 assert(!cdpReaderNames.includes("input_batch"), "pure reading prompt excludes input_batch");
-assert(cdpReaderTools.length <= 13, "CDP pure reading tools count <= 13 (actual: " + cdpReaderTools.length + ")");
+assert(cdpReaderNames.includes("visual_guide"), "CDP-enabled reading retains visual coaching");
+assert(cdpReaderTools.length <= MAX_READER_TOOLS, `CDP reader tool count ${cdpReaderTools.length} exceeds ${MAX_READER_TOOLS}`);
 
 const cdpDomTools = resolveActiveTools({
   userText: "点击登录按钮并在输入框填写用户名",
