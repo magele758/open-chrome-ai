@@ -16,9 +16,10 @@
  *   5. CJK-aware token estimation via `estimateTokens` from `../openai.js`.
  */
 
-import { estimateTokens } from "../openai.js";
+import { estimateTokens, estimateVisualPartTokens } from "../openai.js";
 import { saveArtifact } from "./artifact-store.js";
 import { SKIP_GUARDIAN_TOOLS, parseHandleFromText } from "./tool-guardian.js";
+import { VF_LIMITS } from "./visual-frame-store.js";
 
 export const RECALL_EXEMPT_TOOLS = new Set([
   ...SKIP_GUARDIAN_TOOLS,
@@ -39,7 +40,20 @@ export const DEFAULT_VIEW_COMPACT_CONFIG = Object.freeze({
   digestMaxChars: 280,
 });
 
+export const DEFAULT_VISUAL_COMPACT_CONFIG = Object.freeze({
+  highWaterFrames: 6,
+  lowWaterFrames: 2,
+  maxVisualBudgetRatio: 0.30,
+  pinInitialUserImage: true,
+  recallPinTurns: 1,
+});
+
 const HANDLE_GLOBAL_RE = /\b(art_[a-zA-Z0-9_-]+)\b/g;
+const FRAME_ID_RE = /^vf_[a-zA-Z0-9_-]+$/;
+const VISUAL_INDEX_PREFIX = "Active Visual Frame Index";
+const WORKING_SUMMARY_HEADER = "[working-memory compact-summary]";
+const UNTRUSTED_MARKUP = /<\s*\/?\s*untrusted_(?:page|summary)\b/i;
+const UNTRUSTED_SUMMARY_BLOCK = /<untrusted_summary\b[^>]*>[\s\S]*?<\/untrusted_summary>/gi;
 const PRIORITY_ARG_KEYS = [
   "query",
   "handle",
@@ -52,6 +66,10 @@ const PRIORITY_ARG_KEYS = [
   "tabId",
   "key",
 ];
+
+function resolveVisualConfig(config, visualConfig) {
+  return { ...DEFAULT_VISUAL_COMPACT_CONFIG, ...config, ...config?.visual, ...visualConfig };
+}
 
 function safeJsonStringify(value) {
   try {
@@ -74,11 +92,42 @@ function truncateText(text, maxLen) {
 }
 
 function stripUntrustedWrapper(text) {
-  let s = String(text ?? "").trim();
-  if (!s) return "";
-  s = s.replace(/^(?:<untrusted_page(?:\s[^>]*)?>\s*)+/i, "");
-  s = s.replace(/(?:\s*<\/untrusted_page>(?:\s*[….]+)?)+\s*$/i, "");
-  return s.trim();
+  const s = String(text ?? "").trim();
+  const opening = /^<(untrusted_page|untrusted_summary)(?:\s[^>]*)?>\s*/i.exec(s);
+  if (!opening) return s;
+  const closing = new RegExp(`\\s*</${opening[1]}>(?:\\s*[….]+)?$`, "i");
+  return s.slice(opening[0].length).replace(closing, "").trim();
+}
+
+export function untrustedSource(raw, metadata, fallback) {
+  const markup = UNTRUSTED_MARKUP.test(raw);
+  const marked = metadata?.untrusted === true || metadata?.trusted === false || metadata?.trust === "untrusted";
+  if (!markup && !marked) return "";
+  const taggedSource = /<untrusted_(?:page|summary)\s+source=["']([^"'<>]*)["']/i.exec(raw)?.[1];
+  return String(metadata?.source || taggedSource || fallback || "external");
+}
+
+function escapeSummaryText(text) {
+  return text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+}
+
+function wrapUntrustedSummary(text, source, maxChars = Infinity, handle = null) {
+  const closing = "</untrusted_summary>";
+  const cleanSource = source.replace(/["'<>\x00-\x1f&]/g, " ").trim().slice(0, 80) || "external";
+  const opening = `<untrusted_summary source="${cleanSource}">`;
+  const escaped = escapeSummaryText(text);
+  if (!Number.isFinite(maxChars)) return `${opening}${escaped}${closing}`;
+  const bodyLimit = maxChars - opening.length - closing.length;
+  const body = bodyLimit > 0 ? clampDigestPreservingHandle(escaped, bodyLimit, handle) : "";
+  return `${opening}${body}${closing}`;
+}
+
+function visualTokens(part) {
+  return estimateVisualPartTokens({
+    detail: visualField(part, "detail") ?? part.image_url?.detail,
+    width: visualField(part, "width") ?? part.image_url?.width,
+    height: visualField(part, "height") ?? part.image_url?.height,
+  });
 }
 
 function extractHostname(url) {
@@ -188,7 +237,7 @@ export function estimateSessionMessageTokens(message) {
           total += estimateTokens(part.content);
         }
       } else if (part.type === "image") {
-        total += 256;
+        total += visualTokens(part);
       }
     }
     return total;
@@ -199,7 +248,7 @@ export function estimateSessionMessageTokens(message) {
   } else if (Array.isArray(message.content)) {
     for (const part of message.content) {
       if (part?.type === "text" && part.text) total += estimateTokens(part.text);
-      else if (part?.type === "image_url") total += 256;
+      else if (part?.type === "image_url" || part?.type === "image") total += visualTokens(part);
     }
   }
   if (Array.isArray(message.tool_calls)) {
@@ -415,16 +464,23 @@ function extractProseSummary(cleaned, maxBodyChars = 180) {
  * Deterministic zero-LLM digest extractor for tool results.
  * Always includes compact `toolName(args)` call label when `callArgs` is provided.
  */
-export function extractToolResultDigest(toolName, callArgs, content, maxChars = 280) {
+export function extractToolResultDigest(toolName, callArgs, content, maxChars = 280, metadata) {
   const limit = Number.isFinite(Number(maxChars)) && Number(maxChars) > 0 ? Math.floor(Number(maxChars)) : 280;
   const callLabel = formatCallLabel(toolName, callArgs);
-  const raw = String(content ?? "");
+  const raw = String(content?.content ?? content?.text ?? content ?? "");
   const cleaned = stripUntrustedWrapper(raw);
   const existingHandle = parseHandleFromText(raw) || null;
   const parsedArgs = parseCallArgs(callArgs);
+  const parsed = tryParseJson(cleaned);
+  const source =
+    untrustedSource(raw, metadata, toolName) ||
+    untrustedSource(raw, content, toolName) ||
+    untrustedSource(String(parsed?.content ?? ""), parsed, toolName);
+  const finish = (text, handle = existingHandle) =>
+    source ? wrapUntrustedSummary(text, source, limit, handle) : clampDigestPreservingHandle(text, limit, handle);
 
   if (!cleaned) {
-    return clampDigestPreservingHandle(`${callLabel} | (empty)`, limit, existingHandle);
+    return finish(`${callLabel} | (empty)`);
   }
 
   // 1. tool-guardian archived preview
@@ -460,11 +516,10 @@ export function extractToolResultDigest(toolName, callArgs, content, maxChars = 
     if (existingHandle) parts.push(`handle=${existingHandle}${meta ? ` (${meta})` : ""}`);
     else if (meta) parts.push(meta);
     if (previewDigest) parts.push(previewDigest);
-    return clampDigestPreservingHandle(parts.join(" | "), limit, existingHandle);
+    return finish(parts.join(" | "));
   }
 
   // 2. JSON payloads (search_tool_artifact, read_tool_page, JSON arrays of {title, url, ...})
-  const parsed = tryParseJson(cleaned);
   if (parsed != null) {
     // 2a. search_tool_artifact output
     if (
@@ -499,7 +554,7 @@ export function extractToolResultDigest(toolName, callArgs, content, maxChars = 
       else if (parsed.note) head.push(truncateText(collapseWs(parsed.note), 80));
       else if (parsed.error) head.push(truncateText(collapseWs(parsed.error), 80));
 
-      return clampDigestPreservingHandle(head.join(" | "), limit, handle || existingHandle);
+      return finish(head.join(" | "), handle || existingHandle);
     }
 
     // 2b. read_tool_page output
@@ -516,7 +571,7 @@ export function extractToolResultDigest(toolName, callArgs, content, maxChars = 
       if (handle && !callLabel.includes(handle)) parts.push(`handle=${handle}`);
       if (parsed.ok === false || (parsed.error && typeof parsed.content !== "string")) {
         parts.push(truncateText(collapseWs(parsed.error || "read_tool_page error"), 120));
-        return clampDigestPreservingHandle(parts.join(" | "), limit, handle || existingHandle);
+        return finish(parts.join(" | "), handle || existingHandle);
       }
       const pageLabel = parsed.totalPages ? `p.${parsed.page}/${parsed.totalPages}` : `p.${parsed.page || 1}`;
       const inner = stripUntrustedWrapper(parsed.content || "");
@@ -524,7 +579,7 @@ export function extractToolResultDigest(toolName, callArgs, content, maxChars = 
         extractLineOrientedSummary(inner, parsed.toolName || toolName) || extractProseSummary(inner, 120);
       parts.push(pageLabel);
       if (innerSummary) parts.push(innerSummary);
-      return clampDigestPreservingHandle(parts.join(" | "), limit, handle || existingHandle);
+      return finish(parts.join(" | "), handle || existingHandle);
     }
 
     // 2c. JSON arrays (or wrapper objects containing an item array)
@@ -544,7 +599,7 @@ export function extractToolResultDigest(toolName, callArgs, content, maxChars = 
       const arrSummary = formatItemArraySummary(items, 5, avail);
       const parts = [callLabel, arrSummary];
       if (existingHandle && !arrSummary.includes(existingHandle)) parts.push(`handle=${existingHandle}`);
-      return clampDigestPreservingHandle(parts.join(" | "), limit, existingHandle);
+      return finish(parts.join(" | "));
     }
   }
 
@@ -555,7 +610,7 @@ export function extractToolResultDigest(toolName, callArgs, content, maxChars = 
     if (existingHandle && !lineSummary.includes(existingHandle) && !callLabel.includes(existingHandle)) {
       parts.push(`handle=${existingHandle}`);
     }
-    return clampDigestPreservingHandle(parts.join(" | "), limit, existingHandle);
+    return finish(parts.join(" | "));
   }
 
   // 4. General prose / page text
@@ -565,7 +620,7 @@ export function extractToolResultDigest(toolName, callArgs, content, maxChars = 
     parts.push(`handle=${existingHandle}`);
   }
   parts.push(prose);
-  return clampDigestPreservingHandle(parts.join(" | "), limit, existingHandle);
+  return finish(parts.join(" | "));
 }
 
 function hasSubstantiveAssistantContent(message) {
@@ -587,6 +642,42 @@ function assistantFollowsToolResult(messages, msgIdx) {
     if (hasSubstantiveAssistantContent(messages[i])) return true;
   }
   return false;
+}
+
+function visualFrameId(part) {
+  const id = part?.assetId ?? part?.frameId ?? part?.meta?.frameId ?? part?.frame?.frameId;
+  return part?.type === "image" && typeof id === "string" && FRAME_ID_RE.test(id) ? id : null;
+}
+
+function visualField(part, key) {
+  return part[key] ?? part.meta?.[key] ?? part.frame?.[key];
+}
+
+function formatVisualStub(id, part, message) {
+  const seq = visualField(part, "seq") ?? message.seq;
+  const iso = visualField(part, "capturedIso");
+  const capturedAt = visualField(part, "capturedAt") ?? message.createdAt;
+  const date = new Date(capturedAt);
+  const ts = /^\d{4}-\d\d-\d\dT[\d:.]+(?:Z|[+-]\d\d:\d\d)$/.test(iso || "")
+    ? iso
+    : Number.isFinite(date.getTime()) ? date.toISOString() : "unknown";
+  const tool = String(visualField(part, "sourceTool") || "user").replace(/[^\w.:-]/g, "_");
+  const tabId = visualField(part, "tabId");
+  return `[visual_frame stripped: id=${id} seq=${Number.isInteger(seq) ? seq : "unknown"} ts=${ts} tool=${tool} tab=${Number.isInteger(tabId) ? tabId : "null"} | recall via recall_visual_history(frameIds=["${id}"])]`;
+}
+
+function assistantTurnsAfter(messages) {
+  let turns = 0;
+  const counts = new Array(messages.length);
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    counts[i] = turns;
+    if (hasSubstantiveAssistantContent(messages[i])) turns += 1;
+  }
+  return counts;
+}
+
+function isProtectedVisual(part, laterTurns, recallPinTurns) {
+  return laterTurns === 0 || (visualField(part, "recalled") === true && laterTurns <= recallPinTurns);
 }
 
 function buildToolCallIndex(messages) {
@@ -632,6 +723,7 @@ export function createKernelViewPreparer({
   sessionId,
   getHistoryBudgetTokens,
   config = {},
+  visualConfig = {},
   onMicroCompact,
 } = {}) {
   const cfg = {
@@ -643,8 +735,84 @@ export function createKernelViewPreparer({
       config?.targetRatio ?? config?.microCompactTargetRatio ?? DEFAULT_VIEW_COMPACT_CONFIG.targetRatio,
   };
   const memo = new Map();
+  const visualCfg = resolveVisualConfig(config, visualConfig);
+  const strippedFrameIds = new Set();
+  const downgradedFrameIds = new Set();
+  let visualEpoch = 0;
+  let pendingForceStrip = null;
 
-  return async function prepareMessagesForModel(session, messages) {
+  function prepareVisuals(session, messages) {
+    if (!Array.isArray(messages) || messages.length === 0) return messages;
+    const forceStrip = pendingForceStrip;
+    pendingForceStrip = null;
+    const frames = [];
+    const active = [];
+    messages.forEach((message, msgIdx) => {
+      if (!Array.isArray(message?.parts)) return;
+      message.parts.forEach((part, partIdx) => {
+        const id = visualFrameId(part);
+        if (!id) return;
+        // Recalling a stripped asset creates a new occurrence. The old occurrence stays a stub.
+        const key = JSON.stringify([message.id ?? message.seq ?? msgIdx, partIdx, id]);
+        const frame = { id, key, msgIdx, partIdx, part };
+        frames.push(frame);
+        if (!strippedFrameIds.has(key)) active.push(frame);
+      });
+    });
+    if (!frames.length) return messages;
+
+    const budget = resolveBudget(getHistoryBudgetTokens, session, cfg.fallbackBudgetTokens);
+    const visualBudget = budget * visualCfg.maxVisualBudgetRatio;
+    let activeCount = active.length;
+    const frameTokens = ({ key, part }) => downgradedFrameIds.has(key)
+      ? estimateVisualPartTokens({ detail: "low" })
+      : visualTokens(part);
+    let activeTokens = active.reduce((total, frame) => total + frameTokens(frame), 0);
+    let changed = false;
+
+    if (forceStrip || activeCount > visualCfg.highWaterFrames || activeTokens > visualBudget) {
+      const initialUserIdx = !forceStrip && visualCfg.pinInitialUserImage ? findFirstRealUserIndex(messages) : -1;
+      const turnsAfter = assistantTurnsAfter(messages);
+      const oldestToKeep = forceStrip ? Math.max(0, active.length - forceStrip.keepNewest) : active.length;
+      for (let i = 0; i < oldestToKeep; i += 1) {
+        if (!forceStrip && activeCount <= visualCfg.lowWaterFrames && activeTokens <= 0.65 * visualBudget) break;
+        const frame = active[i];
+        if (isProtectedVisual(frame.part, turnsAfter[frame.msgIdx], visualCfg.recallPinTurns)) continue;
+        if (frame.msgIdx === initialUserIdx) continue;
+        strippedFrameIds.add(frame.key);
+        activeCount -= 1;
+        activeTokens -= frameTokens(frame);
+        changed = true;
+      }
+    }
+    if (forceStrip?.downgradeDetail === "low") {
+      for (const { key, part } of active) {
+        if (strippedFrameIds.has(key) || downgradedFrameIds.has(key) || visualField(part, "detail") === "low") continue;
+        downgradedFrameIds.add(key);
+        changed = true;
+      }
+    }
+    if (changed) visualEpoch += 1;
+
+    const rewrites = new Map();
+    for (const { key, id, msgIdx, partIdx, part } of frames) {
+      if (strippedFrameIds.has(key)) {
+        rewrites.set(`${msgIdx}:${partIdx}`, { type: "text", text: formatVisualStub(id, part, messages[msgIdx]) });
+      } else if (downgradedFrameIds.has(key) && part.detail !== "low") {
+        rewrites.set(`${msgIdx}:${partIdx}`, { ...part, detail: "low" });
+      }
+    }
+    if (!rewrites.size) return messages;
+
+    return messages.map((message, msgIdx) => {
+      if (!Array.isArray(message?.parts)) return message;
+      const parts = message.parts.map((part, partIdx) => rewrites.get(`${msgIdx}:${partIdx}`) ?? part);
+      return parts.some((part, partIdx) => part !== message.parts[partIdx]) ? { ...message, parts } : message;
+    });
+  }
+
+  async function prepareMessagesForModel(session, messages) {
+    messages = prepareVisuals(session, messages);
     if (!cfg.enabled || !Array.isArray(messages) || messages.length === 0) {
       return messages;
     }
@@ -775,7 +943,7 @@ export function createKernelViewPreparer({
             handle = null;
           }
         }
-        const digest = extractToolResultDigest(toolName, callArgs, content, cfg.digestMaxChars);
+        const digest = extractToolResultDigest(toolName, callArgs, content, cfg.digestMaxChars, part);
         const stub = formatCompactedStub(digest, handle);
         cached = { stub, handle };
         memo.set(memoKey, cached);
@@ -846,7 +1014,14 @@ export function createKernelViewPreparer({
     }
 
     return out;
+  }
+
+  prepareMessagesForModel.prepareVisuals = prepareVisuals;
+  prepareMessagesForModel.getVisualEpoch = () => visualEpoch;
+  prepareMessagesForModel.forceStripVisuals = ({ keepNewest = 1, downgradeDetail = "low" } = {}) => {
+    pendingForceStrip = { keepNewest: Math.max(0, Math.floor(Number(keepNewest) || 0)), downgradeDetail };
   };
+  return prepareMessagesForModel;
 }
 
 // ---------------------------------------------------------------------------
@@ -922,15 +1097,19 @@ function leadingSystemCount(messages) {
   return i;
 }
 
+function isRealUserMessage(message) {
+  return message?.role === "user" &&
+    message.key !== "compact-summary" &&
+    !(typeof message.key === "string" && /^visual-observation(?:$|:)/.test(message.key)) &&
+    !message.parts?.some((part) => part?.type === "text" && part.text === "[visual observation]");
+}
+
 function findFirstRealUserIndex(messages) {
-  return messages.findIndex((m) => m?.role === "user" && m?.key !== "compact-summary");
+  return messages.findIndex(isRealUserMessage);
 }
 
 function findLatestRealUserIndex(messages) {
-  for (let i = messages.length - 1; i >= 0; i -= 1) {
-    if (messages[i]?.role === "user" && messages[i]?.key !== "compact-summary") return i;
-  }
-  return -1;
+  return messages.findLastIndex(isRealUserMessage);
 }
 
 export function rangeHasUnseenToolResult(messages, range) {
@@ -993,12 +1172,13 @@ function isRealContentRange(messages, range) {
  * the final range, and any trailing `system` `[recovery]` range, while preserving
  * tool_call/tool_result pairing.
  */
-export function createCjkFoldBudgeter({ getHistoryBudgetTokens } = {}) {
+export function createCjkFoldBudgeter({ getHistoryBudgetTokens, prepareVisuals } = {}) {
   return function applyFoldBudget(session, foldedMessages) {
     if (!Array.isArray(foldedMessages) || foldedMessages.length === 0) {
       return foldedMessages;
     }
 
+    foldedMessages = prepareVisuals?.(session, foldedMessages) ?? foldedMessages;
     const budget = resolveBudget(getHistoryBudgetTokens, session, DEFAULT_VIEW_COMPACT_CONFIG.fallbackBudgetTokens);
     const totalTokens = estimateSessionMessagesTokens(foldedMessages);
     if (totalTokens <= budget) {
@@ -1051,6 +1231,7 @@ export function createCjkFoldBudgeter({ getHistoryBudgetTokens } = {}) {
       if (unseenRangeFlags[idx]) return true;
       for (let i = range.start; i < range.end; i += 1) {
         if (foldedMessages[i]?.key === "compact-summary") return true;
+        if (foldedMessages[i]?.parts?.some(visualFrameId)) return true;
         if (unseenCallIds.size > 0 && toolCallIdsOf(foldedMessages[i]).some((id) => unseenCallIds.has(id))) {
           return true;
         }
@@ -1136,6 +1317,28 @@ function extractAllHandles(messages) {
   return handles;
 }
 
+function formatVisualIndex(messages) {
+  const ids = new Set();
+  for (const message of messages || []) {
+    for (const part of message?.parts || []) {
+      const id = visualFrameId(part);
+      if (id) ids.add(id);
+      if (part?.type !== "text") continue;
+      const stubId = /^\[visual_frame stripped: id=(vf_[a-zA-Z0-9_-]+) /.exec(part.text)?.[1];
+      if (stubId) ids.add(stubId);
+      if (message.key !== "compact-summary") continue;
+      const indexText = String(part.text || "").replace(UNTRUSTED_SUMMARY_BLOCK, "");
+      for (const line of indexText.split("\n")) {
+        if (!line.startsWith(`${VISUAL_INDEX_PREFIX} (`)) continue;
+        for (const match of line.matchAll(/\bvf_[a-zA-Z0-9_-]+\b/g)) ids.add(match[0]);
+      }
+    }
+  }
+  if (!ids.size) return "";
+  const listed = [...ids].slice(-VF_LIMITS.l2MaxFramesPerSession);
+  return `${VISUAL_INDEX_PREFIX} (recall via recall_visual_history): ${listed.join(", ")}`;
+}
+
 function extractUrlsAndTitles(messages, maxItems = 10) {
   const findings = [];
   const seen = new Set();
@@ -1158,6 +1361,9 @@ function extractUrlsAndTitles(messages, maxItems = 10) {
       if (!raw) continue;
       const cleaned = stripUntrustedWrapper(raw);
       const parsed = tryParseJson(cleaned);
+      const source = untrustedSource(raw, part, part.name) ||
+        untrustedSource(String(parsed?.content ?? ""), parsed, part.name);
+      const addFact = (fact) => push(source ? wrapUntrustedSummary(fact, source) : fact);
       const arr = Array.isArray(parsed)
         ? parsed
         : parsed && typeof parsed === "object"
@@ -1169,9 +1375,9 @@ function extractUrlsAndTitles(messages, maxItems = 10) {
           if (!item || typeof item !== "object") continue;
           const title = collapseWs(item.title || item.name || "");
           const url = typeof item.url === "string" ? item.url.trim() : "";
-          if (title && url) push(`${truncateText(title, 48)} — ${url}`);
-          else if (url) push(url);
-          else if (title) push(truncateText(title, 60));
+          if (title && url) addFact(`${truncateText(title, 48)} — ${url}`);
+          else if (url) addFact(url);
+          else if (title) addFact(truncateText(title, 60));
         }
         continue;
       }
@@ -1181,14 +1387,14 @@ function extractUrlsAndTitles(messages, maxItems = 10) {
       let m;
       while ((m = urlRe.exec(cleaned)) !== null && findings.length < maxItems) {
         const url = m[1].replace(/[),.;]+$/, "");
-        if (!seen.has(url)) push(url);
+        addFact(url);
       }
     }
   }
   return findings;
 }
 
-function buildDeterministicWorkingSummary({ initialGoal, currentRequest = "", replacedMessages }) {
+function buildDeterministicWorkingSummary({ initialGoal, currentRequest = "", replacedMessages, visualIndex }) {
   const callIndex = buildToolCallIndex(replacedMessages);
   const ledgerMap = new Map();
   const handleSources = new Map();
@@ -1198,7 +1404,10 @@ function buildDeterministicWorkingSummary({ initialGoal, currentRequest = "", re
   for (const msg of replacedMessages || []) {
     if (msg?.key === "compact-summary") {
       const priorText = messageTextOf(msg);
-      if (priorText) priorSummaries.push(truncateText(collapseWs(priorText), 500));
+      if (priorText) {
+        const excerpt = truncateText(collapseWs(priorText), 500);
+        priorSummaries.push(UNTRUSTED_MARKUP.test(priorText) ? wrapUntrustedSummary(excerpt, "working-memory") : excerpt);
+      }
       continue;
     }
     if (msg?.role === "assistant") {
@@ -1215,7 +1424,7 @@ function buildDeterministicWorkingSummary({ initialGoal, currentRequest = "", re
       const callArgs = callMeta?.input;
       const content = typeof part.content === "string" ? part.content : "";
       const callLabel = formatCallLabel(toolName, callArgs);
-      const digest = extractToolResultDigest(toolName, callArgs, content, 160);
+      const digest = extractToolResultDigest(toolName, callArgs, content, 160, part);
 
       const existing = ledgerMap.get(callLabel);
       if (existing) {
@@ -1238,13 +1447,14 @@ function buildDeterministicWorkingSummary({ initialGoal, currentRequest = "", re
 
   const urlsAndFacts = extractUrlsAndTitles(replacedMessages, 10);
 
-  const lines = ["[working-memory compact-summary]"];
+  const lines = [WORKING_SUMMARY_HEADER];
   if (initialGoal) {
     lines.push(`Initial Goal: ${initialGoal}`);
   }
   if (currentRequest && currentRequest !== initialGoal) {
     lines.push(`Current Request: ${currentRequest}`);
   }
+  if (visualIndex) lines.push(visualIndex);
   if (handleSources.size > 0) {
     lines.push("Active Artifact Handles (recall via search_tool_artifact / read_tool_page):");
     for (const [handle, src] of handleSources.entries()) {
@@ -1282,7 +1492,8 @@ function buildDeterministicWorkingSummary({ initialGoal, currentRequest = "", re
 
   const joined = lines.join("\n");
   if (joined.length <= 2800) return joined;
-  return `${joined.slice(0, 2799).trimEnd()}…`;
+  // Trim whole lines so an untrusted summary wrapper can never be cut in half.
+  return `${joined.slice(0, joined.lastIndexOf("\n", 2798))}\n…`;
 }
 
 function isRangeClosed(messages, range) {
@@ -1342,11 +1553,15 @@ export function createKernelAutoCompactor({
   store,
   sessionId,
   getHistoryBudgetTokens,
+  prepareVisuals,
+  config,
+  visualConfig,
   summarizeFn,
   triggerRatio = 0.82,
   targetRatio = 0.55,
   keepTailWaves = 2,
 } = {}) {
+  const { recallPinTurns } = resolveVisualConfig(config, visualConfig);
   return async function autoCompact(context, opts = {}) {
     const walSessionId =
       context?.session?.id && (typeof store?.getSession !== "function" || store.getSession(context.session.id))
@@ -1368,7 +1583,8 @@ export function createKernelAutoCompactor({
     }
 
     const budget = resolveBudget(getHistoryBudgetTokens, context?.session, DEFAULT_VIEW_COMPACT_CONFIG.fallbackBudgetTokens);
-    const usedTokens = estimateSessionMessagesTokens(folded);
+    const view = prepareVisuals?.(context?.session, folded) ?? folded;
+    const usedTokens = estimateSessionMessagesTokens(view);
     const force = Boolean(opts?.force);
 
     if (!force && usedTokens < triggerRatio * budget) {
@@ -1397,11 +1613,20 @@ export function createKernelAutoCompactor({
 
     const rangeTokens = ranges.map((r) => {
       let t = 0;
-      for (let i = r.start; i < r.end; i += 1) t += estimateSessionMessageTokens(folded[i]);
+      for (let i = r.start; i < r.end; i += 1) t += estimateSessionMessageTokens(view[i]);
       return t;
     });
 
-    const unseenRangeFlags = ranges.map((r) => rangeHasUnseenToolResult(folded, r));
+    const turnsAfter = assistantTurnsAfter(folded);
+    const unseenRangeFlags = ranges.map((range) => {
+      if (rangeHasUnseenToolResult(folded, range)) return true;
+      for (let i = range.start; i < range.end; i += 1) {
+        if (folded[i]?.parts?.some((part) => visualFrameId(part) && isProtectedVisual(part, turnsAfter[i], recallPinTurns))) {
+          return true;
+        }
+      }
+      return false;
+    });
     const firstUserSeq = firstUserIdx >= 0 ? folded[firstUserIdx]?.seq : null;
     const latestUserSeq = latestUserIdx >= 0 ? folded[latestUserIdx]?.seq : null;
     const unseenSeqs = new Set();
@@ -1627,11 +1852,21 @@ export function createKernelAutoCompactor({
         : "";
     const currentRequest = rawCurrentRequest && rawCurrentRequest !== initialGoal ? rawCurrentRequest : "";
     const activeHandles = extractAllHandles(consolidationSource);
+    const visualIndex = formatVisualIndex(consolidationSource);
     const deterministicSummary = buildDeterministicWorkingSummary({
       initialGoal,
       currentRequest,
       replacedMessages: consolidationSource,
+      visualIndex,
     });
+    const containsUntrusted = UNTRUSTED_MARKUP.test(deterministicSummary) ||
+      consolidationSource.some((message) => message.parts?.some((part) => {
+        if (part?.type !== "tool_result") return false;
+        const raw = String(part.content || "");
+        const parsed = tryParseJson(raw.trim());
+        return Boolean(untrustedSource(raw, part, part.name) ||
+          untrustedSource(String(parsed?.content ?? ""), parsed, part.name));
+      }));
 
     let summary = "";
     if (typeof summarizeFn === "function") {
@@ -1648,6 +1883,12 @@ export function createKernelAutoCompactor({
         });
         if (typeof res === "string" && res.trim()) {
           summary = res.trim();
+          if (summary !== deterministicSummary) {
+            summary = summary.split("\n")
+              .filter((line) => !line.trimStart().startsWith(`${VISUAL_INDEX_PREFIX} (`))
+              .join("\n").trim();
+            if (containsUntrusted && summary) summary = wrapUntrustedSummary(summary, "working-memory");
+          }
         }
       } catch {
         summary = "";
@@ -1656,6 +1897,12 @@ export function createKernelAutoCompactor({
 
     if (!summary) {
       summary = deterministicSummary;
+    }
+    if ((visualIndex || containsUntrusted) && !summary.startsWith(`${WORKING_SUMMARY_HEADER}\n`)) {
+      summary = `${WORKING_SUMMARY_HEADER}\n${summary}`;
+    }
+    if (visualIndex && !summary.split("\n").includes(visualIndex)) {
+      summary = `${summary}\n${visualIndex}`;
     }
     if (activeHandles.length > 0) {
       const missingHandles = activeHandles.filter((h) => !summary.includes(h));
