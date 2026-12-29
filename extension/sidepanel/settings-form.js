@@ -12,7 +12,7 @@ import { LOOP_ENGINE_ID } from "../lib/agent/loop-kernel.js";
 import { IRREVERSIBLE_ITEMS, normalizeIrreversibleActions } from "../lib/agent/trust/irreversible.js";
 import { testTranscriptions } from "../lib/asr.js";
 import { testConnection } from "../lib/openai.js";
-import { isAsrReady, isModelReady, isTtsReady, normalizeDuplexSettings, presetsFor } from "../lib/storage.js";
+import { isAsrReady, isModelReady, isTtsReady, normalizeDuplexSettings, normalizeVoiceSettings, presetsFor } from "../lib/storage.js";
 import { beginTabCapture, discardCapture, recordFromCapture } from "../lib/tab-audio.js";
 import {
   DEFAULT_TTS_V1_MODEL,
@@ -82,6 +82,13 @@ function renderSettingsForm() {
   if ($("duplex-post-reflect")) $("duplex-post-reflect").checked = duplex.postReflect;
   if ($("duplex-watchdog")) $("duplex-watchdog").value = duplex.watchdogMode;
   if ($("duplex-tighten-taint")) $("duplex-tighten-taint").checked = duplex.tightenTaintHighCapsule;
+  if ($("duplex-esc-page-inject")) $("duplex-esc-page-inject").checked = duplex.escPageInject;
+  const voice = normalizeVoiceSettings(state.settings.voice);
+  if ($("voice-input-enabled")) $("voice-input-enabled").checked = voice.enabled;
+  if ($("voice-input-mode")) $("voice-input-mode").value = voice.mode;
+  if ($("voice-input-autosend")) $("voice-input-autosend").checked = voice.autoSend;
+  if ($("voice-reply-tts")) $("voice-reply-tts").checked = voice.ttsReply;
+  if ($("voice-realtime-enabled")) $("voice-realtime-enabled").checked = voice.realtimeEnabled;
   renderIrreversibleList();
   if ($("loop-engine-label")) $("loop-engine-label").textContent = LOOP_ENGINE_ID;
   if ($("skills-enabled")) $("skills-enabled").checked = skillsOn();
@@ -364,13 +371,31 @@ function bindSettingFields() {
       postReflect: $("duplex-post-reflect") ? $("duplex-post-reflect").checked : current.postReflect,
       watchdogMode: $("duplex-watchdog") ? $("duplex-watchdog").value : current.watchdogMode,
       tightenTaintHighCapsule: $("duplex-tighten-taint") ? $("duplex-tighten-taint").checked : current.tightenTaintHighCapsule,
+      escPageInject: $("duplex-esc-page-inject") ? $("duplex-esc-page-inject").checked : current.escPageInject,
     });
   };
-  for (const id of ["duplex-enabled", "duplex-fast-thinking", "duplex-post-reflect", "duplex-watchdog", "duplex-tighten-taint"]) {
+  for (const id of ["duplex-enabled", "duplex-fast-thinking", "duplex-post-reflect", "duplex-watchdog", "duplex-tighten-taint", "duplex-esc-page-inject"]) {
     const el = $(id);
     if (!el || el.dataset.settingBound) continue;
     el.dataset.settingBound = "true";
     el.addEventListener("change", writeDuplexFromForm);
+  }
+  const writeVoiceFromForm = () => {
+    const current = normalizeVoiceSettings(state.settings.voice);
+    state.settings.voice = normalizeVoiceSettings({
+      ...current,
+      enabled: $("voice-input-enabled") ? $("voice-input-enabled").checked : current.enabled,
+      mode: $("voice-input-mode") ? $("voice-input-mode").value : current.mode,
+      autoSend: $("voice-input-autosend") ? $("voice-input-autosend").checked : current.autoSend,
+      ttsReply: $("voice-reply-tts") ? $("voice-reply-tts").checked : current.ttsReply,
+      realtimeEnabled: $("voice-realtime-enabled") ? $("voice-realtime-enabled").checked : current.realtimeEnabled,
+    });
+  };
+  for (const id of ["voice-input-enabled", "voice-input-mode", "voice-input-autosend", "voice-reply-tts", "voice-realtime-enabled"]) {
+    const el = $(id);
+    if (!el || el.dataset.settingBound) continue;
+    el.dataset.settingBound = "true";
+    el.addEventListener("change", writeVoiceFromForm);
   }
 }
 

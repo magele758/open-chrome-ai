@@ -1646,6 +1646,37 @@ textarea:focus-visible {
   outline-offset: 2px;
 }
 .stop:disabled { opacity: 0.4; cursor: default; }
+.mic-btn {
+  flex: none;
+  position: relative;
+}
+.mic-btn.is-listening {
+  border-color: var(--teal);
+  color: var(--teal);
+  background: var(--teal-soft);
+}
+.mic-btn.is-recording {
+  border-color: var(--danger);
+  color: var(--danger);
+  background: var(--danger-bg);
+  animation: session-pulse 1.2s ease-in-out infinite;
+}
+.mic-btn.is-transcribing {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+.mic-btn.is-error {
+  border-color: var(--danger-line);
+  color: var(--danger);
+}
+.mic-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+@media (prefers-reduced-motion: reduce) {
+  .mic-btn.is-recording { animation: none; }
+}
 .model-line {
   font-size: 10px;
   color: var(--muted);
