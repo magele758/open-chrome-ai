@@ -916,6 +916,64 @@ async function testWrapSkipsUnboundTab(label) {
   assert.deepEqual(locks.events, [], `${label} click resolve failure takes no lock`);
 }
 
+async function testWrapForwardsRuntimeAndSignal(label) {
+  const tabGate = gate();
+  const { tabId } = ids();
+  const seen = [];
+  const tools = tabGate.wrapTools([
+    {
+      name: "input_batch",
+      async execute(args, runtime) {
+        seen.push({ name: "input_batch", runtime });
+        return runtime?.signal?.aborted ? "aborted" : `ok:${args.step}`;
+      },
+    },
+    {
+      name: "list_tabs",
+      async execute(_args, runtime) {
+        seen.push({ name: "list_tabs", runtime });
+        return "tabs";
+      },
+    },
+    {
+      name: "web_search",
+      async execute(_args, runtime) {
+        seen.push({ name: "web_search", runtime });
+        return "searched";
+      },
+    },
+  ], {
+    getWindowId: 1,
+    resolveTabId: () => tabId,
+    getSessionId: "rt-caller",
+  });
+  const byName = Object.fromEntries(tools.map((t) => [t.name, t]));
+  const ac = new AbortController();
+  const runtime = { signal: ac.signal, tag: "rt" };
+  assert.equal(await byName.input_batch.execute({ step: 1 }, runtime), "ok:1", `${label} forwards runtime`);
+  assert.equal(await byName.list_tabs.execute({}, runtime), "tabs", `${label} list_tabs forwards runtime`);
+  assert.equal(await byName.web_search.execute({}, runtime), "searched", `${label} unlocked forwards runtime`);
+  assert.deepEqual(seen.map((s) => s.runtime), [runtime, runtime, runtime], `${label} exact runtime forwarded`);
+
+  const held = defer();
+  let release = () => {};
+  const holder = tabGate.run({ tabId, sessionId: "rt-holder", toolName: "click" }, async () => {
+    held.resolve();
+    await new Promise((resolve) => { release = resolve; });
+  });
+  try {
+    await held.promise;
+    const queuedAbort = new AbortController();
+    const waiter = byName.input_batch.execute({ step: 2 }, { signal: queuedAbort.signal });
+    await delay(20);
+    queuedAbort.abort();
+    await assert.rejects(waiter, (err) => err?.name === "AbortError", `${label} queued runtime abort`);
+  } finally {
+    release();
+    await holder.catch(() => {});
+  }
+}
+
 async function testOrderReleaseAndThrow(label) {
   const locks = recordingLocks();
   const tabGate = createTabGate({ locks, waitTimeoutMs: 300 });
@@ -1042,6 +1100,7 @@ async function suite(label) {
   await testOwnership(label);
   await testWrapTools(label);
   await testWrapSkipsUnboundTab(label);
+  await testWrapForwardsRuntimeAndSignal(label);
   await testOrderReleaseAndThrow(label);
   await testUnlockedToolOverlaps(label);
   if (label === "memory") {

@@ -298,8 +298,22 @@ function drawGrid(ctx, spec, outW, outH) {
   }
 }
 
+function hasPositiveViewport(options) {
+  const width = Number(options?.viewportWidth);
+  const height = Number(options?.viewportHeight);
+  return Number.isFinite(width) && width > 0 && Number.isFinite(height) && height > 0;
+}
+
 function fallbackResult(dataUrl, spec) {
-  return { dataUrl, ...spec, annotated: false };
+  const fullRegion = { x: 0, y: 0, width: spec.viewport.width, height: spec.viewport.height };
+  return {
+    dataUrl,
+    ...spec,
+    region: fullRegion,
+    isCropped: false,
+    annotated: false,
+    ...(spec.isCropped ? { requestedRegion: spec.region } : {}),
+  };
 }
 
 /**
@@ -318,6 +332,24 @@ function fallbackResult(dataUrl, spec) {
  * }} [options]
  */
 export async function overlayCoordinateGrid(dataUrl, options = {}) {
+  if (!hasPositiveViewport(options)) {
+    const requestedRegion =
+      options.region && typeof options.region === "object" ? { ...options.region } : null;
+    return {
+      dataUrl,
+      viewport: null,
+      region: null,
+      isCropped: false,
+      gridStep: null,
+      minorStep: null,
+      verticalLines: [],
+      horizontalLines: [],
+      intersections: [],
+      annotated: false,
+      error: "missing trusted viewport dimensions",
+      ...(requestedRegion ? { requestedRegion } : {}),
+    };
+  }
   const spec = computeGridSpec(options);
   const mimeType = options.mimeType || "image/jpeg";
   const quality = options.quality == null ? 0.88 : options.quality;

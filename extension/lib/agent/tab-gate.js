@@ -592,6 +592,28 @@ export function createTabGate({
     return value;
   }
 
+  function combineSignals(first, second) {
+    if (!first || !second || first === second) {
+      return { signal: first || second || null, cleanup() {} };
+    }
+    const controller = new AbortController();
+    const onFirst = () => controller.abort(first.reason);
+    const onSecond = () => controller.abort(second.reason);
+    if (first.aborted) onFirst();
+    else if (second.aborted) onSecond();
+    else {
+      first.addEventListener("abort", onFirst, { once: true });
+      second.addEventListener("abort", onSecond, { once: true });
+    }
+    return {
+      signal: controller.signal,
+      cleanup() {
+        first.removeEventListener("abort", onFirst);
+        second.removeEventListener("abort", onSecond);
+      },
+    };
+  }
+
   function wrapTools(tools, context = {}) {
     const list = Array.isArray(tools) ? tools : [];
     const ctx = context || {};
@@ -600,29 +622,30 @@ export function createTabGate({
       const original = tool.execute;
       return {
         ...tool,
-        async execute(args) {
+        async execute(args, runtime) {
           const mode = lockModeForTool(tool.name, args);
           // 不占任何锁的工具直接执行。没有活动标签时 resolveTabId 会抛错，
           // list_tabs / open_tab({ url }) / create_window / remember 还没进工具就会失败。
           if (mode.tabMode === "none" && !mode.needsFocus && !mode.needsClipboard) {
-            return original.call(tool, args);
+            return original.call(tool, args, runtime);
           }
           // list_tabs 按只读会占 shared 标签锁，但它枚举窗口，不绑定某一个标签。
           if (tool.name === "list_tabs") {
-            return original.call(tool, args);
+            return original.call(tool, args, runtime);
           }
           let tabId = null;
           if (mode.tabMode !== "none") {
             try {
               tabId = await readContextValue(ctx.resolveTabId, args, tool);
             } catch {
-              return original.call(tool, args);
+              return original.call(tool, args, runtime);
             }
           }
           const windowId = await readContextValue(ctx.getWindowId, args, tool);
           const sessionId = await readContextValue(ctx.getSessionId, args, tool);
           const sessionTitle = await readContextValue(ctx.getSessionTitle, args, tool);
-          const signal = await readContextValue(ctx.getAbortSignal, args, tool);
+          const ctxSignal = await readContextValue(ctx.getAbortSignal, args, tool);
+          const combined = combineSignals(ctxSignal, runtime?.signal);
           let announced = false;
           let cleared = false;
           const clearWait = () => {
@@ -639,7 +662,7 @@ export function createTabGate({
                 sessionTitle: sessionTitle || "",
                 toolName: tool.name,
                 args,
-                signal,
+                signal: combined.signal,
                 onQueued: () => {
                   if (announced) return;
                   announced = true;
@@ -648,10 +671,11 @@ export function createTabGate({
               },
               () => {
                 clearWait();
-                return original.call(tool, args);
+                return original.call(tool, args, runtime);
               },
             );
           } finally {
+            combined.cleanup();
             clearWait();
           }
         },

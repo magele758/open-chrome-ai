@@ -367,11 +367,11 @@ export async function cdpScreenshot(cdp, tabId, { fullPage = false, selector = "
   }
 }
 
-export function createCdpTools(ctx, { cdp, resolveTabId, getRefItem, captureGridShot, checkStepSafety }) {
+export function createCdpTools(ctx, { cdp, resolveTabId, getRefItem, captureGridShot, checkStepSafety, checkPageSafety }) {
   const webNavigation = () => globalThis.chrome?.webNavigation;
 
   async function frameOffset(tabId, frameId) {
-    if (!frameId) return { x: 0, y: 0 };
+    if (!frameId) return { x: 0, y: 0, frameUrl: "" };
     const denied = await requireOptionalFeature("webNavigation");
     if (denied) throw new Error(denied);
     const info = await webNavigation()?.getFrame?.({ tabId, frameId });
@@ -381,7 +381,7 @@ export function createCdpTools(ctx, { cdp, resolveTabId, getRefItem, captureGrid
     const rect = await inject(tabId, iframeRect, [info.url]);
     if (rect?.ambiguous) throw new Error(`存在 ${rect.count || "多个"} 个相同地址的 iframe，无法唯一确定坐标。`);
     if (!rect || !Number.isFinite(rect.x) || !Number.isFinite(rect.y)) throw new Error("找不到承载该 iframe 的元素，无法换算坐标。");
-    return rect;
+    return { ...rect, frameUrl: String(info.url || "") };
   }
 
   async function resolvePoint(tabId, spec, { noScroll = false } = {}) {
@@ -425,7 +425,16 @@ export function createCdpTools(ctx, { cdp, resolveTabId, getRefItem, captureGrid
         : spec?.selector
           ? { selector: spec.selector, nth: spec.nth }
           : { text: spec?.text, nth: spec?.nth };
-    return { x: hit.x + offset.x, y: hit.y + offset.y, match: `${hit.tag} ${hit.text}`.trim(), frameId, verifyTarget };
+    const frameUrl = frameId > 0 ? String(offset.frameUrl || hit.url || "") : "";
+    return {
+      x: hit.x + offset.x,
+      y: hit.y + offset.y,
+      match: `${hit.tag} ${hit.text}`.trim(),
+      frameId,
+      ...(frameId > 0 ? { frameUrl } : {}),
+      ...(typeof hit.editable === "boolean" ? { editable: hit.editable } : {}),
+      verifyTarget,
+    };
   }
 
   const mouse = (tabId, events) =>
@@ -631,6 +640,15 @@ export function createCdpTools(ctx, { cdp, resolveTabId, getRefItem, captureGrid
           ctx.onToolProgress?.({ toolName: "input_batch", progressLabel: `第 ${i + 1}/${plan.length} 步`, preview: op });
           assertActive();
 
+          if (op !== "wait" && checkPageSafety) {
+            assertActive();
+            const pageSafety = await checkPageSafety({ op, step, tabId });
+            assertActive();
+            if (pageSafety?.allow === false) {
+              return { ok: false, stopReason: "safety_brake", needsConfirmation: pageSafety.needsConfirmation ?? true, safetyReason: pageSafety.reason, ...progress() };
+            }
+          }
+
           const needsPoint = hasTarget || op === "click" || op === "hover";
           const targets = op === "drag" ? [step.from, step.to] : needsPoint ? [step] : [];
           const points = [];
@@ -646,7 +664,16 @@ export function createCdpTools(ctx, { cdp, resolveTabId, getRefItem, captureGrid
             for (const [targetIndex, target] of targets.entries()) {
               if (isPurePoint(target)) continue;
               assertActive();
-              const safety = await checkStepSafety({ op, step, match: points[targetIndex].match, tabId });
+              const pt = points[targetIndex];
+              const safetyPayload = {
+                op,
+                step,
+                match: pt.match,
+                tabId,
+                ...(pt.frameId > 0 ? { frameId: pt.frameId, frameUrl: pt.frameUrl || "" } : {}),
+                ...(typeof pt.editable === "boolean" ? { editable: pt.editable } : {}),
+              };
+              const safety = await checkStepSafety(safetyPayload);
               assertActive();
               if (safety?.allow === false) {
                 return { ok: false, stopReason: "safety_brake", needsConfirmation: safety.needsConfirmation ?? true, safetyReason: safety.reason, ...progress() };
@@ -675,7 +702,18 @@ export function createCdpTools(ctx, { cdp, resolveTabId, getRefItem, captureGrid
             case "keys":
             case "type": {
               if (point) {
+                if (op === "type" && !isPurePoint(step) && point.editable === false) {
+                  throw new Error("目标不是可输入控件，未点击或写入文字。");
+                }
                 await batchClick(point);
+                if (checkPageSafety) {
+                  assertActive();
+                  const postClickSafety = await checkPageSafety({ op, step, tabId });
+                  assertActive();
+                  if (postClickSafety?.allow === false) {
+                    return { ok: false, stopReason: "safety_brake", needsConfirmation: postClickSafety.needsConfirmation ?? true, safetyReason: postClickSafety.reason, ...progress() };
+                  }
+                }
                 if (!isPurePoint(step)) {
                   assertActive();
                   const preFocus = await readPreFocus(tabId, point);

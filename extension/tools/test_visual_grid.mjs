@@ -362,6 +362,38 @@ function mockLoader(width, height) {
   assert.equal(result.dataUrl, dataUrl);
 }
 
+{
+  const dataUrl = "data:image/png;base64,NOCANVAS";
+  const reqRegion = { x: 100, y: 50, width: 200, height: 150 };
+  const result = await overlayCoordinateGrid(dataUrl, {
+    viewportWidth: 640,
+    viewportHeight: 400,
+    region: reqRegion,
+  });
+  assert.equal(result.annotated, false);
+  assert.equal(result.isCropped, false, "fallback returns uncropped original image");
+  assert.deepEqual(result.region, { x: 0, y: 0, width: 640, height: 400 });
+  assert.deepEqual(result.requestedRegion, reqRegion);
+  assert.equal(result.dataUrl, dataUrl);
+}
+
+{
+  const dataUrl = "data:image/png;base64,NOVIEWPORT";
+  const reqRegion = { x: 10, y: 20, width: 100, height: 80 };
+  const result = await overlayCoordinateGrid(dataUrl, {
+    region: reqRegion,
+    loadImage: mockLoader(1920, 1080),
+    createCanvas: () => assert.fail("must not draw fake 1280x800 grid when viewport is unknown"),
+  });
+  assert.equal(result.annotated, false);
+  assert.equal(result.isCropped, false);
+  assert.equal(result.viewport, null);
+  assert.equal(result.region, null);
+  assert.deepEqual(result.requestedRegion, reqRegion);
+  assert.equal(result.dataUrl, dataUrl);
+  assert.match(result.error, /viewport/i);
+}
+
 // ---------------------------------------------------------------------------
 // overlayCoordinateGrid: Retina 2x DPR mapping, labels, crop rect
 // ---------------------------------------------------------------------------

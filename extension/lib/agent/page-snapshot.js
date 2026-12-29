@@ -600,6 +600,14 @@ export function locateElement(spec) {
       blocker: { tag: hit.tagName.toLowerCase(), text: clean(hit.innerText || "").slice(0, 60) },
     };
   }
+  const editableAttr = el.getAttribute?.("contenteditable");
+  const tag = el.tagName.toLowerCase();
+  const inputType = String(el.type || "").toLowerCase();
+  const editable =
+    tag === "textarea" ||
+    (tag === "input" &&
+      !["button", "submit", "reset", "image", "checkbox", "radio", "file", "hidden", "color", "range"].includes(inputType)) ||
+    Boolean(el.isContentEditable || (editableAttr != null && String(editableAttr).toLowerCase() !== "false"));
   return {
     ok: true,
     x,
@@ -610,8 +618,10 @@ export function locateElement(spec) {
       w: Math.round(r.width),
       h: Math.round(r.height),
     },
-    tag: el.tagName.toLowerCase(),
+    tag,
     text: clean(el.innerText || el.value || el.getAttribute("aria-label")).slice(0, 60),
+    editable,
+    url: typeof location !== "undefined" ? String(location.href || "") : "",
     count,
   };
 }

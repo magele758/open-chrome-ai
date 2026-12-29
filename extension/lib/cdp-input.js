@@ -65,9 +65,15 @@ export function keyEvents(combo, { platform } = {}) {
   const { modifiers, key } = parseCombo(combo, { platform });
   const accel = modifiers & (MODIFIER_BITS.ctrl | MODIFIER_BITS.meta);
   const printable = key.text && !accel && !(modifiers & MODIFIER_BITS.alt);
+  const hasShift = Boolean(modifiers & MODIFIER_BITS.shift);
   const base = {
     modifiers,
-    key: modifiers & MODIFIER_BITS.shift && key.key.length === 1 ? key.key.toUpperCase() : key.key,
+    key:
+      hasShift && key.key.length === 1
+        ? key.key.toUpperCase()
+        : accel && /^[A-Z]$/.test(key.key)
+          ? key.key.toLowerCase()
+          : key.key,
     code: key.code,
     windowsVirtualKeyCode: key.vk,
     nativeVirtualKeyCode: key.vk,

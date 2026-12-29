@@ -22,7 +22,13 @@ assert.equal(parseCombo("Mod+A", linux).modifiers, 2);
 assert.equal(parseCombo("Control+A", mac).modifiers, 2, "explicit Control stays Control on Mac");
 assert.equal(parseCombo("Meta+A", linux).modifiers, 4, "explicit Meta stays Meta on Linux");
 assert.deepEqual(keyEvents("Mod+A", mac), keyEvents("Meta+A"));
+assert.equal(keyEvents("Mod+A", mac)[0].key, "a");
+assert.equal(keyEvents("Mod+C", linux)[0].key, "c");
+assert.equal(keyEvents("Mod+V", linux)[0].key, "v");
+assert.equal(keyEvents("Mod+Z", mac)[0].key, "z");
+assert.equal(keyEvents("Mod+Shift+Z", linux)[0].key, "Z");
 assert.deepEqual(keyEvents("Mod+Shift+Z", linux), keyEvents("Control+Shift+Z"));
+assert.equal(keyEvents("A")[0].key, "A");
 const [typed] = keyEvents("a");
 assert.equal(typed.type, "keyDown");
 assert.equal(typed.text, "a");
@@ -241,8 +247,8 @@ await by.trusted_type.execute({ selector: "#ed", value: "你好", clear: true, s
 assert.deepEqual(
   calls.filter((c) => /^Input\.(insertText|dispatchKeyEvent)$/.test(c.method)).map((c) => `${c.method.slice(6)}:${c.params.type || ""}:${c.params.key || c.params.text}`),
   [
-    "dispatchKeyEvent:rawKeyDown:A",
-    "dispatchKeyEvent:keyUp:A",
+    "dispatchKeyEvent:rawKeyDown:a",
+    "dispatchKeyEvent:keyUp:a",
     "dispatchKeyEvent:rawKeyDown:Delete",
     "dispatchKeyEvent:keyUp:Delete",
     "insertText::你好",
@@ -654,8 +660,8 @@ const canvasType = { op: "type", value: "白板内容" };
     ["mouseMoved", 55, 65, 1],
     ["mouseMoved", 80, 90, 1],
     ["mouseReleased", 80, 90, 0],
-    ["rawKeyDown", "A"],
-    ["keyUp", "A"],
+    ["rawKeyDown", "a"],
+    ["keyUp", "a"],
     ["Input.insertText", canvasType.value],
     ["keyDown", "Enter"],
     ["keyUp", "Enter"],
@@ -748,7 +754,7 @@ for (const matchesTarget of [false, true]) {
   if (!matchesTarget) {
     assert.deepEqual(edits, [], "typing must not clear, edit, or submit the wrong focused field");
   } else {
-    assert.deepEqual(edits.map(({ params }) => params.key ?? params.text), ["A", "A", "Delete", "Delete", canvasType.value, "Enter", "Enter"]);
+    assert.deepEqual(edits.map(({ params }) => params.key ?? params.text), ["a", "a", "Delete", "Delete", canvasType.value, "Enter", "Enter"]);
     assert.deepEqual(edits[0].params, keyEvents("Mod+A")[0]);
   }
 }

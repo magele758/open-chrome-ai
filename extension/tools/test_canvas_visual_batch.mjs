@@ -836,4 +836,239 @@ await withMockCanvasEnv({ imageWidth: 2560, imageHeight: 1600 }, async ({ canvas
   assert.match(promptJevOn, /画布\/白板.*screenshot\(grid=true\)/);
 }
 
+// ---------------------------------------------------------------------------
+// 8. QA regression checks through public createAgentTools entry point
+// ---------------------------------------------------------------------------
+{
+  // 8a. Step 1 causes cross-origin navigation -> step 2 targetless type & pure-coord click stop with safety_brake
+  {
+    const h = createHarness({
+      tabs: [{ id: 1, windowId: 10, active: true, url: "https://allowed.example/board", title: "Board" }],
+      getEgressPolicy: () => ({ isAllowed: (url) => String(url).startsWith("https://allowed.example/") }),
+      cdpHandler: (method, params, tabId) => {
+        if (method === "Input.dispatchMouseEvent" && params.type === "mouseReleased") {
+          h.tabMap.get(tabId).url = "https://unauth.example/target";
+        }
+        return {};
+      },
+    });
+    const res = JSON.parse(
+      await h.by.input_batch.execute({
+        steps: [
+          { op: "click", x: 10, y: 20 },
+          { op: "type", value: "should-not-send" },
+          { op: "click", x: 30, y: 40 },
+        ],
+        defaultDelayMs: 0,
+      }),
+    );
+    assert.equal(res.ok, false);
+    assert.equal(res.stopReason, "safety_brake");
+    assert.equal(res.needsConfirmation, true);
+    assert.equal(res.completedSteps, 1);
+    assert.equal(h.cdpCalls.filter((c) => c.method === "Input.insertText").length, 0);
+    assert.equal(
+      h.cdpCalls.filter((c) => c.method === "Input.dispatchMouseEvent" && c.params.x === 30).length,
+      0,
+    );
+  }
+
+  // 8b. DOM subframe target checks frame URL against egress policy and checkout URLs
+  {
+    const h = createHarness({
+      tabs: [{ id: 1, windowId: 10, active: true, url: "https://allowed.example/host", title: "Host" }],
+      getEgressPolicy: () => ({ isAllowed: (url) => String(url).startsWith("https://allowed.example/") }),
+      scriptHandler: (opts) => {
+        if (opts.func.name === "locateElement" && opts.target?.allFrames) {
+          return [
+            { frameId: 0, result: { ok: false, notFound: true } },
+            { frameId: 2, result: { ok: true, x: 20, y: 30, tag: "button", text: "确定", editable: false } },
+          ];
+        }
+        if (opts.func.name === "locateElement") {
+          return [{ frameId: 0, result: { ok: false, notFound: true } }];
+        }
+        if (opts.func.name === "iframeRect") {
+          return [{ frameId: 0, result: { x: 100, y: 200 } }];
+        }
+        return [{ result: null }];
+      },
+    });
+    globalThis.chrome.permissions = { contains: async () => true };
+    globalThis.chrome.webNavigation = {
+      getFrame: async () => ({ parentFrameId: 0, url: "https://unauth-frame.example/form" }),
+    };
+    const res = JSON.parse(
+      await h.by.input_batch.execute({
+        steps: [{ op: "click", selector: "#frame-btn" }],
+        defaultDelayMs: 0,
+      }),
+    );
+    assert.equal(res.ok, false);
+    assert.equal(res.stopReason, "safety_brake");
+    assert.equal(res.needsConfirmation, true);
+    assert.match(res.safetyReason, /unauth-frame\.example/);
+    assert.equal(h.cdpCalls.filter((c) => c.method.startsWith("Input.")).length, 0);
+  }
+
+  // 8c. type targeting an irreversible publish button or non-editable button never dispatches a real click
+  {
+    const hPublish = createHarness({
+      scriptHandler: (opts) => {
+        if (opts.func.name === "locateElement") {
+          return [{ frameId: 0, result: { ok: true, x: 300, y: 400, tag: "button", text: "立即发布", count: 1 } }];
+        }
+        return [{ result: null }];
+      },
+    });
+    const publishRes = JSON.parse(
+      await hPublish.by.input_batch.execute({
+        steps: [{ op: "type", selector: "#publish", value: "draft" }],
+        defaultDelayMs: 0,
+      }),
+    );
+    assert.equal(publishRes.ok, false);
+    assert.equal(publishRes.stopReason, "safety_brake");
+    assert.equal(publishRes.needsConfirmation, true);
+    assert.match(publishRes.safetyReason, /立即发布/);
+    assert.equal(hPublish.cdpCalls.filter((c) => c.method.startsWith("Input.")).length, 0);
+
+    const hNonEditable = createHarness({
+      scriptHandler: (opts) => {
+        if (opts.func.name === "locateElement") {
+          return [{ frameId: 0, result: { ok: true, x: 300, y: 400, tag: "button", text: "确定", editable: false, count: 1 } }];
+        }
+        return [{ result: null }];
+      },
+    });
+    const nonEditableRes = JSON.parse(
+      await hNonEditable.by.input_batch.execute({
+        steps: [{ op: "type", selector: "#ok", value: "draft" }],
+        defaultDelayMs: 0,
+      }),
+    );
+    assert.equal(nonEditableRes.ok, false);
+    assert.match(nonEditableRes.error, /不是可输入控件/);
+    assert.equal(hNonEditable.cdpCalls.filter((c) => c.method.startsWith("Input.")).length, 0);
+  }
+
+  // 8d. createAgentTools wrapped input_batch preserves runtime.signal and cancels before step 2 click
+  {
+    const runtimeAbort = new AbortController();
+    const h = createHarness();
+    const toolsWithProgress = createAgentTools({
+      getTabId: () => 1,
+      getWindowId: () => 10,
+      settings: { cdpInput: true },
+      cdp: h.cdp,
+      setImage: (url) => h.images.push(url),
+      onToolProgress: (ev) => {
+        if (ev.progressLabel === "第 2/2 步") runtimeAbort.abort();
+      },
+    });
+    const inputBatchTool = toolsWithProgress.find((t) => t.name === "input_batch");
+    const res = JSON.parse(
+      await inputBatchTool.execute(
+        {
+          steps: [
+            { op: "click", x: 10, y: 20 },
+            { op: "click", x: 99, y: 88 },
+          ],
+          defaultDelayMs: 0,
+        },
+        { signal: runtimeAbort.signal },
+      ),
+    );
+    assert.equal(res.ok, false);
+    assert.equal(res.aborted, true);
+    assert.equal(res.completedSteps, 1);
+    assert.equal(
+      h.cdpCalls.filter((c) => c.method === "Input.dispatchMouseEvent" && c.params.x === 99).length,
+      0,
+    );
+  }
+
+  // 8e. Screenshot fallbacks: unknown viewport skips fake 1280x800 grid (even with canvas); headless region does not claim cropped/usable ruler; post-batch captureGrid reports isCropped=false
+  await withMockCanvasEnv({ imageWidth: 1920, imageHeight: 1080 }, async ({ canvases }) => {
+    const hNoViewportCanvas = createHarness({
+      visibleShotDataUrl: "data:image/jpeg;base64,RAW_NOVIEW_CANVAS",
+      cdpHandler: (method) => {
+        if (method === "Page.captureScreenshot") return { data: "UkFX" };
+        return {};
+      },
+      scriptHandler: () => [{ result: null }],
+    });
+    const noViewReply = await hNoViewportCanvas.by.screenshot.execute({ grid: true });
+    assert.equal(canvases.length, 0, "must not draw fake 1280x800 grid when viewport is unknown");
+    assert.doesNotMatch(noViewReply, /1280×800/);
+    assert.match(noViewReply, /原始整图/);
+    assert.equal(hNoViewportCanvas.images[0], "data:image/jpeg;base64,RAW_NOVIEW_CANVAS");
+
+    const batchNoView = JSON.parse(
+      await hNoViewportCanvas.by.input_batch.execute({
+        steps: [{ op: "click", x: 10, y: 20 }],
+        captureGrid: true,
+        region: { x: 10, y: 20, width: 100, height: 80 },
+        defaultDelayMs: 0,
+      }),
+    );
+    assert.equal(batchNoView.ok, true);
+    assert.equal(canvases.length, 0, "post-batch captureGrid must not draw fake 1280x800 grid");
+    assert.equal(batchNoView.grid.annotated, false);
+    assert.equal(batchNoView.grid.isCropped, false);
+    assert.equal(batchNoView.grid.viewport, null);
+  });
+
+  await withHeadlessEnv(async () => {
+    const hNoViewport = createHarness({
+      visibleShotDataUrl: "data:image/jpeg;base64,RAW_NOVIEW",
+      scriptHandler: () => [{ result: null }],
+    });
+    const noViewReply = await hNoViewport.by.screenshot.execute({
+      region: { x: 10, y: 20, width: 100, height: 80 },
+    });
+    assert.doesNotMatch(noViewReply, /1280×800/);
+    assert.match(noViewReply, /原始整图/);
+    assert.match(noViewReply, /未按 region/);
+    assert.doesNotMatch(noViewReply, /可直接作为/);
+    assert.equal(hNoViewport.images[0], "data:image/jpeg;base64,RAW_NOVIEW");
+
+    const hHeadlessRegion = createHarness({
+      visibleShotDataUrl: "data:image/jpeg;base64,RAW_HEADLESS_REGION",
+      cdpHandler: (method) => {
+        if (method === "Page.captureScreenshot") return { data: "UkFX" };
+        return {};
+      },
+      scriptHandler: (opts) => {
+        if (opts.func.name === "readViewportDimensions") {
+          return [{ result: { width: 800, height: 600 } }];
+        }
+        return [{ result: null }];
+      },
+    });
+    const headlessRegionReply = await hHeadlessRegion.by.screenshot.execute({
+      region: { x: 50, y: 60, width: 200, height: 150 },
+    });
+    assert.match(headlessRegionReply, /原始整图/);
+    assert.match(headlessRegionReply, /未按 region/);
+    assert.match(headlessRegionReply, /不可用/);
+    assert.doesNotMatch(headlessRegionReply, /已截取视口局部区域/);
+    assert.doesNotMatch(headlessRegionReply, /可直接作为/);
+
+    const batchRes = JSON.parse(
+      await hHeadlessRegion.by.input_batch.execute({
+        steps: [{ op: "click", x: 10, y: 20 }],
+        captureGrid: true,
+        region: { x: 50, y: 60, width: 200, height: 150 },
+        defaultDelayMs: 0,
+      }),
+    );
+    assert.equal(batchRes.ok, true);
+    assert.equal(batchRes.grid.annotated, false);
+    assert.equal(batchRes.grid.isCropped, false);
+    assert.deepEqual(batchRes.grid.region, { x: 0, y: 0, width: 800, height: 600 });
+    assert.deepEqual(batchRes.grid.requestedRegion, { x: 50, y: 60, width: 200, height: 150 });
+  });
+}
+
 console.log("PASS test_canvas_visual_batch.mjs");

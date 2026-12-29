@@ -438,12 +438,31 @@ function validateRegionArg(region) {
   return null;
 }
 
-function formatGridScreenshotNote(annotated) {
+function hasTrustedViewport(viewport) {
+  return (
+    Number.isFinite(viewport?.viewportWidth) &&
+    viewport.viewportWidth > 0 &&
+    Number.isFinite(viewport?.viewportHeight) &&
+    viewport.viewportHeight > 0
+  );
+}
+
+function formatGridScreenshotNote(annotated, { requestedRegion = null } = {}) {
   const { viewport, region, isCropped, gridStep, minorStep, annotated: drew } = annotated;
   const stepText = minorStep > 0 ? `主步长 ${gridStep}px，次步长 ${minorStep}px` : `步长 ${gridStep}px`;
-  const gridStatus = drew
-    ? `已叠加${isCropped ? "原始视口 " : ""}CSS 像素坐标网格（${stepText}）`
-    : "坐标网格绘制不可用，已附加原始画面";
+  if (!drew) {
+    if (!viewport) {
+      if (requestedRegion) {
+        return `已截取当前视口原始整图。未能读取可信的视口 CSS 像素尺寸，未叠加坐标网格，也未按 region（x=${requestedRegion.x}, y=${requestedRegion.y}, width=${requestedRegion.width}, height=${requestedRegion.height}）裁剪，已附加原始整图；请勿把当前画面当作已裁剪区域或直接读取坐标用于输入。`;
+      }
+      return "已截取当前视口原始整图。未能读取可信的视口 CSS 像素尺寸，未叠加坐标网格，已附加原始整图；请勿把画面像素直接当作 CSS 输入坐标。";
+    }
+    if (requestedRegion) {
+      return `已截取当前视口原始整图（${viewport.width}×${viewport.height}）。坐标网格与局部放大绘制不可用，未按 region（x=${requestedRegion.x}, y=${requestedRegion.y}, width=${requestedRegion.width}, height=${requestedRegion.height}）裁剪，也未叠加坐标标尺，已附加原始整图；请勿把当前画面当作已裁剪区域或直接读取网格坐标用于输入。`;
+    }
+    return `已截取当前视口原始整图（${viewport.width}×${viewport.height}）。坐标网格绘制不可用，未叠加坐标标尺，已附加原始整图；请勿假设画面上存在 CSS 像素网格坐标。`;
+  }
+  const gridStatus = `已叠加${isCropped ? "原始视口 " : ""}CSS 像素坐标网格（${stepText}）`;
   if (isCropped) {
     return `已截取视口局部区域（region: x=${region.x}, y=${region.y}, width=${region.width}, height=${region.height}；原始视口 ${viewport.width}×${viewport.height}），${gridStatus}并附加到本轮对话。网格标尺与标注均为原始视口 CSS 像素，可直接作为 trusted_click / drag_drop / input_batch 的 x,y 坐标。`;
   }
@@ -794,13 +813,24 @@ export function createAgentTools(ctx) {
               cdp,
               allowCdpMetrics: Boolean(background) || Boolean(cdpEnabled && cdp?.isAttached?.(tabId)),
             });
-            const annotated = await overlayCoordinateGrid(dataUrl, {
-              ...viewport,
-              region: args?.region || null,
-              gridStep: args?.gridStep ?? null,
-            });
+            const annotated = hasTrustedViewport(viewport)
+              ? await overlayCoordinateGrid(dataUrl, {
+                  ...viewport,
+                  region: args?.region || null,
+                  gridStep: args?.gridStep ?? null,
+                })
+              : {
+                  dataUrl,
+                  viewport: null,
+                  region: null,
+                  isCropped: false,
+                  gridStep: null,
+                  minorStep: null,
+                  annotated: false,
+                  error: "missing trusted viewport dimensions",
+                };
             ctx.setImage?.(annotated.dataUrl || dataUrl);
-            return formatGridScreenshotNote(annotated);
+            return formatGridScreenshotNote(annotated, { requestedRegion: args?.region || null });
           }
           ctx.setImage?.(dataUrl);
           return "已截取当前画面，已附加到本轮对话。请用文字描述你看到的关键信息，或继续回答用户。";
@@ -2407,6 +2437,17 @@ export function createAgentTools(ctx) {
         cdp,
         allowCdpMetrics: true,
       });
+      if (!hasTrustedViewport(viewport)) {
+        ctx.setImage?.(dataUrl);
+        return {
+          viewport: null,
+          region: null,
+          isCropped: false,
+          annotated: false,
+          error: "未能读取可信的视口 CSS 像素尺寸，未叠加坐标网格或裁剪。",
+          ...(region ? { requestedRegion: region } : {}),
+        };
+      }
       const annotated = await overlayCoordinateGrid(dataUrl, {
         ...viewport,
         region: region || null,
@@ -2416,44 +2457,84 @@ export function createAgentTools(ctx) {
       return {
         viewport: annotated.viewport,
         region: annotated.region,
-        isCropped: annotated.isCropped,
+        isCropped: annotated.annotated ? annotated.isCropped : false,
         gridStep: annotated.gridStep,
         minorStep: annotated.minorStep,
         annotated: annotated.annotated,
+        ...(!annotated.annotated && annotated.requestedRegion ? { requestedRegion: annotated.requestedRegion } : {}),
       };
     } catch (err) {
-      return { annotated: false, error: err?.message || String(err) };
+      return { annotated: false, isCropped: false, error: err?.message || String(err) };
     }
   };
-  const checkStepSafety = async ({ op, step, match, tabId }) => {
-    let targetUrl = "";
+  const readTabUrl = async (tabId) => {
+    const tabsGet = globalThis.chrome?.tabs?.get;
+    if (typeof tabsGet !== "function") return { url: "", readable: false };
     try {
-      const tab = await globalThis.chrome?.tabs?.get?.(tabId);
-      targetUrl = String(tab?.url || "");
+      const tab = await tabsGet(tabId);
+      return { url: String(tab?.url || ""), readable: true };
     } catch {
-      targetUrl = "";
+      return { url: "", readable: true };
     }
+  };
+  const checkUrlAllowed = (url, label = "目标页面", { requireUrl = false } = {}) => {
     const policy = typeof ctx.getEgressPolicy === "function" ? ctx.getEgressPolicy() : null;
-    if (policy && targetUrl && !policy.isAllowed(targetUrl)) {
+    if (!policy) return null;
+    if (!url) {
+      if (!requireUrl) return null;
       return {
         allow: false,
         needsConfirmation: true,
-        reason: `目标页面 ${targetUrl} 不在当前授权范围内，需要人工确认。`,
+        reason: `无法确认${label}地址，不在当前授权范围内，需要人工确认。`,
       };
     }
-    // keys 附带 DOM 目标时 cdp-tools 会先真实点击聚焦，若目标本身是 button/a 则按点击检查不可逆动作。
-    const mappedTool =
-      op === "keys" && /^(?:button|a)\b/i.test(String(match || ""))
-        ? "trusted_click"
-        : BATCH_OP_TO_TOOL[op] || op;
-    const hit = matchIrreversible(
-      mappedTool,
-      { text: step?.text },
-      ctx.settings || {},
-      { elementText: match, targetUrl },
-    );
+    if (!policy.isAllowed(url)) {
+      return {
+        allow: false,
+        needsConfirmation: true,
+        reason: `${label} ${url} 不在当前授权范围内，需要人工确认。`,
+      };
+    }
+    return null;
+  };
+  const checkPageSafety = async ({ op, tabId }) => {
+    const { url: targetUrl, readable } = await readTabUrl(tabId);
+    const egressBlock = checkUrlAllowed(targetUrl, "目标页面", { requireUrl: readable });
+    if (egressBlock) return egressBlock;
+    const mappedTool = BATCH_OP_TO_TOOL[op] || op;
+    const hit = matchIrreversible(mappedTool, {}, ctx.settings || {}, { targetUrl });
     if (hit) {
       return { allow: false, needsConfirmation: true, reason: hit.reason };
+    }
+    return { allow: true };
+  };
+  const checkStepSafety = async ({ op, step, match, tabId, frameId = 0, frameUrl = "", editable }) => {
+    const { url: targetUrl, readable } = await readTabUrl(tabId);
+    const topEgressBlock = checkUrlAllowed(targetUrl, "目标页面", { requireUrl: readable });
+    if (topEgressBlock) return topEgressBlock;
+    if (frameId > 0) {
+      const frameEgressBlock = checkUrlAllowed(frameUrl, `子帧(${frameId})页面`, { requireUrl: true });
+      if (frameEgressBlock) return frameEgressBlock;
+    }
+    // keys/type 附带非可编辑 DOM 目标时 cdp-tools 会先真实点击，必须同时按点击检查不可逆动作。
+    const effectiveTool = BATCH_OP_TO_TOOL[op] || op;
+    const urlsToCheck = frameId > 0 && frameUrl && frameUrl !== targetUrl ? [targetUrl, frameUrl] : [targetUrl];
+    const toolsToCheck =
+      (op === "keys" || op === "type") && editable !== true
+        ? ["trusted_click", effectiveTool]
+        : [effectiveTool];
+    for (const url of urlsToCheck) {
+      for (const toolName of toolsToCheck) {
+        const hit = matchIrreversible(
+          toolName,
+          { text: step?.text },
+          ctx.settings || {},
+          { elementText: match, targetUrl: url },
+        );
+        if (hit) {
+          return { allow: false, needsConfirmation: true, reason: hit.reason };
+        }
+      }
     }
     return { allow: true };
   };
@@ -2469,6 +2550,7 @@ export function createAgentTools(ctx) {
         },
         captureGridShot,
         checkStepSafety,
+        checkPageSafety,
       })
     : [];
   const cdpToolsByName = Object.fromEntries(cdpTools.map((t) => [t.name, t]));
