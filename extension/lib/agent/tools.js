@@ -109,10 +109,294 @@ import {
   willReadArticleSourceTab,
 } from "../../flows/article-publish/contracts.js";
 import { searchArtifacts, readArtifactPage, listSessionArtifacts } from "./artifact-store.js";
+import { listSessionVisualFrames, querySessionVisualFrames } from "./visual-frame-store.js";
 
 const NOTES_KEY = "pagelensNotes";
 // Tie host approval to this call so a detached research tab cannot fall back to tabs.remove.
 const approvedResearchCloses = new WeakMap();
+
+const VF_FULL_EPOCH_RE = /^\d{10,}$/;
+const VF_DATE_ONLY_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+const VF_FULL_ISO_RE = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?(Z|[+-]\d{2}:?\d{2})?$/i;
+const VF_BARE_CLOCK_RE = /^(\d{1,2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?$/;
+
+function parseDataUrlMime(dataUrl) {
+  const match = /^data:([^;,]+)(?:;[^;,]+)*;base64,/i.exec(String(dataUrl || "").trim());
+  const raw = match ? match[1].trim().toLowerCase() : "";
+  if (!raw || raw === "image/jpg") return "image/jpeg";
+  return raw;
+}
+
+function formatVisualFrameTag(frameId, seq) {
+  return `[visual_frame id=${frameId} seq=${seq ?? 0}]`;
+}
+
+async function readTabFrameMeta(tabId, knownTab = null) {
+  if (knownTab && typeof knownTab === "object") {
+    return {
+      url: String(knownTab.url || ""),
+      title: String(knownTab.title || ""),
+      incognito: Boolean(knownTab.incognito),
+    };
+  }
+  const tabsGet = globalThis.chrome?.tabs?.get;
+  if (tabId == null || typeof tabsGet !== "function") {
+    return { url: "", title: "", incognito: false };
+  }
+  try {
+    const tab = await tabsGet(tabId);
+    return {
+      url: String(tab?.url || ""),
+      title: String(tab?.title || ""),
+      incognito: Boolean(tab?.incognito),
+    };
+  } catch {
+    return { url: "", title: "", incognito: false };
+  }
+}
+
+function buildVisualFrameRef(saved, fallback = {}) {
+  const meta = saved?.meta && typeof saved.meta === "object" ? saved.meta : saved || {};
+  const frameId = String(saved?.frameId || saved?.assetId || meta?.frameId || "");
+  const seq = meta?.seq ?? saved?.seq ?? 0;
+  const sessionId = String(meta?.sessionId || fallback.sessionId || "default");
+  const capturedAt = meta?.capturedAt ?? Date.now();
+  const capturedIso = meta?.capturedIso || new Date(capturedAt).toISOString();
+  return {
+    type: "image",
+    assetId: frameId,
+    frameId,
+    seq,
+    sessionId,
+    capturedAt,
+    capturedIso,
+    sourceTool: meta?.sourceTool || fallback.sourceTool || "screenshot",
+    toolCallId: meta?.toolCallId || fallback.toolCallId || undefined,
+    tabId: meta?.tabId ?? fallback.tabId ?? null,
+    url: meta?.url ?? fallback.url ?? "",
+    title: meta?.title ?? fallback.title ?? "",
+    mimeType: meta?.mimeType || fallback.mimeType || "image/jpeg",
+    width: meta?.width ?? fallback.width ?? 0,
+    height: meta?.height ?? fallback.height ?? 0,
+    viewport: meta?.viewport ?? fallback.viewport ?? null,
+    region: meta?.region ?? fallback.region ?? null,
+    gridStep: meta?.gridStep ?? fallback.gridStep ?? null,
+    annotated: Boolean(meta?.annotated ?? fallback.annotated),
+    label: meta?.label ?? fallback.label ?? undefined,
+    detail: fallback.detail || "auto",
+    recalled: Boolean(fallback.recalled),
+    dataUrl: fallback.dataUrl,
+  };
+}
+
+function vfLocalMsOnDay(year, month, day, clock) {
+  return new Date(year, month, day, clock.hh, clock.mm, clock.ss, clock.ms).getTime();
+}
+
+function parseVisualTimeBound(raw, isEnd) {
+  if (typeof raw === "number") {
+    if (!Number.isFinite(raw)) return { kind: "invalid" };
+    return { kind: "epoch", ms: raw };
+  }
+  const s = String(raw ?? "").trim();
+  if (!s) return null;
+  if (VF_FULL_EPOCH_RE.test(s)) {
+    const ms = Number(s);
+    return Number.isFinite(ms) ? { kind: "epoch", ms } : { kind: "invalid" };
+  }
+  let m = VF_DATE_ONLY_RE.exec(s);
+  if (m) {
+    const y = Number(m[1]);
+    const mo = Number(m[2]) - 1;
+    const d = Number(m[3]);
+    const ms = isEnd
+      ? new Date(y, mo, d, 23, 59, 59, 999).getTime()
+      : new Date(y, mo, d, 0, 0, 0, 0).getTime();
+    return Number.isFinite(ms) ? { kind: "full", ms } : { kind: "invalid" };
+  }
+  m = VF_FULL_ISO_RE.exec(s);
+  if (m) {
+    const y = Number(m[1]);
+    const mo = Number(m[2]) - 1;
+    const d = Number(m[3]);
+    const hh = Number(m[4]);
+    const mm = Number(m[5]);
+    const hasSec = m[6] !== undefined;
+    const hasFrac = m[7] !== undefined;
+    const ss = hasSec ? Number(m[6]) : (isEnd ? 59 : 0);
+    const frac = hasFrac ? Number(m[7].padEnd(3, "0")) : (isEnd ? 999 : 0);
+    const tz = m[8];
+    if (hh > 23 || mm > 59 || ss > 59) return { kind: "invalid" };
+    if (tz) {
+      let ms = Date.parse(s.replace(" ", "T"));
+      if (!Number.isFinite(ms)) return { kind: "invalid" };
+      if (isEnd && !hasSec) ms += 59_999;
+      else if (isEnd && !hasFrac) ms += 999;
+      return { kind: "full", ms };
+    }
+    const ms = new Date(y, mo, d, hh, mm, ss, frac).getTime();
+    return Number.isFinite(ms) ? { kind: "full", ms } : { kind: "invalid" };
+  }
+  m = VF_BARE_CLOCK_RE.exec(s);
+  if (m) {
+    const hh = Number(m[1]);
+    const mm = Number(m[2]);
+    const hasSec = m[3] !== undefined;
+    const hasFrac = m[4] !== undefined;
+    const rawSec = hasSec ? Number(m[3]) : 0;
+    const rawFrac = hasFrac ? Number(m[4].padEnd(3, "0")) : 0;
+    if (hh > 23 || mm > 59 || rawSec > 59) return { kind: "invalid" };
+    const ss = hasSec ? rawSec : (isEnd ? 59 : 0);
+    const ms = hasFrac ? rawFrac : (isEnd ? 999 : 0);
+    const clockMs = (((hh * 60 + mm) * 60 + ss) * 1000) + ms;
+    return { kind: "clock", hh, mm, ss, ms, rawSec, rawFrac, clockMs };
+  }
+  const parsed = Date.parse(s);
+  return Number.isFinite(parsed) ? { kind: "full", ms: parsed } : { kind: "invalid" };
+}
+
+function filterVisualFramesByTimeWindow(pool, fromTs, toTs) {
+  if (!pool.length) return [];
+  const hasFrom = fromTs != null && String(fromTs).trim() !== "";
+  const hasTo = toTs != null && String(toTs).trim() !== "";
+  const startBound = hasFrom ? parseVisualTimeBound(fromTs, false) : null;
+  const endBound = hasTo ? parseVisualTimeBound(toTs, true) : null;
+  if (startBound?.kind === "invalid" || endBound?.kind === "invalid") return [];
+  const startIsClock = startBound?.kind === "clock";
+  const endIsClock = endBound?.kind === "clock";
+  if (!startIsClock && !endIsClock) {
+    const lo = startBound ? startBound.ms : -Infinity;
+    const hi = endBound ? endBound.ms : Infinity;
+    if (lo > hi) return [];
+    return pool.filter((m) => m.capturedAt >= lo && m.capturedAt <= hi);
+  }
+  if (startIsClock && endBound && !endIsClock) {
+    const anchor = new Date(endBound.ms);
+    let lo = vfLocalMsOnDay(anchor.getFullYear(), anchor.getMonth(), anchor.getDate(), startBound);
+    if (lo > endBound.ms) {
+      lo = vfLocalMsOnDay(anchor.getFullYear(), anchor.getMonth(), anchor.getDate() - 1, startBound);
+    }
+    return pool.filter((m) => m.capturedAt >= lo && m.capturedAt <= endBound.ms);
+  }
+  if (endIsClock && startBound && !startIsClock) {
+    const anchor = new Date(startBound.ms);
+    let hi = vfLocalMsOnDay(anchor.getFullYear(), anchor.getMonth(), anchor.getDate(), endBound);
+    if (hi < startBound.ms) {
+      hi = vfLocalMsOnDay(anchor.getFullYear(), anchor.getMonth(), anchor.getDate() + 1, endBound);
+    }
+    return pool.filter((m) => m.capturedAt >= startBound.ms && m.capturedAt <= hi);
+  }
+  const lastTs = pool[pool.length - 1].capturedAt;
+  const byKey = new Map();
+  const addDay = (y, mo, d) => {
+    const dt = new Date(y, mo, d, 0, 0, 0, 0);
+    const key = `${dt.getFullYear()}-${dt.getMonth()}-${dt.getDate()}`;
+    if (!byKey.has(key)) {
+      byKey.set(key, { y: dt.getFullYear(), mo: dt.getMonth(), d: dt.getDate(), midnight: dt.getTime() });
+    }
+  };
+  for (const meta of pool) {
+    const dt = new Date(meta.capturedAt);
+    addDay(dt.getFullYear(), dt.getMonth(), dt.getDate());
+    addDay(dt.getFullYear(), dt.getMonth(), dt.getDate() - 1);
+  }
+  const candidateDays = [...byKey.values()].sort((a, b) => b.midnight - a.midnight);
+  if (startIsClock && endIsClock) {
+    const crossMidnight = startBound.clockMs > endBound.clockMs;
+    for (const day of candidateDays) {
+      const start = vfLocalMsOnDay(day.y, day.mo, day.d, startBound);
+      if (start > lastTs) continue;
+      const end = vfLocalMsOnDay(day.y, day.mo, crossMidnight ? day.d + 1 : day.d, endBound);
+      const hits = pool.filter((m) => m.capturedAt >= start && m.capturedAt <= end);
+      if (hits.length > 0) return hits;
+    }
+    return [];
+  }
+  if (startIsClock) {
+    for (const day of candidateDays) {
+      const start = vfLocalMsOnDay(day.y, day.mo, day.d, startBound);
+      if (start > lastTs) continue;
+      const hits = pool.filter((m) => m.capturedAt >= start && m.capturedAt <= lastTs);
+      if (hits.length > 0) return hits;
+    }
+    return [];
+  }
+  const endStartClock = { hh: endBound.hh, mm: endBound.mm, ss: endBound.rawSec, ms: endBound.rawFrac };
+  for (const day of candidateDays) {
+    const endStart = vfLocalMsOnDay(day.y, day.mo, day.d, endStartClock);
+    if (endStart > lastTs) continue;
+    const end = vfLocalMsOnDay(day.y, day.mo, day.d, endBound);
+    const hits = pool.filter((m) => m.capturedAt <= end);
+    if (hits.length > 0) return hits;
+  }
+  return [];
+}
+
+function filterVisualFramesForList(allFrames, {
+  frameIds,
+  seqRange,
+  fromTs,
+  toTs,
+  lastSeconds,
+  lastN,
+  tabId,
+  sourceTool,
+  keyword,
+} = {}) {
+  let pool = Array.isArray(allFrames) ? allFrames : [];
+  if (tabId != null) {
+    pool = pool.filter((m) => m.tabId != null && Number(m.tabId) === tabId);
+  }
+  const wantTool = typeof sourceTool === "string" ? sourceTool.trim() : "";
+  if (wantTool) {
+    pool = pool.filter((m) => m.sourceTool === wantTool);
+  }
+  if (keyword) {
+    const words = keyword.toLowerCase().split(/\s+/).filter(Boolean);
+    if (words.length > 0) {
+      const haystacks = pool.map((m) =>
+        [m.url, m.title, m.label, m.sourceTool].filter(Boolean).join(" ").toLowerCase(),
+      );
+      const andMatches = pool.filter((_, idx) => words.every((w) => haystacks[idx].includes(w)));
+      pool = (andMatches.length > 0 || words.length === 1)
+        ? andMatches
+        : pool.filter((_, idx) => words.some((w) => haystacks[idx].includes(w)));
+    }
+  }
+  const hasFrom = fromTs != null && String(fromTs).trim() !== "";
+  const hasTo = toTs != null && String(toTs).trim() !== "";
+  if (Array.isArray(frameIds) && frameIds.length > 0) {
+    const byId = new Map(pool.map((m) => [m.frameId, m]));
+    const seen = new Set();
+    const out = [];
+    for (const rawId of frameIds) {
+      const id = String(rawId || "").trim();
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      const meta = byId.get(id);
+      if (meta) out.push(meta);
+    }
+    return out;
+  }
+  if (seqRange && typeof seqRange === "object" && (seqRange.from != null || seqRange.to != null)) {
+    const lo = seqRange.from != null && seqRange.from !== "" ? Number(seqRange.from) : -Infinity;
+    const hi = seqRange.to != null && seqRange.to !== "" ? Number(seqRange.to) : Infinity;
+    return pool.filter((m) => m.seq >= lo && m.seq <= hi);
+  }
+  if (hasFrom || hasTo) {
+    return filterVisualFramesByTimeWindow(pool, fromTs, toTs);
+  }
+  if (Number(lastSeconds) > 0) {
+    if (!pool.length) return [];
+    const lastTs = pool[pool.length - 1].capturedAt;
+    const cutoff = lastTs - Number(lastSeconds) * 1000;
+    return pool.filter((m) => m.capturedAt >= cutoff);
+  }
+  if (Number(lastN) > 0) {
+    return pool.slice(-Math.max(1, Math.floor(Number(lastN))));
+  }
+  return pool;
+}
 
 function obj(properties, required = []) {
   return { type: "object", properties, additionalProperties: false, required };
@@ -679,6 +963,92 @@ export function createAgentTools(ctx) {
       frameId: item.frameId,
     });
   };
+  const activeBatchRuntimeByTab = new Map();
+  const resolveVisualSessionId = (runtime) =>
+    String(ctx.getSessionId?.() || runtime?.sessionId || "").trim() || "default";
+  const emitVisualFrameRef = async (
+    ref,
+    runtime,
+    { alreadyEmitted = false, skipRuntimeEmit = false, allowRecordFallback = false } = {},
+  ) => {
+    if (!ref) return;
+    const hasRuntimeEmit = typeof runtime?.emitVisualFrame === "function";
+    const hasCtxEmit = typeof ctx.emitVisualFrame === "function";
+    if (!skipRuntimeEmit && !alreadyEmitted && hasRuntimeEmit) {
+      await runtime.emitVisualFrame(ref);
+    }
+    if (!alreadyEmitted && hasCtxEmit && ctx.emitVisualFrame !== runtime?.emitVisualFrame) {
+      await ctx.emitVisualFrame(ref);
+    }
+    if (allowRecordFallback && !hasRuntimeEmit && !hasCtxEmit) {
+      if (typeof ctx.recordVisualFrame === "function") {
+        await ctx.recordVisualFrame(ref);
+      } else if (ref?.dataUrl) {
+        ctx.setImage?.(ref.dataUrl);
+      }
+    }
+  };
+  const recordCapturedVisualFrame = async (payload, runtime) => {
+    const sessionId = resolveVisualSessionId(runtime);
+    const mimeType = payload.mimeType || parseDataUrlMime(payload.dataUrl);
+    const toolCallId = payload.toolCallId || runtime?.callId || undefined;
+    const frameInput = {
+      sessionId,
+      dataUrl: payload.dataUrl,
+      mimeType,
+      width: payload.width || 0,
+      height: payload.height || 0,
+      viewport: payload.viewport || null,
+      region: payload.region || null,
+      gridStep: payload.gridStep ?? null,
+      annotated: Boolean(payload.annotated),
+      tabId: payload.tabId ?? null,
+      url: payload.url || "",
+      title: payload.title || "",
+      sourceTool: payload.sourceTool || "screenshot",
+      label: payload.label || undefined,
+      incognito: Boolean(payload.incognito),
+      ...(toolCallId ? { toolCallId } : {}),
+      ...(payload.detail ? { detail: payload.detail } : {}),
+    };
+    const hasCtxRecorder = typeof ctx.recordVisualFrame === "function";
+    const hasRuntimeRecorder = typeof runtime?.recordVisualFrame === "function";
+    const usedRuntimeRecorder = !hasCtxRecorder && hasRuntimeRecorder;
+    const recorder = hasCtxRecorder
+      ? ctx.recordVisualFrame
+      : hasRuntimeRecorder
+        ? runtime.recordVisualFrame
+        : null;
+    if (recorder) {
+      try {
+        const saved = await recorder(frameInput);
+        const frameId = saved?.frameId || saved?.assetId || saved?.meta?.frameId || "";
+        const seq = saved?.meta?.seq ?? saved?.seq ?? null;
+        const ref = frameId ? buildVisualFrameRef(saved, frameInput) : null;
+        if (frameId) {
+          await emitVisualFrameRef(ref, runtime, {
+            skipRuntimeEmit: usedRuntimeRecorder && saved?.emitted !== false,
+            alreadyEmitted: saved?.emitted === true,
+          });
+        }
+        return {
+          frameId,
+          seq,
+          ref,
+          tag: frameId ? formatVisualFrameTag(frameId, seq) : "",
+        };
+      } catch {
+        if (!runtime?.signal?.aborted && !ctx.getAbortSignal?.()?.aborted) {
+          ctx.setImage?.(payload.dataUrl);
+        }
+        return { frameId: "", seq: null, ref: null, tag: "" };
+      }
+    }
+    if (!runtime?.signal?.aborted && !ctx.getAbortSignal?.()?.aborted) {
+      ctx.setImage?.(payload.dataUrl);
+    }
+    return { frameId: "", seq: null, ref: null, tag: "" };
+  };
   const tools = [
     ...(ctx.windowMailTools || []),
     {
@@ -776,7 +1146,7 @@ export function createAgentTools(ctx) {
           description: "坐标网格主步长（25–200 CSS px），省略按画面大小自动选择 100/50/25",
         },
       }),
-      async execute(args) {
+      async execute(args, runtime) {
         const regionError = validateRegionArg(args?.region);
         if (regionError) return `截图失败：${regionError}`;
         if (args?.gridStep != null && !Number.isFinite(args.gridStep)) {
@@ -789,12 +1159,32 @@ export function createAgentTools(ctx) {
         if (wantGrid && (args?.fullPage || args?.selector)) {
           return "截图失败：grid/region 仅支持视口截图，不能与 fullPage 或 selector 同时使用。";
         }
-        const { tabId, windowId, research } = await resolveTabTarget(ctx, args);
+        const { tabId, windowId, research, tab } = await resolveTabTarget(ctx, args);
         try {
           if ((args?.fullPage || args?.selector) && cdpEnabled) {
             const { dataUrl, clip } = await cdpScreenshot(cdp, tabId, { fullPage: args.fullPage, selector: args.selector });
-            ctx.setImage?.(dataUrl);
-            return `已截取${args.selector ? "元素" : "整页"}画面（${clip?.width}×${clip?.height}），已附加到本轮对话。请描述关键信息，或继续回答用户。`;
+            const { url, title, incognito } = await readTabFrameMeta(tabId, tab);
+            const recorded = await recordCapturedVisualFrame(
+              {
+                dataUrl,
+                mimeType: parseDataUrlMime(dataUrl),
+                width: clip?.width || 0,
+                height: clip?.height || 0,
+                viewport: null,
+                region: null,
+                gridStep: null,
+                annotated: false,
+                tabId,
+                url,
+                title,
+                sourceTool: "screenshot",
+                label: args.selector ? `selector:${args.selector}` : "fullPage",
+                incognito,
+              },
+              runtime,
+            );
+            const baseNote = `已截取${args.selector ? "元素" : "整页"}画面（${clip?.width}×${clip?.height}），已附加到本轮对话。请描述关键信息，或继续回答用户。`;
+            return recorded.tag ? `${baseNote} ${recorded.tag}` : baseNote;
           }
           const background = cdpEnabled ? await backgroundShot(cdp, tabId) : null;
           const focusOwner = {
@@ -807,6 +1197,7 @@ export function createAgentTools(ctx) {
               ? await withCaptureFocusOwner(windowId, focusOwner, () => ctx.capture(tabId))
               : await captureTab(tabId, windowId, focusOwner);
           if (!dataUrl) return "截图失败：未获取到页面画面。";
+          const { url, title, incognito } = await readTabFrameMeta(tabId, tab);
           if (wantGrid) {
             const viewport = await readTabViewportSize(tabId, {
               windowId,
@@ -829,11 +1220,54 @@ export function createAgentTools(ctx) {
                   annotated: false,
                   error: "missing trusted viewport dimensions",
                 };
-            ctx.setImage?.(annotated.dataUrl || dataUrl);
-            return formatGridScreenshotNote(annotated, { requestedRegion: args?.region || null });
+            const finalDataUrl = annotated.dataUrl || dataUrl;
+            const recorded = await recordCapturedVisualFrame(
+              {
+                dataUrl: finalDataUrl,
+                mimeType: parseDataUrlMime(finalDataUrl),
+                width: annotated.viewport?.width || viewport?.viewportWidth || 0,
+                height: annotated.viewport?.height || viewport?.viewportHeight || 0,
+                viewport:
+                  annotated.viewport ||
+                  (hasTrustedViewport(viewport)
+                    ? { width: viewport.viewportWidth, height: viewport.viewportHeight }
+                    : null),
+                region: annotated.region || null,
+                gridStep: annotated.gridStep ?? null,
+                annotated: Boolean(annotated.annotated),
+                tabId,
+                url,
+                title,
+                sourceTool: "screenshot",
+                label: args?.region ? "grid_region" : "grid",
+                incognito,
+              },
+              runtime,
+            );
+            const gridNote = formatGridScreenshotNote(annotated, { requestedRegion: args?.region || null });
+            return recorded.tag ? `${gridNote}\n${recorded.tag}` : gridNote;
           }
-          ctx.setImage?.(dataUrl);
-          return "已截取当前画面，已附加到本轮对话。请用文字描述你看到的关键信息，或继续回答用户。";
+          const recorded = await recordCapturedVisualFrame(
+            {
+              dataUrl,
+              mimeType: parseDataUrlMime(dataUrl),
+              width: 0,
+              height: 0,
+              viewport: null,
+              region: null,
+              gridStep: null,
+              annotated: false,
+              tabId,
+              url,
+              title,
+              sourceTool: "screenshot",
+              label: "viewport",
+              incognito,
+            },
+            runtime,
+          );
+          const plainNote = "已截取当前画面，已附加到本轮对话。请用文字描述你看到的关键信息，或继续回答用户。";
+          return recorded.tag ? `${plainNote} ${recorded.tag}` : plainNote;
         } catch (err) {
           return `截图失败：${err?.message || String(err)}`;
         }
@@ -1655,6 +2089,203 @@ export function createAgentTools(ctx) {
       },
     },
     {
+      name: "recall_visual_history",
+      description:
+        "按帧 ID、序号区间、时间范围、标签页或关键词回忆当前会话的历史视觉帧（截图、画布快照、剪贴板或用户附图）。mode='list' 仅返回纯文字时间线（零图片 token）；mode='inspect'（默认）拉取匹配图片帧并仅注入本轮对话（最多 4 张）。",
+      parameters: obj({
+        mode: {
+          type: "string",
+          enum: ["inspect", "list"],
+          description: "模式：inspect 拉取图片帧并仅注入本轮（默认），list 仅返回纯文字时间线（零图片 token）",
+        },
+        frameIds: {
+          type: "array",
+          maxItems: 4,
+          items: { type: "string" },
+          description: "精确指定要回忆的帧 ID（最多 4 个，如 ['vf_...']）",
+        },
+        seqRange: {
+          ...obj({
+            from: { type: "integer", minimum: 1 },
+            to: { type: "integer", minimum: 1 },
+          }),
+          description: "按帧序号闭区间筛选（含端点）",
+        },
+        fromTs: {
+          oneOf: [{ type: "number" }, { type: "string" }],
+          description: "起始时间（毫秒时间戳、ISO、YYYY-MM-DD 或 HH:MM[:SS]）",
+        },
+        toTs: {
+          oneOf: [{ type: "number" }, { type: "string" }],
+          description: "结束时间（毫秒时间戳、ISO、YYYY-MM-DD 或 HH:MM[:SS]）",
+        },
+        lastSeconds: {
+          type: "number",
+          minimum: 0,
+          description: "回看最近 N 秒内的帧（相对于当前会话最新帧）",
+        },
+        lastN: {
+          type: "integer",
+          minimum: 1,
+          description: "回看最近 N 帧",
+        },
+        tabId: {
+          type: "integer",
+          minimum: 1,
+          description: "按标签页 ID 过滤",
+        },
+        sourceTool: {
+          type: "string",
+          description: "按来源工具过滤（如 screenshot、input_batch、clipboard_read、user_attach）",
+        },
+        keyword: {
+          type: "string",
+          description: "按 URL、标题、标签或来源工具关键词过滤",
+        },
+        maxImages: {
+          type: "integer",
+          minimum: 1,
+          maximum: 4,
+          description: "inspect 模式最多拉取图片数（1–4，默认 3）",
+        },
+        detail: {
+          type: "string",
+          enum: ["auto", "low", "high"],
+          description: "回忆图片清晰度档位（默认 auto）",
+        },
+      }),
+      async execute(args, runtime) {
+        const sessionId = resolveVisualSessionId(runtime);
+        const mode = args?.mode === "list" ? "list" : "inspect";
+        const cleanedFrameIds = Array.isArray(args?.frameIds)
+          ? [...new Set(args.frameIds.map((x) => String(x || "").trim()).filter(Boolean))].slice(0, 4)
+          : [];
+        const frameIds = cleanedFrameIds.length ? cleanedFrameIds : undefined;
+        const defaultMaxImages = frameIds?.length ? Math.min(4, frameIds.length) : 3;
+        const rawMax = args?.maxImages != null && args.maxImages !== "" ? Number(args.maxImages) : defaultMaxImages;
+        const maxImages = Number.isFinite(rawMax) ? Math.min(4, Math.max(1, Math.floor(rawMax))) : defaultMaxImages;
+        const detail = ["auto", "low", "high"].includes(args?.detail) ? args.detail : "auto";
+        const sanitizeVisualField = (value) => String(value ?? "").replace(/[\r\n]+/g, " ").trim();
+        const seqRange = args?.seqRange && typeof args.seqRange === "object" ? args.seqRange : undefined;
+        const tabId =
+          args?.tabId != null && args.tabId !== "" && Number.isFinite(Number(args.tabId))
+            ? Number(args.tabId)
+            : undefined;
+        const sourceTool =
+          typeof args?.sourceTool === "string" && args.sourceTool.trim()
+            ? args.sourceTool.trim()
+            : undefined;
+        const keyword =
+          typeof args?.keyword === "string" && args.keyword.trim()
+            ? args.keyword.trim()
+            : undefined;
+        const hasFromTs = args?.fromTs != null && String(args.fromTs).trim() !== "";
+        const hasToTs = args?.toTs != null && String(args.toTs).trim() !== "";
+        const lastSeconds =
+          args?.lastSeconds != null && args.lastSeconds !== "" && Number.isFinite(Number(args.lastSeconds))
+            ? Number(args.lastSeconds)
+            : undefined;
+        const lastN =
+          args?.lastN != null && args.lastN !== "" && Number.isFinite(Number(args.lastN))
+            ? Math.max(1, Math.floor(Number(args.lastN)))
+            : undefined;
+
+        if (mode === "list") {
+          const allFrames = await listSessionVisualFrames(sessionId);
+          const filtered = filterVisualFramesForList(allFrames, {
+            frameIds,
+            seqRange,
+            fromTs: hasFromTs ? args.fromTs : undefined,
+            toTs: hasToTs ? args.toTs : undefined,
+            lastSeconds,
+            lastN,
+            tabId,
+            sourceTool,
+            keyword,
+          });
+          const lines = [`visual_frames returned=${filtered.length} total=${allFrames.length}`];
+          for (const m of filtered) {
+            const regionPart = m.region
+              ? ` region=${m.region.x},${m.region.y},${m.region.width}x${m.region.height}`
+              : "";
+            const gridPart = m.gridStep != null ? ` grid=${m.gridStep}` : "";
+            const cleanLabel = m.label ? sanitizeVisualField(m.label) : "";
+            const labelPart = cleanLabel ? ` label=${cleanLabel}` : "";
+            const cleanUrl = sanitizeVisualField(m.url);
+            lines.push(
+              `${formatVisualFrameTag(m.frameId, m.seq)} ts=${m.capturedIso} tool=${m.sourceTool} tab=${m.tabId ?? "-"} size=${m.width}x${m.height}${regionPart}${gridPart}${labelPart} title=${clipToolTitle(m.title)} url=${cleanUrl}`,
+            );
+          }
+          return lines.join("\n");
+        }
+
+        const res = await querySessionVisualFrames(sessionId, {
+          ...(frameIds?.length ? { frameIds } : {}),
+          ...(seqRange ? { seqRange } : {}),
+          ...(hasFromTs ? { fromTs: args.fromTs } : {}),
+          ...(hasToTs ? { toTs: args.toTs } : {}),
+          ...(lastSeconds != null ? { lastSeconds } : {}),
+          ...(lastN != null ? { lastN } : {}),
+          ...(tabId != null ? { tabId } : {}),
+          ...(sourceTool ? { sourceTool } : {}),
+          ...(keyword ? { keyword } : {}),
+          maxImages,
+        });
+        const attached = [];
+        const unavailable = [];
+        const returnedIds = new Set();
+        for (const entry of res.frames || []) {
+          const meta = entry?.meta;
+          if (!meta) continue;
+          returnedIds.add(meta.frameId);
+          if (entry.missingBlob || !entry.dataUrl) {
+            unavailable.push(meta);
+            continue;
+          }
+          const ref = {
+            ...buildVisualFrameRef(
+              { meta },
+              {
+                sessionId,
+                dataUrl: entry.dataUrl,
+                detail,
+                recalled: true,
+                toolCallId: runtime?.callId,
+              },
+            ),
+            toolCallId: runtime?.callId,
+          };
+          await emitVisualFrameRef(ref, runtime, { allowRecordFallback: true });
+          attached.push(meta);
+        }
+        const notFoundIds = [];
+        if (frameIds?.length && returnedIds.size < frameIds.length) {
+          const existingIds = new Set((await listSessionVisualFrames(sessionId)).map((m) => m.frameId));
+          for (const id of frameIds) {
+            if (!returnedIds.has(id) && !existingIds.has(id)) notFoundIds.push(id);
+          }
+        }
+        const lines = [
+          `recalled_visual_frames attached=${attached.length} matched=${res.matchedTotal} missing=${unavailable.length}${notFoundIds.length ? ` notFound=${notFoundIds.length}` : ""}`,
+        ];
+        for (const m of attached) {
+          const cleanUrl = sanitizeVisualField(m.url);
+          lines.push(
+            `${formatVisualFrameTag(m.frameId, m.seq)} ts=${m.capturedIso} tool=${m.sourceTool} tab=${m.tabId ?? "-"} detail=${detail} title=${clipToolTitle(m.title)} url=${cleanUrl}`,
+          );
+        }
+        for (const m of unavailable) {
+          lines.push(
+            `[visual_frame unavailable: id=${m.frameId} seq=${m.seq} ts=${m.capturedIso} reason=blob_evicted]`,
+          );
+        }
+        for (const id of notFoundIds) {
+          lines.push(`[visual_frame not_found: id=${id}]`);
+        }
+        return lines.join("\n");
+      },
+    },
+    {
       name: "clipboard_write",
       description:
         "写入系统剪贴板。text 纯文本；html 富文本（保留格式、链接、表格，粘贴到 Word/Notion/邮件会保持样式，同时自动带上纯文本）；image 图片（data: URL 或 http(s) 链接）。至少给一个。",
@@ -1684,7 +2315,7 @@ export function createAgentTools(ctx) {
       description:
         "读取系统剪贴板：纯文本、富文本 HTML、图片（图片会附加到本轮对话）。用户说「剪贴板里的链接/这段/这张图」时用。不要猜测剪贴板内容。",
       parameters: obj({}),
-      async execute() {
+      async execute(_args, runtime) {
         try {
           const clip = await readClipboardRich();
           if (!clip.text && !clip.html && !clip.image) return "剪贴板是空的。";
@@ -1699,8 +2330,46 @@ export function createAgentTools(ctx) {
           }
           if (clip.html) lines.push(`【富文本 HTML${clip.htmlTruncated ? "（已截断）" : ""}】\n${clip.html}`);
           if (clip.image) {
-            ctx.setImage?.(clip.image);
-            lines.push("【图片】已附加到本轮对话，请直接看图回答。");
+            const activeTabId = ctx.getTabId?.();
+            let incognito = false;
+            if (activeTabId != null) {
+              const tabMeta = await readTabFrameMeta(activeTabId);
+              incognito = Boolean(tabMeta.incognito);
+            } else {
+              const activeWindowId = ctx.getWindowId?.();
+              if (activeWindowId != null && typeof globalThis.chrome?.windows?.get === "function") {
+                try {
+                  const win = await globalThis.chrome.windows.get(activeWindowId);
+                  incognito = Boolean(win?.incognito);
+                } catch {
+                  incognito = false;
+                }
+              }
+            }
+            const recorded = await recordCapturedVisualFrame(
+              {
+                dataUrl: clip.image,
+                mimeType: parseDataUrlMime(clip.image),
+                width: 0,
+                height: 0,
+                viewport: null,
+                region: null,
+                gridStep: null,
+                annotated: false,
+                tabId: null,
+                url: "",
+                title: "",
+                sourceTool: "clipboard_read",
+                label: "clipboard",
+                incognito,
+              },
+              runtime,
+            );
+            lines.push(
+              recorded.tag
+                ? `【图片】已附加到本轮对话，请直接看图回答。${recorded.tag}`
+                : "【图片】已附加到本轮对话，请直接看图回答。",
+            );
           }
           return lines.join("\n\n");
         } catch (err) {
@@ -2449,12 +3118,32 @@ export function createAgentTools(ctx) {
       }
       return null;
     };
-    const attachIfAllowed = async (imgUrl) => {
+    const attachIfAllowed = async (imgUrl, frameMeta = {}) => {
       const blocked = await checkAllowed();
-      if (blocked) return blocked;
+      if (blocked) return { blocked, recorded: null };
       checkActive();
-      ctx.setImage?.(imgUrl);
-      return null;
+      const { url, title, incognito } = await readTabFrameMeta(tabId);
+      checkActive();
+      const recorded = await recordCapturedVisualFrame(
+        {
+          dataUrl: imgUrl,
+          mimeType: parseDataUrlMime(imgUrl),
+          width: frameMeta.width || 0,
+          height: frameMeta.height || 0,
+          viewport: frameMeta.viewport || null,
+          region: frameMeta.region || null,
+          gridStep: frameMeta.gridStep ?? null,
+          annotated: Boolean(frameMeta.annotated),
+          tabId,
+          url,
+          title,
+          sourceTool: "input_batch",
+          label: frameMeta.label || (region ? "batch_grid_region" : "batch_grid"),
+          incognito,
+        },
+        activeBatchRuntimeByTab.get(tabId),
+      );
+      return { blocked: null, recorded };
     };
     try {
       checkActive();
@@ -2479,7 +3168,15 @@ export function createAgentTools(ctx) {
       });
       checkActive();
       if (!hasTrustedViewport(viewport)) {
-        const blocked = await attachIfAllowed(dataUrl);
+        const { blocked, recorded } = await attachIfAllowed(dataUrl, {
+          width: 0,
+          height: 0,
+          viewport: null,
+          region: null,
+          gridStep: null,
+          annotated: false,
+          label: region ? "batch_grid_region" : "batch_grid",
+        });
         if (blocked) return blocked;
         return {
           viewport: null,
@@ -2488,6 +3185,7 @@ export function createAgentTools(ctx) {
           annotated: false,
           error: "未能读取可信的视口 CSS 像素尺寸，未叠加坐标网格或裁剪。",
           ...(region ? { requestedRegion: region } : {}),
+          ...(recorded?.frameId ? { frameId: recorded.frameId, frameSeq: recorded.seq, visualFrame: recorded.tag } : {}),
         };
       }
       const annotated = await overlayCoordinateGrid(dataUrl, {
@@ -2496,9 +3194,19 @@ export function createAgentTools(ctx) {
         gridStep: gridStep ?? null,
       });
       checkActive();
+      let recorded = null;
       if (annotated.dataUrl || dataUrl) {
-        const blocked = await attachIfAllowed(annotated.dataUrl || dataUrl);
-        if (blocked) return blocked;
+        const attached = await attachIfAllowed(annotated.dataUrl || dataUrl, {
+          width: annotated.viewport?.width || viewport?.viewportWidth || 0,
+          height: annotated.viewport?.height || viewport?.viewportHeight || 0,
+          viewport: annotated.viewport || { width: viewport.viewportWidth, height: viewport.viewportHeight },
+          region: annotated.region || null,
+          gridStep: annotated.gridStep ?? null,
+          annotated: Boolean(annotated.annotated),
+          label: region ? "batch_grid_region" : "batch_grid",
+        });
+        if (attached.blocked) return attached.blocked;
+        recorded = attached.recorded;
       }
       return {
         viewport: annotated.viewport,
@@ -2508,6 +3216,7 @@ export function createAgentTools(ctx) {
         minorStep: annotated.minorStep,
         annotated: annotated.annotated,
         ...(!annotated.annotated && annotated.requestedRegion ? { requestedRegion: annotated.requestedRegion } : {}),
+        ...(recorded?.frameId ? { frameId: recorded.frameId, frameSeq: recorded.seq, visualFrame: recorded.tag } : {}),
       };
     } catch (err) {
       if (abortedByGuard || signal?.aborted || err?.name === "AbortError") throw err;
@@ -2559,6 +3268,19 @@ export function createAgentTools(ctx) {
       return { allow: false, needsConfirmation: true, reason: hit.reason };
     }
     return { allow: true };
+  };
+  const matchToolsIrreversible = ({ toolsToCheck, urlsToCheck, argsForTool, elementText }) => {
+    const urls = urlsToCheck.length ? urlsToCheck : [""];
+    for (const url of urls) {
+      for (const toolName of toolsToCheck) {
+        const toolArgs = typeof argsForTool === "function" ? argsForTool(toolName) : (argsForTool || {});
+        const hit = matchIrreversible(toolName, toolArgs, ctx.settings || {}, { elementText, targetUrl: url });
+        if (hit) {
+          return { allow: false, needsConfirmation: true, reason: hit.reason };
+        }
+      }
+    }
+    return null;
   };
   const checkStepSafety = async ({
     op,
@@ -2618,19 +3340,13 @@ export function createAgentTools(ctx) {
     const stepText =
       step?.text ??
       (op === "drag" ? [step?.from?.text, step?.to?.text].filter(Boolean).join(" ") || undefined : undefined);
-    for (const url of urlsToCheck) {
-      for (const toolName of toolsToCheck) {
-        const hit = matchIrreversible(
-          toolName,
-          { text: stepText },
-          ctx.settings || {},
-          { elementText: match, targetUrl: url },
-        );
-        if (hit) {
-          return { allow: false, needsConfirmation: true, reason: hit.reason };
-        }
-      }
-    }
+    const irreversibleBlock = matchToolsIrreversible({
+      toolsToCheck,
+      urlsToCheck,
+      argsForTool: { text: stepText },
+      elementText: match,
+    });
+    if (irreversibleBlock) return irreversibleBlock;
     return { allow: true };
   };
   const cdpTools = cdpEnabled
@@ -2646,6 +3362,36 @@ export function createAgentTools(ctx) {
         captureGridShot,
         checkStepSafety,
         checkPageSafety,
+      }).map((tool) => {
+        if (tool.name !== "input_batch") return tool;
+        return {
+          ...tool,
+          async execute(args, runtime) {
+            let trackedTabId = null;
+            let hadPrev = false;
+            let prevRuntime;
+            try {
+              trackedTabId = await resolveForGuard(args);
+              hadPrev = activeBatchRuntimeByTab.has(trackedTabId);
+              prevRuntime = activeBatchRuntimeByTab.get(trackedTabId);
+              activeBatchRuntimeByTab.set(trackedTabId, runtime);
+            } catch {
+              trackedTabId = null;
+            }
+            const nextArgs =
+              args?.tabId != null || trackedTabId == null
+                ? args
+                : { ...(args || {}), tabId: trackedTabId };
+            try {
+              return await tool.execute(nextArgs, runtime);
+            } finally {
+              if (trackedTabId != null) {
+                if (hadPrev) activeBatchRuntimeByTab.set(trackedTabId, prevRuntime);
+                else activeBatchRuntimeByTab.delete(trackedTabId);
+              }
+            }
+          },
+        };
       })
     : [];
   const cdpToolsByName = Object.fromEntries(cdpTools.map((t) => [t.name, t]));
@@ -2654,8 +3400,20 @@ export function createAgentTools(ctx) {
   tools.push(...createBrowserApiTools(ctx, {
     resolveTabId: resolveForGuard,
     allowDownloadUrl: (url) => {
-      const policy = typeof ctx.getEgressPolicy === "function" ? ctx.getEgressPolicy() : null;
-      return !policy || policy.isAllowed(url);
+      const getter =
+        typeof ctx.getBatchEgressPolicy === "function"
+          ? ctx.getBatchEgressPolicy
+          : typeof ctx.getEgressPolicy === "function"
+            ? ctx.getEgressPolicy
+            : null;
+      if (!getter) return true;
+      try {
+        const policy = getter();
+        if (!policy || typeof policy.isAllowed !== "function") return false;
+        return Boolean(policy.isAllowed(url));
+      } catch {
+        return false;
+      }
     },
   }));
   tools.push(...createTabGroupTools({ ...ctx, tabGate }));
@@ -2734,8 +3492,16 @@ export function createAgentTools(ctx) {
       if (!item) return { error: `快照里没有编号 ${index}，重新调用 snapshot_controls。` };
       return { item };
     };
-    const perform = async (tabId, windowId, item, action, value, submit, { record = true } = {}) => {
+    const throwIfSignalAborted = (sig) => {
+      if (!sig?.aborted) return;
+      const reason = sig.reason;
+      if (reason instanceof Error && (reason.name === "AbortError" || reason.code === "ABORT_ERR")) throw reason;
+      throw new DOMException(typeof reason === "string" && reason ? reason : "Aborted", "AbortError");
+    };
+    const perform = async (tabId, windowId, item, action, value, submit, { record = true, signal } = {}) => {
+      throwIfSignalAborted(signal);
       if (windowId != null) await tabInWindow(tabId, windowId);
+      throwIfSignalAborted(signal);
       const res = await runRefAction(tabId, item, action, value, submit);
       if (res?.stale) snapshots.delete(tabId);
       if (record) noteAction(tabId, { action, text: item?.label || "", ok: res?.ok !== false });
@@ -2884,7 +3650,132 @@ export function createAgentTools(ctx) {
         ),
         async execute(args, runtime) {
           const { tabId, windowId } = await resolveTabTarget(ctx, args);
-          const policy = typeof ctx.getEgressPolicy === "function" ? ctx.getEgressPolicy() : null;
+          const hasEgressHook =
+            typeof ctx.getBatchEgressPolicy === "function" || typeof ctx.getEgressPolicy === "function";
+          let lastSnapshotAllowedUrl = "";
+          let cdpSafetyBrake = null;
+          const readJevEgressPolicy = () => {
+            if (!hasEgressHook) return null;
+            try {
+              const policy =
+                typeof ctx.getBatchEgressPolicy === "function"
+                  ? ctx.getBatchEgressPolicy()
+                  : ctx.getEgressPolicy();
+              if (!policy || typeof policy.isAllowed !== "function") return false;
+              return policy;
+            } catch {
+              return false;
+            }
+          };
+          const checkJevEgressUrl = (url, { allowSnapshotShortcut = false, reason } = {}) => {
+            if (!hasEgressHook) return null;
+            const policy = readJevEgressPolicy();
+            if (!policy) {
+              lastSnapshotAllowedUrl = "";
+              return {
+                allow: false,
+                needsConfirmation: true,
+                reason: "无法读取当前任务的出站授权策略，需要人工确认。",
+              };
+            }
+            const key = String(url || "");
+            if (!key) {
+              return {
+                allow: false,
+                needsConfirmation: true,
+                reason: reason || "无法确认目标页面地址，不在当前授权范围内，需要人工确认。",
+              };
+            }
+            if (allowSnapshotShortcut && !policy.high && key === lastSnapshotAllowedUrl) {
+              return null;
+            }
+            let allowed = false;
+            try {
+              allowed = Boolean(policy.isAllowed(key));
+            } catch {
+              allowed = false;
+            }
+            if (!allowed) {
+              if (key === lastSnapshotAllowedUrl) lastSnapshotAllowedUrl = "";
+              return {
+                allow: false,
+                needsConfirmation: true,
+                reason: reason || `目标页面 ${key} 不在当前授权范围内，需要人工确认。`,
+              };
+            }
+            return null;
+          };
+          const jevActionTools = {
+            click: ["act_element", "trusted_click"],
+            fill: ["act_element", "trusted_type"],
+            select: ["select_option", "act_element"],
+            scroll_down: ["act_element"],
+            scroll_up: ["act_element"],
+            wait: ["act_element"],
+          };
+          let latestSnap = null;
+          const checkJevStepSafety = async ({ decision, snap, action, label, item: explicitItem, signal: stepSignal }) => {
+            throwIfSignalAborted(stepSignal);
+            const { url: liveUrl, readable } = await readTabUrl(tabId);
+            throwIfSignalAborted(stepSignal);
+            const activeSnap = snap || latestSnap;
+            if (readable && liveUrl && activeSnap?.url && urlOrigin(liveUrl) !== urlOrigin(activeSnap.url)) {
+              return { allow: false, needsConfirmation: true, reason: "探测后目标页面来源已变化，需要人工确认。" };
+            }
+            const effectivePageUrl = liveUrl || activeSnap?.url || "";
+            if (hasEgressHook) {
+              const pageEgressBlock = checkJevEgressUrl(
+                readable && !liveUrl ? "" : effectivePageUrl,
+                { allowSnapshotShortcut: true },
+              );
+              if (pageEgressBlock) return pageEgressBlock;
+            }
+            const item = explicitItem ?? decision?.item ?? null;
+            const topFrameId = activeSnap?.topFrameId ?? 0;
+            const frameId = item?.frameId ?? topFrameId;
+            const inFrame = Boolean(item && frameId !== topFrameId);
+            const frameUrl = String(item?.frameUrl || (inFrame ? activeSnap?.frameUrls?.[frameId] : "") || "");
+            const unknownFrame = Boolean(inFrame && !frameUrl);
+            if (unknownFrame) {
+              return {
+                allow: false,
+                needsConfirmation: true,
+                reason: "无法确认操作目标所在子帧的页面地址或控件，需要人工确认。",
+              };
+            }
+            if (inFrame && frameUrl) {
+              if (hasEgressHook) {
+                const frameEgressBlock = checkJevEgressUrl(frameUrl, {
+                  allowSnapshotShortcut: false,
+                  reason: `子帧(${frameId})页面 ${frameUrl} 不在当前授权范围内，需要人工确认。`,
+                });
+                if (frameEgressBlock) return frameEgressBlock;
+              } else {
+                const frameOrigin = urlOrigin(frameUrl);
+                const pageOrigin = urlOrigin(effectivePageUrl);
+                if (!frameOrigin || !pageOrigin || frameOrigin !== pageOrigin) {
+                  return {
+                    allow: false,
+                    needsConfirmation: true,
+                    reason: "目标控件所在子帧未获授权，需要人工确认。",
+                  };
+                }
+              }
+            }
+            const urlsToCheck = [
+              ...new Set([liveUrl, activeSnap?.url, frameUrl].map((u) => String(u || "").trim()).filter(Boolean)),
+            ];
+            const toolsToCheck = jevActionTools[action] || ["act_element"];
+            const elementText = String(label || item?.label || "");
+            const irreversibleBlock = matchToolsIrreversible({
+              toolsToCheck,
+              urlsToCheck,
+              argsForTool: (toolName) => (toolName === "act_element" ? { action } : {}),
+              elementText,
+            });
+            if (irreversibleBlock) return irreversibleBlock;
+            return { allow: true };
+          };
           const progressLines = [];
           const minConfidence =
             args?.minConfidence != null && args.minConfidence !== "" && Number.isFinite(Number(args.minConfidence))
@@ -2899,21 +3790,74 @@ export function createAgentTools(ctx) {
               minConfidence,
               jevConfig: ctx.settings?.jev,
               settings: ctx.settings || {},
-              allowedOrigins: policy ? (url) => policy.isAllowed(url) : null,
-              takeSnapshot: (opts) => takeSnapshot(tabId, opts),
-              performAction: ({ item, option, action, value, submit }) =>
-                perform(
+              allowedOrigins: hasEgressHook
+                ? (url) => {
+                    const policy = readJevEgressPolicy();
+                    if (!policy) {
+                      lastSnapshotAllowedUrl = "";
+                      return false;
+                    }
+                    const key = String(url || "");
+                    if (!key) {
+                      lastSnapshotAllowedUrl = "";
+                      return false;
+                    }
+                    let allowed = false;
+                    try {
+                      allowed = Boolean(policy.isAllowed(key));
+                    } catch {
+                      allowed = false;
+                    }
+                    const isTopUrl = key === String(latestSnap?.url || "");
+                    if (!allowed || policy.high) {
+                      lastSnapshotAllowedUrl = "";
+                    } else if (isTopUrl) {
+                      lastSnapshotAllowedUrl = key;
+                    }
+                    return allowed;
+                  }
+                : null,
+              checkStepSafety: checkJevStepSafety,
+              takeSnapshot: async (opts) => {
+                throwIfSignalAborted(combined.signal);
+                lastSnapshotAllowedUrl = "";
+                const snap = await takeSnapshot(tabId, opts);
+                latestSnap = snap;
+                return snap;
+              },
+              performAction: async ({ item, option, action, value, submit, signal: stepSignal }) => {
+                throwIfSignalAborted(stepSignal);
+                return perform(
                   tabId,
                   windowId,
                   item || null,
                   action,
                   action === "select" ? (option?.value ?? value) : value,
                   submit,
-                  { record: false },
-                ),
-              fallbackCdpAction: async ({ item, action, value }) => {
+                  { record: false, signal: stepSignal },
+                );
+              },
+              fallbackCdpAction: async ({ item, action, value, signal: stepSignal }) => {
+                throwIfSignalAborted(stepSignal);
                 if (!cdpEnabled) return { ok: false, error: "CDP 未启用" };
                 if (!item || item.index == null) return { ok: false, error: "缺少目标控件编号" };
+                const cdpSafety = await checkJevStepSafety({
+                  item,
+                  snap: latestSnap,
+                  action,
+                  label: item?.label || "",
+                  signal: stepSignal,
+                });
+                throwIfSignalAborted(stepSignal);
+                if (cdpSafety?.allow === false) {
+                  cdpSafetyBrake = cdpSafety;
+                  return {
+                    ok: false,
+                    stopReason: "safety_brake",
+                    needsConfirmation: cdpSafety.needsConfirmation ?? true,
+                    error: cdpSafety.reason || "步骤安全检查未通过，需要人工确认。",
+                  };
+                }
                 try {
                   const cdpTool =
                     action === "click"
@@ -2926,7 +3870,7 @@ export function createAgentTools(ctx) {
                     action === "click"
                       ? { tabId, index: item.index }
                       : { tabId, index: item.index, value: String(value ?? ""), clear: true };
-                  const raw = await cdpTool.execute(payload);
+                  const raw = await cdpTool.execute(payload, { signal: stepSignal });
                   if (typeof raw === "string") {
                     try {
                       const parsed = JSON.parse(raw);
@@ -2939,6 +3883,7 @@ export function createAgentTools(ctx) {
                   }
                   return { ok: false, error: "CDP 回退未返回有效结果" };
                 } catch (err) {
+                  if (stepSignal?.aborted || err?.name === "AbortError" || err?.code === "ABORT_ERR") throw err;
                   return { ok: false, error: err?.message || String(err) };
                 }
               },
@@ -2990,6 +3935,16 @@ export function createAgentTools(ctx) {
               },
               signal: combined.signal,
             });
+            if (cdpSafetyBrake && result?.stopReason !== "aborted" && result?.stopReason !== "safety_brake") {
+              return toToolText({
+                ...result,
+                ok: false,
+                stopReason: "safety_brake",
+                needsConfirmation: cdpSafetyBrake.needsConfirmation ?? true,
+                safetyReason: cdpSafetyBrake.reason || "步骤安全检查未通过，需要人工确认。",
+                note: "已触发安全刹车，请直接向用户说明待确认的高风险操作并等待明确授权，不要在同一轮改用其他工具继续点击或提交。",
+              });
+            }
             return toToolText(result);
           } finally {
             combined.cleanup();
@@ -3014,6 +3969,7 @@ export const TOOL_DOMAINS = {
     "query_dom",
     "search_tool_artifact",
     "read_tool_page",
+    "recall_visual_history",
     "clipboard_read",
   ],
   dom_interact: [

@@ -9,7 +9,9 @@ import { loadTabPack } from "../page-pack.js";
 import { streamTurn } from "../openai.js";
 import { systemPrompt } from "../prompts.js";
 import { isModelReady, loadSettings, resolveModel } from "../storage.js";
+import { deleteSessionArtifacts } from "./artifact-store.js";
 import { createAgentTools, createTaskTabGroups, resolveActiveTools } from "./tools.js";
+import { deleteSessionVisualFrames, saveVisualFrame } from "./visual-frame-store.js";
 import { listBuiltinPlatforms } from "../../flows/article-publish/multi-platform-runtime.js";
 import { describeCapsule, hostMatchesDomain } from "./trust/capsule.js";
 import { chromeStorageAdapter, createApprovalQueue } from "./trust/approval-queue.js";
@@ -33,7 +35,7 @@ const WINDOW_TASK_TOOLS = new Set([
   "find_in_page", "query_dom", "list_controls", "snapshot_controls", "scroll_page", "act_element",
   "click", "fill", "select_option", "press_key", "wait_for", "wait_for_navigation",
   "list_tabs", "list_tab_groups", "group_tabs", "update_tab_group", "ungroup_tabs", "close_tab_group", "list_saved_tab_groups", "save_tab_group", "open_saved_tab_group", "update_saved_tab_group", "delete_saved_tab_group", "open_tab", "switch_tab", "navigate_tab", "reload_tab", "close_tab", "web_search",
-  "read_tool_page", "search_tool_artifact", "request_toolsets",
+  "read_tool_page", "search_tool_artifact", "recall_visual_history", "request_toolsets",
 ]);
 
 const KEEPALIVE_MS = 20_000;
@@ -111,12 +113,37 @@ export async function createSwRun({ task, settings, signal, getBatchEgressPolicy
       return researchWindows.registerParallelTab(task.id, tabId);
     },
   } : null;
+  const emitVisualFrame = (ref) => {
+    if (signal?.aborted) return null;
+    if (!ref || typeof ref !== "object") return null;
+    return ref;
+  };
+  const recordVisualFrame = async (frame = {}) => {
+    if (signal?.aborted) return null;
+    if (!frame || typeof frame !== "object" || !frame.dataUrl) return null;
+    if (frame.recalled === true && (frame.frameId || frame.assetId)) {
+      emitVisualFrame(frame);
+      return { frameId: frame.frameId || frame.assetId, seq: frame.seq ?? null, reused: true, emitted: true };
+    }
+    const sid = typeof task?.id === "string" ? task.id.trim() : "";
+    if (!sid || sid === "default") return null;
+    const saved = await saveVisualFrame({
+      ...frame,
+      sessionId: sid,
+    });
+    if (signal?.aborted) {
+      await deleteSessionVisualFrames(sid).catch(() => {});
+      return null;
+    }
+    return saved;
+  };
   const tools = createAgentTools({
     getTabId: () => currentTabId,
     getWindowId: () => windowId,
     refreshPack: (tabId) => loadTabPack(tabId),
     capture: (tabId) => captureTab(tabId || task.tabId, windowId),
-    setImage: () => {},
+    recordVisualFrame,
+    emitVisualFrame,
     onTabsMutated: async (id) => { if (id != null) currentTabId = id; },
     taskTabGroups,
     getAbortSignal: () => signal,
@@ -191,6 +218,13 @@ export async function createSwRun({ task, settings, signal, getBatchEgressPolicy
       await taskTabGroups.cleanup().catch(() => {});
       if (task.ephemeral && researchWindows?.cleanupTaskWindow) {
         await researchWindows.cleanupTaskWindow(task.id, { reason: "delegate_finish" }).catch(() => {});
+      }
+      const sid = typeof task?.id === "string" ? task.id.trim() : "";
+      if (sid && sid !== "default") {
+        await Promise.all([
+          deleteSessionVisualFrames(sid).catch(() => {}),
+          deleteSessionArtifacts(sid).catch(() => {}),
+        ]);
       }
     },
   };

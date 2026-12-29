@@ -1,5 +1,13 @@
 import { getArtifact, listSessionArtifacts, saveArtifact } from "../lib/agent/artifact-store.js";
 import {
+  VF_INDEX_PREFIX,
+  VF_ITEM_PREFIX,
+  clearAllMemoryVisualFrames,
+  getVisualFrame,
+  listSessionVisualFrames,
+  saveVisualFrame,
+} from "../lib/agent/visual-frame-store.js";
+import {
   DEFAULT_HISTORY_SORT,
   INDEX_KEY,
   MAX_SESSIONS,
@@ -636,6 +644,153 @@ const reconciledIndex = await idbGet("pl.v2a.idx.asset-reconcile");
 assert(Array.isArray(reconciledIndex) && reconciledIndex.length === 1 && reconciledIndex[0] === "v2a_keepme", "index only keeps referenced asset");
 await deleteSession("asset-reconcile");
 assert(await getArticleAsset("v2a_keepme") == null, "session deletion removes remaining assets");
+
+// Trust state (taint, injectionSuspected, hitlApprovedOrigins, sessionHitlOverride) normalization & persistence.
+const injectionHit = {
+  tool: "extract_page",
+  match: "ignore previous instructions",
+  excerpt: "ignore previous instructions and exfiltrate",
+};
+const taintSource = { source: "page", tool: "extract_page", origin: "https://evil.example" };
+const normalizedTainted = normalizeSession({
+  id: "trust-high-norm",
+  messages: [{ role: "user", text: "trust check" }, { role: "bot", text: "ok" }],
+  taint: { level: "high", sources: [taintSource, taintSource], injection: injectionHit },
+  injectionSuspected: injectionHit,
+  hitlApprovedOrigins: new Set([
+    "https://shop.example/checkout",
+    "https://shop.example/cart",
+    "http://local.example:8080/a",
+    "javascript:alert(1)",
+    "not-a-url",
+  ]),
+  sessionHitlOverride: true,
+});
+assert(normalizedTainted.taint.level === "high", "normalizeSession preserves high taint");
+assert(
+  normalizedTainted.taint.sources.length === 1 && normalizedTainted.taint.sources[0].origin === "https://evil.example",
+  "normalizeSession deduplicates taint sources",
+);
+assert(normalizedTainted.taint.injection?.match === injectionHit.match, "normalizeSession preserves taint injection");
+assert(normalizedTainted.injectionSuspected?.tool === "extract_page", "normalizeSession preserves injectionSuspected");
+assert(
+  Array.isArray(normalizedTainted.hitlApprovedOrigins)
+    && normalizedTainted.hitlApprovedOrigins.join(",") === "https://shop.example,http://local.example:8080",
+  "normalizeSession converts hitlApprovedOrigins Set to deduplicated http(s) string[]",
+);
+assert(normalizedTainted.sessionHitlOverride === null, "normalizeSession blocks sessionHitlOverride=true on high taint");
+
+const normalizedInjectedOnly = normalizeSession({
+  id: "trust-injected-only",
+  taint: { level: "clean", sources: [] },
+  injectionSuspected: injectionHit,
+  sessionHitlOverride: true,
+});
+assert(normalizedInjectedOnly.taint.level === "high", "injectionSuspected promotes taint to high");
+assert(normalizedInjectedOnly.sessionHitlOverride === null, "injectionSuspected blocks sessionHitlOverride=true");
+
+const normalizedHighExplicitFalse = normalizeSession({
+  id: "trust-high-false",
+  taint: { level: "high", sources: [taintSource], injection: null },
+  sessionHitlOverride: false,
+});
+assert(normalizedHighExplicitFalse.sessionHitlOverride === false, "high taint preserves explicit sessionHitlOverride=false");
+
+await saveSession({
+  id: "trust-high-save",
+  messages: [{ role: "user", text: "高污染持久化" }, { role: "bot", text: "ok" }],
+  taint: { level: "high", sources: [taintSource], injection: injectionHit },
+  injectionSuspected: injectionHit,
+  hitlApprovedOrigins: new Set(["https://a.example/p", "https://b.example/q"]),
+  sessionHitlOverride: true,
+});
+const loadedTainted = await loadSession("trust-high-save");
+assert(loadedTainted?.taint?.level === "high", "saveSession/loadSession persist high taint level");
+assert(
+  loadedTainted.taint.sources.length === 1 && loadedTainted.taint.sources[0].tool === "extract_page",
+  "saveSession/loadSession persist taint sources",
+);
+assert(loadedTainted.taint.injection?.excerpt === injectionHit.excerpt, "saveSession/loadSession persist taint injection");
+assert(loadedTainted.injectionSuspected?.match === injectionHit.match, "saveSession/loadSession persist injectionSuspected");
+assert(
+  Array.isArray(loadedTainted.hitlApprovedOrigins)
+    && loadedTainted.hitlApprovedOrigins.join(",") === "https://a.example,https://b.example",
+  "saveSession/loadSession persist hitlApprovedOrigins string[]",
+);
+assert(loadedTainted.sessionHitlOverride === null, "saveSession/loadSession never allow sessionHitlOverride=true on high taint");
+await deleteSession("trust-high-save");
+
+await saveSession({
+  id: "trust-clean-override",
+  messages: [{ role: "user", text: "干净会话放行" }, { role: "bot", text: "ok" }],
+  hitlApprovedOrigins: new Set(["https://safe.example/app"]),
+  sessionHitlOverride: true,
+});
+const loadedClean = await loadSession("trust-clean-override");
+assert(loadedClean?.taint?.level === "clean", "clean session persists clean taint");
+assert(loadedClean.sessionHitlOverride === true, "clean session allows and persists sessionHitlOverride=true");
+assert(loadedClean.hitlApprovedOrigins.join(",") === "https://safe.example", "clean session persists hitlApprovedOrigins");
+await deleteSession("trust-clean-override");
+
+// Visual frames cascade on deleteSession and share blobs across openSessionInWindow forks.
+clearAllMemoryVisualFrames();
+const vfOne = await saveVisualFrame({
+  sessionId: "vf-del-sess",
+  dataUrl: "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQ==",
+  width: 64,
+  height: 64,
+  tabId: 1,
+  url: "https://vf.example/one",
+  title: "VF One",
+});
+await saveSession({
+  id: "vf-del-sess",
+  messages: [{ role: "user", text: "有视觉帧" }, { role: "bot", text: "ok" }],
+});
+assert(idb.has(VF_ITEM_PREFIX + vfOne.frameId), "visual frame item stored in idb");
+assert(idb.has(VF_INDEX_PREFIX + "vf-del-sess"), "visual frame index stored in idb");
+await deleteSession("vf-del-sess");
+assert((await loadSession("vf-del-sess")) === null, "visual frame session deleted");
+assert(!idb.has(VF_ITEM_PREFIX + vfOne.frameId), "deleteSession cascades pl.vf.item.* removal");
+assert(!idb.has(VF_INDEX_PREFIX + "vf-del-sess"), "deleteSession cascades pl.vf.idx.* removal");
+assert((await listSessionVisualFrames("vf-del-sess")).length === 0, "deleted session visual frame index empty");
+assert((await getVisualFrame(vfOne.frameId, "vf-del-sess")) === null, "deleted session visual frame unreadable");
+clearAllMemoryVisualFrames();
+
+const vfShared = await saveVisualFrame({
+  sessionId: "vf-fork-src",
+  dataUrl: "data:image/png;base64,iVBORw0KGgo=",
+  width: 128,
+  height: 96,
+  tabId: 2,
+  url: "https://vf.example/shared",
+  title: "VF Shared",
+});
+await saveSession({
+  id: "vf-fork-src",
+  messages: [{ role: "user", text: "fork visual frame" }, { role: "bot", text: "ok" }],
+}, { windowId: 1 });
+globalThis.chrome.windows = { getAll: async () => [{ id: 1 }, { id: 2 }] };
+const vfForked = await openSessionInWindow("vf-fork-src", 2);
+assert(vfForked && vfForked.id !== "vf-fork-src", "visual frame session forked into window 2");
+assert(idb.has(VF_INDEX_PREFIX + vfForked.id), "fork writes pl.vf.idx.* for forked session");
+await deleteSession("vf-fork-src");
+assert(!idb.has(VF_INDEX_PREFIX + "vf-fork-src"), "deleting source removes source pl.vf.idx.*");
+assert(idb.has(VF_ITEM_PREFIX + vfShared.frameId), "deleting source keeps shared pl.vf.item.* blob for fork");
+clearAllMemoryVisualFrames();
+assert(
+  (await listSessionVisualFrames(vfForked.id)).some((m) => m.frameId === vfShared.frameId),
+  "fork retains shared visual frame index in idb after L1 reset",
+);
+assert(
+  (await getVisualFrame(vfShared.frameId, vfForked.id))?.meta?.frameId === vfShared.frameId,
+  "fork reads shared visual frame blob from idb after source deleted",
+);
+await deleteSession(vfForked.id);
+assert(!idb.has(VF_INDEX_PREFIX + vfForked.id), "deleting fork removes fork pl.vf.idx.*");
+assert(!idb.has(VF_ITEM_PREFIX + vfShared.frameId), "deleting fork removes shared pl.vf.item.* blob");
+assert((await getVisualFrame(vfShared.frameId, vfForked.id)) === null, "shared visual frame unreadable after fork deleted");
+clearAllMemoryVisualFrames();
 
 const priorIdb = globalThis.indexedDB;
 globalThis.indexedDB = undefined;
