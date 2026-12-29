@@ -2418,8 +2418,46 @@ export function createAgentTools(ctx) {
     },
   ];
   const resolveForGuard = (args) => resolveTabId(ctx, args);
-  const captureGridShot = async (tabId, { region = null, gridStep = null } = {}) => {
+  const captureGridShot = async (
+    tabId,
+    { region = null, gridStep = null } = {},
+    { signal, assertActive, checkPageSafety: checkCaptureSafety } = {},
+  ) => {
+    let abortedByGuard = false;
+    const checkActive = () => {
+      try {
+        signal?.throwIfAborted();
+        assertActive?.();
+      } catch (err) {
+        abortedByGuard = true;
+        throw err;
+      }
+    };
+    const checkAllowed = async () => {
+      checkActive();
+      if (!checkCaptureSafety) return null;
+      const safety = await checkCaptureSafety({ op: "screenshot", step: null, tabId });
+      checkActive();
+      if (safety?.allow === false) {
+        return {
+          annotated: false,
+          isCropped: false,
+          stopReason: "safety_brake",
+          needsConfirmation: safety.needsConfirmation ?? true,
+          safetyReason: safety.reason,
+        };
+      }
+      return null;
+    };
+    const attachIfAllowed = async (imgUrl) => {
+      const blocked = await checkAllowed();
+      if (blocked) return blocked;
+      checkActive();
+      ctx.setImage?.(imgUrl);
+      return null;
+    };
     try {
+      checkActive();
       let dataUrl = "";
       if (cdp.isAttached?.(tabId)) {
         const shot = await cdp.send(tabId, "Page.captureScreenshot", {
@@ -2432,13 +2470,17 @@ export function createAgentTools(ctx) {
         const shot = await cdpScreenshot(cdp, tabId);
         dataUrl = shot?.dataUrl || "";
       }
+      const postShotBlocked = await checkAllowed();
+      if (postShotBlocked) return postShotBlocked;
       if (!dataUrl) return { annotated: false, error: "未获取到页面画面" };
       const viewport = await readTabViewportSize(tabId, {
         cdp,
         allowCdpMetrics: true,
       });
+      checkActive();
       if (!hasTrustedViewport(viewport)) {
-        ctx.setImage?.(dataUrl);
+        const blocked = await attachIfAllowed(dataUrl);
+        if (blocked) return blocked;
         return {
           viewport: null,
           region: null,
@@ -2453,7 +2495,11 @@ export function createAgentTools(ctx) {
         region: region || null,
         gridStep: gridStep ?? null,
       });
-      if (annotated.dataUrl || dataUrl) ctx.setImage?.(annotated.dataUrl || dataUrl);
+      checkActive();
+      if (annotated.dataUrl || dataUrl) {
+        const blocked = await attachIfAllowed(annotated.dataUrl || dataUrl);
+        if (blocked) return blocked;
+      }
       return {
         viewport: annotated.viewport,
         region: annotated.region,
@@ -2464,6 +2510,7 @@ export function createAgentTools(ctx) {
         ...(!annotated.annotated && annotated.requestedRegion ? { requestedRegion: annotated.requestedRegion } : {}),
       };
     } catch (err) {
+      if (abortedByGuard || signal?.aborted || err?.name === "AbortError") throw err;
       return { annotated: false, isCropped: false, error: err?.message || String(err) };
     }
   };
@@ -2508,17 +2555,53 @@ export function createAgentTools(ctx) {
     }
     return { allow: true };
   };
-  const checkStepSafety = async ({ op, step, match, tabId, frameId = 0, frameUrl = "", editable }) => {
+  const checkStepSafety = async ({
+    op,
+    step,
+    match,
+    tabId,
+    frameId = 0,
+    frameUrl = "",
+    inFrame = false,
+    unknownFrame = false,
+    unverifiedTarget = false,
+    probeError = "",
+    editable,
+  }) => {
     const { url: targetUrl, readable } = await readTabUrl(tabId);
     const topEgressBlock = checkUrlAllowed(targetUrl, "目标页面", { requireUrl: readable });
     if (topEgressBlock) return topEgressBlock;
-    if (frameId > 0) {
-      const frameEgressBlock = checkUrlAllowed(frameUrl, `子帧(${frameId})页面`, { requireUrl: true });
+    const needsFrameCheck = inFrame || frameId > 0 || Boolean(frameUrl);
+    const frameLabel = frameId > 0 ? `子帧(${frameId})页面` : "目标子帧页面";
+    if (needsFrameCheck && frameUrl) {
+      const frameEgressBlock = checkUrlAllowed(frameUrl, frameLabel, { requireUrl: true });
       if (frameEgressBlock) return frameEgressBlock;
+    }
+    if (unknownFrame) {
+      return {
+        allow: false,
+        needsConfirmation: true,
+        reason: probeError
+          ? `无法确认操作目标所在子帧的页面地址或控件（${probeError}），需要人工确认。`
+          : "无法确认操作目标所在子帧的页面地址或控件，需要人工确认。",
+      };
+    }
+    if (needsFrameCheck && !frameUrl) {
+      const frameEgressBlock = checkUrlAllowed("", frameLabel, { requireUrl: true });
+      if (frameEgressBlock) return frameEgressBlock;
+    }
+    if (unverifiedTarget) {
+      return {
+        allow: false,
+        needsConfirmation: true,
+        reason: probeError
+          ? `无法探测目标位置控件（${probeError}），需要人工确认。`
+          : "无法探测目标位置控件，需要人工确认。",
+      };
     }
     // keys/type 附带非可编辑 DOM 目标时 cdp-tools 会先真实点击，必须同时按点击检查不可逆动作。
     const effectiveTool = BATCH_OP_TO_TOOL[op] || op;
-    const urlsToCheck = frameId > 0 && frameUrl && frameUrl !== targetUrl ? [targetUrl, frameUrl] : [targetUrl];
+    const urlsToCheck = needsFrameCheck && frameUrl && frameUrl !== targetUrl ? [targetUrl, frameUrl] : [targetUrl];
     const toolsToCheck =
       (op === "keys" || op === "type") && editable !== true
         ? ["trusted_click", effectiveTool]

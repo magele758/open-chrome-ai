@@ -7,7 +7,7 @@ import { dragMoveDelays, dragMoveEvents, keyEvents, mouseClickEvents } from "../
 import { inject, injectFrames, toToolText } from "../chrome.js";
 import { requireOptionalFeature } from "../optional-permissions.js";
 import { checkStates } from "./page-fns.js";
-import { iframeRect, locateElement } from "./page-snapshot.js";
+import { iframeRect, inspectActiveTarget, inspectPointTarget, locateElement } from "./page-snapshot.js";
 
 const MAX_SHOT_HEIGHT = 16000;
 const MAX_BATCH_STEPS = 60;
@@ -370,6 +370,132 @@ export async function cdpScreenshot(cdp, tabId, { fullPage = false, selector = "
 export function createCdpTools(ctx, { cdp, resolveTabId, getRefItem, captureGridShot, checkStepSafety, checkPageSafety }) {
   const webNavigation = () => globalThis.chrome?.webNavigation;
 
+  async function resolveSubframeTarget(tabId, hit) {
+    if (hit?.nested) {
+      return { frameId: -1, inFrame: true, unknownFrame: true, frameUrl: String(hit.frameSrc || "") };
+    }
+    const frameSrc = String(hit?.frameSrc || "");
+    try {
+      const denied = await requireOptionalFeature("webNavigation");
+      if (denied) return { frameId: -1, inFrame: true, unknownFrame: true, frameUrl: frameSrc };
+      const allFrames = await webNavigation()?.getAllFrames?.({ tabId });
+      if (!Array.isArray(allFrames) || !frameSrc) {
+        return { frameId: -1, inFrame: true, unknownFrame: true, frameUrl: frameSrc };
+      }
+      const matches = allFrames.filter(
+        (info) => info && info.parentFrameId === 0 && info.frameId > 0 && String(info.url || "") === frameSrc,
+      );
+      if (matches.length !== 1) {
+        return { frameId: -1, inFrame: true, unknownFrame: true, frameUrl: frameSrc };
+      }
+      const info = matches[0];
+      return {
+        frameId: info.frameId,
+        inFrame: true,
+        unknownFrame: false,
+        frameUrl: String(info.url || ""),
+        localX: hit.localX,
+        localY: hit.localY,
+      };
+    } catch {
+      return { frameId: -1, inFrame: true, unknownFrame: true, frameUrl: frameSrc };
+    }
+  }
+
+  async function inspectTargetSafety(tabId, probeFn, argsFor, { op, step, defaultMatch, skipWhenUnfocused = false }) {
+    let frameId = 0;
+    let frameUrl = "";
+    let inFrame = false;
+    let curArgs = argsFor(null);
+    for (let depth = 0; depth < 3; depth += 1) {
+      let hit;
+      try {
+        hit = await inject(tabId, probeFn, curArgs, { frameId });
+      } catch (err) {
+        return checkStepSafety({
+          op,
+          step,
+          match: defaultMatch,
+          tabId,
+          frameId,
+          ...(inFrame ? { inFrame: true, frameUrl, unknownFrame: true } : { unverifiedTarget: true }),
+          probeError: err?.message || String(err),
+        });
+      }
+      const validProbe =
+        hit && typeof hit === "object" && (typeof hit.found === "boolean" || typeof hit.focused === "boolean");
+      if (!validProbe) {
+        if (inFrame) {
+          return checkStepSafety({
+            op,
+            step,
+            match: defaultMatch,
+            tabId,
+            frameId,
+            inFrame: true,
+            frameUrl,
+            unknownFrame: true,
+            probeError: "无法读取子帧内的目标控件",
+          });
+        }
+        return { allow: true };
+      }
+      if (hit.isFrame) {
+        const sub = inFrame
+          ? { frameId: -1, inFrame: true, unknownFrame: true, frameUrl: String(hit.frameSrc || "") }
+          : await resolveSubframeTarget(tabId, hit);
+        const frameSafety = await checkStepSafety({
+          op,
+          step,
+          match: hit.match || defaultMatch,
+          tabId,
+          frameId: sub.frameId,
+          frameUrl: sub.frameUrl,
+          inFrame: true,
+          unknownFrame: sub.unknownFrame,
+        });
+        if (frameSafety?.allow === false) return frameSafety;
+        if (sub.unknownFrame) {
+          return {
+            allow: false,
+            needsConfirmation: true,
+            reason: "无法确认操作目标所在子帧的页面地址或控件，需要人工确认。",
+          };
+        }
+        frameId = sub.frameId;
+        frameUrl = sub.frameUrl;
+        inFrame = true;
+        curArgs = argsFor(sub);
+        continue;
+      }
+      if (skipWhenUnfocused && hit.focused === false && !hit.inFrame && !inFrame) {
+        return { allow: true };
+      }
+      const effectiveInFrame = Boolean(inFrame || hit.inFrame);
+      const effectiveFrameUrl = String(hit.frameUrl || frameUrl || "");
+      return checkStepSafety({
+        op,
+        step,
+        match: hit.match || defaultMatch,
+        tabId,
+        frameId,
+        ...(effectiveInFrame ? { inFrame: true, frameUrl: effectiveFrameUrl } : {}),
+        ...(typeof hit.editable === "boolean" ? { editable: hit.editable } : {}),
+      });
+    }
+    return checkStepSafety({
+      op,
+      step,
+      match: defaultMatch,
+      tabId,
+      frameId,
+      inFrame: true,
+      frameUrl,
+      unknownFrame: true,
+      probeError: "嵌套子帧过深",
+    });
+  }
+
   async function frameOffset(tabId, frameId) {
     if (!frameId) return { x: 0, y: 0, frameUrl: "" };
     const denied = await requireOptionalFeature("webNavigation");
@@ -661,19 +787,41 @@ export function createCdpTools(ctx, { cdp, resolveTabId, getRefItem, captureGrid
             points[0] = await resolvePoint(tabId, step.from, { noScroll: true });
           }
           if (checkStepSafety) {
-            for (const [targetIndex, target] of targets.entries()) {
-              if (isPurePoint(target)) continue;
+            if (targets.length === 0 && (op === "keys" || op === "type")) {
               assertActive();
-              const pt = points[targetIndex];
-              const safetyPayload = {
+              const activeSafety = await inspectTargetSafety(tabId, inspectActiveTarget, () => [], {
                 op,
                 step,
-                match: pt.match,
-                tabId,
-                ...(pt.frameId > 0 ? { frameId: pt.frameId, frameUrl: pt.frameUrl || "" } : {}),
-                ...(typeof pt.editable === "boolean" ? { editable: pt.editable } : {}),
-              };
-              const safety = await checkStepSafety(safetyPayload);
+                defaultMatch: "焦点",
+                skipWhenUnfocused: true,
+              });
+              assertActive();
+              if (activeSafety?.allow === false) {
+                return { ok: false, stopReason: "safety_brake", needsConfirmation: activeSafety.needsConfirmation ?? true, safetyReason: activeSafety.reason, ...progress() };
+              }
+            }
+            for (const [targetIndex, target] of targets.entries()) {
+              assertActive();
+              const pt = points[targetIndex];
+              let safety;
+              if (isPurePoint(target)) {
+                safety = await inspectTargetSafety(
+                  tabId,
+                  inspectPointTarget,
+                  (sub) => [{ x: sub ? sub.localX : pt.x, y: sub ? sub.localY : pt.y }],
+                  { op, step, defaultMatch: pt.match },
+                );
+              } else {
+                const safetyPayload = {
+                  op,
+                  step,
+                  match: pt.match,
+                  tabId,
+                  ...(pt.frameId > 0 ? { frameId: pt.frameId, frameUrl: pt.frameUrl || "", inFrame: true } : {}),
+                  ...(typeof pt.editable === "boolean" ? { editable: pt.editable } : {}),
+                };
+                safety = await checkStepSafety(safetyPayload);
+              }
               assertActive();
               if (safety?.allow === false) {
                 return { ok: false, stopReason: "safety_brake", needsConfirmation: safety.needsConfirmation ?? true, safetyReason: safety.reason, ...progress() };
@@ -714,6 +862,19 @@ export function createCdpTools(ctx, { cdp, resolveTabId, getRefItem, captureGrid
                     return { ok: false, stopReason: "safety_brake", needsConfirmation: postClickSafety.needsConfirmation ?? true, safetyReason: postClickSafety.reason, ...progress() };
                   }
                 }
+                if (isPurePoint(step) && checkStepSafety) {
+                  assertActive();
+                  const postClickActive = await inspectTargetSafety(tabId, inspectActiveTarget, () => [], {
+                    op,
+                    step,
+                    defaultMatch: "焦点",
+                    skipWhenUnfocused: true,
+                  });
+                  assertActive();
+                  if (postClickActive?.allow === false) {
+                    return { ok: false, stopReason: "safety_brake", needsConfirmation: postClickActive.needsConfirmation ?? true, safetyReason: postClickActive.reason, ...progress() };
+                  }
+                }
                 if (!isPurePoint(step)) {
                   assertActive();
                   const preFocus = await readPreFocus(tabId, point);
@@ -749,8 +910,22 @@ export function createCdpTools(ctx, { cdp, resolveTabId, getRefItem, captureGrid
         if (captureGrid === true && typeof captureGridShot === "function") {
           await sleepUntilAborted(220, signal);
           assertActive();
-          grid = await captureGridShot(tabId, { region, gridStep });
+          if (checkPageSafety) {
+            const shotSafety = await checkPageSafety({ op: "screenshot", step: null, tabId });
+            assertActive();
+            if (shotSafety?.allow === false) {
+              return { ok: false, stopReason: "safety_brake", needsConfirmation: shotSafety.needsConfirmation ?? true, safetyReason: shotSafety.reason, ...progress() };
+            }
+          }
+          grid = await captureGridShot(
+            tabId,
+            { region, gridStep },
+            { signal, assertActive, checkPageSafety },
+          );
           assertActive();
+          if (grid?.stopReason === "safety_brake") {
+            return { ok: false, stopReason: "safety_brake", needsConfirmation: grid.needsConfirmation ?? true, safetyReason: grid.safetyReason, ...progress() };
+          }
         }
         return { ok: true, ...progress(), durationMs: Date.now() - startedAt, ...(grid ? { grid } : {}) };
       }));

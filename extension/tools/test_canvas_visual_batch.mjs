@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
+import { createRequire } from "node:module";
 import {
   createAgentTools,
   checkHitlRequirement,
   resolveHitlTargetUrl,
 } from "../lib/agent/tools.js";
 import { createCdp } from "../lib/cdp.js";
-import { lockModeForTool } from "../lib/agent/tab-gate.js";
+import { createTabGate, lockModeForTool } from "../lib/agent/tab-gate.js";
 import { systemPrompt } from "../lib/prompts.js";
 
 /**
@@ -734,16 +735,19 @@ await withMockCanvasEnv({ imageWidth: 2560, imageHeight: 1600 }, async ({ canvas
     assert.equal(h.cdpCalls.filter((c) => c.method.startsWith("Input.")).length, 0);
   }
 
-  // 6f. Pure coordinate canvas steps on normal page bypass DOM safety check (no locateElement injected)
+  // 6f. Pure coordinate canvas steps probe DOM hit target and allow non-irreversible <canvas> clicks while failing closed if probe throws
   {
-    const h = createHarness({
+    const hCanvas = createHarness({
       tabs: [{ id: 1, windowId: 10, active: true, url: "https://excalidraw.com/", title: "Excalidraw" }],
-      scriptHandler: () => {
-        throw new Error("pure coordinate batch must not inject locateElement");
+      scriptHandler: (opts) => {
+        if (opts.func.name === "inspectPointTarget") {
+          return [{ result: { found: true, isFrame: false, inFrame: false, tag: "canvas", text: "", match: "canvas", editable: false, isInteractive: false } }];
+        }
+        throw new Error(`unexpected ${opts.func.name}`);
       },
     });
-    const result = JSON.parse(
-      await h.by.input_batch.execute({
+    const okRes = JSON.parse(
+      await hCanvas.by.input_batch.execute({
         steps: [
           { op: "click", x: 100, y: 100 },
           { op: "drag", from: { x: 100, y: 100 }, to: { x: 220, y: 180 }, dragSteps: 2 },
@@ -752,13 +756,34 @@ await withMockCanvasEnv({ imageWidth: 2560, imageHeight: 1600 }, async ({ canvas
         defaultDelayMs: 0,
       }),
     );
-    assert.equal(result.ok, true);
-    assert.equal(result.completedSteps, 3);
+    assert.equal(okRes.ok, true);
+    assert.equal(okRes.completedSteps, 3);
     assert.equal(
-      h.scriptCalls.filter((c) => c.name === "locateElement").length,
+      hCanvas.scriptCalls.filter((c) => c.name === "locateElement").length,
       0,
       "pure coordinate steps do not inject locateElement",
     );
+    assert.ok(
+      hCanvas.scriptCalls.filter((c) => c.name === "inspectPointTarget").length >= 4,
+      "pure coordinate click/drag/hover probe DOM hit targets",
+    );
+
+    const hProbeError = createHarness({
+      tabs: [{ id: 1, windowId: 10, active: true, url: "https://excalidraw.com/", title: "Excalidraw" }],
+      scriptHandler: () => {
+        throw new Error("cannot inspect page");
+      },
+    });
+    const blockedRes = JSON.parse(
+      await hProbeError.by.input_batch.execute({
+        steps: [{ op: "click", x: 100, y: 100 }],
+        defaultDelayMs: 0,
+      }),
+    );
+    assert.equal(blockedRes.ok, false);
+    assert.equal(blockedRes.stopReason, "safety_brake");
+    assert.equal(blockedRes.needsConfirmation, true);
+    assert.equal(hProbeError.cdpCalls.filter((c) => c.method.startsWith("Input.")).length, 0);
   }
 }
 
@@ -1068,6 +1093,339 @@ await withMockCanvasEnv({ imageWidth: 2560, imageHeight: 1600 }, async ({ canvas
     assert.equal(batchRes.grid.isCropped, false);
     assert.deepEqual(batchRes.grid.region, { x: 0, y: 0, width: 800, height: 600 });
     assert.deepEqual(batchRes.grid.requestedRegion, { x: 50, y: 60, width: 200, height: 150 });
+  });
+  // 8f. Coordinate input on the same Publish control is blocked just like selector input (using real JSDOM DOM probe)
+  {
+    const require = createRequire(import.meta.url);
+    const { JSDOM } = require("jsdom");
+    const dom = new JSDOM(
+      '<body><canvas id="board" width="500" height="500"></canvas><button id="pub"><span>Publish</span></button><div id="shadow-host"></div><iframe id="evil" src="https://denied.example/pay"></iframe><iframe id="allowed-sub" src="https://allowed.example/widget"></iframe></body>',
+      { url: "https://allowed.example/editor" },
+    );
+    const prevDoc = globalThis.document;
+    const prevLoc = globalThis.location;
+    const prevWin = globalThis.window;
+    const prevWebNav = globalThis.chrome?.webNavigation;
+    const prevPerms = globalThis.chrome?.permissions;
+    const pubBtn = dom.window.document.getElementById("pub");
+    const pubSpan = pubBtn.firstElementChild;
+    const canvas = dom.window.document.getElementById("board");
+    const evilFrame = dom.window.document.getElementById("evil");
+    const allowedSub = dom.window.document.getElementById("allowed-sub");
+    const shadowHost = dom.window.document.getElementById("shadow-host");
+    const sr = shadowHost.attachShadow({ mode: "open" });
+    sr.innerHTML = '<button id="sr-del">Delete</button>';
+    const srDel = sr.getElementById("sr-del");
+    shadowHost.shadowRoot.elementFromPoint = (x, y) => (x === 350 && y === 350 ? srDel : null);
+    evilFrame.getBoundingClientRect = () => ({ left: 400, top: 400, x: 400, y: 400, width: 200, height: 100 });
+    Object.defineProperty(evilFrame, "contentDocument", { get: () => { throw new Error("SecurityError"); } });
+    allowedSub.getBoundingClientRect = () => ({ left: 400, top: 100, x: 400, y: 100, width: 200, height: 100 });
+    Object.defineProperty(allowedSub, "contentDocument", { get: () => { throw new Error("SecurityError"); } });
+    dom.window.document.elementFromPoint = (x, y) => {
+      if (x === 300 && y === 400) return pubSpan;
+      if (x === 350 && y === 350) return shadowHost;
+      if (x === 450 && y === 450) return evilFrame;
+      if (x === 450 && y === 150) return allowedSub;
+      if (x === 100 && y === 100) return canvas;
+      return dom.window.document.body;
+    };
+    const runInDom = (opts) => {
+      const targetFrame = opts.target?.frameIds?.[0] || 0;
+      if (targetFrame === 9) {
+        if (opts.func.name === "inspectPointTarget") {
+          return [{ frameId: 9, result: { found: true, isFrame: false, inFrame: true, tag: "button", text: "Delete", match: "button Delete", editable: false } }];
+        }
+        return [{ frameId: 9, result: null }];
+      }
+      if (opts.func.name === "inspectPointTarget" || opts.func.name === "inspectActiveTarget") {
+        return [{ frameId: 0, result: opts.func(...(opts.args || [])) }];
+      }
+      return [{ frameId: 0, result: null }];
+    };
+
+    globalThis.document = dom.window.document;
+    globalThis.window = dom.window;
+    Object.defineProperty(globalThis, "location", { value: dom.window.location, configurable: true });
+    try {
+      const h = createHarness({
+        tabs: [{ id: 1, windowId: 10, active: true, url: "https://allowed.example/editor", title: "Editor" }],
+        getEgressPolicy: () => ({ isAllowed: (url) => String(url).startsWith("https://allowed.example/") }),
+        scriptHandler: runInDom,
+      });
+      globalThis.chrome.permissions = { contains: async () => true };
+      globalThis.chrome.webNavigation = {
+        getAllFrames: async () => [
+          { frameId: 0, parentFrameId: -1, url: "https://allowed.example/editor" },
+          { frameId: 8, parentFrameId: 0, url: "https://denied.example/pay" },
+          { frameId: 9, parentFrameId: 0, url: "https://allowed.example/widget" },
+        ],
+      };
+
+      const pubClick = JSON.parse(
+        await h.by.input_batch.execute({ steps: [{ op: "click", x: 300, y: 400 }], defaultDelayMs: 0 }),
+      );
+      assert.equal(pubClick.ok, false);
+      assert.equal(pubClick.stopReason, "safety_brake");
+      assert.equal(pubClick.needsConfirmation, true);
+      assert.match(pubClick.safetyReason, /Publish/);
+
+      const pubType = JSON.parse(
+        await h.by.input_batch.execute({ steps: [{ op: "type", x: 300, y: 400, value: "x" }], defaultDelayMs: 0 }),
+      );
+      assert.equal(pubType.ok, false);
+      assert.equal(pubType.stopReason, "safety_brake");
+
+      const shadowDel = JSON.parse(
+        await h.by.input_batch.execute({ steps: [{ op: "click", x: 350, y: 350 }], defaultDelayMs: 0 }),
+      );
+      assert.equal(shadowDel.ok, false);
+      assert.equal(shadowDel.stopReason, "safety_brake");
+      assert.match(shadowDel.safetyReason, /Delete/);
+
+      const evilClick = JSON.parse(
+        await h.by.input_batch.execute({ steps: [{ op: "click", x: 450, y: 450 }], defaultDelayMs: 0 }),
+      );
+      assert.equal(evilClick.ok, false);
+      assert.equal(evilClick.stopReason, "safety_brake");
+      assert.match(evilClick.safetyReason, /denied\.example/);
+
+      const subDelete = JSON.parse(
+        await h.by.input_batch.execute({ steps: [{ op: "click", x: 450, y: 150 }], defaultDelayMs: 0 }),
+      );
+      assert.equal(subDelete.ok, false);
+      assert.equal(subDelete.stopReason, "safety_brake");
+      assert.match(subDelete.safetyReason, /Delete/);
+
+      assert.equal(h.cdpCalls.filter((c) => c.method.startsWith("Input.")).length, 0);
+
+      // Canvas coordinate click and type remain allowed
+      const canvasOk = JSON.parse(
+        await h.by.input_batch.execute({
+          steps: [
+            { op: "click", x: 100, y: 100 },
+            { op: "type", x: 100, y: 100, value: "shape text" },
+          ],
+          defaultDelayMs: 0,
+        }),
+      );
+      assert.equal(canvasOk.ok, true);
+      assert.equal(canvasOk.completedSteps, 2);
+
+      // Targetless keys/type with focused cross-origin denied iframe are blocked
+      evilFrame.focus();
+      const targetlessKeys = JSON.parse(
+        await h.by.input_batch.execute({ steps: [{ op: "keys", keys: ["Enter"] }], defaultDelayMs: 0 }),
+      );
+      assert.equal(targetlessKeys.ok, false);
+      assert.equal(targetlessKeys.stopReason, "safety_brake");
+      assert.match(targetlessKeys.safetyReason, /denied\.example/);
+
+      const targetlessType = JSON.parse(
+        await h.by.input_batch.execute({ steps: [{ op: "type", value: "secret" }], defaultDelayMs: 0 }),
+      );
+      assert.equal(targetlessType.ok, false);
+      assert.equal(targetlessType.stopReason, "safety_brake");
+      assert.match(targetlessType.safetyReason, /denied\.example/);
+
+      // Targetless keys while focused on Publish button is blocked
+      pubBtn.focus();
+      const pubKey = JSON.parse(
+        await h.by.input_batch.execute({ steps: [{ op: "keys", keys: ["Enter"] }], defaultDelayMs: 0 }),
+      );
+      assert.equal(pubKey.ok, false);
+      assert.equal(pubKey.stopReason, "safety_brake");
+      assert.match(pubKey.safetyReason, /Publish/);
+
+      // Missing getAllFrames fails closed on cross-origin iframe coordinates
+      globalThis.chrome.webNavigation = {};
+      const noNavClick = JSON.parse(
+        await h.by.input_batch.execute({ steps: [{ op: "click", x: 450, y: 150 }], defaultDelayMs: 0 }),
+      );
+      assert.equal(noNavClick.ok, false);
+      assert.equal(noNavClick.stopReason, "safety_brake");
+      assert.match(noNavClick.safetyReason, /无法确认/);
+
+      // Post-click focus shifting into a cross-origin denied iframe stops before Input.insertText
+      globalThis.chrome.webNavigation = {
+        getAllFrames: async () => [
+          { frameId: 0, parentFrameId: -1, url: "https://allowed.example/editor" },
+          { frameId: 8, parentFrameId: 0, url: "https://denied.example/pay" },
+        ],
+      };
+      dom.window.document.body.focus?.();
+      const hShift = createHarness({
+        tabs: [{ id: 1, windowId: 10, active: true, url: "https://allowed.example/editor", title: "Editor" }],
+        getEgressPolicy: () => ({ isAllowed: (url) => String(url).startsWith("https://allowed.example/") }),
+        cdpHandler: (method, params) => {
+          if (method === "Input.dispatchMouseEvent" && params.type === "mouseReleased") {
+            evilFrame.focus();
+          }
+          return {};
+        },
+        scriptHandler: runInDom,
+      });
+      globalThis.chrome.permissions = { contains: async () => true };
+      globalThis.chrome.webNavigation = {
+        getAllFrames: async () => [
+          { frameId: 0, parentFrameId: -1, url: "https://allowed.example/editor" },
+          { frameId: 8, parentFrameId: 0, url: "https://denied.example/pay" },
+        ],
+      };
+      const shiftType = JSON.parse(
+        await hShift.by.input_batch.execute({
+          steps: [{ op: "type", x: 100, y: 100, value: "never-type" }],
+          defaultDelayMs: 0,
+        }),
+      );
+      assert.equal(shiftType.ok, false);
+      assert.equal(shiftType.stopReason, "safety_brake");
+      assert.equal(hShift.cdpCalls.filter((c) => c.method === "Input.insertText").length, 0);
+    } finally {
+      globalThis.document = prevDoc;
+      globalThis.window = prevWin;
+      Object.defineProperty(globalThis, "location", { value: prevLoc, configurable: true });
+      if (globalThis.chrome) {
+        if (prevWebNav === undefined) delete globalThis.chrome.webNavigation;
+        else globalThis.chrome.webNavigation = prevWebNav;
+        if (prevPerms === undefined) delete globalThis.chrome.permissions;
+        else globalThis.chrome.permissions = prevPerms;
+      }
+    }
+  }
+
+  // 8g. Post-batch screenshot checks authorization after final action and while capture is in flight
+  {
+    const hAfter = createHarness({
+      tabs: [{ id: 1, windowId: 10, active: true, url: "https://allowed.example/board", title: "Board" }],
+      getEgressPolicy: () => ({ isAllowed: (url) => String(url).startsWith("https://allowed.example/") }),
+      cdpHandler: (method, params, tabId) => {
+        if (method === "Input.dispatchMouseEvent" && params.type === "mouseReleased") {
+          hAfter.tabMap.get(tabId).url = "https://denied.example/secret";
+        }
+        if (method === "Page.captureScreenshot") return { data: "U0VDUkVU" };
+        return {};
+      },
+    });
+    const resAfter = JSON.parse(
+      await hAfter.by.input_batch.execute({
+        steps: [{ op: "click", x: 10, y: 20 }],
+        captureGrid: true,
+        defaultDelayMs: 0,
+      }),
+    );
+    assert.equal(resAfter.ok, false);
+    assert.equal(resAfter.stopReason, "safety_brake");
+    assert.equal(resAfter.needsConfirmation, true);
+    assert.equal(hAfter.cdpCalls.filter((c) => c.method === "Page.captureScreenshot").length, 0);
+    assert.equal(hAfter.images.length, 0);
+
+    const hDuring = createHarness({
+      tabs: [{ id: 1, windowId: 10, active: true, url: "https://allowed.example/board", title: "Board" }],
+      getEgressPolicy: () => ({ isAllowed: (url) => String(url).startsWith("https://allowed.example/") }),
+      cdpHandler: (method, _params, tabId) => {
+        if (method === "Page.captureScreenshot") {
+          hDuring.tabMap.get(tabId).url = "https://denied.example/in-flight";
+          return { data: "U0VDUkVU" };
+        }
+        return {};
+      },
+      scriptHandler: (opts) => {
+        if (opts.func.name === "readViewportDimensions") return [{ result: { width: 800, height: 600 } }];
+        return [{ result: null }];
+      },
+    });
+    const resDuring = JSON.parse(
+      await hDuring.by.input_batch.execute({
+        steps: [{ op: "click", x: 10, y: 20 }],
+        captureGrid: true,
+        defaultDelayMs: 0,
+      }),
+    );
+    assert.equal(resDuring.ok, false);
+    assert.equal(resDuring.stopReason, "safety_brake");
+    assert.equal(hDuring.images.length, 0);
+  }
+
+  // 8h. Same-session input_batch is isolated from concurrent DOM click through createAgentTools
+  {
+    const order = [];
+    const h = createHarness();
+    const isolatedGate = createTabGate({ waitTimeoutMs: 2000 });
+    let releaseFirstClick;
+    const firstClickGate = new Promise((resolve) => { releaseFirstClick = resolve; });
+    const toolsIso = createAgentTools({
+      getTabId: () => 1,
+      getWindowId: () => 10,
+      getSessionId: () => "same-session",
+      tabGate: isolatedGate,
+      settings: { cdpInput: true },
+      cdp: h.cdp,
+      setImage: (url) => h.images.push(url),
+    });
+    const byIso = Object.fromEntries(toolsIso.map((t) => [t.name, t]));
+    h.setCdpHandler(async (method, params) => {
+      if (method === "Input.dispatchMouseEvent" && params.type === "mousePressed") {
+        order.push(`batch-press-${params.x}`);
+        if (params.x === 10) await firstClickGate;
+      }
+      return {};
+    });
+    h.setScriptHandler((opts) => {
+      if (opts.func.name === "pageAct") {
+        order.push("dom-click");
+        return [{ result: { ok: true } }];
+      }
+      return [{ result: null }];
+    });
+
+    const batchPromise = byIso.input_batch.execute({
+      steps: [
+        { op: "click", x: 10, y: 20 },
+        { op: "click", x: 30, y: 40 },
+      ],
+      defaultDelayMs: 0,
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    const clickPromise = byIso.click.execute({ selector: "#concurrent" });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(order, ["batch-press-10"], "concurrent same-session DOM click must wait for active input_batch");
+    releaseFirstClick();
+    const [batchOut, clickOut] = await Promise.all([batchPromise, clickPromise]);
+    assert.equal(JSON.parse(batchOut).ok, true);
+    assert.equal(JSON.parse(clickOut).ok, true);
+    assert.deepEqual(order, ["batch-press-10", "batch-press-30", "dom-click"]);
+  }
+
+  // 8i. Aborting while post-batch capture is in flight never attaches an image
+  await withMockCanvasEnv({ imageWidth: 800, imageHeight: 600 }, async () => {
+    const abortInFlight = new AbortController();
+    let captureStarted;
+    let resolveCapture;
+    const waitStarted = new Promise((resolve) => { captureStarted = resolve; });
+    const h = createHarness({
+      cdpHandler: (method) => {
+        if (method === "Page.captureScreenshot") {
+          captureStarted();
+          return new Promise((resolve) => { resolveCapture = resolve; });
+        }
+        return {};
+      },
+      scriptHandler: (opts) => {
+        if (opts.func.name === "readViewportDimensions") return [{ result: { width: 800, height: 600 } }];
+        return [{ result: null }];
+      },
+    });
+    const run = h.by.input_batch.execute(
+      { steps: [{ op: "click", x: 10, y: 20 }], captureGrid: true, defaultDelayMs: 0 },
+      { signal: abortInFlight.signal },
+    );
+    await waitStarted;
+    abortInFlight.abort();
+    resolveCapture({ data: "QUJD" });
+    const res = JSON.parse(await run);
+    assert.equal(res.ok, false);
+    assert.equal(res.aborted, true);
+    assert.equal(h.images.length, 0, "aborted post-batch capture must never attach an image");
   });
 }
 

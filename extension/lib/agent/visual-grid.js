@@ -97,10 +97,41 @@ export function computeGridSpec({
   }
 
   const resolvedRegion = { x: rx, y: ry, width: rw, height: rh };
-  const step = resolveGridStep(gridStep, resolvedRegion);
+  let step = resolveGridStep(gridStep, resolvedRegion);
+  let verticalLines = majorLines(step, rx, rx + rw);
+  let horizontalLines = majorLines(step, ry, ry + rh);
+  if (isCropped && (verticalLines.length === 0 || horizontalLines.length === 0)) {
+    const candidates = [...new Set([Math.floor(step / 2), 50, 25])]
+      .filter((c) => c >= MIN_GRID_STEP && c < step)
+      .sort((a, b) => b - a);
+    let partial = null;
+    for (const candidate of candidates) {
+      const v = majorLines(candidate, rx, rx + rw);
+      const h = majorLines(candidate, ry, ry + rh);
+      if (v.length > 0 && h.length > 0) {
+        step = candidate;
+        verticalLines = v;
+        horizontalLines = h;
+        partial = null;
+        break;
+      }
+      if (!partial && (v.length > 0 || h.length > 0)) {
+        partial = { step: candidate, verticalLines: v, horizontalLines: h };
+      }
+    }
+    if (partial) {
+      step = partial.step;
+      verticalLines = partial.verticalLines;
+      horizontalLines = partial.horizontalLines;
+    }
+  }
   const minorStep = step >= 50 ? Math.round(step / 2) : 0;
-  const verticalLines = majorLines(step, rx, rx + rw);
-  const horizontalLines = majorLines(step, ry, ry + rh);
+  if (verticalLines.length === 0) {
+    verticalLines = [clamp(Math.round(rx + rw / 2), rx, Math.min(width - 1, rx + rw))];
+  }
+  if (horizontalLines.length === 0) {
+    horizontalLines = [clamp(Math.round(ry + rh / 2), ry, Math.min(height - 1, ry + rh))];
+  }
 
   const labelXs = pickSparse(verticalLines).filter((x) => x >= rx + RULER_GUTTER);
   const labelYs = pickSparse(horizontalLines).filter((y) => y >= ry + RULER_GUTTER);
@@ -252,6 +283,10 @@ function drawPill(ctx, text, cx, cy, fill, color, fontPx) {
   ctx.fillText(text, cx, cy);
 }
 
+function clampLabelCoord(val, lo, hi) {
+  return hi < lo ? (lo + hi) / 2 : clamp(val, lo, hi);
+}
+
 function drawGrid(ctx, spec, outW, outH) {
   const { region, gridStep, minorStep, verticalLines, horizontalLines, intersections } = spec;
   const scaleX = outW / region.width;
@@ -259,6 +294,8 @@ function drawGrid(ctx, spec, outW, outH) {
   const toX = (cssX) => (cssX - region.x) * scaleX;
   const toY = (cssY) => (cssY - region.y) * scaleY;
   const fontPx = Math.max(10, Math.round(Math.min(outW, outH) / 64));
+  let linesDrawn = 0;
+  let labelsDrawn = 0;
 
   const strokeLine = (x1, y1, x2, y2, color, width) => {
     ctx.strokeStyle = color;
@@ -267,6 +304,7 @@ function drawGrid(ctx, spec, outW, outH) {
     ctx.moveTo(x1, y1);
     ctx.lineTo(x2, y2);
     ctx.stroke();
+    linesDrawn += 1;
   };
 
   if (minorStep > 0) {
@@ -279,23 +317,27 @@ function drawGrid(ctx, spec, outW, outH) {
   for (const x of verticalLines) strokeLine(toX(x), 0, toX(x), outH, MAJOR_LINE, 1);
   for (const y of horizontalLines) strokeLine(0, toY(y), outW, toY(y), MAJOR_LINE, 1);
 
-  const topY = Math.max(fontPx, Math.round(RULER_GUTTER * scaleY * 0.35));
-  const leftX = Math.max(fontPx + 4, Math.round(RULER_GUTTER * scaleX * 0.45));
+  const topY = clampLabelCoord(Math.round(RULER_GUTTER * scaleY * 0.35), fontPx, outH - fontPx);
+  const leftX = clampLabelCoord(Math.round(RULER_GUTTER * scaleX * 0.45), fontPx + 4, outW - fontPx - 4);
   for (const x of verticalLines) {
-    const px = clamp(toX(x), fontPx, outW - fontPx);
+    const px = clampLabelCoord(toX(x), fontPx, outW - fontPx);
     drawPill(ctx, String(x), px, topY, RULER_PILL, RULER_TEXT, fontPx);
+    labelsDrawn += 1;
   }
   for (const y of horizontalLines) {
-    const py = clamp(toY(y), fontPx, outH - fontPx);
+    const py = clampLabelCoord(toY(y), fontPx, outH - fontPx);
     drawPill(ctx, String(y), leftX, py, RULER_PILL, RULER_TEXT, fontPx);
+    labelsDrawn += 1;
   }
 
   const tagFont = Math.max(9, fontPx - 1);
   for (const pt of intersections) {
-    const px = clamp(toX(pt.x) + tagFont, tagFont * 2, outW - tagFont * 2);
-    const py = clamp(toY(pt.y) + tagFont, tagFont * 2, outH - tagFont * 2);
+    const px = clampLabelCoord(toX(pt.x) + tagFont, tagFont * 2, outW - tagFont * 2);
+    const py = clampLabelCoord(toY(pt.y) + tagFont, tagFont * 2, outH - tagFont * 2);
     drawPill(ctx, `(${pt.x},${pt.y})`, px, py, TAG_PILL, TAG_TEXT, tagFont);
+    labelsDrawn += 1;
   }
+  return { linesDrawn, labelsDrawn };
 }
 
 function hasPositiveViewport(options) {
@@ -391,7 +433,10 @@ export async function overlayCoordinateGrid(dataUrl, options = {}) {
       ctx.drawImage(img, 0, 0, outW, outH);
     }
 
-    drawGrid(ctx, spec, outW, outH);
+    const drawn = drawGrid(ctx, spec, outW, outH);
+    if (!drawn || drawn.linesDrawn === 0 || drawn.labelsDrawn === 0) {
+      return fallbackResult(dataUrl, spec);
+    }
     const outDataUrl = await canvasToDataUrl(canvas, mimeType, quality);
     return { dataUrl: outDataUrl, ...spec, annotated: true };
   } catch {

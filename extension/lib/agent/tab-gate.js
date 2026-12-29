@@ -43,6 +43,9 @@ const EXCLUSIVE_TAB_TOOLS = new Set([
   "close_tab",
 ]);
 
+/** 原子批次工具不能与同会话的其他标签操作交错重入。 */
+const NON_REENTRANT_TAB_TOOLS = new Set(["input_batch"]);
+
 /** Listed with the shared tools even though trust marks cookie reads as privileged. */
 const SHARED_TAB_TOOLS = new Set(["get_cookies"]);
 
@@ -252,7 +255,7 @@ export function createTabGate({
   const defaultWaitMs = finiteNumber(waitTimeoutMs, DEFAULT_TAB_WAIT_MS);
   const leaseMs = finiteNumber(holdTimeoutMs, DEFAULT_HOLD_TIMEOUT_MS);
   const locksApi = resolveLocksApi(locks);
-  /** @type {Map<string, Map<string, { sessionId: unknown, title: string, mode: string, count: number, at: number, releasePrimitive: () => void }>>} */
+  /** @type {Map<string, Map<string, { sessionId: unknown, title: string, mode: string, reentrant: boolean, count: number, at: number, releasePrimitive: () => void }>>} */
   const activeHolders = new Map();
   /** @type {Map<string, { sessionId: unknown, title: string, claimedAt: number }>} */
   const leases = new Map();
@@ -402,7 +405,7 @@ export function createTabGate({
     const key = sessionKey(ctx.sessionId);
     if (key != null) {
       const existing = activeHolders.get(stage.name)?.get(key);
-      if (existing && covers(existing.mode, stage.mode)) {
+      if (existing && existing.reentrant !== false && stage.reentrant !== false && covers(existing.mode, stage.mode)) {
         existing.count += 1;
         let released = false;
         return () => {
@@ -438,6 +441,7 @@ export function createTabGate({
         sessionId: ctx.sessionId ?? "",
         title: ctx.sessionTitle || "",
         mode: stage.mode,
+        reentrant: stage.reentrant !== false,
         count: 1,
         at: Date.now(),
         releasePrimitive: () => handle.release(),
@@ -473,7 +477,12 @@ export function createTabGate({
       stages.push({ name: focusLockKey(request.windowId), mode: "exclusive", kind: "focus" });
     }
     if (mode.tabMode !== "none" && presentId(request.tabId)) {
-      stages.push({ name: tabLockKey(request.tabId), mode: mode.tabMode, kind: "tab" });
+      stages.push({
+        name: tabLockKey(request.tabId),
+        mode: mode.tabMode,
+        kind: "tab",
+        reentrant: !NON_REENTRANT_TAB_TOOLS.has(request.toolName),
+      });
     }
     if (mode.needsClipboard) {
       stages.push({ name: CLIPBOARD_LOCK_KEY, mode: "exclusive", kind: "clipboard" });

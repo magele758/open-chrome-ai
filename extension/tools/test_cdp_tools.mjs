@@ -612,13 +612,27 @@ const canvasType = { op: "type", value: "白板内容" };
   const screenshots = [];
   const region = { x: 10, y: 20, width: 300, height: 400 };
   const grid = { viewport: { width: 900, height: 700 }, region, gridStep: 50, annotated: true };
+  const checked = [];
+  tabsInfo[8] = { id: 8, url: "https://canvas.example/", title: "Canvas" };
+  scriptHandler = (opts) => {
+    if (opts.func.name === "inspectPointTarget") {
+      return [{ result: { found: true, isFrame: false, inFrame: false, tag: "canvas", text: "", match: "canvas", editable: false } }];
+    }
+    if (opts.func.name === "inspectActiveTarget") {
+      return [{ result: { focused: false, isFrame: false, inFrame: false, tag: "", text: "", match: "", editable: false } }];
+    }
+    return [{ result: null }];
+  };
   const batch = createBatchHarness({
     context: { onToolProgress: (event) => progress.push(event) },
     captureGridShot: async (tabId, options) => {
       screenshots.push({ tabId, options, lastInput: batch.sent.filter((call) => call.method.startsWith("Input.")).at(-1) });
       return grid;
     },
-    checkStepSafety: () => assert.fail("pure canvas coordinates must bypass DOM target checks"),
+    checkStepSafety: async (target) => {
+      checked.push(target);
+      return { allow: true };
+    },
   });
   const steps = [
     { ...canvasClick, button: "right", double: true },
@@ -676,6 +690,7 @@ const canvasType = { op: "type", value: "白板内容" };
   assert.deepEqual(screenshots[0].options, { region, gridStep: 50 });
   assert.equal(screenshots[0].lastInput.params.type, "keyUp", "capture sees the completed final input");
   assert.deepEqual(result.grid, grid);
+  assert.ok(checked.length >= 4 && checked.every((c) => c.match === "canvas"), "coordinate targets are still probed for safety checks");
 }
 
 for (const source of ["context", "runtime"]) {

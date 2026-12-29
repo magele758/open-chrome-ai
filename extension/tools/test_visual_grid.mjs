@@ -505,6 +505,63 @@ function mockLoader(width, height) {
   assert.equal(canvases[0].height, 600);
 }
 
+// small crop with coarse gridStep tightens step so lines and labels are never empty
+{
+  const canvases = [];
+  const result = await overlayCoordinateGrid("data:image/png;base64,TINY40", {
+    viewportWidth: 1280,
+    viewportHeight: 800,
+    region: { x: 101, y: 101, width: 40, height: 40 },
+    gridStep: 100,
+    loadImage: mockLoader(1280, 800),
+    createCanvas: (w, h) => {
+      const canvas = createMockCanvas();
+      canvas.width = w;
+      canvas.height = h;
+      canvases.push(canvas);
+      return canvas;
+    },
+  });
+  assert.equal(result.annotated, true);
+  assert.equal(result.isCropped, true);
+  assert.equal(result.gridStep, 25);
+  assert.deepEqual(result.verticalLines, [125]);
+  assert.deepEqual(result.horizontalLines, [125]);
+  const ops = canvases[0].ops;
+  assert.ok(ops.filter((o) => o.op === "stroke").length >= 2, "must draw both vertical and horizontal lines");
+  const texts = ops.filter((o) => o.op === "fillText").map((o) => o.text);
+  assert.ok(texts.filter((t) => t === "125").length >= 2, "must draw ruler labels for both axes");
+}
+
+// edge crop where even step 25 has no multiple on an axis still draws an anchor reference line and label
+{
+  const canvases = [];
+  const result = await overlayCoordinateGrid("data:image/png;base64,EDGE1", {
+    viewportWidth: 1280,
+    viewportHeight: 800,
+    region: { x: 1279, y: 799, width: 1, height: 1 },
+    gridStep: 100,
+    loadImage: mockLoader(1280, 800),
+    createCanvas: (w, h) => {
+      const canvas = createMockCanvas();
+      canvas.width = w;
+      canvas.height = h;
+      canvases.push(canvas);
+      return canvas;
+    },
+  });
+  assert.equal(result.annotated, true);
+  assert.equal(result.verticalLines.length, 1);
+  assert.equal(result.horizontalLines.length, 1);
+  assert.deepEqual(result.verticalLines, [1279]);
+  assert.deepEqual(result.horizontalLines, [800]);
+  const ops = canvases[0].ops;
+  assert.ok(ops.filter((o) => o.op === "stroke").length >= 2);
+  const texts = ops.filter((o) => o.op === "fillText").map((o) => o.text);
+  assert.ok(texts.includes("1279"));
+  assert.ok(texts.includes("800"));
+}
+
 console.log(
   "PASS visual grid: full viewport, crop clamping, auto gridStep 100/50/25, retina crop mapping, headless fallback",
 );

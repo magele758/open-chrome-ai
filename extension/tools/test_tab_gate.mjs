@@ -1060,6 +1060,75 @@ async function testOrderReleaseAndThrow(label) {
   }
 }
 
+async function testBatchNoSameSessionReentry(label) {
+  const tabGate = gate();
+  const { tabId } = ids();
+  const order = [];
+  const entered = defer();
+  let releaseBatch = () => {};
+  const batch = tabGate.run(
+    { tabId, sessionId: "same", sessionTitle: "同会话", toolName: "input_batch" },
+    async () => {
+      order.push("batch-start");
+      entered.resolve();
+      await new Promise((resolve) => { releaseBatch = resolve; });
+      order.push("batch-end");
+    },
+  );
+  try {
+    await withTimeout(entered.promise, 1200, `${label} batch entered`);
+    const click = tabGate.run(
+      { tabId, sessionId: "same", toolName: "click" },
+      async () => { order.push("click"); },
+    );
+    const read = tabGate.run(
+      { tabId, sessionId: "same", toolName: "extract_page" },
+      async () => { order.push("read"); },
+    );
+    const secondBatch = tabGate.run(
+      { tabId, sessionId: "same", toolName: "input_batch" },
+      async () => { order.push("batch2"); },
+    );
+    await delay(25);
+    assert.deepEqual(order, ["batch-start"], `${label} same-session tools wait for input_batch`);
+    releaseBatch();
+    await withTimeout(Promise.all([batch, click, read, secondBatch]), 1200, `${label} batch join`);
+    assert.equal(order[0], "batch-start");
+    assert.equal(order[1], "batch-end");
+  } finally {
+    releaseBatch();
+    await batch.catch(() => {});
+  }
+
+  const order2 = [];
+  const clickHeld = defer();
+  let releaseClick = () => {};
+  const firstClick = tabGate.run(
+    { tabId, sessionId: "same", toolName: "click" },
+    async () => {
+      order2.push("click-start");
+      clickHeld.resolve();
+      await new Promise((resolve) => { releaseClick = resolve; });
+      order2.push("click-end");
+    },
+  );
+  try {
+    await withTimeout(clickHeld.promise, 1200, `${label} click entered`);
+    const waitingBatch = tabGate.run(
+      { tabId, sessionId: "same", toolName: "input_batch" },
+      async () => { order2.push("batch"); },
+    );
+    await delay(25);
+    assert.deepEqual(order2, ["click-start"], `${label} input_batch waits for active same-session lock`);
+    releaseClick();
+    await withTimeout(Promise.all([firstClick, waitingBatch]), 1200, `${label} click then batch`);
+    assert.deepEqual(order2, ["click-start", "click-end", "batch"]);
+  } finally {
+    releaseClick();
+    await firstClick.catch(() => {});
+  }
+}
+
 async function testUnlockedToolOverlaps(label) {
   const tabGate = gate();
   const { tabId } = ids();
@@ -1093,6 +1162,7 @@ async function suite(label) {
   await testReadWriteOrdering(label);
   await testDifferentTabsParallel(label);
   await testReentry(label);
+  await testBatchNoSameSessionReentry(label);
   await testBusyTimeout(label);
   await testAbort(label);
   await testFocus(label);
