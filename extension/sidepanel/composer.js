@@ -1,9 +1,9 @@
-import { sendPrompt } from "./agent-loop.js";
+import { sendPrompt, stopActiveSession, submitActiveSteer } from "./agent-loop.js";
 import { openClipModal } from "./clippings-ui.js";
 import { $, on } from "./dom.js";
 import { hubPanel } from "./hub-panel.js";
 import { pushError } from "./messages.js";
-import { fitInput, renderModelLine, setModelLineMeta } from "./model-line.js";
+import { fitInput, renderModelLine, setModelLineMeta, setSendButton } from "./model-line.js";
 import { setView } from "./session.js";
 import { getActiveSession, isSessionActive } from "./session-store.js";
 import { handleSlashKey, hideSlashMenu, updateSlashMenu } from "./slash-menu.js";
@@ -52,6 +52,9 @@ function bindComposer({ hub, force = false } = {}) {
   if (hub) activeHubController = hub;
   if (composerBound && !force) return;
   composerBound = true;
+  on("btn-stop", "click", () => {
+    stopActiveSession();
+  });
   on("btn-send", "click", () => {
     try {
       const text = $("input")?.value?.trim();
@@ -73,10 +76,23 @@ function bindComposer({ hub, force = false } = {}) {
         return;
       }
       if (state.busy) {
+        if (text) {
+          const res = submitActiveSteer(text);
+          if (res?.accepted) {
+            if ($("input")) $("input").value = "";
+            getActiveSession().draft = "";
+            hideSlashMenu();
+            fitInput();
+            setSendButton(true, { hasDraft: false });
+          } else if (res?.reason === "not_steering") {
+            setModelLineMeta("当前阶段暂不支持插话引导，可点击停止按钮中止");
+          } else {
+            setModelLineMeta("引导未发送：" + (res?.reason || "当前不可引导"));
+          }
+          return;
+        }
         console.info("[pagelens] sendPrompt busy-stop");
-        state.stopIntent = "user";
-        state.abort?.abort();
-        setModelLineMeta("已请求停止当前会话");
+        stopActiveSession();
         return;
       }
       if (!text) {
@@ -123,6 +139,7 @@ function bindComposer({ hub, force = false } = {}) {
     fitInput();
     updateSlashMenu();
     getActiveSession().draft = $("input")?.value || "";
+    setSendButton(Boolean(state.busy), { hasDraft: Boolean($("input")?.value?.trim()) });
   });
   on("input", "click", updateSlashMenu);
   on("input", "keyup", (e) => {

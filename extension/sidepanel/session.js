@@ -58,7 +58,76 @@ function currentPageMeta() {
 
 let persistChain = Promise.resolve();
 
+const VALID_TAINT_LEVELS = new Set(["clean", "data", "high"]);
+const MAX_TAINT_SOURCES = 20;
+
+function normalizeInjection(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  return {
+    tool: String(raw.tool || ""),
+    match: String(raw.match || ""),
+    excerpt: String(raw.excerpt || ""),
+  };
+}
+
+function restoreTaintState(rawTaint, rawInjection) {
+  const base = createTaintState();
+  const rawLevel = typeof rawTaint === "string" ? rawTaint : rawTaint?.level;
+  let level = VALID_TAINT_LEVELS.has(rawLevel) ? rawLevel : base.level;
+  const sources = [];
+  const seen = new Set();
+  if (Array.isArray(rawTaint?.sources)) {
+    for (const entry of rawTaint.sources) {
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+      const item = {
+        source: String(entry.source || "tool_result"),
+        tool: String(entry.tool || ""),
+        origin: String(entry.origin || ""),
+      };
+      const key = `${item.source}|${item.tool}|${item.origin}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      sources.push(item);
+    }
+  }
+  const cappedSources = sources.slice(-MAX_TAINT_SOURCES);
+  const injection = normalizeInjection(rawTaint?.injection) || normalizeInjection(rawInjection);
+  if (cappedSources.length && level === "clean") level = "data";
+  if (injection) level = "high";
+  return { level, sources: cappedSources, injection };
+}
+
+function restoreInjectionSuspected(rawInjection, taint) {
+  return normalizeInjection(rawInjection) || (taint?.injection ? { ...taint.injection } : null);
+}
+
+function restoreHitlApprovedOrigins(rawOrigins) {
+  const origins = new Set();
+  if (!rawOrigins || typeof rawOrigins === "string") return origins;
+  if (rawOrigins instanceof Set || Array.isArray(rawOrigins) || typeof rawOrigins[Symbol.iterator] === "function") {
+    for (const value of rawOrigins) {
+      if (typeof value !== "string") continue;
+      const trimmed = value.trim();
+      if (trimmed) origins.add(trimmed);
+    }
+  }
+  return origins;
+}
+
+function restoreSessionHitlOverride(rawOverride, taint, injectionSuspected) {
+  if (taint?.level === "high" || injectionSuspected) {
+    return rawOverride === false ? false : null;
+  }
+  return typeof rawOverride === "boolean" ? rawOverride : null;
+}
+
 function sessionStateFingerprint(session = getActiveSession()) {
+  const taint = restoreTaintState(session?.taint, session?.injectionSuspected);
+  const injectionSuspected = restoreInjectionSuspected(session?.injectionSuspected, taint);
+  const hitlApprovedOrigins = [...restoreHitlApprovedOrigins(session?.hitlApprovedOrigins)].sort();
+  const sessionHitlOverride = typeof session?.sessionHitlOverride === "boolean"
+    ? session.sessionHitlOverride
+    : null;
   return JSON.stringify({
     id: session?.id || "",
     pages: session?.pages || [],
@@ -75,6 +144,10 @@ function sessionStateFingerprint(session = getActiveSession()) {
     sideChats: session?.sideChats || [],
     run: session?.run || null,
     taskGroupId: session?.taskGroupId ?? null,
+    taint,
+    injectionSuspected,
+    hitlApprovedOrigins,
+    sessionHitlOverride,
   });
 }
 
@@ -145,6 +218,12 @@ async function writeSessionRecord(session, options = {}) {
     sideChats: session.sideChats,
     run: session.run,
     taskGroupId: session.taskGroupId,
+    taint: session.taint || createTaintState(),
+    injectionSuspected: session.injectionSuspected ?? null,
+    hitlApprovedOrigins: session.hitlApprovedOrigins instanceof Set
+      ? [...session.hitlApprovedOrigins]
+      : (Array.isArray(session.hitlApprovedOrigins) ? [...session.hitlApprovedOrigins] : []),
+    sessionHitlOverride: session.sessionHitlOverride ?? null,
   }, {
     windowId,
     keepActive: options.keepActive ?? !isSessionActive(session),
@@ -308,10 +387,12 @@ function hydrateRecord(target, sessionData) {
   target.run = sessionData?.run || null;
   target.taskGroupId = Number.isInteger(sessionData?.taskGroupId) ? sessionData.taskGroupId : null;
   target.capsule = capsuleFromMessages(messages);
-  target.taint = createTaintState();
-  target.injectionSuspected = null;
-  target.hitlApprovedOrigins = new Set();
-  target.sessionHitlOverride = null;
+  const taint = restoreTaintState(sessionData?.taint, sessionData?.injectionSuspected);
+  const injectionSuspected = restoreInjectionSuspected(sessionData?.injectionSuspected, taint);
+  target.taint = taint;
+  target.injectionSuspected = injectionSuspected;
+  target.hitlApprovedOrigins = restoreHitlApprovedOrigins(sessionData?.hitlApprovedOrigins);
+  target.sessionHitlOverride = restoreSessionHitlOverride(sessionData?.sessionHitlOverride, taint, injectionSuspected);
   target.image = null;
   target.videoArticle = null;
   target.chatRef = null;
@@ -460,5 +541,6 @@ export {
   syncActiveSessionUi,
   switchToSlot,
   closeSlot,
+  hydrateRecord,
   openSessionRecord,
 };

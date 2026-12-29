@@ -1510,7 +1510,9 @@ button { cursor: pointer; }
   min-height: 42px;
   padding: 2px 2px 4px;
 }
+.input-box .row .stop { margin-left: auto; }
 .input-box .row .send { margin-left: auto; }
+.input-box .row .stop:not(.hidden) + .send { margin-left: 0; }
 .input-box:focus-within { border-color: color-mix(in srgb, var(--ink) 28%, var(--line)); }
 .row .ghost {
   width: 32px;
@@ -1620,6 +1622,30 @@ textarea:focus-visible {
   flex: none;
 }
 .send:disabled { opacity: 0.4; cursor: default; }
+.stop {
+  width: 29px;
+  height: 29px;
+  border: 1px solid var(--danger-line);
+  border-radius: 8px;
+  background: var(--danger-bg);
+  color: var(--danger);
+  font-size: 11px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  padding: 0;
+}
+.stop:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--danger) 12%, var(--surface));
+  border-color: var(--danger);
+}
+.stop:focus-visible {
+  outline: 2px solid var(--danger);
+  outline-offset: 2px;
+}
+.stop:disabled { opacity: 0.4; cursor: default; }
 .model-line {
   font-size: 10px;
   color: var(--muted);

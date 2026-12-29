@@ -2,7 +2,7 @@ import { windowMailTools } from "./window-mail.js";
 import { tabInWindow, withSessionTask } from "../lib/window-scope.js";
 import { renderAttach } from "./composer.js";
 import { $ } from "./dom.js";
-import { flagInjection, ingestTaint, showHitlModal, updateHitlBadge } from "./hitl-ui.js";
+import { flagInjection, ingestTaint, invalidateHitlForEpoch, showHitlModal, updateHitlBadge } from "./hitl-ui.js";
 import { hubPanel } from "./hub-panel.js";
 import { finishLiveModelTurn, noteLiveModelOutput, startLiveModelTurn } from "./live-status.js";
 import { renderContext } from "./media-chrome.js";
@@ -19,13 +19,14 @@ import {
   updateThinkingBox,
   updateTraceToolProgress,
 } from "./messages.js";
-import { applyUiFont, renderModelLine, setSendButton, skillsOn } from "./model-line.js";
+import { applyUiFont, renderModelLine, setModelLineMeta, setSendButton, skillsOn } from "./model-line.js";
 import { messageScroll, settingsPage } from "./panel-refs.js";
 import { ensureSessionId, persistSessionRecord, resolveWindowId, setView, currentPageMeta } from "./session.js";
 import {
   getActiveSession,
   getSessionDisplayTitle,
   isSessionActive,
+  listOpenSessions,
   markSessionUnread,
   notifySessionStore,
   setSessionLivePhase,
@@ -46,7 +47,9 @@ import { createHubAgentTools } from "../lib/agent/hub-tools.js";
 import { LOOP_ENGINE_ID, createKernelAgentLoop } from "../lib/agent/loop-kernel.js";
 import { RESEARCH_MODES, classifyResearchIntent, isKeepResearchRequested } from "../lib/agent/research-intent.js";
 import { createResearchRunClient } from "../lib/agent/research-window.js";
+import { createRunSteeringController, shouldNarrowCapsuleOnSteer } from "../lib/agent/run-steering.js";
 import { getTabGate } from "../lib/agent/tab-gate.js";
+import { getVisualFrameDataUrl, saveVisualFrame } from "../lib/agent/visual-frame-store.js";
 import { shortcutsAsSkills, skillCatalogText } from "../lib/agent/skills.js";
 import {
   checkHitlRequirement,
@@ -56,7 +59,7 @@ import {
   resolveHitlTargetUrl,
   urlOrigin,
 } from "../lib/agent/tools.js";
-import { extractCapsule, mergeCapsules } from "../lib/agent/trust/capsule.js";
+import { extractCapsule, mergeCapsules, narrowCapsule } from "../lib/agent/trust/capsule.js";
 import { formatTrustDenial } from "../lib/agent/trust/decide.js";
 import { normalizeIrreversibleActions } from "../lib/agent/trust/irreversible.js";
 import { inject, injectFrames } from "../lib/chrome.js";
@@ -64,7 +67,7 @@ import { debugLog } from "../lib/debug-log.js";
 import { authorizeLibraryOverwrite, libraryFileExists } from "../lib/library.js";
 import { mergePage } from "../lib/sessions.js";
 import { splitThinking } from "../lib/markdown.js";
-import { multimodalUserContent, streamTurn } from "../lib/openai.js";
+import { streamTurn } from "../lib/openai.js";
 import { loadTabPack } from "../lib/page-pack.js";
 import { resolveModelContext } from "../lib/model-context.js";
 import { isOffPageLookupIntent, packToContext, packToStub, systemPrompt } from "../lib/prompts.js";
@@ -72,6 +75,45 @@ import { ensureSkillBody } from "../lib/skill-folder.js";
 import { composeSkillPrompt, userInvokedSkill } from "../lib/slash.js";
 import { isModelReady, resolveModel } from "../lib/storage.js";
 import { detectInjection, withUntrustedOutput } from "../lib/untrusted.js";
+
+const VISUAL_TASK_TEXT_RE =
+  /截图|截屏|画面|图像|图片|画布|白板|看图|坐标网格|\bgrid\b|\bscreenshot\b|\bscreen\s*shot\b|\bcanvas\b|\bwhiteboard\b|\bexcalidraw\b|\bfigma\b|recall_visual_history/i;
+
+function messagesContainImageUrl(messages) {
+  return Array.isArray(messages)
+    && messages.some((m) => Array.isArray(m?.content) && m.content.some((p) => p?.type === "image_url"));
+}
+
+function historyContainsVisualParts(history) {
+  return Array.isArray(history)
+    && history.some((m) => (
+      (Array.isArray(m?.parts) && m.parts.some((p) => p?.type === "image"))
+      || (Array.isArray(m?.content) && m.content.some((p) => p?.type === "image" || p?.type === "image_url"))
+    ));
+}
+
+function isVisualTaskText(text) {
+  return VISUAL_TASK_TEXT_RE.test(String(text || ""));
+}
+
+function selectStickyRunModel({
+  initialModel,
+  multimodalModel,
+  multimodalReady,
+  hasInitialImage = false,
+  hasHistoryImages = false,
+  userText = "",
+  sameAsText = false,
+} = {}) {
+  if (
+    multimodalReady
+    && multimodalModel
+    && (hasInitialImage || sameAsText || hasHistoryImages || isVisualTaskText(userText))
+  ) {
+    return multimodalModel;
+  }
+  return initialModel;
+}
 
 function currentKind(wantImage) {
   return wantImage || state.image ? "multimodal" : "text";
@@ -190,8 +232,9 @@ function lastUserAskedForSkill(skills, messages = state.messages) {
   return userInvokedSkill(lastUser?.text || "", skills, hubPanel.getSnapshot?.().hubs);
 }
 
-function confirmAgentSettingsChange({ text, sensitive, reason, signal, session }) {
+function confirmAgentSettingsChange({ text, sensitive, reason, signal, session, turnEpoch }) {
   const bound = session || getActiveSession();
+  const resolvedEpoch = turnEpoch ?? bound?.steering?.getState?.().turnEpoch;
   const why = reason ? `\n模型说明（仅供参考，以下方对比为准）：${reason}` : "";
   return new Promise((resolve) => {
     showHitlModal({
@@ -205,6 +248,7 @@ function confirmAgentSettingsChange({ text, sensitive, reason, signal, session }
       approveLabel: "确认修改",
       armMs: sensitive ? 1500 : 0,
       signal,
+      ...(resolvedEpoch != null ? { turnEpoch: resolvedEpoch } : {}),
       session: bound,
       sessionTitle: getSessionDisplayTitle(bound),
       onRememberSession: () => {
@@ -306,6 +350,7 @@ async function executeLoop({
   lastText,
   botMsg,
   model,
+  initialImagePart = null,
   clearImage,
   signal,
   summaryPage,
@@ -334,8 +379,13 @@ async function executeLoop({
   let taskTabGroups = null;
   let researchClient = null;
   let loop = null;
+  let steering = null;
+  let nonce = "";
+  let activeRunModel = model;
+  let currentDispatchUserText = String(rawUserText || userText || "").trim();
   let detachGroupCleanup = () => {};
   const loopStartTime = Date.now();
+  session._dispatchUserText = currentDispatchUserText;
   const cleanupGroups = () => taskTabGroups?.cleanup?.().catch((err) => {
     console.warn("[pagelens] cleanup task tab groups", err);
   });
@@ -411,6 +461,12 @@ async function executeLoop({
           return pack;
         },
         capture: captureTab,
+        recordVisualFrame: async (frameInput) => {
+          return saveVisualFrame({
+            ...frameInput,
+            sessionId: frameInput?.sessionId || session.id,
+          });
+        },
         setImage: (url) => {
           session.image = url;
           if (isSessionActive(session)) renderAttach();
@@ -544,6 +600,39 @@ async function executeLoop({
         : [];
       session._attachHubProposalOnce = attachProposalOnce;
 
+      nonce = await pinRunNonce(
+        resume && typeof session.run?.nonce === "string" && session.run.nonce ? session.run.nonce : crypto.randomUUID(),
+      );
+      steering = summaryPage ? null : createRunSteeringController({
+        sessionId: session.id,
+        runNonce: nonce,
+        outerSignal: controller.signal,
+        onEpochChange: (epoch) => {
+          invalidateHitlForEpoch(session.id, epoch);
+        },
+        onPhaseChange: (phase) => {
+          if (phase === "quiescing" || phase === "injecting") {
+            setSessionLivePhase(session, "waiting", "正在应用新指令");
+          }
+        },
+      });
+      session.steering = steering;
+      const mmCandidate = resolveModel(state.settings, "multimodal");
+      const mmReady = isModelReady(mmCandidate);
+      const runModel = selectStickyRunModel({
+        initialModel: model,
+        multimodalModel: mmCandidate,
+        multimodalReady: mmReady,
+        hasInitialImage: Boolean(initialImagePart),
+        hasHistoryImages: historyContainsVisualParts(history),
+        userText: rawUserText || userText || "",
+        sameAsText: Boolean(state.settings?.multimodalSameAsText),
+      });
+      activeRunModel = runModel;
+      const runContextLimits = summaryPage
+        ? null
+        : await resolveModelContext(runModel, { signal: controller.signal });
+
       loop = summaryPage ? createArticleSummaryLoop({
         page: summaryPage,
         model,
@@ -558,8 +647,9 @@ async function executeLoop({
       }) : createKernelAgentLoop({
         maxTurns: 0,
         allTools: [...tools, ...hubTools],
-        contextLimits: await resolveModelContext(model, { signal: controller.signal }),
-        modelName: model?.model || "",
+        contextLimits: runContextLimits,
+        modelName: runModel?.model || "",
+        resolveImageDataUrl: (assetId, sid) => getVisualFrameDataUrl(assetId, sid || session.id),
         systemPrompt: [systemPrompt(state.settings, {
           useSkills,
           windowMail: true,
@@ -581,6 +671,9 @@ async function executeLoop({
           return [...active, ...hubTools.filter((t) => !names.has(t.name))];
         },
         async interceptToolCall({ tool, args, signal: callSignal }) {
+          const callEpoch = steering?.getState?.().turnEpoch ?? 1;
+          const lastUser = [...session.messages].reverse().find((m) => m.role === "user" && m.text);
+          const dispatchUserText = String(currentDispatchUserText || session._dispatchUserText || lastUser?.text || userText || "");
           const hitlMode = state.settings.hitlMode || "balanced";
           const sessionOverride = Boolean(session.sessionHitlOverride);
           const refTab = args?.tabId != null && args.tabId !== ""
@@ -693,11 +786,10 @@ async function executeLoop({
           }
 
           if (req.needsAudit && isModelReady(resolveModel(state.settings, "text"))) {
-            const lastUser = [...session.messages].reverse().find((m) => m.role === "user" && m.text);
             const audit = await auditToolCall({
               toolName: tool.name,
               args,
-              userText: lastUser?.text || userText || "",
+              userText: dispatchUserText,
               model: resolveModel(state.settings, "text"),
               signal: callSignal,
             });
@@ -725,12 +817,18 @@ async function executeLoop({
             req.reason = auditConfirmReason(audit, req.reason);
           }
 
+          if (steering && steering.getState().turnEpoch !== callEpoch) {
+            return { allow: false, superseded: true, reason: "指令已变更，已取消旧授权确认。" };
+          }
+
           return new Promise((resolve) => {
+            steering?.setWaitingDialog?.(true);
             showHitlModal({
               toolName: tool.name,
               args,
               reason: req.reason,
               signal: callSignal,
+              turnEpoch: callEpoch,
               allowRemember: req.allowRemember !== false,
               timeoutSeconds: state.settings.hitlTimeoutSeconds || 30,
               session,
@@ -740,6 +838,7 @@ async function executeLoop({
                 if (isSessionActive(session)) updateHitlBadge();
               },
               onDecision: async (decision) => {
+                steering?.setWaitingDialog?.(false);
                 debugLog("hitl.decision", {
                   tool: tool.name,
                   command: args?.command || "",
@@ -764,20 +863,15 @@ async function executeLoop({
           });
         },
         model: {
-          async runTurn({ messages, tools: turnTools, signal: turnSignal, onTextDelta, onReasoningDelta, onToolCallOutput }) {
-            const visionReady = Boolean(session.image) && isModelReady(resolveModel(state.settings, "multimodal"));
-            const active = visionReady ? resolveModel(state.settings, "multimodal") : model;
-            let msgs = messages;
-            if (visionReady) {
-              msgs = [
-                ...messages,
-                { role: "user", content: multimodalUserContent("当前标签页截图：", session.image) },
-              ];
+          async runTurn({ messages, tools: turnTools, signal: turnSignal, promptCacheKey, onTextDelta, onReasoningDelta, onToolCallOutput }) {
+            if (messagesContainImageUrl(messages) && mmReady && activeRunModel !== mmCandidate) {
+              activeRunModel = mmCandidate;
             }
-            return streamTurn(active, {
-              messages: msgs,
+            return streamTurn(activeRunModel, {
+              messages,
               tools: turnTools,
               signal: turnSignal,
+              promptCacheKey,
               onReasoningDelta,
               onToolCallOutput,
             }, onTextDelta);
@@ -815,9 +909,6 @@ async function executeLoop({
     }
     controller.signal.addEventListener("abort", cleanupGroups, { once: true });
     detachGroupCleanup = () => controller.signal.removeEventListener("abort", cleanupGroups);
-    const nonce = await pinRunNonce(
-      resume && typeof session.run?.nonce === "string" && session.run.nonce ? session.run.nonce : crypto.randomUUID(),
-    );
     const startedAt = resume && session.run?.startedAt ? session.run.startedAt : Date.now();
     session.run = {
       status: "running",
@@ -838,13 +929,20 @@ async function executeLoop({
       }
     }
     void persistSessionRecord(session).catch((err) => console.error("[pagelens] executeLoop persist", err));
-    result = await loop.run(userText, {
+    const loopInput = summaryPage
+      ? userText
+      : (initialImagePart
+        ? [...(userText ? [{ type: "text", text: userText }] : []), initialImagePart]
+        : userText);
+    result = await loop.run(loopInput, {
       sessionId: session.id,
       history,
       resume: Boolean(resume),
       turnsUsed: turnsUsed || 0,
       lastText: lastText || "",
       signal: controller.signal,
+      steering,
+      resolveImageDataUrl: (assetId, sid) => getVisualFrameDataUrl(assetId, sid || session.id),
       onReasoningDelta: (delta) => {
         if (!botMsg.thinking) botMsg.thinking = "";
         botMsg.thinking += delta;
@@ -899,6 +997,20 @@ async function executeLoop({
               startedAt: session.run?.startedAt || startedAt,
             };
             void persistSessionRecord(session).catch((err) => console.error("[pagelens] checkpoint persist", err));
+          }
+          if (ev.type === "steering_applied") {
+            const texts = (ev.steers || []).map((s) => String(s?.text || "").trim()).filter(Boolean);
+            if (texts.length) {
+              currentDispatchUserText = texts[texts.length - 1];
+              session._dispatchUserText = currentDispatchUserText;
+            }
+            pushTraceItem(botMsg, {
+              kind: "meta",
+              name: texts.length ? `已应用实时引导：${texts.join(" / ").slice(0, 80)}` : "已应用实时引导",
+              ok: true,
+            });
+            setSessionLivePhase(session, "waiting", "已应用新指令");
+            paintBot(botMsg, { session });
           }
           if (ev.type === "compressed") {
             pushTraceItem(botMsg, { kind: "meta", name: "压缩上下文", ok: true });
@@ -979,7 +1091,7 @@ async function executeLoop({
           version: "1.0",
           sessionId: session.id,
           timestamp: new Date().toISOString(),
-          model: (typeof model === "object" ? model?.model : String(model)) || "unknown",
+          model: (typeof activeRunModel === "object" ? activeRunModel?.model : String(activeRunModel)) || "unknown",
           durationMs: result.metrics.durationMs,
           metrics: result.metrics,
           userPrompt: userText || "",
@@ -1027,7 +1139,7 @@ async function executeLoop({
         version: "1.0",
         sessionId: session.id,
         timestamp: new Date().toISOString(),
-        model: (typeof model === "object" ? model?.model : String(model)) || "unknown",
+        model: (typeof activeRunModel === "object" ? activeRunModel?.model : String(activeRunModel)) || "unknown",
         durationMs: durMs,
         metrics: botMsg.metrics,
         userPrompt: userText || "",
@@ -1069,6 +1181,9 @@ async function executeLoop({
     const userStop = session.stopIntent === "user";
     const finished = ["stop", "max_turns", "empty_assistant"].includes(result?.reason);
     if (userStop || finished || failed) session.run = null;
+    session.steering?.markStopped?.();
+    session.steering = null;
+    delete session._dispatchUserText;
     session.busy = false;
     session.abort = null;
     session.stopIntent = null;
@@ -1298,6 +1413,35 @@ async function sendWindowPrompt(session, text, userText, options, ctx) {
       botMsg.text = session.stopIntent === "user" ? "已停止。" : "已中断，重新打开侧栏会继续。";
       return;
     }
+    let initialImagePart = null;
+    if (capturedImage && !summarize) {
+      const saved = await saveVisualFrame({
+        sessionId: session.id,
+        dataUrl: capturedImage,
+        sourceTool: "user_attach",
+        tabId: capturedTab?.id ?? null,
+        url: capturedTab?.url || "",
+        title: capturedTab?.title || "",
+        pinned: true,
+        incognito: Boolean(capturedTab?.incognito),
+      });
+      if (controller.signal.aborted) {
+        botMsg.text = session.stopIntent === "user" ? "已停止。" : "已中断，重新打开侧栏会继续。";
+        return;
+      }
+      initialImagePart = {
+        type: "image",
+        assetId: saved.frameId,
+        seq: saved.meta?.seq,
+        capturedIso: saved.meta?.capturedIso,
+        capturedAt: saved.meta?.capturedAt,
+        sourceTool: "user_attach",
+        tabId: saved.meta?.tabId ?? capturedTab?.id ?? null,
+        width: saved.meta?.width || 0,
+        height: saved.meta?.height || 0,
+        pinned: true,
+      };
+    }
     handedOff = true;
     const rawUserText = loopText;
     await executeLoop({
@@ -1312,6 +1456,7 @@ async function sendWindowPrompt(session, text, userText, options, ctx) {
       resume: false,
       botMsg,
       model,
+      initialImagePart,
       clearImage: options.clearImage,
       signal: options.signal,
       summaryPage,
@@ -1454,7 +1599,67 @@ async function runSkill(skill) {
 }
 
 
+function submitActiveSteer(text, { session: sessionArg } = {}) {
+  const clean = String(text || "").trim();
+  if (!clean) return { accepted: false, reason: "empty_text" };
+  const session = sessionArg || getActiveSession();
+  if (!session?.busy || !session.steering) return { accepted: false, reason: "not_steering" };
+  const steerId = crypto.randomUUID();
+  const res = session.steering.submitSteer({ id: steerId, text: clean, source: "text" });
+  if (!res?.accepted) return res;
+  invalidateHitlForEpoch(session.id, res.epoch);
+  const narrowCheck = res.shouldNarrowCapsule || shouldNarrowCapsuleOnSteer(clean);
+  if (narrowCheck?.narrow) {
+    session.capsule = narrowCapsule(session.capsule, { revokeActions: narrowCheck.revokeActions });
+    if (narrowCheck.clearApprovedOrigins) {
+      if (session.hitlApprovedOrigins instanceof Set) session.hitlApprovedOrigins.clear();
+      else session.hitlApprovedOrigins = new Set();
+    }
+    session.sessionHitlOverride = null;
+    if (isSessionActive(session)) {
+      updateHitlBadge();
+      trustPanel.render();
+    }
+  }
+  session._dispatchUserText = clean;
+  session.messages.push({ id: steerId, role: "user", text: clean });
+  setSessionLivePhase(session, "waiting", "正在应用新指令");
+  if (isSessionActive(session)) {
+    renderMessages();
+    setModelLineMeta(narrowCheck?.narrow ? "已发送引导并收窄授权" : "已发送实时引导");
+  }
+  void persistSessionRecord(session).catch(() => {});
+  notifySessionStore();
+  return res;
+}
+
+function stopSession(session, reason = "user_stop") {
+  if (!session?.busy && !session?.abort && !session?.steering) return false;
+  session.stopIntent = "user";
+  try { session.steering?.requestHardStop?.(reason); } catch { /* ignore */ }
+  try { session.abort?.abort?.(); } catch { /* ignore */ }
+  if (isSessionActive(session)) setModelLineMeta("已请求停止当前会话");
+  return true;
+}
+
+function stopActiveSession() {
+  return stopSession(getActiveSession(), "user_stop");
+}
+
+function stopAllSessions() {
+  let stopped = 0;
+  for (const s of listOpenSessions()) {
+    if (stopSession(s, "panic_stop_all")) stopped += 1;
+  }
+  if (stopped > 0) setModelLineMeta(`已请求停止全部 ${stopped} 个运行中会话`);
+  return stopped;
+}
+
 export {
+  messagesContainImageUrl,
+  historyContainsVisualParts,
+  isVisualTaskText,
+  selectStickyRunModel,
   currentKind,
   needModelMessage,
   requireModel,
@@ -1470,4 +1675,7 @@ export {
   sendPrompt,
   resumeInterruptedRun,
   runSkill,
+  submitActiveSteer,
+  stopActiveSession,
+  stopAllSessions,
 };
