@@ -479,6 +479,7 @@ export const MUTATING_TOOLS = new Set([
   "set_checks",
   "hover",
   "drag_drop",
+  "input_batch",
   "upload_file",
   "act_element",
   "jev_next_action",

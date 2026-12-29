@@ -35,12 +35,16 @@ const EXCLUSIVE_TAB_TOOLS = new Set([
   "trusted_type",
   "press_keys",
   "drag_drop",
+  "input_batch",
   "upload_file",
   "handle_dialog",
   "navigate_tab",
   "reload_tab",
   "close_tab",
 ]);
+
+/** 原子批次工具不能与同会话的其他标签操作交错重入。 */
+const NON_REENTRANT_TAB_TOOLS = new Set(["input_batch", "handle_dialog"]);
 
 /** Listed with the shared tools even though trust marks cookie reads as privileged. */
 const SHARED_TAB_TOOLS = new Set(["get_cookies"]);
@@ -251,7 +255,7 @@ export function createTabGate({
   const defaultWaitMs = finiteNumber(waitTimeoutMs, DEFAULT_TAB_WAIT_MS);
   const leaseMs = finiteNumber(holdTimeoutMs, DEFAULT_HOLD_TIMEOUT_MS);
   const locksApi = resolveLocksApi(locks);
-  /** @type {Map<string, Map<string, { sessionId: unknown, title: string, mode: string, count: number, at: number, releasePrimitive: () => void }>>} */
+  /** @type {Map<string, Map<string, { sessionId: unknown, title: string, mode: string, reentrant: boolean, count: number, at: number, releasePrimitive: () => void }>>} */
   const activeHolders = new Map();
   /** @type {Map<string, { sessionId: unknown, title: string, claimedAt: number }>} */
   const leases = new Map();
@@ -401,7 +405,7 @@ export function createTabGate({
     const key = sessionKey(ctx.sessionId);
     if (key != null) {
       const existing = activeHolders.get(stage.name)?.get(key);
-      if (existing && covers(existing.mode, stage.mode)) {
+      if (existing && existing.reentrant !== false && stage.reentrant !== false && covers(existing.mode, stage.mode)) {
         existing.count += 1;
         let released = false;
         return () => {
@@ -437,6 +441,7 @@ export function createTabGate({
         sessionId: ctx.sessionId ?? "",
         title: ctx.sessionTitle || "",
         mode: stage.mode,
+        reentrant: stage.reentrant !== false,
         count: 1,
         at: Date.now(),
         releasePrimitive: () => handle.release(),
@@ -472,7 +477,13 @@ export function createTabGate({
       stages.push({ name: focusLockKey(request.windowId), mode: "exclusive", kind: "focus" });
     }
     if (mode.tabMode !== "none" && presentId(request.tabId)) {
-      stages.push({ name: tabLockKey(request.tabId), mode: mode.tabMode, kind: "tab" });
+      stages.push({
+        // A pending dialog can block a CDP command while input_batch holds the tab.
+        name: request.toolName === "handle_dialog" ? `${tabLockKey(request.tabId)}-dialog` : tabLockKey(request.tabId),
+        mode: mode.tabMode,
+        kind: "tab",
+        reentrant: !NON_REENTRANT_TAB_TOOLS.has(request.toolName),
+      });
     }
     if (mode.needsClipboard) {
       stages.push({ name: CLIPBOARD_LOCK_KEY, mode: "exclusive", kind: "clipboard" });
@@ -591,6 +602,28 @@ export function createTabGate({
     return value;
   }
 
+  function combineSignals(first, second) {
+    if (!first || !second || first === second) {
+      return { signal: first || second || null, cleanup() {} };
+    }
+    const controller = new AbortController();
+    const onFirst = () => controller.abort(first.reason);
+    const onSecond = () => controller.abort(second.reason);
+    if (first.aborted) onFirst();
+    else if (second.aborted) onSecond();
+    else {
+      first.addEventListener("abort", onFirst, { once: true });
+      second.addEventListener("abort", onSecond, { once: true });
+    }
+    return {
+      signal: controller.signal,
+      cleanup() {
+        first.removeEventListener("abort", onFirst);
+        second.removeEventListener("abort", onSecond);
+      },
+    };
+  }
+
   function wrapTools(tools, context = {}) {
     const list = Array.isArray(tools) ? tools : [];
     const ctx = context || {};
@@ -599,29 +632,30 @@ export function createTabGate({
       const original = tool.execute;
       return {
         ...tool,
-        async execute(args) {
+        async execute(args, runtime) {
           const mode = lockModeForTool(tool.name, args);
           // 不占任何锁的工具直接执行。没有活动标签时 resolveTabId 会抛错，
           // list_tabs / open_tab({ url }) / create_window / remember 还没进工具就会失败。
           if (mode.tabMode === "none" && !mode.needsFocus && !mode.needsClipboard) {
-            return original.call(tool, args);
+            return original.call(tool, args, runtime);
           }
           // list_tabs 按只读会占 shared 标签锁，但它枚举窗口，不绑定某一个标签。
           if (tool.name === "list_tabs") {
-            return original.call(tool, args);
+            return original.call(tool, args, runtime);
           }
           let tabId = null;
           if (mode.tabMode !== "none") {
             try {
               tabId = await readContextValue(ctx.resolveTabId, args, tool);
             } catch {
-              return original.call(tool, args);
+              return original.call(tool, args, runtime);
             }
           }
           const windowId = await readContextValue(ctx.getWindowId, args, tool);
           const sessionId = await readContextValue(ctx.getSessionId, args, tool);
           const sessionTitle = await readContextValue(ctx.getSessionTitle, args, tool);
-          const signal = await readContextValue(ctx.getAbortSignal, args, tool);
+          const ctxSignal = await readContextValue(ctx.getAbortSignal, args, tool);
+          const combined = combineSignals(ctxSignal, runtime?.signal);
           let announced = false;
           let cleared = false;
           const clearWait = () => {
@@ -638,7 +672,7 @@ export function createTabGate({
                 sessionTitle: sessionTitle || "",
                 toolName: tool.name,
                 args,
-                signal,
+                signal: combined.signal,
                 onQueued: () => {
                   if (announced) return;
                   announced = true;
@@ -647,10 +681,11 @@ export function createTabGate({
               },
               () => {
                 clearWait();
-                return original.call(tool, args);
+                return original.call(tool, args, runtime);
               },
             );
           } finally {
+            combined.cleanup();
             clearWait();
           }
         },

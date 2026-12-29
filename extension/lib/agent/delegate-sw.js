@@ -71,7 +71,7 @@ export function delegateSystemPrompt(settings, task) {
   ].join("\n\n");
 }
 
-export async function createSwRun({ task, settings, signal }) {
+export async function createSwRun({ task, settings, signal, getBatchEgressPolicy = () => null }) {
   const base = resolveModel(settings, "text");
   const model = task.model ? { ...base, model: task.model } : base;
   if (!isModelReady(model)) throw new DelegateError("MODEL_NOT_READY", "PageLens 未配置可用的文本模型（设置 → 模型）。");
@@ -120,6 +120,7 @@ export async function createSwRun({ task, settings, signal }) {
     onTabsMutated: async (id) => { if (id != null) currentTabId = id; },
     taskTabGroups,
     getAbortSignal: () => signal,
+    getBatchEgressPolicy,
     getSessionId: () => task.id,
     setCaptions: () => {},
     onTranscribeProgress: () => {},

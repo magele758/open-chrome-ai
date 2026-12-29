@@ -600,6 +600,14 @@ export function locateElement(spec) {
       blocker: { tag: hit.tagName.toLowerCase(), text: clean(hit.innerText || "").slice(0, 60) },
     };
   }
+  const editableAttr = el.getAttribute?.("contenteditable");
+  const tag = el.tagName.toLowerCase();
+  const inputType = String(el.type || "").toLowerCase();
+  const editable =
+    tag === "textarea" ||
+    (tag === "input" &&
+      !["button", "submit", "reset", "image", "checkbox", "radio", "file", "hidden", "color", "range"].includes(inputType)) ||
+    Boolean(el.isContentEditable || (editableAttr != null && String(editableAttr).toLowerCase() !== "false"));
   return {
     ok: true,
     x,
@@ -610,10 +618,235 @@ export function locateElement(spec) {
       w: Math.round(r.width),
       h: Math.round(r.height),
     },
-    tag: el.tagName.toLowerCase(),
+    tag,
     text: clean(el.innerText || el.value || el.getAttribute("aria-label")).slice(0, 60),
+    editable,
+    url: typeof location !== "undefined" ? String(location.href || "") : "",
     count,
   };
+}
+
+/**
+ * 探测视口坐标 (x, y) 命中的控件与接收帧信息（供 input_batch 坐标安全刹车使用）。必须自包含。
+ */
+export function inspectPointTarget(spec) {
+  const x = Number(spec?.x);
+  const y = Number(spec?.y);
+  if (!Number.isFinite(x) || !Number.isFinite(y) || x < 0 || y < 0 || x >= window.innerWidth || y >= window.innerHeight) {
+    return { found: false };
+  }
+  const viewport = window.visualViewport;
+  if (viewport && (viewport.scale !== 1 || viewport.offsetLeft !== 0 || viewport.offsetTop !== 0)) {
+    return { found: false, error: "视口已缩放，无法确认坐标接收者" };
+  }
+  const clean = (s) => String(s || "").replace(/\s+/g, " ").trim();
+  const isEditable = (el) => {
+    if (!el) return false;
+    const tag = String(el.tagName || "").toLowerCase();
+    const inputType = String(el.type || "").toLowerCase();
+    const editableAttr = el.getAttribute?.("contenteditable");
+    return (
+      tag === "textarea" ||
+      (tag === "input" &&
+        !["button", "submit", "reset", "image", "checkbox", "radio", "file", "hidden", "color", "range"].includes(inputType)) ||
+      Boolean(el.isContentEditable || (editableAttr != null && String(editableAttr).toLowerCase() !== "false"))
+    );
+  };
+  const labelOf = (el) => {
+    if (!el) return "";
+    const bits = [];
+    const aria = el.getAttribute?.("aria-label");
+    const title = el.getAttribute?.("title");
+    const alt = el.getAttribute?.("alt");
+    if (aria) bits.push(aria);
+    if (title) bits.push(title);
+    if (alt) bits.push(alt);
+    const tag = String(el.tagName || "").toUpperCase();
+    if (tag === "INPUT" && ["button", "submit", "reset", "image"].includes(String(el.type || "").toLowerCase()) && el.value) {
+      bits.push(el.value);
+    } else if (tag !== "INPUT" && tag !== "TEXTAREA") {
+      if (el.innerText) bits.push(el.innerText);
+      else if (el.textContent) bits.push(el.textContent);
+    }
+    return clean(bits.join(" ")).slice(0, 200);
+  };
+  const directTextOf = (el) => {
+    if (!el) return "";
+    const bits = [];
+    const aria = el.getAttribute?.("aria-label");
+    const title = el.getAttribute?.("title");
+    const alt = el.getAttribute?.("alt");
+    if (aria) bits.push(aria);
+    if (title) bits.push(title);
+    if (alt) bits.push(alt);
+    const tag = String(el.tagName || "").toUpperCase();
+    if (tag === "INPUT" && ["button", "submit", "reset", "image"].includes(String(el.type || "").toLowerCase()) && el.value) {
+      bits.push(el.value);
+    } else if (tag !== "INPUT" && tag !== "TEXTAREA" && tag !== "CANVAS") {
+      if ((el.children?.length || 0) === 0) {
+        if (el.innerText) bits.push(el.innerText);
+        else if (el.textContent) bits.push(el.textContent);
+      } else {
+        for (const child of el.childNodes || []) {
+          if (child.nodeType === 3 && child.textContent) bits.push(child.textContent);
+        }
+      }
+    }
+    return clean(bits.join(" ")).slice(0, 200);
+  };
+  const INTERACTIVE_RE = /^(?:button|a|summary)$/i;
+  const INTERACTIVE_ROLES = new Set([
+    "button", "link", "menuitem", "menuitemradio", "menuitemcheckbox", "tab", "switch", "checkbox", "radio",
+  ]);
+  const isInteractive = (el) => {
+    if (!el || el.nodeType !== 1) return false;
+    const tag = String(el.tagName || "");
+    if (INTERACTIVE_RE.test(tag)) return true;
+    if (tag === "INPUT" && ["button", "submit", "reset", "image"].includes(String(el.type || "").toLowerCase())) return true;
+    const role = String(el.getAttribute?.("role") || "").toLowerCase();
+    if (INTERACTIVE_ROLES.has(role)) return true;
+    if (
+      typeof el.hasAttribute === "function" &&
+      el.hasAttribute("onclick") &&
+      tag.toUpperCase() !== "CANVAS" &&
+      (el.children?.length || 0) <= 4 &&
+      !el.querySelector?.("canvas")
+    ) {
+      return true;
+    }
+    return false;
+  };
+  const deepFromPoint = (doc, px, py) => {
+    if (!doc || typeof doc.elementFromPoint !== "function") return null;
+    let hit = doc.elementFromPoint(px, py);
+    while (hit?.shadowRoot && typeof hit.shadowRoot.elementFromPoint === "function") {
+      const inner = hit.shadowRoot.elementFromPoint(px, py);
+      if (!inner || inner === hit) break;
+      hit = inner;
+    }
+    return hit;
+  };
+
+  const el = deepFromPoint(document, x, y);
+  if (!el) return { found: false };
+  const documentUrl = window.location.href;
+  const tag = String(el.tagName || "").toLowerCase();
+  if (tag === "iframe" || tag === "frame") {
+    const view = el.ownerDocument.defaultView;
+    for (let node = el; node; node = node.assignedSlot || node.parentElement || node.getRootNode()?.host) {
+      const style = view.getComputedStyle(node);
+      const transform = style.transform;
+      const matrix = transform && transform !== "none" ? new view.DOMMatrixReadOnly(transform) : null;
+      const flipsAxis = style.scale && style.scale !== "none" && style.scale.split(/\s+/).some((part) => !(parseFloat(part) > 0));
+      if (
+        (matrix && (!matrix.is2D || matrix.b !== 0 || matrix.c !== 0 || matrix.a <= 0 || matrix.d <= 0)) ||
+        (style.rotate && !["none", "0deg"].includes(style.rotate)) || flipsAxis ||
+        (style.perspective && style.perspective !== "none") || (style.offsetPath && style.offsetPath !== "none")
+      ) {
+        return { found: false, error: "无法换算旋转、剪切、翻转或透视子帧的坐标" };
+      }
+    }
+    const r = el.getBoundingClientRect();
+    const style = view.getComputedStyle(el);
+    const px = (value) => parseFloat(value) || 0;
+    const left = px(style.borderLeftWidth) + px(style.paddingLeft);
+    const right = px(style.borderRightWidth) + px(style.paddingRight);
+    const top = px(style.borderTopWidth) + px(style.paddingTop);
+    const bottom = px(style.borderBottomWidth) + px(style.paddingBottom);
+    const borderBox = style.boxSizing === "border-box";
+    const width = px(style.width) ? px(style.width) + (borderBox ? 0 : left + right) : el.offsetWidth;
+    const height = px(style.height) ? px(style.height) + (borderBox ? 0 : top + bottom) : el.offsetHeight;
+    const localX = (x - r.left) * width / r.width - left;
+    const localY = (y - r.top) * height / r.height - top;
+    const frameIndex = Array.prototype.indexOf.call(window.frames, el.contentWindow);
+    if (frameIndex < 0 || !(localX >= 0 && localX < width - left - right && localY >= 0 && localY < height - top - bottom)) {
+      return { found: false, error: "坐标未命中子帧的内容区" };
+    }
+    return { found: true, isFrame: true, frameIndex, frameSrc: el.src, localX, localY, documentUrl };
+  }
+
+  let control = null;
+  for (let cur = el; cur && cur.nodeType === 1; cur = cur.parentNode || cur.host) {
+    if (isInteractive(cur)) {
+      control = cur;
+      break;
+    }
+  }
+  const reportEl = control || el;
+  const reportTag = String(reportEl.tagName || "").toLowerCase();
+  const rawText = control
+    ? labelOf(control)
+    : (tag !== "body" && tag !== "html" ? directTextOf(el) : "");
+  return {
+    found: true,
+    documentUrl,
+    match: `${reportTag} ${rawText}`.trim() || "坐标",
+    editable: isEditable(reportEl) || isEditable(el),
+  };
+}
+
+/**
+ * 探测当前键盘输入接收者（activeElement 及所在帧，用于无目标 keys/type 安全校验）。必须自包含。
+ */
+export function inspectActiveTarget() {
+  const clean = (s) => String(s || "").replace(/\s+/g, " ").trim();
+  const labelOf = (el) => {
+    if (!el) return "";
+    const bits = [];
+    const aria = el.getAttribute?.("aria-label");
+    const title = el.getAttribute?.("title");
+    const alt = el.getAttribute?.("alt");
+    if (aria) bits.push(aria);
+    if (title) bits.push(title);
+    if (alt) bits.push(alt);
+    const tag = String(el.tagName || "").toUpperCase();
+    if (tag === "INPUT" && ["button", "submit", "reset", "image"].includes(String(el.type || "").toLowerCase()) && el.value) {
+      bits.push(el.value);
+    } else if (tag !== "INPUT" && tag !== "TEXTAREA") {
+      if (el.innerText) bits.push(el.innerText);
+      else if (el.textContent) bits.push(el.textContent);
+    }
+    return clean(bits.join(" ")).slice(0, 200);
+  };
+  const isEditable = (el) => {
+    if (!el) return false;
+    const tag = String(el.tagName || "").toLowerCase();
+    const inputType = String(el.type || "").toLowerCase();
+    const editableAttr = el.getAttribute?.("contenteditable");
+    return (
+      tag === "textarea" ||
+      (tag === "input" &&
+        !["button", "submit", "reset", "image", "checkbox", "radio", "file", "hidden", "color", "range"].includes(inputType)) ||
+      Boolean(el.isContentEditable || (editableAttr != null && String(editableAttr).toLowerCase() !== "false"))
+    );
+  };
+
+  const documentUrl = window.location.href;
+  let el = document.activeElement;
+  while (el?.shadowRoot?.activeElement) {
+    el = el.shadowRoot.activeElement;
+  }
+  if (!el || el === document.body || el === document.documentElement) {
+    return { focused: false, documentUrl, editable: false };
+  }
+  const tag = String(el.tagName || "").toLowerCase();
+  if (tag === "iframe" || tag === "frame") {
+    const frameIndex = Array.prototype.indexOf.call(window.frames, el.contentWindow);
+    return { focused: true, isFrame: true, frameIndex, frameSrc: el.src, documentUrl };
+  }
+  return {
+    focused: true,
+    documentUrl,
+    match: `${tag} ${labelOf(el)}`.trim(),
+    editable: isEditable(el),
+  };
+}
+
+/** 在 isolated world 用 WindowProxy 身份匹配父帧中的嵌入位置，避免按 src 猜测。 */
+export function isChildFrameAt(index) {
+  return window.parent !== window && window.parent.frames[index] === window
+    ? { url: window.location.href, origin: window.origin }
+    : null;
 }
 
 /** 顶层 frame 里找到承载某个 iframe 的元素，返回它内容区左上角在顶层视口的坐标。 */

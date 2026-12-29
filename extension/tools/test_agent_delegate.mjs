@@ -84,6 +84,48 @@ function makeManager({ script = [], storage = memoryTaskStorage(), approvals = c
 const ran = (log, name) => log.some(([n]) => n === name);
 const toolMessages = (seen) => seen.flatMap((s) => s.messages.filter((m) => m.role === "tool").map((m) => String(m.content)));
 
+// The background tool factory receives the same egress inputs as the delegate interceptor.
+{
+  let destinations;
+  const manager = createDelegateManager({
+    storage: memoryTaskStorage(),
+    loadSettings: async () => ({}),
+    createRun: async ({ getBatchEgressPolicy }) => {
+      destinations = ["https://source.example", "https://embed.example", "https://token.example", "https://denied.example"]
+        .map((url) => getBatchEgressPolicy().isAllowed(url));
+      return { tools: [], model: scriptedModel([], []) };
+    },
+  });
+  const task = await manager.start({
+    prompt: "编辑画布",
+    sourceUrl: "https://source.example/board",
+    capsule: { actions: ["input"], origins: ["embed.example"] },
+    session: { egress: ["https://token.example"] },
+  });
+  await manager.wait(task.id);
+  assert.deepEqual(destinations, [true, true, true, false]);
+
+  // session.allowUrl narrows sibling subdomains even when capsule allows apex domain
+  let narrowed;
+  const subMgr = createDelegateManager({
+    storage: memoryTaskStorage(),
+    loadSettings: async () => ({}),
+    createRun: async ({ getBatchEgressPolicy }) => {
+      narrowed = ["https://www.zhihu.com/p/1", "https://zhuanlan.zhihu.com/p/1"]
+        .map((url) => getBatchEgressPolicy().isAllowed(url));
+      return { tools: [], model: scriptedModel([], []) };
+    },
+  });
+  const subTask = await subMgr.start({
+    prompt: "编辑知乎页",
+    sourceUrl: "https://www.zhihu.com/write",
+    capsule: { actions: ["input"], origins: ["zhihu.com"] },
+    session: { allowUrl: (u) => u.startsWith("https://www.zhihu.com/") },
+  });
+  await subMgr.wait(subTask.id);
+  assert.deepEqual(narrowed, [true, false], "getBatchEgressPolicy must intersect with session.allowUrl");
+}
+
 // Retry a panel tool call (e.g. a restored checkpoint) without starting another worker.
 {
   const { manager, seen } = makeManager();

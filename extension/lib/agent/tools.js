@@ -53,6 +53,7 @@ import { solveRiskControlPlayground } from "./risk-control-solver.js";
 import { actOnRef, scrollContainerOf, scrollViewport, snapshotControls } from "./page-snapshot.js";
 import { cdpAvailable, getCdp } from "../cdp.js";
 import { cdpScreenshot, createCdpTools, withDialogGuard } from "./cdp-tools.js";
+import { overlayCoordinateGrid } from "./visual-grid.js";
 import { closedTabHttpUrl, createBrowserApiTools } from "./browser-api-tools.js";
 import { createCookieTools } from "./cookie-tools.js";
 import { createSettingsTools } from "./settings-tools.js";
@@ -73,6 +74,7 @@ import { aliasAgentPath, isAllowedAgentReadName, isBlockedAgentRoot } from "./fs
 import { isShellCommandWhitelisted, shellPolicyBlock } from "./shell-policy.js";
 import { debugLog } from "../debug-log.js";
 import { decideToolCall } from "./trust/decide.js";
+import { matchIrreversible } from "./trust/irreversible.js";
 import {
   ORIGIN_SCOPED_NAV_TOOLS,
   ORIGIN_SCOPED_TAB_TOOLS,
@@ -366,6 +368,107 @@ async function readPageInfo(tabId, windowId) {
 
 const BACKGROUND_SHOT_TIMEOUT_MS = 4000;
 
+const BATCH_OP_TO_TOOL = Object.freeze({
+  click: "trusted_click",
+  type: "trusted_type",
+  keys: "press_keys",
+  drag: "drag_drop",
+  hover: "hover",
+});
+
+/** 注入页面读取视口 CSS 像素尺寸，必须自包含。 */
+function readViewportDimensions() {
+  const width = window.innerWidth || document.documentElement?.clientWidth || 0;
+  const height = window.innerHeight || document.documentElement?.clientHeight || 0;
+  return { width, height };
+}
+
+function viewportFromLayoutMetrics(metrics) {
+  const vp =
+    metrics?.cssVisualViewport ||
+    metrics?.cssLayoutViewport ||
+    metrics?.layoutViewport ||
+    metrics?.visualViewport;
+  const width = Number(vp?.clientWidth ?? vp?.width ?? 0);
+  const height = Number(vp?.clientHeight ?? vp?.height ?? 0);
+  if (Number.isFinite(width) && width > 0 && Number.isFinite(height) && height > 0) {
+    return { viewportWidth: Math.round(width), viewportHeight: Math.round(height) };
+  }
+  return null;
+}
+
+async function readTabViewportSize(tabId, { windowId, cdp, allowCdpMetrics = false } = {}) {
+  try {
+    const dims = await inject(
+      tabId,
+      readViewportDimensions,
+      [],
+      windowId != null ? { windowId } : undefined,
+    );
+    const width = Number(dims?.width || 0);
+    const height = Number(dims?.height || 0);
+    if (Number.isFinite(width) && width > 0 && Number.isFinite(height) && height > 0) {
+      return { viewportWidth: Math.round(width), viewportHeight: Math.round(height) };
+    }
+  } catch {
+    /* 注入失败时降级到 CDP layout metrics 或 visual-grid 默认视口尺寸 */
+  }
+  if (allowCdpMetrics && cdp && typeof cdp.send === "function") {
+    try {
+      const metrics = await cdp.send(tabId, "Page.getLayoutMetrics");
+      const fromMetrics = viewportFromLayoutMetrics(metrics);
+      if (fromMetrics) return fromMetrics;
+    } catch {
+      /* ignore */
+    }
+  }
+  return {};
+}
+
+function validateRegionArg(region) {
+  if (region == null) return null;
+  if (
+    typeof region !== "object" ||
+    ![region.x, region.y, region.width, region.height].every(Number.isFinite) ||
+    region.width <= 0 ||
+    region.height <= 0
+  ) {
+    return "region 需要有效的 x、y、width、height，宽高必须大于 0。";
+  }
+  return null;
+}
+
+function hasTrustedViewport(viewport) {
+  return (
+    Number.isFinite(viewport?.viewportWidth) &&
+    viewport.viewportWidth > 0 &&
+    Number.isFinite(viewport?.viewportHeight) &&
+    viewport.viewportHeight > 0
+  );
+}
+
+function formatGridScreenshotNote(annotated, { requestedRegion = null } = {}) {
+  const { viewport, region, isCropped, gridStep, minorStep, annotated: drew } = annotated;
+  const stepText = minorStep > 0 ? `主步长 ${gridStep}px，次步长 ${minorStep}px` : `步长 ${gridStep}px`;
+  if (!drew) {
+    if (!viewport) {
+      if (requestedRegion) {
+        return `已截取当前视口原始整图。未能读取可信的视口 CSS 像素尺寸，未叠加坐标网格，也未按 region（x=${requestedRegion.x}, y=${requestedRegion.y}, width=${requestedRegion.width}, height=${requestedRegion.height}）裁剪，已附加原始整图；请勿把当前画面当作已裁剪区域或直接读取坐标用于输入。`;
+      }
+      return "已截取当前视口原始整图。未能读取可信的视口 CSS 像素尺寸，未叠加坐标网格，已附加原始整图；请勿把画面像素直接当作 CSS 输入坐标。";
+    }
+    if (requestedRegion) {
+      return `已截取当前视口原始整图（${viewport.width}×${viewport.height}）。坐标网格与局部放大绘制不可用，未按 region（x=${requestedRegion.x}, y=${requestedRegion.y}, width=${requestedRegion.width}, height=${requestedRegion.height}）裁剪，也未叠加坐标标尺，已附加原始整图；请勿把当前画面当作已裁剪区域或直接读取网格坐标用于输入。`;
+    }
+    return `已截取当前视口原始整图（${viewport.width}×${viewport.height}）。坐标网格绘制不可用，未叠加坐标标尺，已附加原始整图；请勿假设画面上存在 CSS 像素网格坐标。`;
+  }
+  const gridStatus = `已叠加${isCropped ? "原始视口 " : ""}CSS 像素坐标网格（${stepText}）`;
+  if (isCropped) {
+    return `已截取视口局部区域（region: x=${region.x}, y=${region.y}, width=${region.width}, height=${region.height}；原始视口 ${viewport.width}×${viewport.height}），${gridStatus}并附加到本轮对话。网格标尺与标注均为原始视口 CSS 像素，可直接作为 trusted_click / drag_drop / input_batch 的 x,y 坐标。`;
+  }
+  return `已截取当前视口画面（${viewport.width}×${viewport.height}），${gridStatus}并附加到本轮对话。网格坐标均为视口 CSS 像素，可直接作为 trusted_click / drag_drop / input_batch 的 x,y 坐标；需要更精细定位时可传 region 局部放大。`;
+}
+
 // 非当前标签走调试器截图，不把它切到前台，并行窗口里用户正在看的标签不会被换掉。
 // 返回 null 表示改走 captureTab（当前标签、受限页、未授权站点，或调试器截图失败/超时）。
 async function backgroundShot(cdp, tabId) {
@@ -648,13 +751,44 @@ export function createAgentTools(ctx) {
     {
       name: "screenshot",
       description:
-        "截取标签页画面并附加到本轮对话。默认截可见区域（非当前标签走调试器后台截图，不可用时才切过去）。fullPage=true 截整页长图，selector 只截某个元素（二者走调试器，不用切标签）。适合图、报错、视频画面。",
+        "截取标签页画面并附加到本轮对话。默认截可见区域（非当前标签走调试器后台截图，不可用时才切过去）。fullPage=true 截整页长图，selector 只截某个元素（二者走调试器，不用切标签）。画布/白板定位坐标时传 grid=true 叠加原始视口 CSS 像素坐标网格，或传 region={x,y,width,height} 局部放大（标尺仍保持原始视口坐标，不修改页面 DOM）。适合图、报错、画布定位、视频画面。",
       parameters: obj({
         tabId: tabIdProp(),
         fullPage: { type: "boolean", description: "截整页长图（最高 16000px）" },
         selector: { type: "string", description: "只截这个元素" },
+        grid: { type: "boolean", description: "在视口截图上叠加原始 CSS 像素坐标网格（不与 fullPage/selector 同用）" },
+        region: {
+          ...obj(
+            {
+              x: { type: "number" },
+              y: { type: "number" },
+              width: { type: "number", exclusiveMinimum: 0 },
+              height: { type: "number", exclusiveMinimum: 0 },
+            },
+            ["x", "y", "width", "height"],
+          ),
+          description: "仅放大截取该视口区域（CSS 像素），自动叠加原始视口坐标网格",
+        },
+        gridStep: {
+          type: "integer",
+          minimum: 25,
+          maximum: 200,
+          description: "坐标网格主步长（25–200 CSS px），省略按画面大小自动选择 100/50/25",
+        },
       }),
       async execute(args) {
+        const regionError = validateRegionArg(args?.region);
+        if (regionError) return `截图失败：${regionError}`;
+        if (args?.gridStep != null && !Number.isFinite(args.gridStep)) {
+          return "截图失败：gridStep 必须是有限数字（25–200）。";
+        }
+        const wantGrid =
+          args?.grid === true ||
+          args?.region != null ||
+          (args?.gridStep != null && args?.grid !== false);
+        if (wantGrid && (args?.fullPage || args?.selector)) {
+          return "截图失败：grid/region 仅支持视口截图，不能与 fullPage 或 selector 同时使用。";
+        }
         const { tabId, windowId, research } = await resolveTabTarget(ctx, args);
         try {
           if ((args?.fullPage || args?.selector) && cdpEnabled) {
@@ -673,6 +807,31 @@ export function createAgentTools(ctx) {
               ? await withCaptureFocusOwner(windowId, focusOwner, () => ctx.capture(tabId))
               : await captureTab(tabId, windowId, focusOwner);
           if (!dataUrl) return "截图失败：未获取到页面画面。";
+          if (wantGrid) {
+            const viewport = await readTabViewportSize(tabId, {
+              windowId,
+              cdp,
+              allowCdpMetrics: Boolean(background) || Boolean(cdpEnabled && cdp?.isAttached?.(tabId)),
+            });
+            const annotated = hasTrustedViewport(viewport)
+              ? await overlayCoordinateGrid(dataUrl, {
+                  ...viewport,
+                  region: args?.region || null,
+                  gridStep: args?.gridStep ?? null,
+                })
+              : {
+                  dataUrl,
+                  viewport: null,
+                  region: null,
+                  isCropped: false,
+                  gridStep: null,
+                  minorStep: null,
+                  annotated: false,
+                  error: "missing trusted viewport dimensions",
+                };
+            ctx.setImage?.(annotated.dataUrl || dataUrl);
+            return formatGridScreenshotNote(annotated, { requestedRegion: args?.region || null });
+          }
           ctx.setImage?.(dataUrl);
           return "已截取当前画面，已附加到本轮对话。请用文字描述你看到的关键信息，或继续回答用户。";
         } catch (err) {
@@ -2212,7 +2371,7 @@ export function createAgentTools(ctx) {
     {
       name: "request_toolsets",
       description:
-        "当当前任务需要更多专业能力时申请挂载工具集。可选工具集：'dom_interact'（页面点击与填写）、'browser_mgmt'（标签管理、书签与浏览历史）、'system_ops'（本地文件/Shell/技能）、'media_player'（视频控制与转写）、'settings'（读取和修改 PageLens 自身设置）。",
+        "当当前任务需要更多专业能力时申请挂载工具集。可选工具集：'dom_interact'（页面点击、填写与画布/白板批量坐标输入）、'browser_mgmt'（标签管理、书签与浏览历史）、'system_ops'（本地文件/Shell/技能）、'media_player'（视频控制与转写）、'settings'（读取和修改 PageLens 自身设置）。",
       parameters: obj(
         {
           toolsets: {
@@ -2259,6 +2418,221 @@ export function createAgentTools(ctx) {
     },
   ];
   const resolveForGuard = (args) => resolveTabId(ctx, args);
+  const captureGridShot = async (
+    tabId,
+    { region = null, gridStep = null } = {},
+    { signal, assertActive, checkPageSafety: checkCaptureSafety } = {},
+  ) => {
+    let abortedByGuard = false;
+    const checkActive = () => {
+      try {
+        signal?.throwIfAborted();
+        assertActive?.();
+      } catch (err) {
+        abortedByGuard = true;
+        throw err;
+      }
+    };
+    const checkAllowed = async () => {
+      checkActive();
+      if (!checkCaptureSafety) return null;
+      const safety = await checkCaptureSafety({ op: "screenshot", step: null, tabId });
+      checkActive();
+      if (safety?.allow === false) {
+        return {
+          annotated: false,
+          isCropped: false,
+          stopReason: "safety_brake",
+          needsConfirmation: safety.needsConfirmation ?? true,
+          safetyReason: safety.reason,
+        };
+      }
+      return null;
+    };
+    const attachIfAllowed = async (imgUrl) => {
+      const blocked = await checkAllowed();
+      if (blocked) return blocked;
+      checkActive();
+      ctx.setImage?.(imgUrl);
+      return null;
+    };
+    try {
+      checkActive();
+      let dataUrl = "";
+      if (cdp.isAttached?.(tabId)) {
+        const shot = await cdp.send(tabId, "Page.captureScreenshot", {
+          format: "jpeg",
+          quality: 80,
+          captureBeyondViewport: false,
+        });
+        if (shot?.data) dataUrl = `data:image/jpeg;base64,${shot.data}`;
+      } else {
+        const shot = await cdpScreenshot(cdp, tabId);
+        dataUrl = shot?.dataUrl || "";
+      }
+      const postShotBlocked = await checkAllowed();
+      if (postShotBlocked) return postShotBlocked;
+      if (!dataUrl) return { annotated: false, error: "未获取到页面画面" };
+      const viewport = await readTabViewportSize(tabId, {
+        cdp,
+        allowCdpMetrics: true,
+      });
+      checkActive();
+      if (!hasTrustedViewport(viewport)) {
+        const blocked = await attachIfAllowed(dataUrl);
+        if (blocked) return blocked;
+        return {
+          viewport: null,
+          region: null,
+          isCropped: false,
+          annotated: false,
+          error: "未能读取可信的视口 CSS 像素尺寸，未叠加坐标网格或裁剪。",
+          ...(region ? { requestedRegion: region } : {}),
+        };
+      }
+      const annotated = await overlayCoordinateGrid(dataUrl, {
+        ...viewport,
+        region: region || null,
+        gridStep: gridStep ?? null,
+      });
+      checkActive();
+      if (annotated.dataUrl || dataUrl) {
+        const blocked = await attachIfAllowed(annotated.dataUrl || dataUrl);
+        if (blocked) return blocked;
+      }
+      return {
+        viewport: annotated.viewport,
+        region: annotated.region,
+        isCropped: annotated.annotated ? annotated.isCropped : false,
+        gridStep: annotated.gridStep,
+        minorStep: annotated.minorStep,
+        annotated: annotated.annotated,
+        ...(!annotated.annotated && annotated.requestedRegion ? { requestedRegion: annotated.requestedRegion } : {}),
+      };
+    } catch (err) {
+      if (abortedByGuard || signal?.aborted || err?.name === "AbortError") throw err;
+      return { annotated: false, isCropped: false, error: err?.message || String(err) };
+    }
+  };
+  const readTabUrl = async (tabId) => {
+    const tabsGet = globalThis.chrome?.tabs?.get;
+    if (typeof tabsGet !== "function") return { url: "", readable: false };
+    try {
+      const tab = await tabsGet(tabId);
+      return { url: String(tab?.url || ""), readable: true };
+    } catch {
+      return { url: "", readable: true };
+    }
+  };
+  const requiresBatchPolicy = typeof ctx.getBatchEgressPolicy === "function";
+  const checkUrlAllowed = (url, label = "目标页面", { requireUrl = false } = {}) => {
+    const policy = requiresBatchPolicy ? ctx.getBatchEgressPolicy() : ctx.getEgressPolicy?.();
+    if (!policy) {
+      return requiresBatchPolicy
+        ? { allow: false, needsConfirmation: true, reason: "无法读取批次的出站授权策略。" }
+        : null;
+    }
+    if (!url) {
+      if (!requireUrl) return null;
+      return {
+        allow: false,
+        needsConfirmation: true,
+        reason: `无法确认${label}地址，不在当前授权范围内，需要人工确认。`,
+      };
+    }
+    if (!policy.isAllowed(url)) {
+      return {
+        allow: false,
+        needsConfirmation: true,
+        reason: `${label} ${url} 不在当前授权范围内，需要人工确认。`,
+      };
+    }
+    return null;
+  };
+  const checkPageSafety = async ({ op, tabId }) => {
+    const { url: targetUrl, readable } = await readTabUrl(tabId);
+    const egressBlock = checkUrlAllowed(targetUrl, "目标页面", { requireUrl: readable || requiresBatchPolicy });
+    if (egressBlock) return egressBlock;
+    const mappedTool = BATCH_OP_TO_TOOL[op] || op;
+    const hit = matchIrreversible(mappedTool, {}, ctx.settings || {}, { targetUrl });
+    if (hit) {
+      return { allow: false, needsConfirmation: true, reason: hit.reason };
+    }
+    return { allow: true };
+  };
+  const checkStepSafety = async ({
+    op,
+    step,
+    match,
+    tabId,
+    frameId = 0,
+    frameUrl = "",
+    documentUrl = "",
+    inFrame = false,
+    unknownFrame = false,
+    unverifiedTarget = false,
+    probeError = "",
+    editable,
+  }) => {
+    const { url: targetUrl, readable } = await readTabUrl(tabId);
+    const topEgressBlock = checkUrlAllowed(targetUrl, "目标页面", { requireUrl: readable || requiresBatchPolicy });
+    if (topEgressBlock) return topEgressBlock;
+    if (readable && documentUrl && documentUrl !== targetUrl) {
+      return { allow: false, needsConfirmation: true, reason: "探测后目标页面地址已变化，需要人工确认。" };
+    }
+    const needsFrameCheck = inFrame || frameId > 0 || Boolean(frameUrl);
+    const frameLabel = frameId > 0 ? `子帧(${frameId})页面` : "目标子帧页面";
+    if (needsFrameCheck && frameUrl) {
+      const frameEgressBlock = checkUrlAllowed(frameUrl, frameLabel, { requireUrl: true });
+      if (frameEgressBlock) return frameEgressBlock;
+    }
+    if (unknownFrame) {
+      return {
+        allow: false,
+        needsConfirmation: true,
+        reason: probeError
+          ? `无法确认操作目标所在子帧的页面地址或控件（${probeError}），需要人工确认。`
+          : "无法确认操作目标所在子帧的页面地址或控件，需要人工确认。",
+      };
+    }
+    if (needsFrameCheck && !frameUrl) {
+      const frameEgressBlock = checkUrlAllowed("", frameLabel, { requireUrl: true });
+      if (frameEgressBlock) return frameEgressBlock;
+    }
+    if (unverifiedTarget) {
+      return {
+        allow: false,
+        needsConfirmation: true,
+        reason: probeError
+          ? `无法探测目标位置控件（${probeError}），需要人工确认。`
+          : "无法探测目标位置控件，需要人工确认。",
+      };
+    }
+    // drag 或附带非可编辑 DOM 目标的 keys/type 会派发真实鼠标按下/抬起，必须同时按点击检查不可逆动作。
+    const effectiveTool = BATCH_OP_TO_TOOL[op] || op;
+    const urlsToCheck = needsFrameCheck && frameUrl && frameUrl !== targetUrl ? [targetUrl, frameUrl] : [targetUrl];
+    const toolsToCheck =
+      op === "drag" || ((op === "keys" || op === "type") && editable !== true)
+        ? ["trusted_click", effectiveTool]
+        : [effectiveTool];
+    const stepText =
+      step?.text ??
+      (op === "drag" ? [step?.from?.text, step?.to?.text].filter(Boolean).join(" ") || undefined : undefined);
+    for (const url of urlsToCheck) {
+      for (const toolName of toolsToCheck) {
+        const hit = matchIrreversible(
+          toolName,
+          { text: stepText },
+          ctx.settings || {},
+          { elementText: match, targetUrl: url },
+        );
+        if (hit) {
+          return { allow: false, needsConfirmation: true, reason: hit.reason };
+        }
+      }
+    }
+    return { allow: true };
+  };
   const cdpTools = cdpEnabled
     ? createCdpTools(ctx, {
         cdp,
@@ -2269,6 +2643,9 @@ export function createAgentTools(ctx) {
           const item = snap.items.find((x) => x.index === Number(index));
           return item ? { item } : { error: `快照里没有编号 ${index}。` };
         },
+        captureGridShot,
+        checkStepSafety,
+        checkPageSafety,
       })
     : [];
   const cdpToolsByName = Object.fromEntries(cdpTools.map((t) => [t.name, t]));
@@ -2285,7 +2662,8 @@ export function createAgentTools(ctx) {
   tools.push(...createSavedTabGroupTools({ ...ctx, isHelperEnabled: isSavedGroupsHelperEnabled }));
   tools.push(...createCookieTools(ctx));
   tools.push(...createSettingsTools(ctx));
-  const guarded = withDialogGuard(tools, { cdp, resolveTabId: resolveForGuard, enabled: cdpEnabled });
+  const dialogGuard = { cdp, resolveTabId: resolveForGuard, enabled: cdpEnabled };
+  const guarded = withDialogGuard(tools, { ...dialogGuard, include: (name) => name !== "input_batch" });
   const gated = tabGate.wrapTools(guarded, {
     getWindowId: async (args) => {
       try {
@@ -2300,10 +2678,12 @@ export function createAgentTools(ctx) {
     getAbortSignal: () => ctx.getAbortSignal?.(),
     onWaitState: ctx.onTabWaitState,
   });
+  // Let the model see the dialog while the inner batch still owns its tab lock.
+  const ready = withDialogGuard(gated, { ...dialogGuard, include: (name) => name === "input_batch" });
   if (ctx.enableSkills === false || ctx.settings?.skillsEnabled === false) {
-    return gated.filter((t) => t.name !== "load_skill");
+    return ready.filter((t) => t.name !== "load_skill");
   }
-  return gated;
+  return ready;
 
   function createJevTools() {
     const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -2658,6 +3038,7 @@ export const TOOL_DOMAINS = {
     "trusted_type",
     "press_keys",
     "drag_drop",
+    "input_batch",
     "upload_file",
     "handle_dialog",
     "run_js",
@@ -2896,7 +3277,7 @@ export function resolveActiveTools({
 
   // DOM 页面交互意图
   const domExplicitRe =
-    /点击|填写|输入|按键|滚动|选择|登录|提交|按钮|控件|下拉|粘贴|复制|剪贴|悬停|拖|上传|对话框|弹窗|右键|双击|快捷键|组合键|整页|长图|click|fill|submit|input|button|scroll|paste|copy|clipboard|hover|drag|upload|dialog|shortcut|风控|验证码|拼图|playground|筛选|填表|查机票|订机票|预订|操作网页|帮我点|帮我填|自动填|filter|booking/i;
+    /点击|填写|输入|按键|滚动|选择|登录|提交|按钮|控件|下拉|粘贴|复制|剪贴|悬停|拖|上传|对话框|弹窗|右键|双击|快捷键|组合键|整页|长图|画布|画板|白板|绘图|画图|手绘|画个|画一个|画一幅|画[两三四五六七八九十\d]|画线|连线|框选|坐标网格|网格截图|局部放大|draw\.io|diagrams\.net|\b(?:canvas|whiteboard|excalidraw|tldraw|figma|miro|figjam|whimsical|draw|sketch|wireframe)\b|click|fill|submit|input|button|scroll|paste|copy|clipboard|hover|drag|upload|dialog|shortcut|风控|验证码|拼图|playground|筛选|填表|查机票|订机票|预订|操作网页|帮我点|帮我填|自动填|filter|booking/i;
   const domSearchCueRe = /帮我搜索|帮我搜|搜索|搜一下|查一下|找一下|\bsearch\b/gi;
   const offPageTargetAfterRe =
     /^\s*(?:一下|下)?\s*(?:我的|我)?\s*(?:(?:最近|之前|以前|上次|刚刚|刚才)(?:的)?\s*)?(?:浏览(?:器)?(?:历史|记录)|访问(?:历史|记录|过的网页)?|历史(?:记录)?|书签|收藏夹?|标签页|标签(?!\s*按钮)|下载(?:记录|列表|历史)|下载(?=$|[\s，。！？,.!?])|之前访问|以前打开|上次那个网页|看过(?:的)?(?:网页|页面)|打开(?:的)?(?:网页|页面)|访问过(?:的)?(?:网页|页面))|^\s*(?:for\s+|in\s+|through\s+|the\s+|my\s+|recent\s+|past\s+|browser\s+|browsing\s+|web\s+|visited\s+|saved\s+|open\s+)*(?:history|bookmarks?|tabs?|downloads?|visited)\b/i;
