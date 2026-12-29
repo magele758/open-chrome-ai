@@ -20,6 +20,13 @@ import {
   normalizeIrreversibleActions,
 } from "../lib/agent/trust/irreversible.js";
 import { CONFIRMATION_REQUIRED, approvalKey, createApprovalQueue, memoryAdapter } from "../lib/agent/trust/approval-queue.js";
+import {
+  ORIGIN_SCOPED_TAB_TOOLS,
+  READ_ONLY_TOOLS,
+  TAB_TARGET_TOOLS,
+  isToolPrivileged,
+  toolCategory,
+} from "../lib/agent/trust/tool-classes.js";
 
 const SRC = "https://docs.example.com/article";
 
@@ -110,6 +117,17 @@ assert.ok(!urlCarriesPayload("https://news.site.com/world/2026/story"));
   assert.equal(eg("jev_run_task", { goal: "fill form" }, "https://evil.com/").channel, "input");
   assert.equal(eg("jev_run_task", { goal: "fill form" }, "").code, EGRESS_NOT_ALLOWED);
   assert.ok(eg("jev_run_task", { goal: "fill form" }, SRC).ok);
+  assert.equal(eg("input_batch", { actions: [{ type: "type", text: "x" }] }, "https://evil.com/").channel, "input");
+  assert.equal(eg("input_batch", { actions: [{ type: "type", text: "x" }] }, "").code, EGRESS_NOT_ALLOWED);
+  assert.ok(eg("input_batch", { actions: [{ type: "type", text: "x" }] }, SRC).ok);
+  assert.ok(eg("input_batch", { actions: [{ type: "click", x: 10, y: 20 }] }, "https://github.com/org/repo").ok);
+  assert.equal(READ_ONLY_TOOLS.has("input_batch"), false);
+  assert.equal(ORIGIN_SCOPED_TAB_TOOLS.has("input_batch"), true);
+  assert.equal(TAB_TARGET_TOOLS.has("input_batch"), true);
+  assert.equal(toolCategory("input_batch"), "input");
+  assert.equal(isToolPrivileged("input_batch", {}, { targetUrl: SRC, userUrl: SRC }), false);
+  assert.equal(isToolPrivileged("input_batch", {}, { targetUrl: "https://evil.com/", userUrl: SRC }), true);
+  assert.equal(isToolPrivileged("input_batch", {}, { targetUrl: "", userUrl: SRC }), true);
   assert.ok(eg("trusted_click", {}, "https://evil.com/").ok);
 
   // shell 网络命令

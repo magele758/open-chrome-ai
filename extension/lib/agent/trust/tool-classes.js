@@ -53,6 +53,7 @@ export const ORIGIN_SCOPED_TAB_TOOLS = new Set([
   "trusted_type",
   "trusted_click",
   "paste_into_page",
+  "input_batch",
 ]);
 
 /** 以 URL 发起请求的工具：URL 本身就能把数据带出去 */
@@ -131,6 +132,7 @@ const TOOL_CATEGORY = {
   trusted_type: "input",
   hover: "input",
   drag_drop: "input",
+  input_batch: "input",
   solve_risk_control: "input",
   paste_into_page: "input",
   handle_dialog: "input",

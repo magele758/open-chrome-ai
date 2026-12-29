@@ -176,7 +176,7 @@ const domains = [
   ["dom", ["extract_page", "extract_pages", "get_page_info", "get_links", "query_dom", "find_in_page", "list_controls",
     "snapshot_controls", "screenshot", "get_selection", "get_captions"],
   ["click", "trusted_click", "act_element", "fill", "trusted_type", "select_option", "set_checks", "press_key", "press_keys",
-    "scroll_page", "hover", "drag_drop", "upload_file", "paste_into_page", "jev_next_action", "jev_run_task", "navigate_tab", "reload_tab",
+    "scroll_page", "hover", "drag_drop", "input_batch", "upload_file", "paste_into_page", "jev_next_action", "jev_run_task", "navigate_tab", "reload_tab",
     "switch_tab", "open_tab", "handle_dialog", "run_js"]],
   ["tabs", ["list_tabs", "get_active_tab", "list_tab_groups", "list_saved_tab_groups", "recently_closed_tabs"],
     ["open_tab", "close_tab", "switch_tab", "navigate_tab", "reload_tab", "create_window", "close_window", "move_tab", "pin_tab",
