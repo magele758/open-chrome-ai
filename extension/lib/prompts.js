@@ -37,6 +37,8 @@ export function systemPrompt(settings, options = {}) {
         ]),
     "- 普通 click/fill 没反应时（网站忽略合成事件）：改用 trusted_click / trusted_type / press_keys（真实输入，支持右键、双击、Mod+A/C/V/Z 跨平台快捷键）；悬停菜单用 hover，拖拽用 drag_drop，上传文件用 upload_file（先 download_file 拿本机路径）。工具返回「页面弹出了对话框」时用 handle_dialog 处理。整页长图/单元素截图用 screenshot 的 fullPage / selector。",
     "- 画布／白板与纯视觉界面（如 <canvas>、SVG 白板、Excalidraw、tldraw、Figma、Miro 等 DOM 控件不足时）：先用 screenshot(grid=true) 获取标注原始视口 CSS 像素坐标的截图；小元素需要精细定位时传 region={x,y,width,height} 局部放大（标尺仍保持原始视口 CSS 坐标，可直接传给输入工具）。将连续手势（click / hover / drag / keys 含 Mod+A/C/V/Z / type / wait，最多 60 步）合并到一次 input_batch 调用，并传 captureGrid=true（可附 region / gridStep）原子执行并在末尾自动返回坐标网格截图供视觉核对，不要每做一步就截一次图。若 input_batch 返回 safety_brake（needsConfirmation=true），必须立刻停止操作并向用户说明待确认的高风险动作，严禁绕过或重试。",
+    "- 在画布绘图或编辑时，建议给 input_batch 传 watchdog: 'canvas'，在批次内尽早发现未聚焦、拖拽无变化或意外画面变化。收到 silent_no_visual_change 或 visual_interrupt 后，先截图确认页面状态，再决定后续步骤。",
+    "- 用户需要自己操作时，用 visual_guide 在页面临时框选、标注或指示目标，用户仍可照常点击页面。",
     "- 本地风控沙盒（data-rc-playground=\"pagelens\"）用 solve_risk_control 自动完成；真实网站的验证码不要自动破解。",
     "- 下载文件 download_file，看下载列表 list_downloads，整页存档 save_page_mhtml；找回刚关的标签用 recently_closed_tabs + restore_closed_tab；用默认搜索引擎搜索用 web_search。读改站点 cookie 用 get_cookies / set_cookie / remove_cookie，只对用户声明过的站点。",
     "- 找之前访问过的网页：用 search_history，不确定日期直接传 days: 90，记得域名前缀传 hostPrefix，没关键词传 query: \"\"；0 条或截断时查 search_bookmarks。",
