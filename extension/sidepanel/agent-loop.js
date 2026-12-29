@@ -50,6 +50,7 @@ import { createResearchRunClient } from "../lib/agent/research-window.js";
 import { createRunSteeringController, shouldNarrowCapsuleOnSteer } from "../lib/agent/run-steering.js";
 import { getTabGate } from "../lib/agent/tab-gate.js";
 import { getVisualFrameDataUrl, saveVisualFrame } from "../lib/agent/visual-frame-store.js";
+import { markVisualGuideCleared } from "../lib/agent/visual-guide.js";
 import { shortcutsAsSkills, skillCatalogText } from "../lib/agent/skills.js";
 import {
   checkHitlRequirement,
@@ -64,6 +65,7 @@ import { formatTrustDenial } from "../lib/agent/trust/decide.js";
 import { normalizeIrreversibleActions } from "../lib/agent/trust/irreversible.js";
 import { inject, injectFrames } from "../lib/chrome.js";
 import { debugLog } from "../lib/debug-log.js";
+import { isJevActive } from "../lib/jev.js";
 import { authorizeLibraryOverwrite, libraryFileExists } from "../lib/library.js";
 import { mergePage } from "../lib/sessions.js";
 import { splitThinking } from "../lib/markdown.js";
@@ -384,6 +386,7 @@ async function executeLoop({
   let activeRunModel = model;
   let currentDispatchUserText = String(rawUserText || userText || "").trim();
   let detachGroupCleanup = () => {};
+  let detachGuideCleanup = () => {};
   const loopStartTime = Date.now();
   session._dispatchUserText = currentDispatchUserText;
   const cleanupGroups = () => taskTabGroups?.cleanup?.().catch((err) => {
@@ -863,7 +866,17 @@ async function executeLoop({
           });
         },
         model: {
-          async runTurn({ messages, tools: turnTools, signal: turnSignal, promptCacheKey, onTextDelta, onReasoningDelta, onToolCallOutput }) {
+          async runTurn({
+            messages,
+            tools: turnTools,
+            signal: turnSignal,
+            promptCacheKey,
+            reasoningBudget,
+            purpose,
+            onTextDelta,
+            onReasoningDelta,
+            onToolCallOutput,
+          }) {
             if (messagesContainImageUrl(messages) && mmReady && activeRunModel !== mmCandidate) {
               activeRunModel = mmCandidate;
             }
@@ -872,6 +885,8 @@ async function executeLoop({
               tools: turnTools,
               signal: turnSignal,
               promptCacheKey,
+              ...(reasoningBudget !== undefined ? { reasoningBudget } : {}),
+              ...(purpose !== undefined ? { purpose } : {}),
               onReasoningDelta,
               onToolCallOutput,
             }, onTextDelta);
@@ -909,6 +924,19 @@ async function executeLoop({
     }
     controller.signal.addEventListener("abort", cleanupGroups, { once: true });
     detachGroupCleanup = () => controller.signal.removeEventListener("abort", cleanupGroups);
+    const guideTabs = globalThis.chrome?.tabs;
+    const onGuideTabUpdated = (tabId, info) => {
+      if (info?.url || info?.status === "loading") markVisualGuideCleared(tabId);
+    };
+    const onGuideTabRemoved = (tabId) => {
+      markVisualGuideCleared(tabId);
+    };
+    guideTabs?.onUpdated?.addListener?.(onGuideTabUpdated);
+    guideTabs?.onRemoved?.addListener?.(onGuideTabRemoved);
+    detachGuideCleanup = () => {
+      guideTabs?.onUpdated?.removeListener?.(onGuideTabUpdated);
+      guideTabs?.onRemoved?.removeListener?.(onGuideTabRemoved);
+    };
     const startedAt = resume && session.run?.startedAt ? session.run.startedAt : Date.now();
     session.run = {
       status: "running",
@@ -942,6 +970,9 @@ async function executeLoop({
       lastText: lastText || "",
       signal: controller.signal,
       steering,
+      duplex: state.settings?.duplex,
+      jevActive: isJevActive(state.settings),
+      runNonce: nonce,
       resolveImageDataUrl: (assetId, sid) => getVisualFrameDataUrl(assetId, sid || session.id),
       onReasoningDelta: (delta) => {
         if (!botMsg.thinking) botMsg.thinking = "";
@@ -1154,6 +1185,7 @@ async function executeLoop({
   } finally {
     signal?.removeEventListener("abort", cancel);
     detachGroupCleanup();
+    detachGuideCleanup();
     getTabGate().releaseSessionTabs(session.id);
     await cleanupGroups();
     if (researchClient) {
