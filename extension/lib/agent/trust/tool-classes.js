@@ -23,6 +23,7 @@ export const READ_ONLY_TOOLS = new Set([
   "get_captions",
   "seek_video",
   "highlight_quote",
+  "visual_guide",
   "search_tool_artifact",
   "read_tool_page",
   "list_companion_extensions",
