@@ -17,6 +17,7 @@ import {
   renderSkills,
   syncLiveStatus,
   updateThinkingBox,
+  updateTraceToolProgress,
 } from "./messages.js";
 import { applyUiFont, renderModelLine, setSendButton, skillsOn } from "./model-line.js";
 import { messageScroll, settingsPage } from "./panel-refs.js";
@@ -141,7 +142,7 @@ function paintBot(botMsg, { liveOnly = false, session } = {}) {
       else wrap.prepend(traceEl);
     }
     traceEl.className = "tool-trace";
-    const sig = trace.map((t) => [t.id, t.status, t.ok, t.preview?.length, t.durationMs].join(":")).join("|");
+    const sig = trace.map((t) => [t.id, t.status, t.ok, t.preview?.length, t._rev || 0, t.progressLabel || "", t.durationMs].join(":")).join("|");
     if (traceEl.dataset.sig !== sig) {
       fillToolTrace(traceEl, trace, { live: true });
       traceEl.dataset.sig = sig;
@@ -429,6 +430,36 @@ async function executeLoop({
         onTranscribeProgress: (info) => {
           state.transcribe = { ...(state.transcribe || {}), ...info };
           renderContext();
+        },
+        onToolProgress: ({ toolName, preview, progressLabel } = {}) => {
+          if (!botMsg) return;
+          const updated = updateTraceToolProgress(botMsg, { name: toolName, preview, progressLabel });
+          if (!updated) return;
+          try {
+            paintBot(botMsg, { session });
+          } catch (err) {
+            console.warn("[pagelens] paintBot", err);
+          }
+        },
+        completeTextMini: async ({ prompt, signal } = {}) => {
+          const textPrompt = String(prompt || "").trim();
+          if (!textPrompt || !model) return "";
+          try {
+            const turn = await streamTurn(model, {
+              messages: [
+                {
+                  role: "system",
+                  content: "Return ONLY the exact text string to type into the webpage input field. No quotes, no explanation.",
+                },
+                { role: "user", content: textPrompt },
+              ],
+              tools: [],
+              signal,
+            });
+            return String(turn?.content || "").trim();
+          } catch {
+            return "";
+          }
         },
         onRequestToolsets: (domains) => {
           for (const d of domains) {

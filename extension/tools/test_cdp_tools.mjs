@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { createRequire } from "node:module";
+import { readFocusedField } from "../lib/agent/cdp-tools.js";
 import { createAgentTools, checkHitlRequirement, resolveHitlTargetUrl } from "../lib/agent/tools.js";
 import { createCdp } from "../lib/cdp.js";
 import { dragMoveEvents, keyEvents, mouseClickEvents, parseCombo } from "../lib/cdp-input.js";
@@ -197,6 +199,153 @@ const typedCalls = calls.filter((c) => c.method === "Input.insertText");
 assert.equal(typedCalls[0].params.text, "你好");
 assert.ok(calls.filter((c) => c.method === "Input.dispatchKeyEvent").some((c) => c.params.commands?.[0] === "selectAll"), "clear selects all first");
 assert.ok(calls.some((c) => c.method === "Input.dispatchKeyEvent" && c.params.key === "Enter"), "submit presses Enter");
+
+// trusted_type 点击后若未聚焦或焦点落到错误字段，必须在发全选/删除/写入前中止；submit=true 提交后失焦仍返回 ok: true
+calls.length = 0;
+scriptHandler = (opts) => {
+  if (opts.func.name === "locateElement") return [{ result: located() }];
+  if (opts.func.name === "readFocusedField") return [{ result: { focused: false, matchesTarget: false, valueMatches: false, valueLength: 0, textLength: 0 } }];
+  return [{ result: null }];
+};
+const unfocusedType = JSON.parse(await by.trusted_type.execute({ selector: "#ed", value: "你好", clear: true }));
+assert.equal(unfocusedType.ok, false, "unfocused trusted_type must fail before dispatching edits");
+assert.equal(unfocusedType.dispatched, false, "must not dispatch clear/insertText when target lacks focus");
+assert.equal(calls.filter((c) => /^Input\.(insertText|dispatchKeyEvent)$/.test(c.method)).length, 0, "no delete or insertText sent on unfocused target");
+assert.equal(unfocusedType.verified.focused, false);
+assert.ok(unfocusedType.error);
+
+calls.length = 0;
+let submitReadCount = 0;
+scriptHandler = (opts) => {
+  if (opts.func.name === "locateElement") return [{ result: located() }];
+  if (opts.func.name === "readFocusedField") {
+    submitReadCount += 1;
+    // First call is pre-focus verification (target focused), second call is post-submit (blurred by submit).
+    return [{
+      result: submitReadCount === 1
+        ? { focused: true, matchesTarget: true, valueMatches: false, valueLength: 0, textLength: 0 }
+        : { focused: false, matchesTarget: false, valueMatches: false, valueLength: 0, textLength: 0 },
+    }];
+  }
+  return [{ result: null }];
+};
+const submittedType = JSON.parse(await by.trusted_type.execute({ selector: "#ed", value: "你好", submit: true }));
+assert.equal(submittedType.ok, true, "submit may legitimately blur the field after focused typing");
+
+calls.length = 0;
+scriptHandler = (opts) => {
+  if (opts.func.name === "locateElement") return [{ result: located() }];
+  if (opts.func.name === "readFocusedField") return [{ result: { focused: true, matchesTarget: false, valueMatches: false, valueLength: 5, textLength: 0 } }];
+  return [{ result: null }];
+};
+const wrongTargetType = JSON.parse(await by.trusted_type.execute({ selector: "#ed", value: "你好", clear: true }));
+assert.equal(wrongTargetType.ok, false, "wrong focused field must not report ok: true");
+assert.equal(wrongTargetType.dispatched, false, "wrong focused field must abort before deleting/inserting");
+assert.equal(calls.filter((c) => /^Input\.(insertText|dispatchKeyEvent)$/.test(c.method)).length, 0, "wrong focused field must remain untouched");
+
+scriptHandler = (opts) => {
+  if (opts.func.name === "locateElement") return [{ result: located() }];
+  if (opts.func.name === "readFocusedField") return [{ result: { focused: true, matchesTarget: true, valueMatches: false, valueLength: 5, textLength: 0 } }];
+  return [{ result: null }];
+};
+const staleValueType = JSON.parse(await by.trusted_type.execute({ selector: "#ed", value: "你好", clear: true }));
+assert.equal(staleValueType.ok, false, "mismatched/stale value must not report ok: true");
+assert.equal(staleValueType.dispatched, true);
+scriptCalls.length = 0;
+scriptHandler = (opts) => {
+  if (opts.func.name === "iframeRect") return [{ result: { x: 100, y: 50 } }];
+  if (opts.func.name === "locateElement" && opts.target.allFrames) {
+    return [{ frameId: 0, result: { ok: false, notFound: true } }, { frameId: 7, result: located({ x: 30, y: 40 }) }];
+  }
+  if (opts.func.name === "locateElement") return [{ result: { ok: false, notFound: true } }];
+  if (opts.func.name === "readFocusedField") {
+    return [{ result: { focused: true, matchesTarget: true, valueMatches: true, valueLength: 2, textLength: 0 } }];
+  }
+  return [{ result: null }];
+};
+const frameType = JSON.parse(await by.trusted_type.execute({ selector: "#pay-input", value: "你好", clear: true }));
+assert.equal(frameType.ok, true);
+assert.equal(frameType.verified.matchesTarget, true);
+assert.equal(frameType.verified.valueMatches, true);
+const readCalls = scriptCalls.filter((c) => c.name === "readFocusedField");
+assert.equal(readCalls.length, 2, "must run pre-focus check and post-type readback in the owning iframe");
+assert.deepEqual(readCalls[0].target.frameIds, [7], "pre-focus readFocusedField must run in the owning iframe");
+const readCall = readCalls[1];
+assert.deepEqual(readCall.target.frameIds, [7], "post-type readFocusedField must run in the owning iframe");
+assert.equal(readCall.args[0].expectedValue, "你好");
+assert.equal(readCall.args[0].clear, true);
+{
+  const require = createRequire(import.meta.url);
+  const { JSDOM } = require("jsdom");
+  const dom = new JSDOM('<body><input id="a" value="old"><input id="b" value="new"><div id="rich" contenteditable="true" tabindex="0">line1\nline2\n</div><div id="host">host text</div></body>');
+  const prevDoc = globalThis.document;
+  const prevStyle = globalThis.getComputedStyle;
+  const prevRect = dom.window.Element.prototype.getBoundingClientRect;
+  dom.window.Element.prototype.getBoundingClientRect = () => ({ x: 0, y: 0, width: 100, height: 24 });
+  const host = dom.window.document.getElementById("host");
+  const sr = host.attachShadow({ mode: "open" });
+  sr.innerHTML = '<input id="inner" value="shadow-val">';
+  globalThis.document = dom.window.document;
+  globalThis.getComputedStyle = dom.window.getComputedStyle.bind(dom.window);
+  try {
+    const a = dom.window.document.getElementById("a");
+    const b = dom.window.document.getElementById("b");
+    const rich = dom.window.document.getElementById("rich");
+    rich.focus();
+    assert.deepEqual(readFocusedField({ selector: "#rich", expectedValue: "line1\nline2", clear: true }), {
+      focused: true,
+      valueLength: 0,
+      textLength: 12,
+      matchesTarget: true,
+      valueMatches: true,
+    });
+    b.focus();
+    assert.deepEqual(readFocusedField({ selector: "#a", expectedValue: "new", clear: true }), {
+      focused: true,
+      valueLength: 3,
+      textLength: 0,
+      matchesTarget: false,
+      valueMatches: false,
+    });
+    a.focus();
+    assert.deepEqual(readFocusedField({ selector: "#a", expectedValue: "new", clear: true }), {
+      focused: true,
+      valueLength: 3,
+      textLength: 0,
+      matchesTarget: true,
+      valueMatches: false,
+    });
+    a.value = "new";
+    assert.deepEqual(readFocusedField({ selector: "#a", expectedValue: "new", clear: true }), {
+      focused: true,
+      valueLength: 3,
+      textLength: 0,
+      matchesTarget: true,
+      valueMatches: true,
+    });
+    const inner = sr.getElementById("inner");
+    inner.focus();
+    assert.deepEqual(readFocusedField({ selector: "#host", expectedValue: "host text", clear: true }), {
+      focused: true,
+      valueLength: 10,
+      textLength: 0,
+      matchesTarget: false,
+      valueMatches: false,
+    });
+    assert.deepEqual(readFocusedField({ selector: "#inner", expectedValue: "shadow-val", clear: true }), {
+      focused: true,
+      valueLength: 10,
+      textLength: 0,
+      matchesTarget: true,
+      valueMatches: true,
+    });
+  } finally {
+    dom.window.Element.prototype.getBoundingClientRect = prevRect;
+    globalThis.document = prevDoc;
+    globalThis.getComputedStyle = prevStyle;
+  }
+}
+scriptHandler = () => [{ result: located() }];
 
 // 拖拽：原生拖放被拦截后补发 drag 事件
 handler = (method, params) => {

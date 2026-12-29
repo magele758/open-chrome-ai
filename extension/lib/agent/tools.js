@@ -64,6 +64,7 @@ import { getOriginPacer } from "./origin-pacer.js";
 import { askJev, isJevActive } from "../jev.js";
 import { readClipboardRich, writeClipboardRich } from "../clipboard.js";
 import { buildJevRequest, formatSnapshot, interpretJevAnswers, mergeFrameSnapshots } from "../jev-actions.js";
+import { runJevFastLoop } from "./jev-runner.js";
 import { findSkill } from "./skills.js";
 import { ensureSkillBody } from "../skill-folder.js";
 import { execNativeShell, formatExecResult, nativeFs } from "../native-host.js";
@@ -569,6 +570,8 @@ export function createAgentTools(ctx) {
     const kind = action === "select" ? "select" : action;
     const spec = { node: item.node, label: item.label, value, submit };
     if (item?.generation != null) spec.expectedGeneration = item.generation;
+    const expectedOrigin = item?.frameUrl ? urlOrigin(item.frameUrl) : "";
+    if (expectedOrigin) spec.expectedOrigin = expectedOrigin;
     return inject(tabId, actOnRef, [kind, spec], {
       frameId: item.frameId,
     });
@@ -2255,11 +2258,9 @@ export function createAgentTools(ctx) {
       },
     },
   ];
-  if (isJevActive(ctx.settings)) tools.push(...createJevTools());
   const resolveForGuard = (args) => resolveTabId(ctx, args);
-  if (cdpEnabled) {
-    tools.push(
-      ...createCdpTools(ctx, {
+  const cdpTools = cdpEnabled
+    ? createCdpTools(ctx, {
         cdp,
         resolveTabId: resolveForGuard,
         getRefItem: (tabId, index) => {
@@ -2268,9 +2269,11 @@ export function createAgentTools(ctx) {
           const item = snap.items.find((x) => x.index === Number(index));
           return item ? { item } : { error: `快照里没有编号 ${index}。` };
         },
-      }),
-    );
-  }
+      })
+    : [];
+  const cdpToolsByName = Object.fromEntries(cdpTools.map((t) => [t.name, t]));
+  if (isJevActive(ctx.settings)) tools.push(...createJevTools());
+  if (cdpTools.length) tools.push(...cdpTools);
   tools.push(...createBrowserApiTools(ctx, {
     resolveTabId: resolveForGuard,
     allowDownloadUrl: (url) => {
@@ -2304,6 +2307,46 @@ export function createAgentTools(ctx) {
 
   function createJevTools() {
     const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    const combineAbortSignals = (a, b) => {
+      if (!a && !b) return { signal: undefined, cleanup: () => {} };
+      if (!a) return { signal: b, cleanup: () => {} };
+      if (!b) return { signal: a, cleanup: () => {} };
+      const controller = new AbortController();
+      const abort = (src) => {
+        if (!controller.signal.aborted) controller.abort(src.reason);
+      };
+      if (a.aborted) abort(a);
+      else if (b.aborted) abort(b);
+      const onA = () => abort(a);
+      const onB = () => abort(b);
+      a.addEventListener("abort", onA, { once: true });
+      b.addEventListener("abort", onB, { once: true });
+      return {
+        signal: controller.signal,
+        cleanup: () => {
+          a.removeEventListener("abort", onA);
+          b.removeEventListener("abort", onB);
+        },
+      };
+    };
+    const abortableSleep = (ms, signal) => {
+      if (signal?.aborted) return Promise.reject(new DOMException("Aborted", "AbortError"));
+      if (!(ms > 0)) return Promise.resolve();
+      return new Promise((resolve, reject) => {
+        let onAbort;
+        const timer = setTimeout(() => {
+          if (onAbort) signal?.removeEventListener("abort", onAbort);
+          resolve();
+        }, ms);
+        if (signal) {
+          onAbort = () => {
+            clearTimeout(timer);
+            reject(new DOMException("Aborted", "AbortError"));
+          };
+          signal.addEventListener("abort", onAbort, { once: true });
+        }
+      });
+    };
     const findItem = (tabId, index) => {
       const snap = snapshots.get(tabId);
       if (!snap) return { error: "还没有控件快照，先调用 snapshot_controls。" };
@@ -2311,11 +2354,11 @@ export function createAgentTools(ctx) {
       if (!item) return { error: `快照里没有编号 ${index}，重新调用 snapshot_controls。` };
       return { item };
     };
-    const perform = async (tabId, windowId, item, action, value, submit) => {
+    const perform = async (tabId, windowId, item, action, value, submit, { record = true } = {}) => {
       if (windowId != null) await tabInWindow(tabId, windowId);
       const res = await runRefAction(tabId, item, action, value, submit);
       if (res?.stale) snapshots.delete(tabId);
-      noteAction(tabId, { action, text: item?.label || "", ok: res?.ok !== false });
+      if (record) noteAction(tabId, { action, text: item?.label || "", ok: res?.ok !== false });
       return res;
     };
 
@@ -2378,7 +2421,7 @@ export function createAgentTools(ctx) {
           },
           ["goal"],
         ),
-        async execute(args) {
+        async execute(args, runtime) {
           const { tabId, windowId } = await resolveTabTarget(ctx, args);
           const snap = await takeSnapshot(tabId, {});
           if (!snap) return "页面没有可读内容。";
@@ -2430,7 +2473,7 @@ export function createAgentTools(ctx) {
           }
           out.executed = result?.ok !== false;
           out.result = result;
-          if (out.executed) {
+          if (out.executed && !runtime?.signal?.aborted) {
             try {
               await sleep(150);
               out.page = formatSnapshot(await takeSnapshot(tabId, { limit: 60, textLimit: 1500 }));
@@ -2439,6 +2482,138 @@ export function createAgentTools(ctx) {
             }
           }
           return toToolText(out);
+        },
+      },
+      {
+        name: "jev_run_task",
+        description:
+          "【JEV 已启用·网页交互首选】由 JEV 驱动的页内多步快速执行循环（搜索、筛选、填表单、选自动补全/下拉选项、连续点击）。只要需要在当前页操作控件，第一轮直接调用本工具（操作当前页时省略 tabId，切勿把网址端口号当成 tabId；无需先调 list_controls / query_dom / snapshot_controls，也不要手动分步 click / fill / select_option）。传入完整目标 goal，把已知表单字段键值放进 inputs（零大模型开销自动填表）。会在不可逆按钮（提交订单/发布/删除）、密码框、未授权跨源跳转或低置信度时自动触发 safety_brake 停下回报，返回逐步记录和最终页面快照；触发 safety_brake 时必须先征求用户确认，不可改用其他点击工具绕过。",
+        parameters: obj(
+          {
+            tabId: tabIdProp(),
+            goal: { type: "string", description: "要在当前页完成的完整多步目标" },
+            inputs: {
+              type: "object",
+              additionalProperties: true,
+              description: "可选：已知要填写到输入框的字段键值对，例如 { 出发城市: '上海', 目的城市: '东京' }，可零大模型开销自动填表",
+            },
+            maxSteps: { type: "integer", minimum: 1, maximum: 25, description: "最多连续执行的步数，默认 12" },
+            minConfidence: { type: "number", minimum: 0, maximum: 1, description: "操作置信度阈值，默认 0.6" },
+          },
+          ["goal"],
+        ),
+        async execute(args, runtime) {
+          const { tabId, windowId } = await resolveTabTarget(ctx, args);
+          const policy = typeof ctx.getEgressPolicy === "function" ? ctx.getEgressPolicy() : null;
+          const progressLines = [];
+          const minConfidence =
+            args?.minConfidence != null && args.minConfidence !== "" && Number.isFinite(Number(args.minConfidence))
+              ? Math.min(1, Math.max(0, Number(args.minConfidence)))
+              : undefined;
+          const combined = combineAbortSignals(ctx.getAbortSignal?.(), runtime?.signal);
+          try {
+            const result = await runJevFastLoop({
+              goal: String(args?.goal || ""),
+              inputs: args?.inputs && typeof args.inputs === "object" ? args.inputs : {},
+              maxSteps: args?.maxSteps,
+              minConfidence,
+              jevConfig: ctx.settings?.jev,
+              settings: ctx.settings || {},
+              allowedOrigins: policy ? (url) => policy.isAllowed(url) : null,
+              takeSnapshot: (opts) => takeSnapshot(tabId, opts),
+              performAction: ({ item, option, action, value, submit }) =>
+                perform(
+                  tabId,
+                  windowId,
+                  item || null,
+                  action,
+                  action === "select" ? (option?.value ?? value) : value,
+                  submit,
+                  { record: false },
+                ),
+              fallbackCdpAction: async ({ item, action, value }) => {
+                if (!cdpEnabled) return { ok: false, error: "CDP 未启用" };
+                if (!item || item.index == null) return { ok: false, error: "缺少目标控件编号" };
+                try {
+                  const cdpTool =
+                    action === "click"
+                      ? cdpToolsByName.trusted_click
+                      : action === "fill"
+                        ? cdpToolsByName.trusted_type
+                        : null;
+                  if (!cdpTool) return { ok: false, error: `不支持的 CDP 回退动作：${action}` };
+                  const payload =
+                    action === "click"
+                      ? { tabId, index: item.index }
+                      : { tabId, index: item.index, value: String(value ?? ""), clear: true };
+                  const raw = await cdpTool.execute(payload);
+                  if (typeof raw === "string") {
+                    try {
+                      const parsed = JSON.parse(raw);
+                      if (parsed && typeof parsed === "object") return parsed;
+                    } catch {
+                      return { ok: false, error: raw };
+                    }
+                  } else if (raw && typeof raw === "object") {
+                    return raw;
+                  }
+                  return { ok: false, error: "CDP 回退未返回有效结果" };
+                } catch (err) {
+                  return { ok: false, error: err?.message || String(err) };
+                }
+              },
+              resolveTextValue:
+                typeof ctx.completeTextMini === "function"
+                  ? async ({ goal: taskGoal, item, snap, signal: resolveSignal }) => {
+                      const prompt = [
+                        `Goal: ${taskGoal || ""}`,
+                        `Field label: ${item?.label || ""}`,
+                        `Field role: ${item?.role || ""}`,
+                        `Page title: ${snap?.title || ""}`,
+                        `Page URL: ${snap?.url || ""}`,
+                      ].join("\n");
+                      const text = await ctx.completeTextMini({ prompt, signal: resolveSignal });
+                      return typeof text === "string" ? text.trim() : "";
+                    }
+                  : null,
+              waitForSettle: async ({ signal: settleSignal } = {}) => {
+                if (settleSignal?.aborted) throw new DOMException("Aborted", "AbortError");
+                const deadline = Date.now() + 3500;
+                while (Date.now() < deadline) {
+                  if (settleSignal?.aborted) throw new DOMException("Aborted", "AbortError");
+                  let tab = null;
+                  try {
+                    if (typeof globalThis.chrome?.tabs?.get === "function") {
+                      tab = await globalThis.chrome.tabs.get(tabId);
+                    }
+                  } catch {
+                    break;
+                  }
+                  if (settleSignal?.aborted) throw new DOMException("Aborted", "AbortError");
+                  if (tab?.status !== "loading") break;
+                  const remaining = deadline - Date.now();
+                  if (remaining <= 0) break;
+                  await abortableSleep(Math.min(100, remaining), settleSignal);
+                }
+                await abortableSleep(120, settleSignal);
+              },
+              noteAction: (entry) => noteAction(tabId, entry),
+              onProgress: (ev) => {
+                const line = ev?.summaryLine || `[${ev?.step}/${ev?.maxSteps}] ${ev?.operation || ""}`.trim();
+                progressLines.push(line);
+                if (progressLines.length > 20) progressLines.splice(0, progressLines.length - 20);
+                ctx.onToolProgress?.({
+                  toolName: "jev_run_task",
+                  progressLabel: `第 ${ev.step}/${ev.maxSteps} 步`,
+                  preview: progressLines.join("\n"),
+                });
+              },
+              signal: combined.signal,
+            });
+            return toToolText(result);
+          } finally {
+            combined.cleanup();
+          }
         },
       },
     ];
@@ -2476,6 +2651,7 @@ export const TOOL_DOMAINS = {
     "snapshot_controls",
     "act_element",
     "jev_next_action",
+    "jev_run_task",
     "trusted_click",
     "set_checks",
     "hover",
@@ -2719,11 +2895,24 @@ export function resolveActiveTools({
   }
 
   // DOM 页面交互意图
-  if (
-    /点击|填写|输入|按键|滚动|选择|登录|提交|按钮|控件|下拉|粘贴|复制|剪贴|悬停|拖|上传|对话框|弹窗|右键|双击|快捷键|组合键|整页|长图|click|fill|submit|input|button|scroll|paste|copy|clipboard|hover|drag|upload|dialog|shortcut|风控|验证码|拼图|playground/i.test(
-      text,
-    )
-  ) {
+  const domExplicitRe =
+    /点击|填写|输入|按键|滚动|选择|登录|提交|按钮|控件|下拉|粘贴|复制|剪贴|悬停|拖|上传|对话框|弹窗|右键|双击|快捷键|组合键|整页|长图|click|fill|submit|input|button|scroll|paste|copy|clipboard|hover|drag|upload|dialog|shortcut|风控|验证码|拼图|playground|筛选|填表|查机票|订机票|预订|操作网页|帮我点|帮我填|自动填|filter|booking/i;
+  const domSearchCueRe = /帮我搜索|帮我搜|搜索|搜一下|查一下|找一下|\bsearch\b/gi;
+  const offPageTargetAfterRe =
+    /^\s*(?:一下|下)?\s*(?:我的|我)?\s*(?:(?:最近|之前|以前|上次|刚刚|刚才)(?:的)?\s*)?(?:浏览(?:器)?(?:历史|记录)|访问(?:历史|记录|过的网页)?|历史(?:记录)?|书签|收藏夹?|标签页|标签(?!\s*按钮)|下载(?:记录|列表|历史)|下载(?=$|[\s，。！？,.!?])|之前访问|以前打开|上次那个网页|看过(?:的)?(?:网页|页面)|打开(?:的)?(?:网页|页面)|访问过(?:的)?(?:网页|页面))|^\s*(?:for\s+|in\s+|through\s+|the\s+|my\s+|recent\s+|past\s+|browser\s+|browsing\s+|web\s+|visited\s+|saved\s+|open\s+)*(?:history|bookmarks?|tabs?|downloads?|visited)\b/i;
+  const offPageContextBeforeRe =
+    /(?:在|从|翻)\s*(?:我的|我|最近)?\s*(?:浏览(?:器)?(?:历史|记录)|访问(?:历史|记录)|历史(?:记录)?|书签|收藏夹?|标签(?:页)?|下载(?:记录|列表|历史)?)\s*(?:里|中)?\s*(?:帮我)?$/i;
+  let hasPageSearchIntent = false;
+  for (const match of text.matchAll(domSearchCueRe)) {
+    const start = match.index ?? 0;
+    const before = text.slice(0, start);
+    const after = text.slice(start + match[0].length);
+    if (!offPageContextBeforeRe.test(before) && !offPageTargetAfterRe.test(after)) {
+      hasPageSearchIntent = true;
+      break;
+    }
+  }
+  if (domExplicitRe.test(text) || hasPageSearchIntent) {
     activeDomains.add("dom_interact");
   }
 

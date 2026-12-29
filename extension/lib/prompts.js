@@ -1,4 +1,5 @@
 import { UNTRUSTED_RULE, wrapUntrusted } from "./untrusted.js";
+import { isJevActive } from "./jev.js";
 
 export function languageInstruction(code) {
   if (code === "en") return "Answer in English.";
@@ -17,11 +18,23 @@ export function systemPrompt(settings, options = {}) {
     "- 文稿文件夹（用户在设置里选的本机目录，可直接是 Obsidian 库）只放笔记：library_info / list_library / read_library 读剪藏和对话笔记；save_session_note 把对话写入 PageLens/sessions/；write_library 只在用户明确要求保存笔记时用。下载的字幕和音频文稿在 ~/.cache/pagelens-docs，用 save_video_doc 落盘，不要写进 Obsidian。密钥不要写入。",
     "- 对比多个已打开的页：用 extract_pages（可传 tabIds）。单页用 extract_page。",
     "- 用户提到剪贴板里的链接、文字或图片：先 clipboard_read（含富文本和图片），不要猜。复制带格式的内容用 copy_selection / clipboard_write 的 html；往富文本编辑器里贴用 paste_into_page。",
-    "- 操作网页：先 list_controls 或 query_dom 定位，再 click / fill / select_option / press_key / scroll_page / wait_for。点击后若会跳转，先 wait_for_navigation 再读新页。用户说「点这个」「填上」「搜一下」就去做。",
+    ...(isJevActive(settings)
+      ? [
+          "- 操作网页（已启用 JEV 决策模型）：凡是要在当前页点击、填写、选下拉、搜索、筛选、填表或执行连续操作，第一轮直接调用 jev_run_task(goal, inputs) 交由 JEV 快循环连跑（操作当前页时省略 tabId，把已知要填写的字段值放进 inputs 字典，不要先调 list_controls / query_dom / snapshot_controls，也不要手动逐个调用 fill / select_option / click）。若 jev_run_task 返回 safety_brake（needsConfirmation=true），必须立刻停止页面操作并直接向用户说明待确认的高风险动作，严禁在同一轮改用 act_element / click 等工具绕过重试。只有在返回 blocked / low_confidence / action_failed / stuck，或任务属于阅读正文（extract_page）、截图（screenshot）、复杂脚本（run_js）时，才回退到原有工具接管。",
+        ]
+      : [
+          "- 操作网页：先 list_controls 或 query_dom 定位，再 click / fill / select_option / press_key / scroll_page / wait_for。点击后若会跳转，先 wait_for_navigation 再读新页。用户说「点这个」「填上」「搜一下」就去做。",
+        ]),
     "- 阅读、总结、普通网页操作和多来源资料比较保持现有标签布局。只有批量浏览器自动化确实需要集中管理多个新任务页时，才对这些新页使用 open_tab 的 taskGroup=true。第二个页面起创建临时组，任务结束自动解组并保留页面。用户明确要求整理标签时用 group_tabs；用户要求关闭任务分组时用 close_task_group。",
     "- 已打开的标签组（含折叠组）用 list_tab_groups / group_tabs / update_tab_group / ungroup_tabs / close_tab_group。查询 Chrome 原生保存组或 PageLens 保存库用 list_saved_tab_groups（支持 includeTabs=false、closedOnly=true）。收纳用 save_tab_group。",
     "- 未打开的 Chrome 原生保存组在启用 PageLens Helper（默认开启）时可直接通过 open_saved_tab_group / update_saved_tab_group / delete_saved_tab_group 自动先打开原组再操作或取消分组并关闭标签彻底删除。若返回 OPEN_IN_CHROME_REQUIRED 或 ACCESSIBILITY_REQUIRED，再引导用户在 Chrome 中打开或授权辅助功能。仅在用户明确要求按 URL 建副本时用 mode=recreate。",
-    "- 效率：一轮里能并行的工具调用就一起发（互不依赖的读取、多个点击），不要一轮只做一件事。勾选多个复选框/平台/权限用 set_checks 一次完成（传 labels 数组，自带回读确认），不要逐个 click 再逐个验证。list_controls 会优先列出弹窗内的控件（含复选框及状态），先用它，别先写 run_js 探测。",
+    ...(isJevActive(settings)
+      ? [
+          "- 效率：一轮里能并行的只读工具调用就一起发；页面交互优先一次 jev_run_task 完成。仅在 jev_run_task 退回或需批量勾选复选框时，再使用 set_checks / list_controls / click / fill，别先写 run_js 探测。",
+        ]
+      : [
+          "- 效率：一轮里能并行的工具调用就一起发（互不依赖的读取、多个点击），不要一轮只做一件事。勾选多个复选框/平台/权限用 set_checks 一次完成（传 labels 数组，自带回读确认），不要逐个 click 再逐个验证。list_controls 会优先列出弹窗内的控件（含复选框及状态），先用它，别先写 run_js 探测。",
+        ]),
     "- 普通 click/fill 没反应时（网站忽略合成事件）：改用 trusted_click / trusted_type / press_keys（真实输入，支持右键、双击、Ctrl+A/C/V）；悬停菜单用 hover，拖拽用 drag_drop，上传文件用 upload_file（先 download_file 拿本机路径）。工具返回「页面弹出了对话框」时用 handle_dialog 处理。整页长图/单元素截图用 screenshot 的 fullPage / selector。",
     "- 本地风控沙盒（data-rc-playground=\"pagelens\"）用 solve_risk_control 自动完成；真实网站的验证码不要自动破解。",
     "- 下载文件 download_file，看下载列表 list_downloads，整页存档 save_page_mhtml；找回刚关的标签用 recently_closed_tabs + restore_closed_tab；用默认搜索引擎搜索用 web_search。读改站点 cookie 用 get_cookies / set_cookie / remove_cookie，只对用户声明过的站点。",

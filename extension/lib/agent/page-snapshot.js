@@ -213,6 +213,9 @@ export async function actOnRef(kind, spec) {
   const cache = window.__pagelensSnap;
   const stale = (why) => ({ ok: false, stale: true, error: `${why}，请重新 snapshot_controls 后再操作` });
 
+  if (o.expectedOrigin && location.origin !== o.expectedOrigin) {
+    return stale(`目标来源已变化（当前 ${location.origin}，期望 ${o.expectedOrigin}）`);
+  }
   if (o.expectedGeneration != null && Number(o.expectedGeneration) !== Number(cache?.generation)) {
     return stale(`快照代次不匹配（当前 ${cache?.generation ?? "无"}，期望 ${o.expectedGeneration}）`);
   }
@@ -292,15 +295,64 @@ export async function actOnRef(kind, spec) {
   };
 
   if (kind === "click") {
+    const stateOf = (node) => [
+      node.isConnected,
+      node.checked,
+      node.value,
+      node.open,
+      node.getAttribute?.("aria-checked"),
+      node.getAttribute?.("aria-selected"),
+      node.getAttribute?.("aria-expanded"),
+      node.getAttribute?.("aria-pressed"),
+    ];
     el.focus?.();
-    const init = { bubbles: true, cancelable: true, clientX: cx, clientY: cy, view: window };
-    for (const type of ["pointerdown", "mousedown", "pointerup", "mouseup"]) {
-      const Ctor = type.startsWith("pointer") && typeof PointerEvent === "function" ? PointerEvent : MouseEvent;
-      el.dispatchEvent(new Ctor(type, init));
+    const beforeUrl = location.href;
+    const beforeScrollX = window.scrollX;
+    const beforeScrollY = window.scrollY;
+    const beforeActive = document.activeElement;
+    const beforeState = stateOf(el);
+    let observed = false;
+    const markObserved = () => { observed = true; };
+    const eventNames = ["submit", "hashchange", "popstate", "beforeunload", "change", "input"];
+    for (const name of eventNames) window.addEventListener?.(name, markObserved, true);
+    const observers = [];
+    if (typeof MutationObserver === "function") {
+      const watchRoots = new Set();
+      if (document.documentElement) watchRoots.add(document.documentElement);
+      else if (document.body) watchRoots.add(document.body);
+      const rootNode = el.getRootNode?.();
+      if (rootNode && rootNode !== document && rootNode.nodeType === 11) watchRoots.add(rootNode);
+      for (const root of watchRoots) {
+        const observer = new MutationObserver(markObserved);
+        observer.observe(root, { childList: true, subtree: true, attributes: true, characterData: true });
+        observers.push(observer);
+      }
     }
-    el.click();
-    await settle(false);
-    return { ok: true, action: "click", match: describe(el), url: location.href };
+    try {
+      const init = { bubbles: true, cancelable: true, clientX: cx, clientY: cy, view: window };
+      for (const type of ["pointerdown", "mousedown", "pointerup", "mouseup"]) {
+        const Ctor = type.startsWith("pointer") && typeof PointerEvent === "function" ? PointerEvent : MouseEvent;
+        el.dispatchEvent(new Ctor(type, init));
+      }
+      el.click();
+      await settle(false);
+      for (const observer of observers) {
+        if (observer.takeRecords().length > 0) observed = true;
+      }
+    } finally {
+      for (const observer of observers) observer.disconnect();
+      for (const name of eventNames) window.removeEventListener?.(name, markObserved, true);
+    }
+    const afterState = stateOf(el);
+    const stateChanged = beforeState.some((v, i) => v !== afterState[i]);
+    const effectObserved =
+      observed ||
+      location.href !== beforeUrl ||
+      window.scrollX !== beforeScrollX ||
+      window.scrollY !== beforeScrollY ||
+      document.activeElement !== beforeActive ||
+      stateChanged;
+    return { ok: true, action: "click", match: describe(el), url: location.href, effectObserved };
   }
 
   const richText = (node) => {

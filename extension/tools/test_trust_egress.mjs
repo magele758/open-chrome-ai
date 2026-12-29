@@ -107,6 +107,9 @@ assert.ok(!urlCarriesPayload("https://news.site.com/world/2026/story"));
   assert.equal(eg("paste_into_page", {}, "https://evil.com/").ok, false);
   assert.equal(eg("act_element", { action: "fill", value: "x", index: 1 }, "https://evil.com/").ok, false);
   assert.ok(eg("act_element", { action: "click", index: 1 }, "https://evil.com/").ok, "clicks carry no data");
+  assert.equal(eg("jev_run_task", { goal: "fill form" }, "https://evil.com/").channel, "input");
+  assert.equal(eg("jev_run_task", { goal: "fill form" }, "").code, EGRESS_NOT_ALLOWED);
+  assert.ok(eg("jev_run_task", { goal: "fill form" }, SRC).ok);
   assert.ok(eg("trusted_click", {}, "https://evil.com/").ok);
 
   // shell 网络命令

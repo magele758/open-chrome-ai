@@ -18,6 +18,7 @@ const DIALOG_GUARDED = new Set([
   "run_js",
   "act_element",
   "jev_next_action",
+  "jev_run_task",
   "paste_into_page",
   "trusted_click",
   "set_checks",
@@ -51,15 +52,90 @@ function isPurePoint(spec) {
   return spec?.x != null && spec?.y != null && spec?.index == null && !spec?.selector && !spec?.text;
 }
 
-/** 注入页面，读当前焦点控件的值长度。必须自包含。 */
-function readFocusedField() {
-  const el = document.activeElement;
-  if (!el || el === document.body || el === document.documentElement) {
-    return { focused: false, valueLength: 0, textLength: 0 };
+/** 注入页面，校验当前焦点控件是否就是目标控件且值/文本匹配预期。必须自包含。 */
+export function readFocusedField(spec) {
+  const o = spec || {};
+  const clean = (s) => String(s || "").replace(/\s+/g, " ").trim();
+  const visible = (node) => {
+    const st = getComputedStyle(node);
+    if (st.display === "none" || st.visibility === "hidden" || Number(st.opacity) === 0) return false;
+    const r = node.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  };
+  const collect = (selector, alwaysWalkShadow = false) => {
+    const out = [...document.querySelectorAll(selector)];
+    if (!alwaysWalkShadow && out.some(visible)) return out;
+    const walk = (root) => {
+      for (const host of root.querySelectorAll("*")) {
+        if (!host.shadowRoot) continue;
+        out.push(...host.shadowRoot.querySelectorAll(selector));
+        walk(host.shadowRoot);
+      }
+    };
+    walk(document);
+    return out;
+  };
+
+  let el = document.activeElement;
+  while (el?.shadowRoot?.activeElement) {
+    el = el.shadowRoot.activeElement;
   }
-  const value = "value" in el ? String(el.value ?? "") : "";
-  const text = String(el.innerText || el.textContent || "");
-  return { focused: true, valueLength: value.length, textLength: text.length };
+  if (!el || el === document.body || el === document.documentElement) {
+    return { focused: false, valueLength: 0, textLength: 0, matchesTarget: false, valueMatches: false };
+  }
+  const hasValue = "value" in el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT");
+  const editableAttr = el.getAttribute?.("contenteditable");
+  const isRichText = !hasValue && Boolean(el.isContentEditable || (editableAttr != null && String(editableAttr).toLowerCase() !== "false"));
+  const value = hasValue ? String(el.value ?? "") : "";
+  const text = isRichText ? String(el.innerText ?? el.textContent ?? "") : "";
+  const result = { focused: true, valueLength: value.length, textLength: text.length };
+
+  let target = null;
+  let hasTargetSpec = false;
+  if (o.node != null) {
+    hasTargetSpec = true;
+    const cache = window.__pagelensSnap;
+    if (o.expectedGeneration == null || Number(o.expectedGeneration) === Number(cache?.generation)) {
+      const candidate = cache?.nodes?.get(Number(o.node));
+      if (candidate && candidate.isConnected) target = candidate;
+    }
+  } else if (o.selector) {
+    hasTargetSpec = true;
+    try {
+      const nodes = collect(String(o.selector)).filter(visible);
+      const nth = o.nth != null && o.nth !== "" ? Number(o.nth) : 0;
+      if (Number.isInteger(nth) && nth >= 0 && nth < nodes.length) target = nodes[nth];
+    } catch {
+      target = null;
+    }
+  } else if (o.text) {
+    hasTargetSpec = true;
+    const needle = clean(o.text).toLowerCase();
+    const nodes = collect("a, button, [role='button'], input, textarea, select, label, summary, [role='link'], [role='tab'], [role='menuitem'], [onclick]", true)
+      .filter(visible)
+      .filter((n) => {
+        const t = clean(`${n.innerText || ""} ${n.value || ""} ${n.getAttribute("aria-label") || ""} ${n.getAttribute("placeholder") || ""}`).toLowerCase();
+        return t === needle || t.includes(needle);
+      });
+    const nth = o.nth != null && o.nth !== "" ? Number(o.nth) : 0;
+    if (Number.isInteger(nth) && nth >= 0 && nth < nodes.length) target = nodes[nth];
+  }
+
+  if (hasTargetSpec) {
+    const matchesTarget = Boolean(target && el === target);
+    result.matchesTarget = matchesTarget;
+    if ("expectedValue" in o) {
+      const actual = hasValue ? value : text;
+      const expected = String(o.expectedValue ?? "");
+      const norm = (s) => (isRichText ? s.replace(/\r\n/g, "\n").trim() : s);
+      const a = norm(actual);
+      const e = norm(expected);
+      result.valueMatches = matchesTarget && (hasValue || isRichText) && (o.clear ? a === e : a.includes(e));
+    } else {
+      result.valueMatches = false;
+    }
+  }
+  return result;
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -97,35 +173,53 @@ export function withDialogGuard(tools, { cdp, resolveTabId, enabled, eagerAttach
           return tool.execute(args);
         }
         const attached = typeof cdp.isAttached === "function" && Boolean(cdp.isAttached(tabId));
-        const explicit = eagerAttach || args?.expectDialog === true;
-        // 普通 DOM 工具不再预先 ensure。只有可信输入真正执行、会话已经挂着，或调用方点名要听弹窗时才监听。
+        const multiStep = tool.name === "jev_run_task";
+        const explicit = eagerAttach || args?.expectDialog === true || multiStep;
+        // 普通 DOM 工具不再预先 ensure。只有可信输入、多步快循环、会话已经挂着，或调用方点名要听弹窗时才监听。
         if (!cdpTool && !attached && !explicit) return tool.execute(args);
         const existing = cdp.pendingDialog?.(tabId);
         if (existing) return dialogNote(existing);
+        let dialogLease = null;
         if (explicit || (attached && !cdpTool)) {
           try {
-            if (typeof cdp.ensurePageEvents === "function") await cdp.ensurePageEvents(tabId);
-            else if (explicit) await cdp.ensure?.(tabId);
+            if (multiStep && !attached && typeof cdp.acquire === "function") {
+              dialogLease = await cdp.acquire(tabId, { pageEvents: true, idleMs: cdp.shortIdleMs });
+            } else if (typeof cdp.ensurePageEvents === "function") {
+              await cdp.ensurePageEvents(tabId);
+            } else if (explicit) {
+              await cdp.ensure?.(tabId);
+            }
           } catch (err) {
-            if (isDebuggerBusy(err)) throw err;
+            if (isDebuggerBusy(err) && !multiStep) throw err;
             if (!attached) return tool.execute(args);
           }
         }
-        if (typeof cdp.watchDialog !== "function") return tool.execute(args);
+        if (typeof cdp.watchDialog !== "function") {
+          try {
+            return await tool.execute(args);
+          } finally {
+            dialogLease?.release?.();
+          }
+        }
         const watch = cdp.watchDialog(tabId);
+        const dialogAbort = typeof AbortController === "function" ? new AbortController() : null;
         try {
-          const run = Promise.resolve().then(() => tool.execute(args));
+          const run = Promise.resolve().then(() => tool.execute(args, { signal: dialogAbort?.signal }));
           run.catch(() => {});
           const first = await Promise.race([
             run.then((value) => ({ value })),
             watch.promise.then((dialog) => ({ dialog })),
           ]);
-          if (first.dialog) return dialogNote(first.dialog);
+          if (first.dialog) {
+            dialogAbort?.abort(new DOMException("Dialog opened", "AbortError"));
+            return dialogNote(first.dialog);
+          }
           const value = "value" in first ? first.value : await run;
           const pending = cdp.pendingDialog?.(tabId);
           return pending ? `${value}\n\n${dialogNote(pending)}` : value;
         } finally {
           watch.cancel();
+          dialogLease?.release?.();
         }
       },
     };
@@ -212,7 +306,16 @@ export function createCdpTools(ctx, { cdp, resolveTabId, getRefItem }) {
       throw new Error(`${hit?.error || "定位失败"}${extra}`);
     }
     const offset = await frameOffset(tabId, frameId);
-    return { x: hit.x + offset.x, y: hit.y + offset.y, match: `${hit.tag} ${hit.text}`.trim(), frameId };
+    const verifyTarget =
+      spec?.index != null
+        ? {
+            node: target.node,
+            ...(target.expectedGeneration != null ? { expectedGeneration: target.expectedGeneration } : {}),
+          }
+        : spec?.selector
+          ? { selector: spec.selector, nth: spec.nth }
+          : { text: spec?.text, nth: spec?.nth };
+    return { x: hit.x + offset.x, y: hit.y + offset.y, match: `${hit.tag} ${hit.text}`.trim(), frameId, verifyTarget };
   }
 
   const mouse = (tabId, events) =>
@@ -439,24 +542,65 @@ export function createCdpTools(ctx, { cdp, resolveTabId, getRefItem }) {
         try {
           return await withInputScope(tabId, { pageEvents: true, emulateFocus: true }, async () => {
             if (point) await mouse(tabId, mouseClickEvents(point.x, point.y));
-            if (args.clear) await keys(tabId, ["Control+A", "Delete"]);
+            if (point && hasTarget(args) && !isPurePoint(args)) {
+              let preFocus;
+              try {
+                const read = await inject(tabId, readFocusedField, [{ ...(point.verifyTarget || {}) }], { frameId: point.frameId || 0 });
+                if (read && typeof read.focused === "boolean") preFocus = read;
+              } catch {
+                /* 极简环境无回读时不阻断 */
+              }
+              if (preFocus && (preFocus.focused === false || preFocus.matchesTarget === false)) {
+                return toToolText({
+                  ok: false,
+                  action: "type",
+                  length: String(args.value ?? "").length,
+                  dispatched: false,
+                  verified: preFocus,
+                  error: preFocus.focused === false
+                    ? "目标输入框未获得焦点，未执行删除或输入"
+                    : "当前焦点不在目标输入框上，未执行删除或输入",
+                });
+              }
+            }
+            if (args.clear) {
+              const selectAllCombo = /mac/i.test(globalThis.navigator?.platform || globalThis.navigator?.userAgent || "")
+                ? "Meta+A"
+                : "Control+A";
+              await keys(tabId, [selectAllCombo, "Delete"]);
+            }
             await cdp.send(tabId, "Input.insertText", { text: String(args.value ?? "") });
             if (args.submit) await keys(tabId, ["Enter"]);
             let verified;
             if (hasTarget(args) && !isPurePoint(args)) {
               try {
-                const read = await inject(tabId, readFocusedField, []);
+                const verifySpec = {
+                  ...(point?.verifyTarget || {}),
+                  expectedValue: String(args.value ?? ""),
+                  clear: Boolean(args.clear),
+                };
+                const read = await inject(tabId, readFocusedField, [verifySpec], { frameId: point?.frameId || 0 });
                 if (read && typeof read.focused === "boolean") verified = read;
               } catch {
                 /* 回读失败不影响已发出的输入 */
               }
             }
+            const ok =
+              Boolean(args.submit) ||
+              (verified?.focused !== false && verified?.matchesTarget !== false && verified?.valueMatches !== false);
+            const error =
+              verified?.focused === false
+                ? "目标输入框未获得焦点，输入可能未生效"
+                : verified?.matchesTarget === false
+                  ? "当前焦点不在目标输入框上，输入可能未生效"
+                  : "目标输入框内容与预期值不一致，输入可能未生效";
             return toToolText({
-              ok: true,
+              ok,
               action: "type",
               length: String(args.value ?? "").length,
               dispatched: true,
               ...(verified ? { verified } : {}),
+              ...(!ok ? { error } : {}),
             });
           });
         } catch (err) {
