@@ -12,7 +12,7 @@ import { LOOP_ENGINE_ID } from "../lib/agent/loop-kernel.js";
 import { IRREVERSIBLE_ITEMS, normalizeIrreversibleActions } from "../lib/agent/trust/irreversible.js";
 import { testTranscriptions } from "../lib/asr.js";
 import { testConnection } from "../lib/openai.js";
-import { isAsrReady, isModelReady, isTtsReady, presetsFor } from "../lib/storage.js";
+import { isAsrReady, isModelReady, isTtsReady, normalizeDuplexSettings, presetsFor } from "../lib/storage.js";
 import { beginTabCapture, discardCapture, recordFromCapture } from "../lib/tab-audio.js";
 import {
   DEFAULT_TTS_V1_MODEL,
@@ -76,6 +76,12 @@ function renderSettingsForm() {
     $("research-window-cleanup").value = state.settings.researchWindowCleanup === "keep" ? "keep" : "auto";
     $("research-window-cleanup").disabled = state.settings.researchWindowEnabled === false;
   }
+  const duplex = normalizeDuplexSettings(state.settings.duplex);
+  if ($("duplex-enabled")) $("duplex-enabled").checked = duplex.enabled;
+  if ($("duplex-fast-thinking")) $("duplex-fast-thinking").checked = duplex.fastVisualThinking;
+  if ($("duplex-post-reflect")) $("duplex-post-reflect").checked = duplex.postReflect;
+  if ($("duplex-watchdog")) $("duplex-watchdog").value = duplex.watchdogMode;
+  if ($("duplex-tighten-taint")) $("duplex-tighten-taint").checked = duplex.tightenTaintHighCapsule;
   renderIrreversibleList();
   if ($("loop-engine-label")) $("loop-engine-label").textContent = LOOP_ENGINE_ID;
   if ($("skills-enabled")) $("skills-enabled").checked = skillsOn();
@@ -348,6 +354,23 @@ function bindSettingFields() {
     researchCleanup.addEventListener("change", () => {
       state.settings.researchWindowCleanup = researchCleanup.value === "keep" ? "keep" : "auto";
     });
+  }
+  const writeDuplexFromForm = () => {
+    const current = normalizeDuplexSettings(state.settings.duplex);
+    state.settings.duplex = normalizeDuplexSettings({
+      ...current,
+      enabled: $("duplex-enabled") ? $("duplex-enabled").checked : current.enabled,
+      fastVisualThinking: $("duplex-fast-thinking") ? $("duplex-fast-thinking").checked : current.fastVisualThinking,
+      postReflect: $("duplex-post-reflect") ? $("duplex-post-reflect").checked : current.postReflect,
+      watchdogMode: $("duplex-watchdog") ? $("duplex-watchdog").value : current.watchdogMode,
+      tightenTaintHighCapsule: $("duplex-tighten-taint") ? $("duplex-tighten-taint").checked : current.tightenTaintHighCapsule,
+    });
+  };
+  for (const id of ["duplex-enabled", "duplex-fast-thinking", "duplex-post-reflect", "duplex-watchdog", "duplex-tighten-taint"]) {
+    const el = $(id);
+    if (!el || el.dataset.settingBound) continue;
+    el.dataset.settingBound = "true";
+    el.addEventListener("change", writeDuplexFromForm);
   }
 }
 

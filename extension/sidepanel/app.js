@@ -134,6 +134,7 @@ import { ACTIVITY_KEY, clearActivity, readActivity } from "../lib/agent/inbox-ac
 import { isResumableRun } from "../lib/agent/context.js";
 import { DELEGATE_STORAGE_KEY } from "../lib/agent/delegate.js";
 import { APPROVAL_STORAGE_KEY } from "../lib/agent/trust/approval-queue.js";
+import { markVisualGuideCleared } from "../lib/agent/visual-guide.js";
 import { cleanExpiredMediaArchives } from "../lib/audio-composer.js";
 import { runStorageMigrationOnce } from "../lib/storage-maintenance.js";
 import { injectVideo } from "../lib/chrome.js";
@@ -167,6 +168,7 @@ import {
   isModelReady,
   loadSettings,
   modifySettings,
+  normalizeDuplexSettings,
   normalizeSettings,
   resolveModel,
 } from "../lib/storage.js";
@@ -1033,6 +1035,15 @@ function wire() {
         if ($("langfuse-sk")) state.settings.langfuse.secretKey = $("langfuse-sk").value.trim();
         if ($("langfuse-env")) state.settings.langfuse.environment = $("langfuse-env").value.trim();
       }
+      const prevDuplex = normalizeDuplexSettings(state.settings.duplex);
+      const duplexUi = {
+        enabled: $("duplex-enabled") ? $("duplex-enabled").checked : prevDuplex.enabled,
+        fastVisualThinking: $("duplex-fast-thinking") ? $("duplex-fast-thinking").checked : prevDuplex.fastVisualThinking,
+        postReflect: $("duplex-post-reflect") ? $("duplex-post-reflect").checked : prevDuplex.postReflect,
+        watchdogMode: $("duplex-watchdog") ? $("duplex-watchdog").value : prevDuplex.watchdogMode,
+        tightenTaintHighCapsule: $("duplex-tighten-taint") ? $("duplex-tighten-taint").checked : prevDuplex.tightenTaintHighCapsule,
+      };
+      state.settings.duplex = normalizeDuplexSettings({ ...prevDuplex, ...duplexUi });
       const pathErrors = await applyFolderPathsFromInputs();
       const form = {
         skillsEnabled: state.settings.skillsEnabled,
@@ -1054,6 +1065,7 @@ function wire() {
         researchWindowEnabled: state.settings.researchWindowEnabled,
         researchWindowCleanup: state.settings.researchWindowCleanup,
         irreversibleActions: state.settings.irreversibleActions,
+        duplex: duplexUi,
       };
       state.settings = await modifySettings((latest) => ({
         ...latest,
@@ -1083,6 +1095,7 @@ function wire() {
         researchWindowEnabled: form.researchWindowEnabled,
         researchWindowCleanup: form.researchWindowCleanup,
         irreversibleActions: form.irreversibleActions,
+        duplex: normalizeDuplexSettings({ ...normalizeDuplexSettings(latest.duplex), ...form.duplex }),
       }));
       applyUiFont(state.settings.uiFont);
       renderModelLine();
@@ -1284,6 +1297,7 @@ function wire() {
     if (windowId === state.windowId) refreshTab();
   });
   chrome.tabs?.onUpdated?.addListener((tabId, info, tab) => {
+    if (info?.url || info?.status === "loading") markVisualGuideCleared(tabId);
     if (state.surfaceMode === "tab") {
       if (tabId === state.pinnedTabId && (info?.status === "complete" || info?.title || info?.url)) refreshTab();
       return;
@@ -1293,6 +1307,7 @@ function wire() {
     }
   });
   chrome.tabs?.onRemoved?.addListener((tabId) => {
+    markVisualGuideCleared(tabId);
     if (tabId === state.pinnedTabId) clearPinnedTab().catch(() => {});
   });
   chrome.tabs?.onAttached?.addListener((tabId, attachInfo) => {
