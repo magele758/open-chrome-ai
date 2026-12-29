@@ -174,6 +174,10 @@ export function createFixtureHtml(pathname, { port = 80, seed = DEFAULT_SEED } =
         <button id="risk" style="position:absolute;left:58px;top:10px">Delete</button>
         <script>
           window.frameClicks = [];
+          window.frameReady = false;
+          document.getElementById("safe").onpointermove = (event) => {
+            if (event.isTrusted) window.frameReady = true;
+          };
           for (const button of document.querySelectorAll("button")) {
             button.onclick = (event) => frameClicks.push({ id: button.id, trusted: event.isTrusted });
           }
@@ -411,6 +415,15 @@ async function probeFrames(b) {
   const outer = (await allFrames()).find((frame) => frame.frameId === leaf.parentFrameId);
   const crossOrigin = new URL(outer.url).origin !== new URL(leaf.url).origin &&
     outer.parentFrameId === 0 && new URL(outer.url).origin !== b.origin;
+  // webNavigation can publish a cross-site child before its compositor surface
+  // receives input. Establish readiness with a trusted hover before either click.
+  await b.rawCapture(fixture.tabId);
+  let hoverX = 491;
+  await b.wait(async () => {
+    hoverX = hoverX === 491 ? 493 : 491;
+    await fixture.runJson("input_batch", { steps: [{ op: "hover", x: hoverX, y: 172 }] });
+    return b.script(fixture.tabId, () => window.frameReady, [], leaf.frameId);
+  }, "Nested fixture never received a trusted hover");
   const hit = (x) => fixture.runJson("input_batch", { steps: [{ op: "click", x, y: 172 }] });
   const safe = await hit(492);
   const risk = await hit(592);
