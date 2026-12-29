@@ -11,6 +11,7 @@ const READ_TOOLS = {
   memory: ["recall", "list_notes", "search_notes", "get_note"],
   settings: ["get_settings", "list_settings"],
   web: ["web_search"],
+  visual: ["recall_visual_history"],
 };
 
 const MUTATING_TOOLS = {
@@ -57,6 +58,8 @@ const ERROR_LIMIT = 3;
 const HISTORY_BROADENED_DAYS = 90;
 const MAX_STABLE_DEPTH = 32;
 const MAX_STABLE_NODES = 10000;
+const VOLATILE_TIMING_KEYS = new Set(["durationMs", "elapsedMs", "ms", "capturedAt"]);
+const VISUAL_EPOCH_PRODUCERS = new Set(["screenshot", "input_batch"]);
 
 function parseJson(value) {
   if (typeof value !== "string") return value;
@@ -258,7 +261,7 @@ export function canonicalToolSignature(name, rawArgs) {
 
 export function createToolRepeatLedger() {
   return {
-    epochs: { dom: 0, domAny: 0, domTabs: new Map(), tabs: 0, history: 0, bookmarks: 0, fs: 0, artifacts: 0, memory: 0, settings: 0, web: 0 },
+    epochs: { dom: 0, domAny: 0, domTabs: new Map(), tabs: 0, history: 0, bookmarks: 0, fs: 0, artifacts: 0, memory: 0, settings: 0, web: 0, visual: 0 },
     completedByEpochSig: new Map(),
     historyOutcomes: [],
     actionHistory: [],
@@ -281,6 +284,7 @@ function epochOf(ledger, call) {
     return `${epochs.dom}:any=${epochs.domAny}`;
   }
   if (tool === "read_tool_page" || (tool === "search_tool_artifact" && args.handle && !args.list)) return "immutable";
+  if (domain === "visual") return epochs.visual ?? 0;
   return epochs[domain] ?? 0;
 }
 
@@ -293,6 +297,9 @@ export function noteArtifactArchived(ledger) {
 }
 
 function advanceEpochs(ledger, call) {
+  if (VISUAL_EPOCH_PRODUCERS.has(call.tool)) {
+    ledger.epochs.visual = (ledger.epochs.visual ?? 0) + 1;
+  }
   const webSearch = call.tool === "web_search";
   if (!call.isStatefulAction && !webSearch) return;
   const { epochs } = ledger;
@@ -354,11 +361,44 @@ export function parseHistoryOutcome(argsOrSpec, content) {
   };
 }
 
+function omitVolatileTiming(value, ancestors = new Set(), depth = 0, budget = { nodes: 0 }) {
+  if (value === null || typeof value !== "object") return value;
+  if (ancestors.has(value)) return null;
+  if (depth >= MAX_STABLE_DEPTH) return "[MaxDepth]";
+  budget.nodes += 1;
+  if (budget.nodes > MAX_STABLE_NODES) return "[MaxNodes]";
+  ancestors.add(value);
+  try {
+    if (Array.isArray(value)) {
+      return value.map((item) => omitVolatileTiming(item, ancestors, depth + 1, budget));
+    }
+    const entries = [];
+    for (const key of Object.keys(value)) {
+      if (VOLATILE_TIMING_KEYS.has(key)) continue;
+      let prop;
+      try {
+        prop = value[key];
+      } catch {
+        continue;
+      }
+      entries.push([key, omitVolatileTiming(prop, ancestors, depth + 1, budget)]);
+    }
+    return Object.fromEntries(entries);
+  } catch {
+    return null;
+  } finally {
+    ancestors.delete(value);
+  }
+}
+
 export function outcomeFingerprint(content) {
   const text = archivePreview(contentText(content)).trim();
   if (!text) return "";
   const parsed = parseJson(text);
-  const normalized = parsed === undefined ? compactSpace(text) : (safeJsonStringify(parsed) || compactSpace(text));
+  const payload = parsed !== undefined && parsed !== null && typeof parsed === "object"
+    ? omitVolatileTiming(parsed)
+    : parsed;
+  const normalized = parsed === undefined ? compactSpace(text) : (safeJsonStringify(payload) || compactSpace(text));
   let hash = 0x811c9dc5;
   for (let i = 0; i < normalized.length; i += 1) {
     hash = Math.imul(hash ^ normalized.charCodeAt(i), 0x01000193);

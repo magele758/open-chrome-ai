@@ -102,6 +102,41 @@ export function estimateTokens(text) {
   return Math.max(1, Math.round(cjkCount * 1.2 + nonCjkTokens));
 }
 
+export function estimateVisualPartTokens(part) {
+  if (part?.detail === "low") return 85;
+  const w = Number(part?.width) || 0;
+  const h = Number(part?.height) || 0;
+  if (w > 0 && h > 0) {
+    const scale = Math.min(1, 2048 / Math.max(w, h));
+    const sw = w * scale;
+    const sh = h * scale;
+    const shortScale = Math.min(1, 768 / Math.min(sw, sh));
+    const tiles = Math.ceil((sw * shortScale) / 512) * Math.ceil((sh * shortScale) / 512);
+    const tileEst = 85 + 170 * tiles;
+    const densityEst = Math.min(1800, Math.ceil((w * h) / 650));
+    return Math.max(512, Math.round((tileEst + densityEst) / 2));
+  }
+  return 1200;
+}
+
+function visualPartForEstimate(part) {
+  return {
+    detail: part?.detail ?? part?.image_url?.detail,
+    width: part?.width ?? part?.image_url?.width,
+    height: part?.height ?? part?.image_url?.height,
+  };
+}
+
+function usageFromProvider(u) {
+  if (!u) return null;
+  return {
+    promptTokens: u.prompt_tokens ?? u.input_tokens ?? 0,
+    completionTokens: u.completion_tokens ?? u.output_tokens ?? 0,
+    totalTokens: u.total_tokens ?? 0,
+    cachedTokens: Number(u?.prompt_tokens_details?.cached_tokens ?? u?.prompt_cache_hit_tokens ?? 0) || 0,
+  };
+}
+
 export function estimateMessagesTokens(messages) {
   if (!Array.isArray(messages) || !messages.length) return 0;
   let total = 2; // primer
@@ -112,7 +147,9 @@ export function estimateMessagesTokens(messages) {
     } else if (Array.isArray(m.content)) {
       for (const part of m.content) {
         if (part?.type === "text") total += estimateTokens(part.text);
-        else if (part?.type === "image_url") total += 256;
+        else if (part?.type === "image_url" || part?.type === "image") {
+          total += estimateVisualPartTokens(visualPartForEstimate(part));
+        }
       }
     }
     if (m.name) total += estimateTokens(m.name);
@@ -137,11 +174,7 @@ function parseSseTurn(line) {
     const choice = json.choices?.[0] || {};
     const content = normalizeContent(choice.delta?.content ?? choice.message?.content ?? choice.text ?? "");
     const reasoning = choiceReasoning(choice);
-    const usage = json.usage ? {
-      promptTokens: json.usage.prompt_tokens ?? json.usage.input_tokens ?? 0,
-      completionTokens: json.usage.completion_tokens ?? json.usage.output_tokens ?? 0,
-      totalTokens: json.usage.total_tokens ?? 0,
-    } : null;
+    const usage = usageFromProvider(json.usage);
     return {
       content: choice.message && !choice.delta ? withoutMirroredReasoning(content, reasoning) : content,
       reasoning,
@@ -425,6 +458,8 @@ export async function streamTurn(model, input, onTextDelta) {
     body.tools = input.tools;
     body.tool_choice = "auto";
   }
+  const promptCacheKey = String(input.promptCacheKey || "").trim();
+  if (promptCacheKey) body.prompt_cache_key = promptCacheKey;
 
   let response;
   for (;;) {
@@ -435,12 +470,15 @@ export async function streamTurn(model, input, onTextDelta) {
       body: JSON.stringify(body),
     });
     if (response.ok) break;
+    const status = response.status;
     const errText = await readError(response);
     if (body.max_tokens && /max_tokens/i.test(errText) && /max_completion_tokens/i.test(errText)) {
       body.max_completion_tokens = body.max_tokens;
       delete body.max_tokens;
     } else if (body.stream_options && /stream_options|extra_forbidden|unrecognized_field/i.test(errText)) {
       delete body.stream_options;
+    } else if (body.prompt_cache_key && (status === 400 || status === 422)) {
+      delete body.prompt_cache_key;
     } else {
       debugLog("model.error", { errorMessage: errText });
       throw new Error(errText);
@@ -452,7 +490,7 @@ export async function streamTurn(model, input, onTextDelta) {
   const toolBucket = [];
   let finishReason = "";
   let sawDone = false;
-  let turnUsage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
+  let turnUsage = { promptTokens: 0, completionTokens: 0, totalTokens: 0, cachedTokens: 0 };
   const onReasoning = input?.onReasoningDelta;
 
   const consumeEvent = (ev) => {
@@ -478,6 +516,7 @@ export async function streamTurn(model, input, onTextDelta) {
       if (ev.usage.promptTokens) turnUsage.promptTokens = ev.usage.promptTokens;
       if (ev.usage.completionTokens) turnUsage.completionTokens = ev.usage.completionTokens;
       if (ev.usage.totalTokens) turnUsage.totalTokens = ev.usage.totalTokens;
+      turnUsage.cachedTokens = ev.usage.cachedTokens;
     }
     return false;
   };
@@ -519,15 +558,12 @@ export async function streamTurn(model, input, onTextDelta) {
       arguments: c.function?.arguments || "{}",
     }));
     if (calls.length) input.onToolCallOutput?.(estimateToolCallTokens(calls));
-    const usage = json.usage ? {
-      promptTokens: json.usage.prompt_tokens ?? json.usage.input_tokens ?? 0,
-      completionTokens: json.usage.completion_tokens ?? json.usage.output_tokens ?? 0,
-      totalTokens: json.usage.total_tokens ?? 0,
-    } : null;
+    const usage = usageFromProvider(json.usage);
     const finalUsage = usage || {
       promptTokens: estimateMessagesTokens(input.messages),
       completionTokens: estimateTokens(content) + estimateTokens(nonStreamReasoning),
       totalTokens: 0,
+      cachedTokens: 0,
     };
     if (!finalUsage.totalTokens) finalUsage.totalTokens = finalUsage.promptTokens + finalUsage.completionTokens;
     return {
@@ -580,14 +616,11 @@ export async function streamTurn(model, input, onTextDelta) {
           : JSON.stringify(c.function?.arguments || {}),
       })).filter((c) => c.name);
       if (calls.length) input.onToolCallOutput?.(estimateToolCallTokens(calls));
-      const usage = json.usage ? {
-        promptTokens: json.usage.prompt_tokens ?? json.usage.input_tokens ?? 0,
-        completionTokens: json.usage.completion_tokens ?? json.usage.output_tokens ?? 0,
-        totalTokens: json.usage.total_tokens ?? 0,
-      } : {
+      const usage = usageFromProvider(json.usage) || {
         promptTokens: estimateMessagesTokens(input.messages),
         completionTokens: estimateTokens(content) + estimateTokens(fallbackReasoning),
         totalTokens: 0,
+        cachedTokens: 0,
       };
       if (!usage.totalTokens) usage.totalTokens = usage.promptTokens + usage.completionTokens;
       return {
@@ -608,13 +641,17 @@ export function textUserContent(text) {
   return text;
 }
 
-export function multimodalUserContent(text, imageDataUrl) {
+export function multimodalUserContent(text, imageOrImages, { detail } = {}) {
   const parts = [{ type: "text", text }];
-  if (imageDataUrl) {
-    parts.push({
-      type: "image_url",
-      image_url: { url: imageDataUrl },
-    });
+  const images = Array.isArray(imageOrImages) ? imageOrImages : (imageOrImages ? [imageOrImages] : []);
+  for (const item of images) {
+    const dataUrl = typeof item === "string" ? item : item?.dataUrl;
+    if (!dataUrl) continue;
+    const itemDetail = item && typeof item === "object" ? item.detail : undefined;
+    const resolvedDetail = itemDetail ?? detail;
+    const image_url = { url: dataUrl };
+    if (resolvedDetail) image_url.detail = resolvedDetail;
+    parts.push({ type: "image_url", image_url });
   }
   return parts;
 }
