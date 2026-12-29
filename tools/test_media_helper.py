@@ -19,6 +19,7 @@ from unittest.mock import patch
 if __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import audio_analysis
 import media_helper as helper
 
 HAS_MEDIA_TOOLS = all(helper.find_executable(name) for name in ('yt-dlp', 'ffmpeg', 'ffprobe'))
@@ -1757,62 +1758,172 @@ class FrameTest(unittest.TestCase):
             self.assertEqual(len(override_seeks), 2)
 
 
-_THREAD_ENV_KEYS = (
-    'OMP_NUM_THREADS',
-    'MKL_NUM_THREADS',
-    'OPENBLAS_NUM_THREADS',
-    'NUMEXPR_NUM_THREADS',
-    'VECLIB_MAXIMUM_THREADS',
-)
-
-
 class CpuCapTest(unittest.TestCase):
     def setUp(self):
         lookup = patch.object(helper, 'find_executable', return_value=None)
         lookup.start()
         self.addCleanup(lookup.stop)
 
-    def test_analyze_job_passes_thread_cap_env(self):
-        saved = {key: os.environ.get(key) for key in _THREAD_ENV_KEYS}
-        saved_cap = os.environ.get('PAGELENS_ANALYSIS_THREADS')
-        with tempfile.TemporaryDirectory() as root:
+    def _analyze_job_subprocess_call(self, parent_env):
+        with (
+            tempfile.TemporaryDirectory() as root,
+            patch.dict(os.environ, parent_env, clear=True),
+            patch.object(helper.subprocess, 'Popen') as popen,
+        ):
             output = Path(root) / 'analysis.json'
             job = {'id': 'job-cap', 'cancel': threading.Event(), 'dir': root, 'analysisStatus': 'running'}
+            proc = popen.return_value
+            proc.returncode = 0
+
+            def communicate(timeout=None):
+                output.write_text('{"spans":[]}', encoding='utf-8')
+                return (b'', b'')
+
+            proc.communicate.side_effect = communicate
+            helper.analyze_job(job)
+            self.assertEqual(job['analysisStatus'], 'ready', job.get('analysisError'))
+            popen.assert_called_once()
+            self.assertIsNot(popen.call_args.kwargs['env'], os.environ)
+            self.assertEqual(os.environ.copy(), parent_env)
+            return popen.call_args
+
+    def test_analyze_job_passes_thread_cap_env(self):
+        call = self._analyze_job_subprocess_call({
+            'PAGELENS_ANALYSIS_THREADS': '2',
+            'MKL_NUM_THREADS': '7',
+        })
+        env = call.kwargs['env']
+        argv = call.args[0]
+        self.assertEqual(env['OMP_NUM_THREADS'], '2')
+        self.assertEqual(env['OPENBLAS_NUM_THREADS'], '2')
+        self.assertEqual(env['NUMEXPR_NUM_THREADS'], '2')
+        self.assertEqual(env['VECLIB_MAXIMUM_THREADS'], '2')
+        self.assertEqual(env['MKL_NUM_THREADS'], '7')
+        self.assertTrue(str(argv[1]).endswith('audio_analysis.py'))
+
+    def test_analyze_job_passes_resource_env_defaults(self):
+        env = self._analyze_job_subprocess_call({}).kwargs['env']
+        self.assertEqual(env['PYTORCH_MPS_HIGH_WATERMARK_RATIO'], '0.35')
+        self.assertEqual(env['PYTORCH_MPS_LOW_WATERMARK_RATIO'], '0.2')
+        self.assertEqual(env['PAGELENS_ANALYSIS_NICE'], '10')
+        self.assertEqual(env['PAGELENS_GPU_YIELD_MS'], '25')
+
+    def test_analyze_job_applies_resource_env_overrides(self):
+        cases = (
+            ('0.60', '0.30', '0.6', '0.3'),
+            ('0.45', '0.80', '0.45', '0.45'),
+            ('invalid', '0.12', '0.35', '0.12'),
+            ('0.55', 'nan', '0.55', '0.2'),
+            ('-0.1', '1.5', '0.35', '0.2'),
+            ('0.0', '0.2', '0.0', '0.2'),
+        )
+        for high, low, expected_high, expected_low in cases:
+            with self.subTest(high=high, low=low):
+                call = self._analyze_job_subprocess_call({
+                    'PAGELENS_MPS_HIGH_WATERMARK_RATIO': high,
+                    'PAGELENS_MPS_LOW_WATERMARK_RATIO': low,
+                    'PAGELENS_ANALYSIS_NICE': '6',
+                    'PAGELENS_GPU_YIELD_MS': '40',
+                })
+                env = call.kwargs['env']
+                self.assertEqual(env['PYTORCH_MPS_HIGH_WATERMARK_RATIO'], expected_high)
+                self.assertEqual(env['PYTORCH_MPS_LOW_WATERMARK_RATIO'], expected_low)
+                self.assertEqual(env['PAGELENS_ANALYSIS_NICE'], '6')
+                self.assertEqual(env['PAGELENS_GPU_YIELD_MS'], '40')
+
+                # Standalone worker normalization must match launcher normalization identically.
+                with patch.dict(os.environ, {
+                    'PAGELENS_MPS_HIGH_WATERMARK_RATIO': high,
+                    'PAGELENS_MPS_LOW_WATERMARK_RATIO': low,
+                }, clear=True):
+                    audio_analysis._cap_mps_watermarks()
+                    self.assertEqual(os.environ['PYTORCH_MPS_HIGH_WATERMARK_RATIO'], expected_high)
+                    self.assertEqual(os.environ['PYTORCH_MPS_LOW_WATERMARK_RATIO'], expected_low)
+
+    def test_analyze_job_respects_external_pytorch_mps_high_watermark(self):
+        call = self._analyze_job_subprocess_call({
+            'PYTORCH_MPS_HIGH_WATERMARK_RATIO': '0.750',
+            'PAGELENS_MPS_HIGH_WATERMARK_RATIO': '0.5',
+            'PAGELENS_MPS_LOW_WATERMARK_RATIO': '0.3',
+        })
+        env = call.kwargs['env']
+        self.assertEqual(env['PYTORCH_MPS_HIGH_WATERMARK_RATIO'], '0.750')
+        self.assertNotIn('PYTORCH_MPS_LOW_WATERMARK_RATIO', env)
+
+    def test_analyze_job_skips_mps_high_when_external_low_exceeds_default_high(self):
+        def check_effective_env(overrides):
+            launched_env = self._analyze_job_subprocess_call(overrides).kwargs['env']
+            with patch.dict(os.environ, launched_env, clear=True):
+                audio_analysis._cap_mps_watermarks()
+                worker_env = dict(os.environ)
+            return launched_env, worker_env
+
+        for external_low, configured_high in (
+            ('0.6', None),
+            ('0x1p-1', None),
+            ('0.5trailing', None),
+            ('0.3499999', '0.3499996'),
+        ):
+            with self.subTest(external_low=external_low, configured_high=configured_high):
+                overrides = {'PYTORCH_MPS_LOW_WATERMARK_RATIO': external_low}
+                if configured_high is not None:
+                    overrides['PAGELENS_MPS_HIGH_WATERMARK_RATIO'] = configured_high
+                for step, env in zip(('launcher', 'worker'), check_effective_env(overrides)):
+                    with self.subTest(step=step):
+                        self.assertEqual(env['PYTORCH_MPS_LOW_WATERMARK_RATIO'], external_low)
+                        self.assertNotIn('PYTORCH_MPS_HIGH_WATERMARK_RATIO', env)
+
+        # Full-precision valid pair (low <= high) preserves full precision across both launcher and worker.
+        for step, env in zip(('launcher', 'worker'), check_effective_env({
+            'PYTORCH_MPS_LOW_WATERMARK_RATIO': '0.3500003',
+            'PAGELENS_MPS_HIGH_WATERMARK_RATIO': '0.3500004',
+        })):
+            with self.subTest(step=step, case='full_precision_valid'):
+                self.assertEqual(env['PYTORCH_MPS_LOW_WATERMARK_RATIO'], '0.3500003')
+                self.assertEqual(env['PYTORCH_MPS_HIGH_WATERMARK_RATIO'], '0.3500004')
+
+        # Values at or below the default high (including '0_5' -> 0.0 under C strtod() and hex '0x1p-3' -> 0.125)
+        # remain respected while emitting the default high watermark across both launcher and worker startup.
+        for external_low in ('0.15', '0_5', '0x1p-3'):
+            with self.subTest(external_low=external_low):
+                overrides = {'PYTORCH_MPS_LOW_WATERMARK_RATIO': external_low}
+                for step, env in zip(('launcher', 'worker'), check_effective_env(overrides)):
+                    with self.subTest(step=step):
+                        self.assertEqual(env['PYTORCH_MPS_LOW_WATERMARK_RATIO'], external_low)
+                        self.assertEqual(env['PYTORCH_MPS_HIGH_WATERMARK_RATIO'], '0.35')
+
+    def test_get_background_returns_404_when_analysis_reports_no_background(self):
+        with tempfile.TemporaryDirectory() as root:
+            (Path(root) / 'background-00000.wav').write_bytes(b'RIFFstale')
+            job_id = 'bg404test'
+            job = {
+                'id': job_id,
+                'status': 'ready',
+                'dir': root,
+                'created': time.time(),
+                'parts': [{'index': 0, 'start': 0, 'duration': 5}],
+                'analysis': {'background': False, 'spans': []},
+            }
+            server = helper.ThreadingHTTPServer(('127.0.0.1', 0), helper.Handler)
+            port = server.server_address[1]
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            with helper.LOCK:
+                helper.JOBS[job_id] = job
             try:
-                for key in _THREAD_ENV_KEYS:
-                    os.environ.pop(key, None)
-                os.environ['PAGELENS_ANALYSIS_THREADS'] = '2'
-                os.environ['MKL_NUM_THREADS'] = '7'
-                with patch.object(helper.subprocess, 'Popen') as popen:
-                    proc = popen.return_value
-                    proc.returncode = 0
-
-                    def communicate(timeout=None):
-                        output.write_text('{"spans":[]}', encoding='utf-8')
-                        return (b'', b'')
-
-                    proc.communicate.side_effect = communicate
-                    helper.analyze_job(job)
-                    env = popen.call_args.kwargs['env']
-                    argv = popen.call_args.args[0]
-                self.assertEqual(job['analysisStatus'], 'ready')
-                self.assertEqual(env['OMP_NUM_THREADS'], '2')
-                self.assertEqual(env['OPENBLAS_NUM_THREADS'], '2')
-                self.assertEqual(env['NUMEXPR_NUM_THREADS'], '2')
-                self.assertEqual(env['VECLIB_MAXIMUM_THREADS'], '2')
-                self.assertEqual(env['MKL_NUM_THREADS'], '7')
-                self.assertTrue(str(argv[1]).endswith('audio_analysis.py'))
-                self.assertIsNot(env, os.environ)
+                conn = http.client.HTTPConnection('127.0.0.1', port, timeout=3)
+                try:
+                    conn.request('GET', f'/jobs/{job_id}/background/0')
+                    response = conn.getresponse()
+                    response.read()
+                    self.assertEqual(response.status, 404)
+                finally:
+                    conn.close()
             finally:
-                if saved_cap is None:
-                    os.environ.pop('PAGELENS_ANALYSIS_THREADS', None)
-                else:
-                    os.environ['PAGELENS_ANALYSIS_THREADS'] = saved_cap
-                for key, value in saved.items():
-                    if value is None:
-                        os.environ.pop(key, None)
-                    else:
-                        os.environ[key] = value
+                with helper.LOCK:
+                    helper.JOBS.pop(job_id, None)
+                server.shutdown()
+                server.server_close()
 
     def test_extract_ffmpeg_is_single_threaded_and_maps_first_audio(self):
         calls = []

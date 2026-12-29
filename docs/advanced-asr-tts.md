@@ -77,6 +77,38 @@ curl -sS http://127.0.0.1:18789/health
 
 扩展**不会**调用服务端本机路径接口（`/v1/transcribe_path`）。那只适合 GPU 机器上的文件，不适合浏览器。
 
+### 本地声音分析降噪与防卡顿调优
+
+本地说话人与背景音乐分析（`tools/audio_analysis.py` + `tools/media_helper.py`）默认采用低占用后台策略，避免长视频分析时拖慢桌面交互或导致风扇持续满载：
+
+- 设置 Apple Silicon MPS 显存高水位上限（默认 `PYTORCH_MPS_HIGH_WATERMARK_RATIO=0.35`）与低水位软阈值（默认 `PYTORCH_MPS_LOW_WATERMARK_RATIO=0.2`）；若外部已设置的 `PYTORCH_MPS_LOW_WATERMARK_RATIO` 高于 PageLens 的正数高水位值，则保留高水位不设置，交由 PyTorch 使用自身默认值。在说话人分离、AST 声音分类与 Demucs 背景分离各阶段结束后立即释放模型与 GPU 缓存
+- AST 声音分类按块执行（默认每块 `32` 段），块间释放缓存并主动让出 GPU `25ms`；pyannote 在 MPS 下默认将批大小限制在 `8`
+- 分析子进程默认降低 CPU 调度优先级（`nice=10`）并在 macOS 上启用低磁盘 I/O 优先级（`IOPOL_UTILITY`）
+- 对极短的偶发音乐片段自动跳过 Demucs（`htdemucs`）背景分离：单段短于 `0.5s` 或符合条件的含音乐语音累计短于 `5.0s` 时不加载分离模型
+
+按需调整时，在重启媒体服务（`tools/media_helper.py --restart`）前传入以下环境变量即可生效：
+
+| 环境变量 | 默认值 | 说明 |
+|---|---|---|
+| `PAGELENS_AUDIO_DEVICE` | `auto` | 推理设备，默认按 `cuda` → `mps` → `cpu` 自动选择；设为 `cpu` 可进入静音 / 低发热模式 |
+| `PAGELENS_ANALYSIS_THREADS` | `2` | 设置 PyTorch CPU 算子线程数，并为原生线程池提供默认值。显式设置的 `OMP_NUM_THREADS`、`MKL_NUM_THREADS`、`OPENBLAS_NUM_THREADS`、`NUMEXPR_NUM_THREADS` 和 `VECLIB_MAXIMUM_THREADS` 各自优先 |
+| `PAGELENS_MPS_HIGH_WATERMARK_RATIO` / `PAGELENS_MPS_LOW_WATERMARK_RATIO` | `0.35` / `0.2` | MPS 显存高水位上限 / 低水位软阈值（映射为 `PYTORCH_MPS_*`，不覆盖已显式设置的 PyTorch 变量；若继承的 `PYTORCH_MPS_LOW_WATERMARK_RATIO` 高于正数高水位值，则保留高水位不设置，交由 PyTorch 使用自身默认值） |
+| `PAGELENS_GPU_YIELD_MS` | `25` | GPU 分块间释放缓存后的让出休眠毫秒数（`0` 关闭，上限 `1000`） |
+| `PAGELENS_CLASSIFY_CHUNK_SIZE` | `32` | AST 声音分类单次分块处理的片段数上限 |
+| `PAGELENS_DIARIZATION_BATCH_SIZE` | MPS 默认 `8` | 限制 pyannote 分割与声纹嵌入批大小上限（非 MPS 保持模型默认） |
+| `PAGELENS_ANALYSIS_NICE` | `10` | 进程 `nice` 降权值（`0`–`19`，`0` 关闭；macOS 非 `0` 时同时降磁盘 I/O 优先级） |
+| `PAGELENS_ENABLE_DEMUCS` | `auto` | 背景分离策略：`auto` 按时长阈值自动跳过；`0` 关闭分离；`force` 对所有 `music >= min_score` 的语音段强制执行 |
+| `PAGELENS_DEMUCS_MIN_SCORE` | `0.15` | 语音段触发 Demucs 分离的最低音乐分数阈值（`0.0`–`1.0`） |
+| `PAGELENS_DEMUCS_MIN_SPAN_SECONDS` | `0.5` | `auto` 模式下单个含音乐语音段的最短时长（秒） |
+| `PAGELENS_DEMUCS_MIN_SECONDS` | `5.0` | `auto` 模式下符合条件的含音乐语音段总时长阈值（秒） |
+
+极致静音 / 低占用模式：
+
+```bash
+# 纯 CPU 运行并关闭 Demucs 背景分离
+PAGELENS_AUDIO_DEVICE=cpu PAGELENS_ENABLE_DEMUCS=0 conda run -n pagelens-media python tools/media_helper.py --restart
+```
+
 ## 配音（Index-TTS 2.5 / OpenAI /v1）
 
 设置 → 配音（高级，可选）：
