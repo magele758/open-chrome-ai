@@ -85,6 +85,13 @@
         "mac": "Alt+L"
       },
       "description": "打开 PageLens 侧栏"
+    },
+    "panic-stop-all": {
+      "suggested_key": {
+        "default": "Alt+Shift+X",
+        "mac": "Alt+Shift+X"
+      },
+      "description": "紧急停止 PageLens 全部运行中的任务"
     }
   }
 }

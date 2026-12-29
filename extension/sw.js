@@ -26,6 +26,13 @@ import { installPanelBridgeServer } from "./lib/panel-port.js";
 import { OPEN_FULL_TAB_MENU_ID, OPEN_FULL_TAB_MSG, WHOAMI_WINDOW_MSG, isExtensionPanelSender, openOrFocusFullTab, resolvePanelSenderWindowId } from "./lib/panel-sender.js";
 import { installStorageMaintenanceAlarm, runStorageMigrationOnce } from "./lib/storage-maintenance.js";
 import { installNativeDebugLogSink, setDebugLogContext } from "./lib/debug-log.js";
+import {
+  PANIC_STOP_BROADCAST_MSG,
+  PANIC_STOP_COMMAND,
+  PANIC_STOP_MSG,
+  isSyntheticEscActive,
+  shouldAcceptContentPanicStop,
+} from "./lib/agent/content-panic-stop.js";
 
 setDebugLogContext({ surfaceMode: "sw", source: "pagelens" });
 installNativeDebugLogSink({ source: "pagelens" });
@@ -100,6 +107,20 @@ chrome.runtime.onStartup.addListener(() => {
   interpretSync.syncWithPeer({ reason: "startup" }).catch(() => {});
   runStorageMigrationOnce().catch(() => {});
   chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => {});
+});
+
+chrome.commands?.onCommand?.addListener((command) => {
+  if (command !== PANIC_STOP_COMMAND) return;
+  try {
+    Promise.resolve(chrome.runtime.sendMessage({
+      type: PANIC_STOP_BROADCAST_MSG,
+      source: "command",
+      isDouble: true,
+      ts: Date.now(),
+    })).catch(() => {});
+  } catch {
+    // Ignore broadcast failures when no extension views are open.
+  }
 });
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
@@ -184,6 +205,32 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       }
     })();
     return true;
+  }
+  if (msg?.type === PANIC_STOP_MSG) {
+    if (_sender?.id !== chrome.runtime.id) return false;
+    // Prefer authoritative sender tabId over message payload to prevent cross-tab spoofing.
+    const tabId = _sender?.tab?.id ?? msg.tabId ?? null;
+    const isDouble = msg.isDouble === true;
+    if (!shouldAcceptContentPanicStop(
+      { tabId, isDouble, ts: msg.ts },
+      { isSyntheticActive: (id) => isSyntheticEscActive(id) },
+    )) {
+      sendResponse({ ok: true, ignored: true, reason: "synthetic_esc" });
+      return false;
+    }
+    try {
+      Promise.resolve(chrome.runtime.sendMessage({
+        type: PANIC_STOP_BROADCAST_MSG,
+        source: "content_esc",
+        tabId,
+        isDouble,
+        ts: Date.now(),
+      })).catch(() => {});
+    } catch {
+      // Ignore broadcast failures when no extension views are open.
+    }
+    sendResponse({ ok: true });
+    return false;
   }
   if (!msg?.type?.startsWith("pl.audio.")) return;
   handleAudioMessage(msg)
