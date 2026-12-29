@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>允许麦克风访问 · PageLens</title>
+    <style>
+      :root { font: 16px/1.6 system-ui, sans-serif; color-scheme: light dark; }
+      body { margin: 0; padding: 24px; }
+      main { max-width: 30rem; margin: 12vh auto 0; }
+      h1 { font-size: 1.55rem; line-height: 1.4; }
+      button { font: inherit; padding: .4rem 1rem; }
+      [role="status"] { min-height: 1.6em; }
+    </style>
+    <script type="module" src="mic-permission.js"></script>
+  </head>
+  <body>
+    <main>
+      <h1>允许 PageLens 使用麦克风</h1>
+      <p>在 Chrome 提示中选择「允许」即可启用按住说话和免提输入。此页取得权限后会立即关闭麦克风。</p>
+      <button id="btn-mic-permission" type="button" disabled>允许麦克风访问</button>
+      <p id="mic-permission-status" role="status"></p>
+    </main>
+  </body>
+</html>

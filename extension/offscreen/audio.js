@@ -6,6 +6,32 @@ import { COSE_OFFSCREEN_MESSAGES } from "../flows/article-publish/contracts.js";
 setDebugLogContext({ surfaceMode: "offscreen", source: "pagelens-offscreen" });
 
 let session = null;
+let realtimeBusy = false;
+const offscreenBusyChecks = new Set();
+
+export function registerOffscreenBusyCheck(check) {
+  if (typeof check !== "function") return () => {};
+  offscreenBusyChecks.add(check);
+  return () => {
+    offscreenBusyChecks.delete(check);
+  };
+}
+
+export function isRealtimeBusy() {
+  if (realtimeBusy) return true;
+  for (const check of offscreenBusyChecks) {
+    try {
+      if (check()) return true;
+    } catch {
+      /* ignore a failing extra predicate */
+    }
+  }
+  return false;
+}
+
+export function setRealtimeBusy(flag) {
+  realtimeBusy = Boolean(flag);
+}
 
 async function start(streamId) {
   if (session) throw new Error("已在录音");
@@ -213,10 +239,20 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
     return true;
   }
+  if (msg?.type === "pl.realtime.busy" || msg?.type === "pl.realtime.status") {
+    if (_sender?.id && chrome.runtime?.id && _sender.id !== chrome.runtime.id) return false;
+    if (msg.type === "pl.realtime.busy") {
+      if (typeof msg.busy === "boolean") setRealtimeBusy(msg.busy);
+      else if (typeof msg.active === "boolean") setRealtimeBusy(msg.active);
+      else setRealtimeBusy(Boolean(msg.busy ?? msg.active));
+    }
+    sendResponse({ ok: true, busy: isRealtimeBusy() });
+    return true;
+  }
   return false;
 });
 
-createInterpretHost({ isBusy: () => Boolean(session) });
+createInterpretHost({ isBusy: () => Boolean(session) || isRealtimeBusy() });
 installNativeDebugLogSink({ source: "pagelens-offscreen" });
 if (typeof window !== "undefined") {
   window.addEventListener("pagehide", () => {

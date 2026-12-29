@@ -65,7 +65,7 @@ https://github.com/magele758/chromegate
 
 模型用你自己的密钥（BYOK），走 OpenAI 兼容接口。中文优先。不经过我们的服务器。
 
-当前版本 **0.12.0**（Manifest V3，主界面是 Side Panel，不是弹窗）。
+当前版本 **0.12.1**（Manifest V3，主界面是 Side Panel，不是弹窗）。
 
 ## 设计初衷
 
@@ -296,6 +296,16 @@ node native/install-native-host.mjs --extension-id <扩展ID>
 
 需要长期保存时，同一 Chrome 配置的窗口也可以通过共享笔记交接结果。例如，在 A 窗口说「把结论存为交接笔记 调研A」，然后在 B 窗口说「读取交接笔记 调研A」。笔记按键名保存，接收方主动读取。
 
+### 实时全双工与语音能力（默认按需开启）
+
+以下能力默认关闭或仅在用户主动触发时生效，不改变既有读页与对话行为：
+
+- **滚动视觉记忆与 `recall_visual_history`**：截图与坐标网格帧按会话存入 L1 LRU 内存缓存与 L2 IndexedDB（经 `idb-kv.js` 持久化为确定性 `vf_*` 占位符），由 `extension/lib/agent/view-compactor.js` 滞后压缩较早画面；需要复看旧图时可调用 `recall_visual_history`（`list` 列出时间线，`inspect` 按 ID 召回）。
+- **运行中实时改向（Live Steering）与多通道急停**：会话忙碌且输入框非空时，按 `Enter` 或点发送会实时引导并推进 `turnEpoch`（立即失效旧 HITL 确认）；输入框为空时点发送或随时点停止按钮则停止当前会话。急停通道涵盖侧栏单/双击 `Escape`、全局快捷键 `Alt+Shift+X`（`panic-stop-all`），以及默认未勾选、按需向当前活动标签注入的内容页 `Escape` 监听（`#duplex-esc-page-inject`，含 CDP 合成 `Escape` 抑制），统一经 `sw.js` 广播 `pl.panicStop.broadcast`，立即停止所有运行中会话、语音会话与系统朗读（`voiceReply.stop()`）。
+- **可选实时双工实验模式（`#block-duplex`，默认关闭）**：启用分层推理预算（`extension/lib/reasoning-budget.js`）、三层路由与动作后无工具轻量反思（`extension/lib/agent/reflector.js`）、`input_batch` 视觉变更监控（`extension/lib/agent/visual-watchdog.js`，默认 `off`）、只读 `visual_guide` 页面标注层，以及高污染（`TAINT_HIGH`）状态下收紧已有胶囊权限。
+- **可选对话框语音输入与打断（`#block-voice-input`，默认关闭）**：支持 `ptt`（按住/点击说话）与 `hands_free`（免提 VAD 打断），配套 `extension/lib/voice-input.js`、`extension/lib/voice-session.js`、`extension/lib/voice-reply.js`（可选系统 `chrome.tts` 朗读与回声门控）及 `extension/mic-permission.html` 授权页，与同声传译运行态（`InterpretState.RUNNING`）互斥。同时内置仅作语音前端的 Realtime WebSocket 桥接模块（`openai_realtime` / `gemini_live`），**不向远端转发浏览器工具 schema**，并通过 `pl.realtime.busy` / `pl.realtime.status` 跟踪 `offscreen` 忙状态。
+- **实时基准测试（Real-Time Bench）**：Wave 3 并行分片 `w3-s5` 配套 5 轴实时基准套件（`extension/tools/bench_realtime_chrome.mjs` / `extension/tools/test_bench_realtime_schema.mjs`）。
+
 ### 管标签、书签、浏览历史
 
 这些走 Chrome 自己的 API，不是另起一个浏览器：
@@ -315,7 +325,7 @@ Session Buddy、Omni 这类「管标签」扩展没有对外接口，调不到�
 - 截图只记「含截图」，不把图片字节写进历史
 - 关掉侧栏再打开，回到上一场；若当时工具做到一半，会从中断处继续（你点停止则不续跑）
 
-发送：**⌘ + Enter**（Windows / Linux 为 Ctrl + Enter）。Enter / ⇧ + Enter 换行，避免误发。输入 `/` 可从 skill 目录挑快捷指令。
+发送：**Enter** 发送、**⇧ + Enter** 换行（运行中非空 Enter / 发送按钮为实时改向，空输入框点发送或随时点停止按钮为停止当前会话）。输入 `/` 可从 skill 目录挑快捷指令。
 
 ### 模型和快捷问题
 
@@ -576,7 +586,7 @@ flowchart TB
 - 后台常驻偷读页面
 - 自己去购物、改密码、未授权登录
 - 接入 Gmail / Calendar / Drive
-- 语音 Live、生成式配图
+- 默认 Agent 工具循环内的语音 Live（仅在 `#block-voice-input` 下提供默认关闭、仅作语音前端的 PTT / Realtime WebSocket 桥接，不向远端暴露浏览器工具 schema）、生成式配图
 - Firefox / Safari
 - 套官方 Gemini 图标或文案
 - 无字幕且无法抽帧的 DRM 视频硬解
