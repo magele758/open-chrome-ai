@@ -26,6 +26,7 @@ const EXCLUSIVE_TAB_TOOLS = new Set([
   "press_key",
   "act_element",
   "jev_next_action",
+  "jev_run_task",
   "run_js",
   "scroll_page",
   "trusted_click",
