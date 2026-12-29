@@ -57,19 +57,41 @@ async function sleep(ms, signal) {
 function shouldTryCdp(action, result) {
   if (result?.stale || result?.disabled || result?.covered) return false;
   if (action === "fill" && result?.ok !== false && result?.verified === false) return true;
+  if (action === "click" && result?.ok !== false && result?.effectObserved === false) return true;
   return (action === "click" || action === "fill") && result?.ok === false;
 }
 
-function isFillVerified(result, expectedValue = null) {
+function isFillVerified(result) {
   const verified = result?.verified;
   if (verified === true) return true;
   if (verified && typeof verified === "object") {
-    if (verified.focused !== true) return false;
-    const expectedLen = expectedValue == null ? 0 : String(expectedValue).length;
-    if (expectedLen === 0) return true;
-    return Number(verified.valueLength) > 0 || Number(verified.textLength) > 0;
+    return verified.focused === true && verified.matchesTarget === true && verified.valueMatches === true;
   }
   return false;
+}
+
+function detectSnapshotInjection(snap) {
+  if (!snap) return null;
+  for (const [source, value] of [
+    ["页面标题", snap.title],
+    ["页面地址", snap.url],
+    ["页面正文", snap.text],
+  ]) {
+    if (value && detectInjection(value)) return source;
+  }
+  for (const url of Object.values(snap.frameUrls || {})) {
+    if (url && detectInjection(url)) return "子帧地址";
+  }
+  for (const item of snap.items || []) {
+    if (item?.label && detectInjection(item.label)) return "控件标签";
+    if (item?.value && detectInjection(item.value)) return "控件值";
+    if (item?.role && detectInjection(item.role)) return "控件角色";
+    for (const option of item?.options || []) {
+      if (option?.label && detectInjection(option.label)) return "控件选项";
+      if (option?.value && detectInjection(option.value)) return "控件选项";
+    }
+  }
+  return null;
 }
 
 /** Run JEV decisions against fresh snapshots. Browser access is supplied by the caller. */
@@ -142,6 +164,87 @@ export async function runJevFastLoop({
     return false;
   }
 
+  async function isSubframeAuthorized(frameUrl) {
+    const origin = urlOrigin(frameUrl);
+    if (!origin) return false;
+    if (allowedOrigins != null) return isOriginAuthorized(frameUrl);
+    return origin === initialOrigin;
+  }
+
+  async function sanitizeSnapshotFrames(snap) {
+    const topFrameId = snap.topFrameId ?? 0;
+    const frameUrls = snap.frameUrls && typeof snap.frameUrls === "object" ? snap.frameUrls : null;
+    const frameTexts = Array.isArray(snap.frameTexts) ? snap.frameTexts : null;
+    const candidateIds = new Set();
+    for (const item of snap.items || []) {
+      if ((item?.frameId ?? topFrameId) !== topFrameId) candidateIds.add(item.frameId);
+    }
+    if (frameUrls) {
+      for (const rawId of Object.keys(frameUrls)) {
+        const id = Number(rawId);
+        if (id !== topFrameId) candidateIds.add(id);
+      }
+    }
+    if (frameTexts) {
+      for (const entry of frameTexts) {
+        if ((entry?.frameId ?? topFrameId) !== topFrameId) candidateIds.add(entry.frameId);
+      }
+    }
+    if (!candidateIds.size) return { snap };
+
+    const authByFrame = new Map();
+    for (const id of candidateIds) {
+      const textEntryUrl = frameTexts?.find((entry) => entry?.frameId === id)?.url;
+      const itemUrl = (snap.items || []).find((item) => item?.frameId === id && item?.frameUrl)?.frameUrl;
+      const url = frameUrls?.[id] || itemUrl || textEntryUrl || "";
+      const allowed = await isSubframeAuthorized(url);
+      if (signal?.aborted) return { aborted: true };
+      authByFrame.set(id, allowed);
+    }
+    const hasBlocked = [...authByFrame.values()].some((ok) => !ok);
+    if (!hasBlocked) return { snap };
+    if (!frameTexts && Number(snap.subframes) > 0) {
+      return {
+        needsConfirmation: true,
+        safetyReason: "页面包含未获授权或来源不明的子帧，需要人工确认。",
+      };
+    }
+    const keptItems = (snap.items || []).filter((item) => {
+      const id = item?.frameId ?? topFrameId;
+      return id === topFrameId || authByFrame.get(id) === true;
+    });
+    const keptFrameUrls = frameUrls
+      ? Object.fromEntries(
+          Object.entries(frameUrls).filter(([rawId]) => {
+            const id = Number(rawId);
+            return id === topFrameId || authByFrame.get(id) === true;
+          }),
+        )
+      : undefined;
+    let keptText = snap.text || "";
+    let keptFrameTexts;
+    if (frameTexts) {
+      keptFrameTexts = frameTexts.filter((entry) => {
+        const id = entry?.frameId ?? topFrameId;
+        return id === topFrameId || authByFrame.get(id) === true;
+      });
+      keptText = keptFrameTexts
+        .map((entry) => (entry.frameId === topFrameId ? entry.text : `[iframe ${entry.frameId}] ${entry.text}`))
+        .join("\n");
+    }
+    const keptSubframeCount = [...authByFrame.values()].filter(Boolean).length;
+    return {
+      snap: {
+        ...snap,
+        items: keptItems,
+        text: keptText,
+        subframes: keptSubframeCount,
+        ...(keptFrameUrls ? { frameUrls: keptFrameUrls } : {}),
+        ...(keptFrameTexts ? { frameTexts: keptFrameTexts } : {}),
+      },
+    };
+  }
+
   async function inspectSnapshotSafety(snap, { allowInitial = false } = {}) {
     const origin = urlOrigin(snap.url);
     if (initialOrigin === null && allowInitial) {
@@ -166,13 +269,17 @@ export async function runJevFastLoop({
         };
       }
     }
-    if (detectInjection(snap.text)) {
+    const frameCheck = await sanitizeSnapshotFrames(snap);
+    if (frameCheck.aborted || frameCheck.needsConfirmation) return frameCheck;
+    const sanitized = frameCheck.snap;
+    const injectionSource = detectSnapshotInjection(sanitized);
+    if (injectionSource) {
       return {
         needsConfirmation: true,
-        safetyReason: "页面正文包含疑似提示词注入，需要人工确认。",
+        safetyReason: `${injectionSource}包含疑似提示词注入，需要人工确认。`,
       };
     }
-    return null;
+    return { snap: sanitized };
   }
 
   async function finish(stopReason, details = {}) {
@@ -183,10 +290,10 @@ export async function runJevFastLoop({
         if (signal?.aborted) {
           stopReason = "aborted";
         } else if (finalSnap) {
-          const safetyIssue = await inspectSnapshotSafety(finalSnap);
-          if (safetyIssue?.aborted || signal?.aborted) {
+          const safetyCheck = await inspectSnapshotSafety(finalSnap);
+          if (safetyCheck?.aborted || signal?.aborted) {
             stopReason = "aborted";
-          } else if (safetyIssue) {
+          } else if (safetyCheck?.needsConfirmation) {
             stopReason = "safety_brake";
             lastSnap = null;
             finalOverride = {
@@ -194,11 +301,11 @@ export async function runJevFastLoop({
               finalTitle: null,
               finalPage: "",
               needsConfirmation: true,
-              safetyReason: safetyIssue.safetyReason,
+              safetyReason: safetyCheck.safetyReason,
             };
           } else {
-            lastSnap = finalSnap;
-            if (stopReason === "max_steps" && isStuck(snapshotFingerprint(finalSnap))) stopReason = "stuck";
+            lastSnap = safetyCheck.snap;
+            if (stopReason === "max_steps" && isStuck(snapshotFingerprint(lastSnap))) stopReason = "stuck";
           }
         }
       } catch (error) {
@@ -228,22 +335,23 @@ export async function runJevFastLoop({
   try {
     for (let step = 1; step <= maxSteps; step += 1) {
       if (signal?.aborted) return finish("aborted");
-      const snap = await readSnapshot();
+      const rawSnap = await readSnapshot();
       if (signal?.aborted) return finish("aborted");
-      if (!snap) return finish("no_snapshot");
+      if (!rawSnap) return finish("no_snapshot");
       needsFinalSnapshot = false;
 
-      const safetyIssue = await inspectSnapshotSafety(snap, { allowInitial: true });
-      if (safetyIssue?.aborted || signal?.aborted) return finish("aborted");
-      if (safetyIssue) {
+      const safetyCheck = await inspectSnapshotSafety(rawSnap, { allowInitial: true });
+      if (safetyCheck?.aborted || signal?.aborted) return finish("aborted");
+      if (safetyCheck?.needsConfirmation) {
         return finish("safety_brake", {
-          finalUrl: snap.url ?? null,
+          finalUrl: rawSnap.url ?? null,
           finalTitle: null,
           finalPage: "",
           needsConfirmation: true,
-          safetyReason: safetyIssue.safetyReason,
+          safetyReason: safetyCheck.safetyReason,
         });
       }
+      const snap = safetyCheck.snap;
       lastSnap = snap;
 
       const fingerprint = snapshotFingerprint(snap);
@@ -353,6 +461,18 @@ export async function runJevFastLoop({
         if (value == null || value === "") return pauseDecision("needs_input");
       }
 
+      if (item && (item.frameId ?? (snap.topFrameId ?? 0)) !== (snap.topFrameId ?? 0)) {
+        const targetFrameUrl = item.frameUrl || snap.frameUrls?.[item.frameId] || "";
+        const frameAllowed = await isSubframeAuthorized(targetFrameUrl);
+        if (signal?.aborted) return pauseDecision("aborted");
+        if (!frameAllowed) {
+          return pauseDecision("safety_brake", {
+            needsConfirmation: true,
+            safetyReason: "目标控件所在子帧未获授权，需要人工确认。",
+          });
+        }
+      }
+
       if (signal?.aborted) return pauseDecision("aborted");
       const actionStarted = Date.now();
       let result;
@@ -364,10 +484,18 @@ export async function runJevFastLoop({
         } else {
           needsFinalSnapshot = true;
           result = await performAction({ item: item ?? null, option: option ?? null, action, value, submit: false });
-          if (!signal?.aborted && fallbackCdpAction && shouldTryCdp(action, result)) {
+          if (signal?.aborted) {
+            record({ ok: false, status: "aborted", value, actionMs: Date.now() - actionStarted, via, result });
+            return finish("aborted");
+          }
+          if (fallbackCdpAction && shouldTryCdp(action, result)) {
             try {
               const fallback = await fallbackCdpAction({ item, action, value });
-              const verifiedOk = action !== "fill" || isFillVerified(fallback, value);
+              if (signal?.aborted) {
+                record({ ok: false, status: "aborted", value, actionMs: Date.now() - actionStarted, via, result: fallback });
+                return finish("aborted");
+              }
+              const verifiedOk = action !== "fill" || isFillVerified(fallback);
               if (fallback?.ok === true && !fallback.stale && !fallback.disabled && !fallback.covered && verifiedOk) {
                 result = fallback;
                 via = "cdp";
@@ -384,6 +512,10 @@ export async function runJevFastLoop({
           return finish("aborted");
         }
         result = { ok: false, error: "页面动作执行失败。" };
+      }
+      if (signal?.aborted) {
+        record({ ok: false, status: "aborted", value, actionMs: Date.now() - actionStarted, via, result });
+        return finish("aborted");
       }
       const actionMs = Date.now() - actionStarted;
       const stale = result?.stale === true;

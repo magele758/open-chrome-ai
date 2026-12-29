@@ -104,7 +104,34 @@ let clicks = 0;
 document.getElementById("go").addEventListener("click", () => (clicks += 1));
 const ok = await actOnRef("click", { node: byLabel["登录"].node, label: "登录" });
 assert.equal(ok.ok, true);
+assert.equal(ok.effectObserved, false, "no DOM/state change means effectObserved is false");
 assert.equal(clicks, 1);
+
+document.body.insertAdjacentHTML("beforeend", '<button id="real" data-r="10,360,90,30">仅真实点击</button><button id="mut" data-r="110,360,90,30">会变化</button>');
+document.getElementById("real").addEventListener("click", (e) => {
+  if (!e.isTrusted) return;
+  document.getElementById("real").textContent = "已点击";
+});
+document.getElementById("mut").addEventListener("click", () => {
+  document.getElementById("mut").textContent = "已更新";
+});
+const prevMO = globalThis.MutationObserver;
+globalThis.MutationObserver = window.MutationObserver;
+try {
+  const clickSnap = snapshotControls({});
+  const realRef = clickSnap.items.find((i) => i.label === "仅真实点击");
+  const mutRef = clickSnap.items.find((i) => i.label === "会变化");
+  const ignoredClick = await actOnRef("click", { node: realRef.node, label: realRef.label });
+  assert.equal(ignoredClick.ok, true);
+  assert.equal(ignoredClick.effectObserved, false, "click ignored because !event.isTrusted reports effectObserved: false");
+  const observedClick = await actOnRef("click", { node: mutRef.node, label: mutRef.label });
+  assert.equal(observedClick.ok, true);
+  assert.equal(observedClick.effectObserved, true, "DOM mutation reports effectObserved: true");
+  const originMismatch = await actOnRef("click", { node: mutRef.node, expectedOrigin: "https://other.example" });
+  assert.equal(originMismatch.stale, true, "origin drift returns stale");
+} finally {
+  globalThis.MutationObserver = prevMO;
+}
 
 const filled = await actOnRef("fill", { node: byLabel["邮箱"].node, label: "邮箱", value: "a@b.c" });
 assert.equal(filled.ok, true);

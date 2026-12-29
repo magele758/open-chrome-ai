@@ -35,6 +35,13 @@ const merged = mergeFrameSnapshots([
 assert.equal(merged.items.length, 4);
 assert.deepEqual(merged.items.map((i) => i.index), [1, 2, 3, 4]);
 assert.equal(merged.items[3].frameId, 7, "iframe control keeps its frame id");
+assert.equal(merged.items[3].frameUrl, "https://pay.example/", "iframe control keeps its frame URL");
+assert.equal(merged.topFrameId, 0);
+assert.deepEqual(merged.frameUrls, { 0: "https://a.example/", 7: "https://pay.example/" });
+assert.deepEqual(merged.frameTexts, [
+  { frameId: 0, url: "https://a.example/", text: "顶层文字" },
+  { frameId: 7, url: "https://pay.example/", text: "卡号" },
+]);
 assert.match(merged.text, /\[iframe 7\] 卡号/);
 assert.equal(merged.subframes, 1, "1x1 tracker frames are ignored");
 assert.match(formatSnapshot(merged), /\[4\] button\s+支付 · iframe 7/);
@@ -393,7 +400,7 @@ assert.equal((await runJsInTab(5, runJs, "3")).result, 3, "no fallback when eval
   const routedNames = routed.map((t) => t.name);
   assert.ok(routedNames.includes("jev_run_task"), "multi-step search prompt routes to jev_run_task");
 
-  for (const searchPrompt of ["搜索去东京的机票", "Search for flights to Tokyo"]) {
+  for (const searchPrompt of ["搜索去东京的机票", "Search for flights to Tokyo", "帮我搜一下去东京的机票", "找一下下载按钮"]) {
     const names = resolveActiveTools({
       userText: searchPrompt,
       tools: tailscaleTools,
@@ -401,7 +408,17 @@ assert.equal((await runJsInTab(5, runJs, "3")).result, 3, "no fallback when eval
     }).map((t) => t.name);
     assert.ok(names.includes("jev_run_task"), `common search prompt routes to jev_run_task: ${searchPrompt}`);
   }
-  for (const historyPrompt of ["搜索历史记录", "search my bookmarks"]) {
+  for (const historyPrompt of [
+    "搜索历史记录",
+    "search my bookmarks",
+    "查一下我的浏览历史",
+    "帮我搜一下历史记录",
+    "帮我搜索一下历史记录",
+    "搜一下我最近的浏览历史",
+    "在历史记录里搜一下东京机票",
+    "search my browser history",
+    "search for my bookmarks",
+  ]) {
     const names = resolveActiveTools({
       userText: historyPrompt,
       tools: tailscaleTools,
@@ -671,7 +688,7 @@ assert.equal((await runJsInTab(5, runJs, "3")).result, 3, "no fallback when eval
         return [{ result: { ok: true, x: 120, y: 48, tag: "input", text: "" } }];
       }
       if (opts.func.name === "readFocusedField") {
-        return [{ result: { focused: true, valueLength: 2, textLength: 0 } }];
+        return [{ result: { focused: true, matchesTarget: true, valueMatches: true, valueLength: 2, textLength: 0 } }];
       }
       return [{ result: null }];
     };
@@ -810,6 +827,68 @@ assert.equal((await runJsInTab(5, runJs, "3")).result, 3, "no fallback when eval
     assert.equal(abortedResult.ok, false);
     assert.equal(abortedResult.stopReason, "aborted");
     assert.ok(Date.now() - t0 < 1500, "abort interrupts waitForSettle promptly instead of waiting 3500ms");
+
+    // 6) 浏览器弹窗抢先返回后，关闭弹窗并恢复挂起的 actOnRef，底层 jev_run_task 循环不得继续执行后续步骤
+    let dialogListener = null;
+    let releaseAction;
+    let jevCallsAfterDialog = 0;
+    let actCallsAfterDialog = 0;
+    let cdpFallbackCalls = 0;
+    const dialogCdp = {
+      shortIdleMs: 100,
+      isAttached: () => true,
+      pendingDialog: () => null,
+      ensurePageEvents: async () => {},
+      acquire: async () => {
+        cdpFallbackCalls += 1;
+        return { release: async () => {} };
+      },
+      send: async () => ({}),
+      sendIfAttached: async () => {},
+      setFocusEmulated: () => {},
+      watchDialog: () => {
+        let canceled = false;
+        const promise = new Promise((resolve) => {
+          dialogListener = (dialog) => {
+            if (!canceled) resolve(dialog);
+          };
+        });
+        return { promise, cancel: () => { canceled = true; } };
+      },
+    };
+    globalThis.chrome.tabs.get = async (id) => ({ id, url: "https://flights.example/", windowId: 1, status: "complete" });
+    scriptHandler = (opts) => {
+      if (opts.func.name === "snapshotControls") return [{ frameId: 0, result: step1Snap }];
+      if (opts.func.name === "actOnRef") {
+        actCallsAfterDialog += 1;
+        return new Promise((resolve) => {
+          releaseAction = () => resolve([{ result: { ok: true, action: "click", effectObserved: false } }]);
+          dialogListener?.({ type: "alert", message: "确认继续" });
+        });
+      }
+      return [{ result: null }];
+    };
+    globalThis.fetch = async (_url, init) => {
+      jevCallsAfterDialog += 1;
+      const body = JSON.parse(init.body);
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ answers: buildAnswers(body.questions, { operation: "CLICK", target: "2" }) }),
+      };
+    };
+    const dialogTools = createAgentTools({
+      getTabId: () => 5,
+      cdp: dialogCdp,
+      settings: { jev: tailscaleJev, cdpInput: true },
+    });
+    const dialogMsg = await dialogTools.find((t) => t.name === "jev_run_task").execute({ goal: "点击搜索", maxSteps: 5 });
+    assert.match(dialogMsg, /alert 对话框：「确认继续」/);
+    releaseAction();
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(jevCallsAfterDialog, 1, "aborted loop must not request another JEV decision after dialog closes");
+    assert.equal(actCallsAfterDialog, 1, "aborted loop must not execute step 2 after dialog closes");
+    assert.equal(cdpFallbackCalls, 0, "aborted loop must not run CDP fallback after dialog closes");
   } finally {
     globalThis.fetch = savedFetch;
     globalThis.chrome.tabs.get = savedTabsGet;

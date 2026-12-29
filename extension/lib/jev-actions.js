@@ -31,25 +31,41 @@ export function mergeFrameSnapshots(frames) {
   const topEntry = list.find((f) => f.frameId === 0) || list[0];
   if (!topEntry) return null;
   const top = topEntry.result;
+  const topUrl = top.url || topEntry.url || "";
   const items = [];
+  const frameUrls = { [topEntry.frameId]: topUrl };
+  const frameTexts = [];
+  if (top.text) frameTexts.push({ frameId: topEntry.frameId, url: topUrl, text: top.text });
   let text = top.text || "";
   let omitted = top.omitted || 0;
-  const push = (frameId, item, generation) => {
+  const push = (frameId, item, generation, frameUrl) => {
     if (items.length >= MAX_ITEMS) {
       omitted += 1;
       return;
     }
-    items.push({ ...item, index: items.length + 1, frameId, ...(generation != null ? { generation } : {}) });
+    items.push({
+      ...item,
+      index: items.length + 1,
+      frameId,
+      ...(generation != null ? { generation } : {}),
+      ...(frameUrl ? { frameUrl } : {}),
+    });
   };
-  for (const item of top.items || []) push(topEntry.frameId, item, top.generation);
+  for (const item of top.items || []) push(topEntry.frameId, item, top.generation, "");
   let subframes = 0;
   for (const f of list) {
     const r = f.result;
     if (f === topEntry || r.w < 40 || r.h < 40) continue;
     if (!r.items?.length && !r.text) continue;
+    const fUrl = r.url || f.url || "";
+    frameUrls[f.frameId] = fUrl;
     subframes += 1;
-    for (const item of r.items || []) push(f.frameId, item, r.generation);
-    if (r.text) text += `\n[iframe ${f.frameId}] ${r.text.slice(0, SUBFRAME_TEXT)}`;
+    for (const item of r.items || []) push(f.frameId, item, r.generation, fUrl);
+    if (r.text) {
+      const clipped = r.text.slice(0, SUBFRAME_TEXT);
+      frameTexts.push({ frameId: f.frameId, url: fUrl, text: clipped });
+      text += `\n[iframe ${f.frameId}] ${clipped}`;
+    }
   }
   return {
     url: top.url,
@@ -60,6 +76,9 @@ export function mergeFrameSnapshots(frames) {
     items,
     omitted,
     subframes,
+    topFrameId: topEntry.frameId,
+    frameUrls,
+    frameTexts,
   };
 }
 
