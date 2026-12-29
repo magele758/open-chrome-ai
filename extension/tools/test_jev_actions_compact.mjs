@@ -383,4 +383,10 @@ assert.equal(
   "multi-op split still requires high target certainty (>= 0.85)",
 );
 
+assert.match(
+  NEXT_ACTION_RULES,
+  /Use TYPE_TEXT directly on text inputs or comboboxes instead of CLICK first/,
+  "NEXT_ACTION_RULES should prevent CLICK vs TYPE_TEXT split on editable comboboxes",
+);
+
 console.log("test_jev_actions_compact ok");
