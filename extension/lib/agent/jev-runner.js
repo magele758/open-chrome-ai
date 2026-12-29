@@ -131,6 +131,7 @@ export async function runJevFastLoop({
   let lastSnap = null;
   let needsFinalSnapshot = false;
   let totalJevMs = 0;
+  const retriedBlockedFingerprints = new Set();
 
   async function readSnapshot() {
     try {
@@ -408,6 +409,14 @@ export async function runJevFastLoop({
         return finish("done", { note: "请核对最终页面的可见状态，确认目标是否完成。" });
       }
       if (operation === "BLOCKED") {
+        // 刚点开懒加载弹窗（如 React.lazy 富文本编辑器）时外壳先出现、编辑区稍后挂载，
+        // 若 JEV 返回低置信度 BLOCKED，原地短暂等待一次再重读快照，避免误判卡死。
+        if (steps.length > 0 && decision.confidence < minConfidence && !retriedBlockedFingerprints.has(fingerprint)) {
+          retriedBlockedFingerprints.add(fingerprint);
+          await sleep(1200, signal);
+          if (signal?.aborted) return finish("aborted");
+          continue;
+        }
         record({ ok: false });
         return finish("blocked");
       }
@@ -488,7 +497,7 @@ export async function runJevFastLoop({
       let via = action === "wait" ? null : (retryUnobservedClickViaCdp ? "cdp" : "synthetic");
       try {
         if (action === "wait") {
-          await sleep(900, signal);
+          await sleep(1800, signal);
           result = { ok: true, action: "wait" };
         } else if (retryUnobservedClickViaCdp) {
           needsFinalSnapshot = true;

@@ -874,3 +874,20 @@ test("sole unlabeled editable field uses unique unused generic input and unchang
   assert.equal(output.steps[1].via, "synthetic");
   assert.equal(output.steps[2].via, "cdp");
 });
+
+test("low-confidence BLOCKED right after an action waits once for lazy-mounted controls", async () => {
+  const modalShell = snapshot([button("Insert")]);
+  const modalReady = snapshot([field("Editor"), button("Insert")]);
+  const app = harness({
+    snapshots: [searchPage, modalShell, modalReady, resultsPage],
+    decisions: [
+      click,
+      { operation: "BLOCKED", confidence: 0.45 },
+      { operation: "CLICK", target: 2 },
+      done,
+    ],
+  });
+  const output = await app.run();
+  assert.equal(output.stopReason, "done");
+  assert.deepEqual(output.steps.map(({ operation }) => operation), ["CLICK", "CLICK", "DONE"]);
+});
