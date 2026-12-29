@@ -97,16 +97,27 @@ function writeUiPref(key, value) {
   try { localStorage.setItem(`pagelens.${key}`, value ? "1" : "0"); } catch { /* ignore */ }
 }
 
-function setSendButton(stopping) {
+function setSendButton(stopping, { hasDraft } = {}) {
+  const stopBtn = $("btn-stop");
+  if (stopBtn) {
+    stopBtn.classList.toggle("hidden", !stopping);
+    stopBtn.hidden = !stopping;
+  }
   const btn = $("btn-send");
   if (!btn) return;
-  if (stopping) {
+  const draftPresent = hasDraft === undefined ? Boolean($("input")?.value?.trim()) : Boolean(hasDraft);
+  if (stopping && !draftPresent) {
     btn.textContent = "■";
     btn.setAttribute("data-tooltip", "停止");
     btn.setAttribute("aria-label", "停止");
     return;
   }
   btn.innerHTML = '<svg class="ico" viewBox="0 0 24 24"><use href="#i-up"/></svg>';
+  if (stopping && draftPresent) {
+    btn.setAttribute("data-tooltip", "引导");
+    btn.setAttribute("aria-label", "引导");
+    return;
+  }
   btn.setAttribute("data-tooltip", "发送");
   btn.setAttribute("aria-label", "发送");
 }

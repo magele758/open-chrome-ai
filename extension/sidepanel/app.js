@@ -4,7 +4,7 @@ import { allowCurrentSite, renderAllowCurrentSite } from "./allow-current-site.j
 import { bindDubQueue } from "./dub-queue-ui.js";
 import { bindMxApprovalPanel } from "./mx-approval-panel.js";
 import { createAgentGatewayPanel } from "./agent-gateway-panel.js";
-import { lastUserAskedForSkill, resumeInterruptedRun, sendPrompt } from "./agent-loop.js";
+import { lastUserAskedForSkill, resumeInterruptedRun, sendPrompt, stopActiveSession, stopAllSessions } from "./agent-loop.js";
 import {
   closeClipModal,
   sendClipToLearning,
@@ -70,6 +70,7 @@ import {
   writeUiPref,
 } from "./model-line.js";
 import { copyText, nativeInstallCommand, paintNativeHostStatus, refreshNativeHost } from "./native-host-ui.js";
+import { bindPanicStop } from "./panic-stop.js";
 import { bindMessageScroll, bindSettingsPage, messageScroll, settingsPage } from "./panel-refs.js";
 import { initReviewView } from "./review-view.js";
 import { bindSavedGroupsPanel } from "./saved-groups-ui.js";
@@ -495,6 +496,28 @@ async function paintInboxActivity() {
   }
 }
 
+function isPanicOverlayOpen() {
+  const hitlModal = $("hitl-modal");
+  if (hitlModal && !hitlModal.classList.contains("hidden")) return true;
+  const clipModal = $("clip-modal");
+  if (clipModal && !clipModal.classList.contains("hidden")) return true;
+  const clipViewModal = $("clip-view-modal");
+  if (clipViewModal && !clipViewModal.classList.contains("hidden")) return true;
+  const slashMenu = $("slash-menu");
+  if (slash?.open || (slashMenu && !slashMenu.classList.contains("hidden"))) return true;
+  const articlePopover = $("video-article-popover");
+  if (articlePopover && !articlePopover.hidden && !articlePopover.classList.contains("hidden")) return true;
+  const pagePickerMenu = $("page-picker-menu");
+  if (pagePickerMenu && !pagePickerMenu.hidden && !pagePickerMenu.classList.contains("hidden")) return true;
+  const sgDialog = $("sg-dialog");
+  if (sgDialog && Boolean(sgDialog.open)) return true;
+  const catalogDialog = $("workflow-catalog-dialog");
+  if (catalogDialog && Boolean(catalogDialog.open)) return true;
+  const hubTargetChip = $("hub-target-chip");
+  if (hubTargetChip && !hubTargetChip.classList.contains("hidden")) return true;
+  return Boolean(document.querySelector?.(".dock-panel[open]:not(.is-pinned)"));
+}
+
 function wire() {
   if (!settingsPage) bindSettingsPage(createSettingsPage({
     root: $("view-settings"),
@@ -514,6 +537,16 @@ function wire() {
   initSessionTabs();
   const pacerBar = initOriginPacerBar();
   const utilityDock = initUtilityDock();
+  const disposePanicStop = bindPanicStop(document, {
+    isOverlayOpen: isPanicOverlayOpen,
+    isActiveBusy: () => Boolean(state.busy),
+    onStopActive: () => {
+      stopActiveSession();
+    },
+    onGlobalPanicStop: () => {
+      stopAllSessions();
+    },
+  });
   let openCatalog;
   const onBack = () => openCatalog();
   const openMarketing = bindShopeeMarketingPanel({
@@ -1285,6 +1318,7 @@ function wire() {
     state.surfaceCoordinator?.dispose?.();
     utilityDock?.dispose?.();
     pacerBar?.dispose?.();
+    disposePanicStop();
     persistAllSessions({ ifDirty: true });
     abortAllSessionsSideChats();
     state.recordAbort?.abort();

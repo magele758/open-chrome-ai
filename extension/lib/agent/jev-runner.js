@@ -25,26 +25,54 @@ function clampInt(value, min, max, fallback) {
   return Number.isNaN(number) ? fallback : Math.min(max, Math.max(min, Math.floor(number)));
 }
 
+function createAbortError() {
+  const error = new Error("Aborted");
+  error.name = "AbortError";
+  error.code = "ABORT_ERR";
+  return error;
+}
+
 function isAborted(error, signal) {
-  return signal?.aborted || error?.name === "AbortError";
+  return Boolean(signal?.aborted || error?.name === "AbortError" || error?.code === "ABORT_ERR");
+}
+
+function extractActionDiagnostics(...sources) {
+  let cleanupReceipt;
+  let inputStateUnknown = false;
+  for (const source of sources) {
+    if (!source || typeof source !== "object") continue;
+    if (cleanupReceipt === undefined && source.cleanupReceipt) {
+      cleanupReceipt = source.cleanupReceipt;
+    }
+    if (source.inputStateUnknown === true) {
+      inputStateUnknown = true;
+    }
+  }
+  return {
+    ...(cleanupReceipt ? { cleanupReceipt } : {}),
+    ...(inputStateUnknown ? { inputStateUnknown: true } : {}),
+  };
 }
 
 async function untilAborted(promise, signal) {
-  if (!signal) return promise;
+  const tracked = Promise.resolve(promise);
+  if (!signal) return tracked;
+  tracked.catch(() => {});
+  if (signal.aborted) throw createAbortError();
   let onAbort;
   const canceled = new Promise((_, reject) => {
-    onAbort = () => reject(new DOMException("Aborted", "AbortError"));
-    if (signal.aborted) onAbort();
-    else signal.addEventListener("abort", onAbort, { once: true });
+    onAbort = () => reject(createAbortError());
+    signal.addEventListener("abort", onAbort, { once: true });
   });
   try {
-    return await Promise.race([promise, canceled]);
+    return await Promise.race([tracked, canceled]);
   } finally {
     signal.removeEventListener("abort", onAbort);
   }
 }
 
 async function sleep(ms, signal) {
+  if (signal?.aborted) throw createAbortError();
   let timer;
   const elapsed = new Promise((resolve) => { timer = setTimeout(resolve, ms); });
   try {
@@ -315,21 +343,26 @@ export async function runJevFastLoop({
       }
     }
     if (signal?.aborted) stopReason = "aborted";
+    const extra = stopReason === "aborted"
+      ? extractActionDiagnostics(details)
+      : { ...details, ...finalOverride };
+    const { needsConfirmation, ...restExtra } = extra;
     return {
       ok: stopReason === "done",
       stopReason,
-      needsConfirmation: false,
+      needsConfirmation: Boolean(needsConfirmation),
       safetyReason: null,
       pendingDecision: null,
       steps,
       stepCount: steps.length,
+      completedSteps: steps.filter((s) => s.ok === true).length,
       totalMs: Date.now() - started,
       totalJevMs,
       finalUrl: lastSnap?.url ?? null,
       finalTitle: lastSnap?.title ?? null,
       finalPage: formatSnapshot(lastSnap),
       note: null,
-      ...(stopReason === "aborted" ? {} : { ...details, ...finalOverride }),
+      ...restExtra,
     };
   }
 
@@ -361,6 +394,7 @@ export async function runJevFastLoop({
       const { state, questions, space } = buildJevRequest(snap, goal, history, { compact: true, maxTextChars });
       const jevStarted = Date.now();
       let decision;
+      let jevError = null;
       let jevMs;
       try {
         // The default transport has its own timeout. Cancel the local wait as well.
@@ -368,13 +402,17 @@ export async function runJevFastLoop({
         if (!signal?.aborted) decision = interpretJevAnswers(answers, space);
       } catch (error) {
         if (isAborted(error, signal)) throw error;
+        jevError = error;
       } finally {
         jevMs = Date.now() - jevStarted;
         totalJevMs += jevMs;
       }
       if (signal?.aborted) return finish("aborted");
       if (!decision) {
-        return finish("jev_error", { note: "JEV 未返回可执行的决策，请检查服务或改用其他页面工具。" });
+        return finish("error", {
+          note: "JEV 未返回可执行的决策，请检查服务或改用其他页面工具。",
+          ...(jevError ? { error: jevError?.message || String(jevError) } : {}),
+        });
       }
 
       const { operation, item, option } = decision;
@@ -498,7 +536,9 @@ export async function runJevFastLoop({
         && lastUnobservedClick.key === clickKey,
       );
       let result;
+      let fallbackResult = null;
       let via = action === "wait" ? null : (retryUnobservedClickViaCdp ? "cdp" : "synthetic");
+      const signalOpt = signal ? { signal } : {};
       try {
         if (action === "wait") {
           await sleep(1800, signal);
@@ -506,24 +546,25 @@ export async function runJevFastLoop({
         } else if (retryUnobservedClickViaCdp) {
           needsFinalSnapshot = true;
           lastUnobservedClick = null;
-          result = await fallbackCdpAction({ item, action: "click", value: null });
+          result = await fallbackCdpAction({ item, action: "click", value: null, ...signalOpt });
           if (signal?.aborted) {
             record({ ok: false, status: "aborted", value, actionMs: Date.now() - actionStarted, via, result });
-            return finish("aborted");
+            return finish("aborted", extractActionDiagnostics(result));
           }
         } else {
           needsFinalSnapshot = true;
-          result = await performAction({ item: item ?? null, option: option ?? null, action, value, submit: false });
+          result = await performAction({ item: item ?? null, option: option ?? null, action, value, submit: false, ...signalOpt });
           if (signal?.aborted) {
             record({ ok: false, status: "aborted", value, actionMs: Date.now() - actionStarted, via, result });
-            return finish("aborted");
+            return finish("aborted", extractActionDiagnostics(result));
           }
           if (fallbackCdpAction && shouldTryCdp(action, result)) {
             try {
-              const fallback = await fallbackCdpAction({ item, action, value });
+              const fallback = await fallbackCdpAction({ item, action, value, ...signalOpt });
+              fallbackResult = fallback;
               if (signal?.aborted) {
                 record({ ok: false, status: "aborted", value, actionMs: Date.now() - actionStarted, via, result: fallback });
-                return finish("aborted");
+                return finish("aborted", extractActionDiagnostics(fallback, result));
               }
               const verifiedOk = action !== "fill" || isFillVerified(fallback);
               if (fallback?.ok === true && !fallback.stale && !fallback.disabled && !fallback.covered && verifiedOk) {
@@ -532,6 +573,7 @@ export async function runJevFastLoop({
               }
             } catch (error) {
               if (isAborted(error, signal)) throw error;
+              fallbackResult = error;
               // Keep the synthetic result when CDP cannot recover.
             }
           }
@@ -539,9 +581,9 @@ export async function runJevFastLoop({
       } catch (error) {
         if (isAborted(error, signal)) {
           record({ ok: false, status: "aborted", value, actionMs: Date.now() - actionStarted, via, result });
-          return finish("aborted");
+          return finish("aborted", extractActionDiagnostics(error, fallbackResult, result));
         }
-        result = { ok: false, error: "页面动作执行失败。" };
+        result = { ok: false, error: "页面动作执行失败。", ...extractActionDiagnostics(error) };
       }
       if (action === "click" && via === "synthetic" && result?.ok !== false) {
         lastUnobservedClick = { fingerprint, key: clickKey };
@@ -550,7 +592,7 @@ export async function runJevFastLoop({
       }
       if (signal?.aborted) {
         record({ ok: false, status: "aborted", value, actionMs: Date.now() - actionStarted, via, result });
-        return finish("aborted");
+        return finish("aborted", extractActionDiagnostics(fallbackResult, result));
       }
       const actionMs = Date.now() - actionStarted;
       const stale = result?.stale === true;
@@ -567,12 +609,12 @@ export async function runJevFastLoop({
         staleStreak += 1;
         record({ ok, status: "stale", value, actionMs, via, result });
         if (staleStreak <= 2) continue;
-        return finish("action_failed");
+        return finish("action_failed", extractActionDiagnostics(fallbackResult, result));
       }
       staleStreak = 0;
       if (!ok) {
         record({ ok, status: "action_failed", value, actionMs, via, result });
-        return finish("action_failed");
+        return finish("action_failed", extractActionDiagnostics(fallbackResult, result));
       }
       if (action !== "wait") prevFingerprint = fingerprint;
 
@@ -582,8 +624,11 @@ export async function runJevFastLoop({
           else await sleep(120, signal);
         } catch (error) {
           record({ ok, value, actionMs, via, result });
-          if (isAborted(error, signal)) return finish("aborted");
-          return finish("action_failed", { note: "动作已执行，页面状态等待失败，请查看最终快照。" });
+          if (isAborted(error, signal)) return finish("aborted", extractActionDiagnostics(error, fallbackResult, result));
+          return finish("action_failed", {
+            note: "动作已执行，页面状态等待失败，请查看最终快照。",
+            ...extractActionDiagnostics(error, fallbackResult, result),
+          });
         }
       }
       record({ ok, value, actionMs, via, result });

@@ -85,16 +85,45 @@ export function urlCarriesPayload(url) {
 }
 
 const NETWORK_JS_RE =
-  /\b(?:fetch|XMLHttpRequest|sendBeacon|WebSocket|EventSource|RTCPeerConnection|importScripts)\b|\bimport\s*\(|\.\s*(?:src|href|action)\s*=(?!=)|\blocation\s*(?:\.\s*\w+\s*)?=(?!=)|\bwindow\s*\.\s*open\b|\.\s*submit\s*\(|\.\s*requestSubmit\s*\(/;
-const JS_URL_RE = /["'`]((?:https?:)?\/\/[^"'`\s]+)["'`]/g;
+  /(?<call>\b(?:(?<scripts>importScripts)|fetch|sendBeacon|WebSocket|EventSource|import|window\s*\.\s*open)\s*\()|(?<assignment>\.\s*(?:src|href|action)\s*=(?!=)|\blocation\s*(?:\.\s*\w+\s*)?=(?!=))|\b(?:fetch|XMLHttpRequest|sendBeacon|WebSocket|EventSource|RTCPeerConnection|importScripts)\b|\bwindow\s*\.\s*open\b|\.\s*(?:submit|requestSubmit)\s*\(/g;
+const JS_URL_RE = /\s*(["'`])((?:https?:\/\/|\/\/)[^"'`\\\s]+|\/(?!\/)[^"'`\\\s]*)\1\s*/iy;
 
 /** run_js 代码里可能的外发目的地；无法静态确定时 dynamic=true */
 export function runJsDestinations(code, baseUrl = "") {
   const s = String(code || "");
-  if (!NETWORK_JS_RE.test(s)) return { network: false, urls: [], dynamic: false };
-  const urls = [...s.matchAll(JS_URL_RE)].map((m) => (m[1].startsWith("//") ? `https:${m[1]}` : m[1]));
-  const relative = /["'`]\/(?!\/)[^"'`\s]*["'`]/.test(s) && urlOrigin(baseUrl);
-  return { network: true, urls, dynamic: urls.length === 0 && !relative };
+  const networkTokens = new RegExp(NETWORK_JS_RE);
+  const literals = new RegExp(JS_URL_RE);
+  const urls = [];
+  let network = false;
+  let dynamic = false;
+  for (let match; (match = networkTokens.exec(s));) {
+    network = true;
+    const { call, assignment, scripts } = match.groups;
+    if (!call && !assignment) {
+      dynamic = true;
+      continue;
+    }
+
+    // A literal elsewhere in the script cannot resolve this destination.
+    literals.lastIndex = networkTokens.lastIndex;
+    let delimiter;
+    do {
+      const literal = literals.exec(s);
+      const url = literal?.[2];
+      delimiter = s[literals.lastIndex] || "";
+      const endsExpression = assignment ? !delimiter || /[,;})\]]/.test(delimiter) : /[,)]/.test(delimiter);
+      if (!url || !endsExpression || (literal[1] === "`" && url.includes("${"))) {
+        dynamic = true;
+        break;
+      }
+      if (url.startsWith("//")) urls.push(`https:${url}`);
+      else if (!url.startsWith("/")) urls.push(url);
+      else if (!urlOrigin(baseUrl)) dynamic = true;
+      networkTokens.lastIndex = literals.lastIndex;
+      literals.lastIndex += 1;
+    } while (scripts && delimiter === ",");
+  }
+  return { network, urls, dynamic };
 }
 
 const NET_BINS = new Set([
@@ -410,22 +439,26 @@ const PATH_TOKEN_RE = /[^\s"'`|;&<>()=]+/g;
  * @returns {{ ok: true } | { ok: false, code: "SENSITIVE_PATH", path: string, hard: boolean, reason: string }}
  */
 export function checkSensitivePaths(toolName, args = {}) {
+  const writesFile = toolName === "write_file" || toolName === "edit_file";
   let candidates = [];
   if (toolName === "upload_file") candidates = Array.isArray(args?.paths) ? args.paths.map(String) : [];
   else if (toolName === "run_shell") {
     candidates = [...String(args?.command || "").matchAll(PATH_TOKEN_RE)].map((m) => m[0]);
     if (args?.cwd) candidates.push(String(args.cwd));
-  } else if (toolName === "read_file" || toolName === "list_directory") {
+  } else if (writesFile || toolName === "read_file" || toolName === "list_directory") {
     candidates = [args?.path, args?.dir, args?.file].filter(Boolean).map(String);
+    if (writesFile) candidates.push([args?.root, args?.rel].filter(Boolean).join("/"));
   }
   const bad = candidates.find((p) => isSensitivePath(p));
   if (!bad) return { ok: true };
-  const hard = toolName === "upload_file";
+  let reason = `涉及敏感本机路径 ${bad}`;
+  if (toolName === "upload_file") reason = `拒绝把敏感文件 ${bad} 上传到网页`;
+  if (writesFile) reason = `拒绝写入敏感本机路径 ${bad}`;
   return {
     ok: false,
     code: SENSITIVE_PATH,
     path: bad,
-    hard,
-    reason: hard ? `拒绝把敏感文件 ${bad} 上传到网页` : `涉及敏感本机路径 ${bad}`,
+    hard: toolName === "upload_file" || writesFile,
+    reason,
   };
 }

@@ -5,6 +5,7 @@
  */
 
 import { ARTIFACT_PREFIX, SESSION_INDEX_PREFIX } from "./agent/artifact-store.js";
+import { VF_INDEX_PREFIX, VF_ITEM_PREFIX, VF_LIMITS, clearVisualFrameStorage as clearAllVisualFrames, pruneVisualFrames } from "./agent/visual-frame-store.js";
 import { encodeAudioForStorage, isPlayableAudioBuffer } from "./audio-codec.js";
 import {
   ARCHIVE_PREFIX,
@@ -29,6 +30,7 @@ export const STORAGE_LIMITS = Object.freeze({
   maxDubCacheBytes: 250 * 1024 * 1024,
   maxArchiveBytes: 500 * 1024 * 1024,
   maxArticleAssetBytes: 200 * 1024 * 1024,
+  maxVisualFrameBytes: VF_LIMITS.l2GlobalMaxBytes,
 });
 
 const DUB_PREFIX = "dub-v2:";
@@ -231,6 +233,8 @@ export async function inspectStorageUsage() {
     sessionCount: 0,
     articleAssetBytes: 0,
     articleAssetCount: 0,
+    visualFrameBytes: 0,
+    visualFrameCount: 0,
     otherBytes: 0,
     otherCount: 0,
     chromeStorageBytes: 0,
@@ -250,6 +254,9 @@ export async function inspectStorageUsage() {
     } else if (id.startsWith(V2A_ROOT_PREFIX)) {
       stats.articleAssetBytes += bytes;
       if (id.startsWith(V2A_ASSET_PREFIX)) stats.articleAssetCount += 1;
+    } else if (id.startsWith(VF_ITEM_PREFIX) || id.startsWith(VF_INDEX_PREFIX)) {
+      stats.visualFrameBytes += bytes;
+      if (id.startsWith(VF_ITEM_PREFIX)) stats.visualFrameCount += 1;
     } else {
       stats.otherBytes += bytes;
       stats.otherCount += 1;
@@ -257,7 +264,7 @@ export async function inspectStorageUsage() {
   });
   stats.chromeStorageBytes = await readChromeStorageBytes();
   stats.totalBytes = stats.dubCacheBytes + stats.archiveBytes + stats.sessionBytes
-    + stats.articleAssetBytes + stats.otherBytes + stats.chromeStorageBytes;
+    + stats.articleAssetBytes + stats.visualFrameBytes + stats.otherBytes + stats.chromeStorageBytes;
   return stats;
 }
 
@@ -284,10 +291,22 @@ export async function clearArticleAssetStorage() {
   return { deletedKeys, freedBytes: deletedKeys ? scanned.bytes : 0 };
 }
 
+export async function clearVisualFrameStorage() {
+  const items = await sumPrefix(VF_ITEM_PREFIX);
+  const indexes = await sumPrefix(VF_INDEX_PREFIX);
+  const cleared = await clearAllVisualFrames();
+  const deletedKeys = Number(cleared?.deletedKeys ?? cleared) || 0;
+  return {
+    deletedKeys,
+    freedBytes: deletedKeys ? items.bytes + indexes.bytes : 0,
+  };
+}
+
 export async function pruneOversizedStorage({
   maxDubCacheBytes = STORAGE_LIMITS.maxDubCacheBytes,
   maxArchiveBytes = STORAGE_LIMITS.maxArchiveBytes,
   maxArticleAssetBytes = STORAGE_LIMITS.maxArticleAssetBytes,
+  maxVisualFrameBytes = STORAGE_LIMITS.maxVisualFrameBytes,
   measureFreed = true,
 } = {}) {
   const before = measureFreed ? await inspectStorageUsage() : null;
@@ -295,11 +314,20 @@ export async function pruneOversizedStorage({
   const dub = await pruneDubCache({ maxBytes: maxDubCacheBytes });
   const pruned = await enforceArchiveStorageBudget(maxArchiveBytes);
   const article = await pruneVideoArticleAssets({ maxBytes: maxArticleAssetBytes });
+  const visual = await pruneVisualFrames({ maxBytes: maxVisualFrameBytes });
+  const orphanStats = { deletedOrphanArtifacts: 0, freedBytes: 0 };
+  if (typeof chromeLocal()?.get === "function") {
+    try {
+      await deleteOrphanArtifacts(orphanStats, { graceMs: ORPHAN_ARTIFACT_GRACE_MS });
+    } catch {
+      // Periodic cleanup is best-effort for orphan artifacts if storage.local is unavailable.
+    }
+  }
   let delta = 0;
   if (before) {
     const after = await inspectStorageUsage();
-    delta = before.dubCacheBytes + before.archiveBytes + before.articleAssetBytes
-      - after.dubCacheBytes - after.archiveBytes - after.articleAssetBytes;
+    delta = before.dubCacheBytes + before.archiveBytes + before.articleAssetBytes + before.visualFrameBytes
+      - after.dubCacheBytes - after.archiveBytes - after.articleAssetBytes - after.visualFrameBytes;
   }
   const prunedArticleAssets = (Number(article?.deletedExpired) || 0)
     + (Number(article?.deletedOrphans) || 0)
@@ -309,7 +337,12 @@ export async function pruneOversizedStorage({
     prunedArchives: Array.isArray(pruned) ? pruned.length : 0,
     prunedDubKeys: (Number(dub?.deletedExpired) || 0) + (Number(dub?.deletedOverBudget) || 0),
     prunedArticleAssets,
-    freedBytes: Math.max(delta, (Number(dub?.freedBytes) || 0) + (Number(article?.freedBytes) || 0)),
+    prunedVisualFrames: Number(visual?.deletedBlobs) || 0,
+    deletedOrphanArtifacts: orphanStats.deletedOrphanArtifacts,
+    freedBytes: Math.max(
+      delta,
+      (Number(dub?.freedBytes) || 0) + (Number(article?.freedBytes) || 0) + (Number(visual?.freedBytes) || 0) + orphanStats.freedBytes,
+    ),
   };
 }
 

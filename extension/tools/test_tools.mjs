@@ -1,6 +1,6 @@
 import "./fixtures/web-locks.mjs";
 import { createAgentLoop } from "../lib/agent/loop.js";
-import { checkHitlRequirement, createAgentTools, createPageTools, createTaskTabGroups, resolveHitlTargetUrl } from "../lib/agent/tools.js";
+import { TOOL_DOMAINS, checkHitlRequirement, createAgentTools, createPageTools, createTaskTabGroups, resolveHitlTargetUrl } from "../lib/agent/tools.js";
 import { resetPermissionPrompter, setPermissionPrompter } from "../lib/optional-permissions.js";
 import {
   CHROME_CALL_ALLOW,
@@ -421,6 +421,11 @@ assert((await byName.recall.execute({ key: "handoff-a" })) === "handoff-a", "fir
 assert((await byName.recall.execute({ key: "handoff-b" })) === "handoff-b", "second simultaneous note retained");
 const keys = JSON.parse(await byName.recall.execute({}));
 assert(keys.keys.includes("k1"), "recall keys");
+
+assert(Boolean(byName.recall_visual_history), "recall_visual_history registered");
+assert(TOOL_DOMAINS.core_reader.includes("recall_visual_history"), "recall_visual_history in TOOL_DOMAINS.core_reader");
+const visualList = await byName.recall_visual_history.execute({ mode: "list" });
+assert(visualList.includes("visual_frames returned=0"), "recall_visual_history list empty: " + visualList);
 
 const skill = await byName.load_skill.execute({ id: "summarize" });
 assert(/总结当前页/.test(skill), "load_skill");

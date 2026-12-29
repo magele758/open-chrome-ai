@@ -14,6 +14,10 @@ const publishedWindows = new Map([
   ["gpt-4o", 128000], ["gpt-4o-mini", 128000],
   ["gpt-4.1", 1047576], ["gpt-4.1-mini", 1047576], ["gpt-4.1-nano", 1047576],
   ["gpt-5", 400000], ["gpt-5-mini", 400000], ["gpt-5-nano", 400000],
+  ["gemini-2.5-pro", 1000000], ["gemini-2.5-flash", 1000000], ["gemini-2.0-flash", 1000000],
+  ["qwen2.5-vl", 128000], ["qwen-vl-max", 128000],
+  ["kimi-k2", 128000], ["moonshot-v1-128k", 128000],
+  ["glm-4v-plus", 128000],
 ]);
 const unknownWindow = 32768;
 const cache = new WeakMap();

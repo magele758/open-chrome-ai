@@ -4,6 +4,7 @@ import {
   CLIPBOARD_LOCK_KEY,
   DEFAULT_HOLD_TIMEOUT_MS,
   DEFAULT_TAB_WAIT_MS,
+  TAB_INDEPENDENT_TOOLS,
   createTabGate,
   focusLockKey,
   getTabGate,
@@ -157,6 +158,10 @@ async function testKeysAndModes(label) {
 
   for (const name of READ_ONLY_TOOLS) {
     if (name === "screenshot" || name === "scroll_page") continue;
+    if (TAB_INDEPENDENT_TOOLS.has(name)) {
+      assert.deepEqual(lockModeForTool(name), NONE, `${label} tab-independent ${name} needs no tab lock`);
+      continue;
+    }
     assert.deepEqual(lockModeForTool(name), SHARED, `${label} shared ${name}`);
   }
 
@@ -910,7 +915,11 @@ async function testWrapSkipsUnboundTab(label) {
   resolves = 0;
   windows = 0;
   locks.events.length = 0;
-  assert.equal(await byName.click.execute({}), "clicked", `${label} click falls through`);
+  await assert.rejects(
+    () => byName.click.execute({}),
+    /没有可操作的标签/,
+    `${label} click fails closed when tab resolution fails`,
+  );
   assert.equal(resolves, 1, `${label} click tried resolve`);
   assert.equal(windows, 0, `${label} click stops before window`);
   assert.deepEqual(locks.events, [], `${label} click resolve failure takes no lock`);

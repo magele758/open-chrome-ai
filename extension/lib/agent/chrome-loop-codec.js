@@ -2,9 +2,11 @@
  * Chrome chat history <-> @ppeng/agent-loop SessionMessage parts.
  */
 
+import { stringifyContent } from "./context.js";
 import { safeJsonStringify } from "./tool-repeat-guard.js";
 
 const MAX_TOOL_ARG_DEPTH = 32;
+const VISUAL_FRAME_ID = /^vf_[A-Za-z0-9_-]+$/;
 
 function boundJsonDepth(value, depth = 0) {
   if (value === null || typeof value !== "object") return value;
@@ -251,16 +253,45 @@ export function toolResultOk(content) {
   return !/失败/.test(text);
 }
 
+function visualImagePart(part) {
+  if (part?.type !== "image" || typeof part.assetId !== "string" || !VISUAL_FRAME_ID.test(part.assetId)) return null;
+  const image = { type: "image", assetId: part.assetId };
+  const field = (key) => part[key] ?? part.meta?.[key] ?? part.frame?.[key];
+  // Only copy frame metadata into Chrome history. Image bytes are resolved for each request.
+  for (const key of ["seq", "capturedAt", "tabId", "width", "height"]) {
+    const value = field(key);
+    if (Number.isFinite(value)) image[key] = value;
+  }
+  for (const key of ["capturedIso", "sourceTool", "toolCallId"]) {
+    const value = field(key);
+    if (typeof value === "string" && !/^\s*data:/i.test(value)) image[key] = value;
+  }
+  const detail = field("detail");
+  if (["auto", "low", "high"].includes(detail)) image.detail = detail;
+  if (field("recalled") === true) image.recalled = true;
+  return image;
+}
+
+function userParts(parts) {
+  return (parts || []).flatMap((part) => {
+    if (typeof part === "string") return [{ type: "text", text: part }];
+    if (part?.type === "text") return [{ type: "text", text: String(part.text ?? "") }];
+    const image = visualImagePart(part);
+    return image ? [image] : [];
+  });
+}
+
 export function chromeMessageToParts(msg) {
   if (!msg) return [];
   if (msg.role === "tool") {
+    const content = stringifyContent(msg.content);
     return [
       {
         type: "tool_result",
         toolCallId: msg.tool_call_id || "",
         name: msg.name || "",
-        ok: toolResultOk(msg.content),
-        content: String(msg.content || ""),
+        ok: toolResultOk(content),
+        content,
       },
     ];
   }
@@ -279,15 +310,31 @@ export function chromeMessageToParts(msg) {
     }
     return parts.length ? parts : [{ type: "text", text: "" }];
   }
+  if (msg.role === "user") {
+    if (Array.isArray(msg.parts)) {
+      const parts = userParts(msg.parts);
+      if (parts.some((part) => part.type === "image")) {
+        const text = typeof msg.content === "string" ? msg.content : "";
+        const firstImage = parts.find((part) => part.type === "image");
+        if (text && text !== `【截图 ${firstImage.assetId}】` && !parts.some((part) => part.type === "text")) {
+          parts.unshift({ type: "text", text });
+        }
+        return parts;
+      }
+    }
+    if (Array.isArray(msg.content)) return userParts(msg.content);
+  }
   return [{ type: "text", text: String(msg.content || "") }];
 }
 
-export function foldedToChromeHistory(messages) {
+function foldChromeHistory(messages, markCompactionSummaries = false) {
   const out = [];
   for (const m of messages || []) {
     if (!m) continue;
     if (m.key === "compact-summary") {
-      out.push({ role: "user", content: textOf(m.parts) });
+      const row = { role: "user", content: textOf(m.parts) };
+      if (markCompactionSummaries) row.key = m.key;
+      out.push(row);
       continue;
     }
     if (m.role === "system") continue;
@@ -297,7 +344,7 @@ export function foldedToChromeHistory(messages) {
         out.push({
           role: "tool",
           tool_call_id: p.toolCallId,
-          content: p.content || "",
+          content: stringifyContent(p.content),
         });
       }
       continue;
@@ -319,10 +366,19 @@ export function foldedToChromeHistory(messages) {
     }
     if (m.role === "user") {
       const text = textOf(m.parts);
-      if (text) out.push({ role: "user", content: text });
+      const parts = userParts(m.parts);
+      if (parts.some((part) => part.type === "image")) {
+        out.push({ role: "user", content: text, parts, ...(m.key ? { key: m.key } : {}) });
+      } else if (text) {
+        out.push({ role: "user", content: text });
+      }
     }
   }
   return out;
+}
+
+export function foldedToChromeHistory(messages) {
+  return foldChromeHistory(messages);
 }
 
 export function lastAssistantText(messages) {
@@ -391,7 +447,71 @@ export function pendingRecoveryNudges(messages) {
   return [];
 }
 
-export function toOpenAIMessages(systemPrompt, sessionMessages, { stripTools = false, lastTurnNudge = "", digestLedger = "" } = {}) {
+function preResolvedUrl(imageDataUrls, assetId) {
+  if (imageDataUrls instanceof Map) return imageDataUrls.get(assetId);
+  if (imageDataUrls && Object.hasOwn(imageDataUrls, assetId)) return imageDataUrls[assetId];
+  return undefined;
+}
+
+function toOpenAIUserMessage(row, imageDataUrls) {
+  if (!row.parts) return { role: "user", content: row.content };
+  const content = row.parts.map((part) => {
+    if (part.type === "text") return part;
+    const url = preResolvedUrl(imageDataUrls, part.assetId);
+    if (typeof url !== "string" || !url) {
+      return { type: "text", text: `[visual_frame unavailable: id=${part.assetId}]` };
+    }
+    return { type: "image_url", image_url: { url, ...(part.detail ? { detail: part.detail } : {}) } };
+  });
+  return { role: "user", content };
+}
+
+function asTextParts(content) {
+  return Array.isArray(content) ? content : [{ type: "text", text: content }];
+}
+
+function mergeOpenAIUserMessages(messages, imageDataUrls, { stripTools }) {
+  const merged = [];
+  const hasCompactionSummary = messages.some((row) => row.key === "compact-summary");
+  let index = 0;
+  while (index < messages.length) {
+    const first = messages[index++];
+    if (first.role !== "user") {
+      merged.push(first);
+      continue;
+    }
+    const group = [first];
+    while (messages[index]?.role === "user") group.push(messages[index++]);
+    const turns = group.map((row) => toOpenAIUserMessage(row, imageDataUrls));
+    if (turns.length === 1) {
+      merged.push(turns[0]);
+      continue;
+    }
+    const hasVisualParts = group.some((row) => row.parts);
+    const preserveTextTurns = !hasVisualParts && (hasCompactionSummary || group.some((row) => row.key === "recovery"));
+    if (preserveTextTurns) {
+      // Text-only compaction and recovery replay use standalone, verbatim context turns.
+      merged.push(turns[0]);
+      for (const turn of turns.slice(1)) {
+        merged.push({ role: "assistant", content: "[Context checkpoint]" }, turn);
+      }
+      continue;
+    }
+    // The tool-free wrap-up path also serves text-only model adapters.
+    const content = stripTools && !hasVisualParts
+      ? turns.map((turn) => turn.content).join("\n\n")
+      : turns.flatMap((turn) => asTextParts(turn.content));
+    merged.push({ role: "user", content });
+  }
+  return merged;
+}
+
+export function toOpenAIMessages(systemPrompt, sessionMessages, {
+  stripTools = false,
+  lastTurnNudge = "",
+  digestLedger = "",
+  imageDataUrls,
+} = {}) {
   let prompt = systemPrompt || "";
   // The SDK adds this suffix on a reserved final turn. Emit it once after the
   // replayed evidence, where Chrome's wrap-up note normally goes.
@@ -399,9 +519,10 @@ export function toOpenAIMessages(systemPrompt, sessionMessages, { stripTools = f
   if (stripTools && lastTurnNudge && prompt.endsWith(sdkNudge)) {
     prompt = prompt.slice(0, -sdkNudge.length);
   }
-  let history = foldedToChromeHistory(sessionMessages);
+  let history = foldChromeHistory(sessionMessages, true);
   if (stripTools) history = withoutToolCalls(history);
-  const msgs = [{ role: "system", content: prompt }, ...history, ...pendingRecoveryNudges(sessionMessages)];
+  const recoveryNudges = pendingRecoveryNudges(sessionMessages).map((row) => ({ ...row, key: "recovery" }));
+  const msgs = [{ role: "system", content: prompt }, ...history, ...recoveryNudges];
   if (stripTools) {
     const nudge = lastTurnNudge && !prompt.includes(lastTurnNudge) ? lastTurnNudge : "";
     const digest = digestLedger.trim();
@@ -412,7 +533,33 @@ export function toOpenAIMessages(systemPrompt, sessionMessages, { stripTools = f
       msgs.push({ role: "system", content: nudge });
     }
   }
-  return msgs;
+  return mergeOpenAIUserMessages(msgs, imageDataUrls, { stripTools });
+}
+
+export async function toOpenAIMessagesAsync(systemPrompt, sessionMessages, { resolveImageDataUrl, ...options } = {}) {
+  if (!resolveImageDataUrl) return toOpenAIMessages(systemPrompt, sessionMessages, options);
+
+  const ids = new Set();
+  for (const message of sessionMessages || []) {
+    if (message?.role !== "user" || message.key === "compact-summary") continue;
+    for (const part of message.parts || []) {
+      if (part?.type === "image" && typeof part.assetId === "string" && VISUAL_FRAME_ID.test(part.assetId)) {
+        ids.add(part.assetId);
+      }
+    }
+  }
+  if (!ids.size) return toOpenAIMessages(systemPrompt, sessionMessages, options);
+
+  const entries = await Promise.all([...ids].map(async (assetId) => {
+    const resolved = preResolvedUrl(options.imageDataUrls, assetId);
+    if (resolved !== undefined) return [assetId, resolved];
+    try {
+      return [assetId, await resolveImageDataUrl(assetId)];
+    } catch {
+      return [assetId, null];
+    }
+  }));
+  return toOpenAIMessages(systemPrompt, sessionMessages, { ...options, imageDataUrls: new Map(entries) });
 }
 
 export function fromChromeModelResult(result) {

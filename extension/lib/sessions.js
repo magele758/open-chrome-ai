@@ -6,6 +6,8 @@
  */
 
 import { copySessionArtifacts, deleteSessionArtifacts } from "./agent/artifact-store.js";
+import { TAINT_CLEAN, TAINT_DATA, TAINT_HIGH } from "./agent/trust/taint.js";
+import { copySessionVisualFrames, deleteSessionVisualFrames } from "./agent/visual-frame-store.js";
 import { idbDel, idbGet, idbGetAll, idbSet, idbSetAll } from "./idb-kv.js";
 import { claimSessionArticleAssets, deleteArticleAsset, deleteSessionArticleAssets, forkSessionArticleAssets, listSessionArticleAssets, loadVideoArticleCache, parseAssetRefs, V2A_SESSION_INDEX_PREFIX } from "./video-article-assets.js";
 import { exportCleanMarkdown } from "./video-article-planner.js";
@@ -19,6 +21,9 @@ export const RUN_STALE_MS = 24 * 3600 * 1000;
 const MAX_TEXT = 100000;
 const MAX_RUN_MESSAGES = 80;
 const MAX_TOOL_CONTENT = 12000;
+const MAX_TAINT_SOURCES = 20;
+const MAX_HITL_APPROVED_ORIGINS = 200;
+const VALID_TAINT_LEVELS = new Set([TAINT_CLEAN, TAINT_DATA, TAINT_HIGH]);
 const ARTICLE_META_TEXT_LIMITS = {
   videoKey: 512,
   title: 300,
@@ -436,6 +441,83 @@ export function normalizeSideChatThread(raw, index = 0) {
   };
 }
 
+export function normalizeInjectionSuspected(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const tool = typeof raw.tool === "string" ? raw.tool.slice(0, 120) : "";
+  const match = typeof raw.match === "string" ? raw.match.slice(0, 240) : "";
+  const excerpt = typeof raw.excerpt === "string" ? raw.excerpt.slice(0, 400) : "";
+  if (!tool && !match && !excerpt) return null;
+  return { tool, match, excerpt };
+}
+
+export function normalizeTaint(raw, injectionSuspected = null) {
+  const isObj = Boolean(raw && typeof raw === "object" && !Array.isArray(raw));
+  const rawLevel = typeof raw === "string" ? raw : (isObj ? raw.level : undefined);
+  let level = VALID_TAINT_LEVELS.has(rawLevel) ? rawLevel : TAINT_CLEAN;
+
+  const sources = [];
+  if (isObj && Array.isArray(raw.sources)) {
+    const seen = new Set();
+    for (const s of raw.sources) {
+      if (!s || typeof s !== "object" || Array.isArray(s)) continue;
+      const source = typeof s.source === "string" ? s.source.slice(0, 64) : "";
+      const tool = typeof s.tool === "string" ? s.tool.slice(0, 120) : "";
+      const origin = typeof s.origin === "string" ? s.origin.slice(0, 256) : "";
+      if (!source && !tool && !origin) continue;
+      const key = `${source}|${tool}|${origin}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      sources.push({ source, tool, origin });
+    }
+  }
+  const cappedSources = sources.length > MAX_TAINT_SOURCES
+    ? sources.slice(-MAX_TAINT_SOURCES)
+    : sources;
+
+  const fallbackInjection = normalizeInjectionSuspected(injectionSuspected);
+  const injection = (isObj ? normalizeInjectionSuspected(raw.injection) : null)
+    || fallbackInjection
+    || null;
+
+  if (cappedSources.length > 0 && level === TAINT_CLEAN) {
+    level = TAINT_DATA;
+  }
+  if (injection != null || fallbackInjection != null) {
+    level = TAINT_HIGH;
+  }
+
+  return { level, sources: cappedSources, injection };
+}
+
+export function normalizeHitlApprovedOrigins(raw) {
+  if (!raw || typeof raw === "string" || typeof raw[Symbol.iterator] !== "function") return [];
+  const seen = new Set();
+  const out = [];
+  for (const entry of raw) {
+    if (typeof entry !== "string") continue;
+    try {
+      const u = new URL(String(entry));
+      if (u.protocol !== "http:" && u.protocol !== "https:") continue;
+      if (!u.origin || u.origin === "null") continue;
+      if (seen.has(u.origin)) continue;
+      seen.add(u.origin);
+      out.push(u.origin);
+      if (out.length >= MAX_HITL_APPROVED_ORIGINS) break;
+    } catch {
+      // Ignore malformed origin entries.
+    }
+  }
+  return out;
+}
+
+export function normalizeSessionHitlOverride(raw, taintLevel = TAINT_CLEAN, injectionSuspected = null) {
+  if (taintLevel === TAINT_HIGH || injectionSuspected != null) {
+    return raw === false ? false : null;
+  }
+  if (raw === true || raw === false) return raw;
+  return null;
+}
+
 export function normalizeSession(raw) {
   const now = Date.now();
   let pages = [];
@@ -446,6 +528,11 @@ export function normalizeSession(raw) {
   const sideChats = Array.isArray(raw?.sideChats)
     ? raw.sideChats.map((sc, idx) => normalizeSideChatThread(sc, idx)).filter(Boolean)
     : [];
+  const rawInjection = normalizeInjectionSuspected(raw?.injectionSuspected);
+  const taint = normalizeTaint(raw?.taint, rawInjection);
+  const injectionSuspected = rawInjection || (taint.injection ? { ...taint.injection } : null);
+  const hitlApprovedOrigins = normalizeHitlApprovedOrigins(raw?.hitlApprovedOrigins);
+  const sessionHitlOverride = normalizeSessionHitlOverride(raw?.sessionHitlOverride, taint.level, injectionSuspected);
   const session = {
     id: String(raw?.id || crypto.randomUUID()),
     createdAt: Number(raw?.createdAt) || now,
@@ -453,6 +540,10 @@ export function normalizeSession(raw) {
     pages,
     messages,
     sideChats,
+    taint,
+    injectionSuspected,
+    hitlApprovedOrigins,
+    sessionHitlOverride,
   };
   session.title = sessionTitle(session);
   const run = normalizeRun(raw?.run);
@@ -813,6 +904,7 @@ export function openSessionInWindow(id, windowId) {
       delete session.run;
       delete session.taskGroupId;
       await copySessionArtifacts(id, session.id).catch(() => {});
+      await copySessionVisualFrames(id, session.id).catch(() => {});
       await forkSessionArticleAssets(session, id).catch(() => {});
     }
     return storeSession(session, { windowId, preserveUpdatedAt: !forked });
@@ -913,6 +1005,12 @@ async function reconcileSessionArticleAssets(session) {
   }
 }
 
+function safeDeleteSessionVisualFrames(id) {
+  const sid = typeof id === "string" ? id.trim() : "";
+  if (!sid || sid === "default") return Promise.resolve();
+  return deleteSessionVisualFrames(sid).catch(() => {});
+}
+
 export function saveSession(raw, options = {}) {
   return withSessionIndexLock(() => storeSession(raw, options));
 }
@@ -945,6 +1043,7 @@ async function storeSession(raw, options = {}) {
   await reconcileSessionArticleAssets(session);
   await dropSessionItems(drop);
   await Promise.all(evictedIds.map((id) => deleteSessionArtifacts(id).catch(() => {})));
+  await Promise.all(evictedIds.map((id) => safeDeleteSessionVisualFrames(id)));
   await Promise.all(evictedIds.map((id) => deleteSessionArticleAssets(id).catch(() => {})));
   return session;
 }
@@ -964,6 +1063,7 @@ async function removeSession(id) {
   await localSet(patch);
   await dropSessionItems([itemKey(id)]);
   await deleteSessionArtifacts(id).catch(() => {});
+  await safeDeleteSessionVisualFrames(id);
   await deleteSessionArticleAssets(id).catch(() => {});
   return index;
 }

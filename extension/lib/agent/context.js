@@ -43,6 +43,175 @@ export function isCurrentPageSummary(text, pageUrl = "") {
   return !BROADER_TASK.test(request) && extractCapsule(request).actions.length === 0;
 }
 
+const BLOCKED_VISUAL_KEYS = new Set([
+  "dataurl",
+  "data_url",
+  "base64",
+  "blob",
+  "thumb64",
+  "thumb",
+  "imagedata",
+  "bytesbase64",
+  "screenshotbase64",
+  "buffer",
+  "binary",
+]);
+const SHORT_REF_MAX = 256;
+const VF_ID_RE = /^vf_[A-Za-z0-9_-]+/;
+
+function isBinaryLike(value) {
+  if (!value || typeof value !== "object") return false;
+  if (typeof ArrayBuffer !== "undefined" && (value instanceof ArrayBuffer || ArrayBuffer.isView(value))) return true;
+  if (typeof Blob !== "undefined" && value instanceof Blob) return true;
+  return false;
+}
+
+function looksLikeDataUrl(value) {
+  return typeof value === "string" && /^\s*data:/i.test(value);
+}
+
+function isHttpUrl(value) {
+  return typeof value === "string" && /^https?:\/\//i.test(value.trim());
+}
+
+function isShortRef(value) {
+  return typeof value === "string" && value.length > 0 && value.length <= SHORT_REF_MAX && !looksLikeDataUrl(value);
+}
+
+function vfIdFrom(value) {
+  if (typeof value !== "string") return "";
+  const m = VF_ID_RE.exec(value.trim());
+  return m ? m[0] : "";
+}
+
+function isUrlKey(key) {
+  return /url$/i.test(key) || key === "src" || key === "href";
+}
+
+function isLikelyBase64Blob(value) {
+  if (typeof value !== "string" || value.length < 256) return false;
+  const compact = value.replace(/\s+/g, "");
+  return compact.length >= 256 && /^[A-Za-z0-9+/]+=*$/.test(compact);
+}
+
+function sanitizeVisualValue(value, seen = new WeakSet(), depth = 0) {
+  if (value == null) return value;
+  if (typeof value === "number" || typeof value === "boolean") return value;
+  if (typeof value === "string") {
+    if (looksLikeDataUrl(value) || isLikelyBase64Blob(value)) return undefined;
+    return value;
+  }
+  if (typeof value !== "object") return undefined;
+  if (isBinaryLike(value)) return undefined;
+  if (seen.has(value) || depth > 6) return undefined;
+  seen.add(value);
+  if (Array.isArray(value)) {
+    return value
+      .map((item) => sanitizeVisualValue(item, seen, depth + 1))
+      .filter((item) => item !== undefined);
+  }
+  const out = {};
+  for (const [key, raw] of Object.entries(value)) {
+    if (BLOCKED_VISUAL_KEYS.has(String(key).toLowerCase())) continue;
+    if (key === "bytes") {
+      if (typeof raw === "number" && Number.isFinite(raw)) out.bytes = raw;
+      continue;
+    }
+    if (isUrlKey(key)) {
+      if (isHttpUrl(raw)) out[key] = raw;
+      continue;
+    }
+    if (key === "text" && typeof raw === "string") {
+      out.text = looksLikeDataUrl(raw) ? "" : raw;
+      continue;
+    }
+    const next = sanitizeVisualValue(raw, seen, depth + 1);
+    if (next !== undefined) out[key] = next;
+  }
+  return out;
+}
+
+function sanitizeVisualList(list) {
+  if (!Array.isArray(list)) return [];
+  return list
+    .map((item) => sanitizeVisualValue(item))
+    .filter((item) => item !== undefined);
+}
+
+function attachVisualMeta(out, raw) {
+  if (!out || !raw) return out;
+  if (Array.isArray(raw.visualFrames)) out.visualFrames = sanitizeVisualList(raw.visualFrames);
+  if (Array.isArray(raw.parts)) out.parts = sanitizeVisualList(raw.parts);
+  if (Array.isArray(raw.visualFrameIds)) {
+    out.visualFrameIds = raw.visualFrameIds.filter((id) => isShortRef(id));
+  } else if (isShortRef(raw.visualFrameIds)) {
+    out.visualFrameIds = raw.visualFrameIds;
+  }
+  if (isShortRef(raw.assetId)) out.assetId = raw.assetId;
+  if (isShortRef(raw.frameId)) out.frameId = raw.frameId;
+  return out;
+}
+
+function screenshotStubFromPart(part) {
+  if (!part || typeof part !== "object") return "";
+  const id = vfIdFrom(part.assetId) || vfIdFrom(part.frameId);
+  if (part.type === "image" || id) return id ? `【截图 ${id}】` : (part.type === "image" ? "【截图】" : "");
+  return "";
+}
+
+function firstVisualId(raw) {
+  if (!raw || typeof raw !== "object") return "";
+  const direct = vfIdFrom(raw.assetId) || vfIdFrom(raw.frameId);
+  if (direct) return direct;
+  if (Array.isArray(raw.visualFrameIds)) {
+    for (const id of raw.visualFrameIds) {
+      const found = vfIdFrom(id);
+      if (found) return found;
+    }
+  }
+  const lists = [raw.visualFrames, raw.parts, Array.isArray(raw.content) ? raw.content : null];
+  for (const list of lists) {
+    if (!Array.isArray(list)) continue;
+    for (const item of list) {
+      if (typeof item === "string") {
+        const found = vfIdFrom(item);
+        if (found) return found;
+        continue;
+      }
+      if (!item || typeof item !== "object") continue;
+      const found = vfIdFrom(item.assetId) || vfIdFrom(item.frameId) || vfIdFrom(item.id);
+      if (found) return found;
+    }
+  }
+  return "";
+}
+
+function hasVisualKeepSignal(raw) {
+  if (!raw || typeof raw !== "object") return false;
+  if (Array.isArray(raw.visualFrames) && raw.visualFrames.length) return true;
+  if (vfIdFrom(raw.assetId) || vfIdFrom(raw.frameId)) return true;
+  if (Array.isArray(raw.visualFrameIds) && raw.visualFrameIds.some((id) => vfIdFrom(id))) return true;
+  const lists = [raw.parts, Array.isArray(raw.content) ? raw.content : null];
+  for (const list of lists) {
+    if (!Array.isArray(list)) continue;
+    for (const part of list) {
+      if (!part || typeof part !== "object") {
+        if (vfIdFrom(part)) return true;
+        continue;
+      }
+      if (part.type === "image" || part.type === "image_url") return true;
+      if (vfIdFrom(part.assetId) || vfIdFrom(part.frameId) || vfIdFrom(part.id)) return true;
+    }
+  }
+  return false;
+}
+
+function visualMessageStub(raw) {
+  if (!hasVisualKeepSignal(raw)) return "";
+  const id = firstVisualId(raw);
+  return id ? `【截图 ${id}】` : "【截图】";
+}
+
 export function stringifyContent(content) {
   if (content == null) return "";
   if (typeof content === "string") return content;
@@ -52,6 +221,8 @@ export function stringifyContent(content) {
         if (typeof part === "string") return part;
         if (part?.type === "text") return part.text || "";
         if (part?.type === "image_url") return "【截图】";
+        const stub = screenshotStubFromPart(part);
+        if (stub) return stub;
         return "";
       })
       .join("");
@@ -87,7 +258,7 @@ export function cloneMessage(m) {
       },
     }));
   }
-  return out;
+  return attachVisualMeta(out, m);
 }
 
 export function cloneHistory(list) {
@@ -139,17 +310,25 @@ export function repairMessages(messages, { completePending = false } = {}) {
     if (role === "user") {
       if (completePending) flushPending("被新的用户消息打断");
       else if (pending.size) flushPending("被新的用户消息打断");
-      const content = stringifyContent(raw.content);
-      if (!content.trim()) continue;
-      out.push({ role: "user", content });
+      let content = stringifyContent(raw.content);
+      if (!content.trim()) {
+        const stub = visualMessageStub(raw);
+        if (!stub) continue;
+        content = stub;
+      }
+      out.push(attachVisualMeta({ role: "user", content }, raw));
       continue;
     }
 
     if (role === "assistant") {
       if (pending.size) flushPending("被下一条助手消息打断");
       const calls = normalizeToolCalls(raw.tool_calls);
-      const content = stringifyContent(raw.content);
-      if (!calls.length && !content.trim()) continue;
+      let content = stringifyContent(raw.content);
+      if (!calls.length && !content.trim()) {
+        const stub = visualMessageStub(raw);
+        if (!stub) continue;
+        content = stub;
+      }
       const msg = { role: "assistant", content };
       if (calls.length) {
         msg.tool_calls = calls.map((c) => {
@@ -164,7 +343,7 @@ export function repairMessages(messages, { completePending = false } = {}) {
           });
         }
       }
-      out.push(msg);
+      out.push(attachVisualMeta(msg, raw));
       continue;
     }
 
@@ -172,11 +351,11 @@ export function repairMessages(messages, { completePending = false } = {}) {
       const id = String(raw.tool_call_id || raw.id || "");
       if (!id || !pending.has(id)) continue;
       pending.delete(id);
-      out.push({
+      out.push(attachVisualMeta({
         role: "tool",
         tool_call_id: id,
         content: stringifyContent(raw.content),
-      });
+      }, raw));
     }
   }
 

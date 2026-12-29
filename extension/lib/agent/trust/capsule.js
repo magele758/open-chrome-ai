@@ -278,6 +278,35 @@ export function setCapsuleActions(capsule, actions) {
   return { ...base, actions: ACTION_CATEGORIES.filter((a) => actions.includes(a)), widened: true };
 }
 
+/** 收窄显式授权。重叠域名一并撤销，避免父域名授权或平台别名恢复已撤销的站点。 */
+export function narrowCapsule(capsule, { revokeActions = [], revokeOrigins = [], clearAll = false } = {}) {
+  const empty = emptyCapsule(capsule?.principal);
+  if (clearAll) return empty;
+
+  const base = { ...empty, ...capsule };
+  const revokedActions = new Set(revokeActions);
+  const revokedDomains = stringList(revokeOrigins, normalizeDomain);
+  const keepsOrigin = (value) => {
+    const domain = normalizeDomain(value);
+    return !revokedDomains.some((revoked) => hostMatchesDomain(domain, revoked) || hostMatchesDomain(revoked, domain));
+  };
+
+  return {
+    ...base,
+    actions: base.actions.filter((action) => !revokedActions.has(action)),
+    origins: base.origins.filter(keepsOrigin),
+    urls: base.urls.filter(keepsOrigin),
+    platforms: base.platforms.filter((platform) => platformDomains(platform).every(keepsOrigin)),
+    recipients: [...base.recipients],
+    paths: [...base.paths],
+    commands: revokedActions.has("shell") ? [] : [...base.commands],
+    hubs: [...base.hubs],
+    delegations: [...base.delegations],
+    navigateOrigins: base.navigateOrigins.filter(keepsOrigin),
+    navigateUrls: base.navigateUrls.filter(keepsOrigin),
+  };
+}
+
 export const ACTION_LABELS = {
   navigate: "打开/跳转",
   input: "填写/点击",

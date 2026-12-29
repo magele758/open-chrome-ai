@@ -171,6 +171,15 @@ function presentHitl(entry, modal) {
   let tornDown = false;
   const onAbort = () => settleHitl(entry, { allow: false, reason: "操作已被用户中止。" });
 
+  const onKeyDown = (e) => {
+    if (e.isComposing || e.repeat) return;
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      settleHitl(entry, { allow: false, reason: "用户按 Esc 拒绝执行该特权操作。" });
+    }
+  };
+
   const teardown = () => {
     if (tornDown) return;
     tornDown = true;
@@ -179,6 +188,7 @@ function presentHitl(entry, modal) {
     btnApprove?.removeEventListener("click", handleApprove);
     btnReject?.removeEventListener("click", handleReject);
     signal?.removeEventListener("abort", onAbort);
+    document.removeEventListener("keydown", onKeyDown);
   };
   entry.teardown = teardown;
 
@@ -200,6 +210,7 @@ function presentHitl(entry, modal) {
 
   btnApprove?.addEventListener("click", handleApprove);
   btnReject?.addEventListener("click", handleReject);
+  document.addEventListener("keydown", onKeyDown);
 
   timerId = setInterval(() => {
     timeLeft -= 1;
@@ -246,6 +257,46 @@ function showHitlModal(opts = {}) {
   pumpHitlQueue();
 }
 
+function hitlMatchesSession(entry, sessionId) {
+  if (!entry) return false;
+  return entry.session?.id === sessionId
+    || entry.sessionId === sessionId
+    || entry.session === sessionId;
+}
+
+function hitlStaleForEpoch(entry, sessionId, newEpoch) {
+  return hitlMatchesSession(entry, sessionId)
+    && entry.turnEpoch != null
+    && entry.turnEpoch < newEpoch;
+}
+
+function invalidateHitlForEpoch(sessionId, newEpoch) {
+  const decision = { allow: false, superseded: true, reason: "指令已变更，已取消旧授权确认。" };
+  const activeStale = Boolean(activeHitl && !activeHitl.settled && hitlStaleForEpoch(activeHitl, sessionId, newEpoch));
+  if (activeStale) {
+    const btnApprove = $("btn-hitl-approve");
+    if (btnApprove) btnApprove.disabled = true;
+    activeHitl.teardown?.();
+  }
+
+  const staleQueued = hitlQueue.filter((entry) => hitlStaleForEpoch(entry, sessionId, newEpoch));
+  for (const entry of staleQueued) {
+    const idx = hitlQueue.indexOf(entry);
+    if (idx !== -1) hitlQueue.splice(idx, 1);
+    if (entry.settled) continue;
+    entry.settled = true;
+    entry.clearQueuedAbort?.();
+    entry.clearQueuedAbort = null;
+    releaseHitlAttention(entry.session, entry);
+    try {
+      entry.onDecision?.(decision);
+    } catch (err) {
+      console.error("[pagelens] hitl decision", err);
+    }
+  }
+
+  if (activeStale) settleHitl(activeHitl, decision);
+}
 
 export {
   updateHitlBadge,
@@ -253,4 +304,5 @@ export {
   ingestTaint,
   capsuleFromMessages,
   showHitlModal,
+  invalidateHitlForEpoch,
 };

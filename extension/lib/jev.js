@@ -66,15 +66,35 @@ function findAnswerErrorKeys(answers) {
   return failed;
 }
 
+function createAbortError(message = "JEV 请求已中止。") {
+  const err = new Error(message);
+  err.name = "AbortError";
+  err.code = "ABORT_ERR";
+  return err;
+}
+
+function sleepWithAbort(ms, signal) {
+  if (signal?.aborted) return Promise.reject(createAbortError());
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(createAbortError());
+    };
+    const timer = setTimeout(() => {
+      if (signal) signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    if (signal) signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 function createConcurrencyLimiter(limit) {
   let active = 0;
   const queue = [];
 
   function acquire(signal) {
     if (signal?.aborted) {
-      const err = new Error("Aborted");
-      err.name = "AbortError";
-      return Promise.reject(err);
+      return Promise.reject(createAbortError("Aborted"));
     }
     if (active < limit) {
       active += 1;
@@ -86,9 +106,7 @@ function createConcurrencyLimiter(limit) {
         entry.onAbort = () => {
           const idx = queue.indexOf(entry);
           if (idx !== -1) queue.splice(idx, 1);
-          const err = new Error("Aborted");
-          err.name = "AbortError";
-          reject(err);
+          reject(createAbortError("Aborted"));
         };
         signal.addEventListener("abort", entry.onAbort, { once: true });
       }
@@ -102,6 +120,10 @@ function createConcurrencyLimiter(limit) {
       if (next.onAbort && next.signal) {
         next.signal.removeEventListener("abort", next.onAbort);
       }
+      if (next.signal?.aborted) {
+        next.reject(createAbortError("Aborted"));
+        continue;
+      }
       next.resolve();
       return;
     }
@@ -112,9 +134,7 @@ function createConcurrencyLimiter(limit) {
     await acquire(signal);
     try {
       if (signal?.aborted) {
-        const err = new Error("Aborted");
-        err.name = "AbortError";
-        throw err;
+        throw createAbortError("Aborted");
       }
       return await fn();
     } finally {
@@ -186,12 +206,23 @@ export function isJevActive(settings) {
 const RETRY_STATUS = new Set([429, 503, 529]);
 
 /** 发一次 Jev 请求，返回 answers。失败时不回显响应体（可能含回显的密钥）。 */
-export async function askJev(config, { state, questions }, { fetchImpl = fetch, timeoutMs = 15000, retries = 2 } = {}) {
+export async function askJev(config, { state, questions }, { fetchImpl = fetch, timeoutMs = 15000, retries = 2, signal } = {}) {
+  if (signal?.aborted) throw createAbortError("JEV 请求已中止。");
   const settings = normalizeJevSettings(config);
   if (!isJevConfigured(settings)) throw new Error("JEV 未配置：请填写模型、API Key 和服务地址。");
   for (let attempt = 0; ; attempt += 1) {
+    if (signal?.aborted) throw createAbortError();
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    let timedOut = false;
+    const onCallerAbort = () => controller.abort(createAbortError());
+    if (signal) {
+      if (signal.aborted) onCallerAbort();
+      else signal.addEventListener("abort", onCallerAbort, { once: true });
+    }
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort(new Error("JEV 请求超时。"));
+    }, timeoutMs);
     let shouldRetry = false;
     try {
       const outcome = await runJevSlot(async () => {
@@ -202,11 +233,13 @@ export async function askJev(config, { state, questions }, { fetchImpl = fetch, 
           signal: controller.signal,
           body: JSON.stringify({ ...(settings.model ? { model: settings.model } : {}), state, questions }),
         });
+        if (signal?.aborted) throw createAbortError();
         if (RETRY_STATUS.has(response.status) && attempt < retries) {
           return { retry: true };
         }
         if (!response.ok) throw new Error(`JEV 请求失败（HTTP ${response.status}）。`);
         const data = await response.json();
+        if (signal?.aborted) throw createAbortError();
         if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error("JEV 返回了无效数据。");
         if (hasErrorValue(data.error)) throw new Error("JEV 服务返回了错误，请检查模型名称、密钥和服务状态。");
         if (!data.answers || typeof data.answers !== "object" || Array.isArray(data.answers)) {
@@ -226,15 +259,17 @@ export async function askJev(config, { state, questions }, { fetchImpl = fetch, 
         return outcome.answers;
       }
     } catch (error) {
-      if (controller.signal.aborted) throw new Error("JEV 请求超时。");
+      if (signal?.aborted) throw createAbortError("JEV 请求已中止。");
+      if (timedOut || controller.signal.aborted) throw new Error("JEV 请求超时。");
       if (error instanceof TypeError) throw new Error("无法连接 JEV 服务。");
       if (error instanceof SyntaxError) throw new Error("JEV 返回了无效数据。");
       throw error;
     } finally {
       clearTimeout(timer);
+      if (signal) signal.removeEventListener("abort", onCallerAbort);
     }
     if (shouldRetry) {
-      await new Promise((r) => setTimeout(r, 400 * 2 ** attempt));
+      await sleepWithAbort(400 * 2 ** attempt, signal);
     }
   }
 }

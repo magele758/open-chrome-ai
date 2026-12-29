@@ -10,6 +10,7 @@ import {
   didLastOutcomeChange,
   isTransientOrFailedToolOutput,
   noteArtifactArchived,
+  normalizeToolCall,
   recordToolOutcome,
   safeJsonStringify,
   seedToolRepeatLedger,
@@ -48,13 +49,19 @@ import {
   shellPolicyBlock,
 } from "./shell-policy.js";
 import { debugLog } from "../debug-log.js";
+import { PAGE_CONTENT_TOOLS, wrapUntrusted } from "../untrusted.js";
 import { foldedToChromeHistory } from "./chrome-loop-codec.js";
+import { toolCategory } from "./trust/tool-classes.js";
+import { extractToolResultDigest, untrustedSource } from "./view-compactor.js";
+import { saveVisualFrame } from "./visual-frame-store.js";
 
 const TOOL_RESULT_CHARS = 12000;
 const DIGEST_SUMMARY_CHARS = 360;
 const DIGEST_LEDGER_CAP = 24;
 const URL_RE = /https?:\/\/[^\s"'<>\\]+/g;
 const HANDLE_RE = /`?(art_[a-zA-Z0-9_-]+)`?/;
+const SAFETY_BRAKE_JSON_TOOLS = new Set(["input_batch", "jev_run_task"]);
+const SAFETY_BRAKE_SKIP = "[skipped_due_to_safety_brake] Tool skipped after a safety brake in this wave.";
 
 function listHostTools(host) {
   return Array.isArray(host.tools) ? host.tools : [];
@@ -66,6 +73,38 @@ function listAllTools(host) {
 
 function findTool(host, name) {
   return listHostTools(host).find((t) => t.name === name) || listAllTools(host).find((t) => t.name === name);
+}
+
+function hasSafetyBrake(tool, output) {
+  if (tool.isExternal || PAGE_CONTENT_TOOLS.has(tool.name) || untrustedSource("", tool, tool.name)) return false;
+  let result = output;
+  if (typeof result === "string") {
+    // Only parse the result envelope of trusted producers. Page text can also be JSON.
+    if (tool.trusted !== true && !SAFETY_BRAKE_JSON_TOOLS.has(tool.name)) return false;
+    if (!result.trimStart().startsWith("{")) return false;
+    try {
+      result = JSON.parse(result);
+    } catch {
+      return false;
+    }
+  }
+  if (!result || typeof result !== "object" || Array.isArray(result)) return false;
+  if (untrustedSource("", result, tool.name)) return false;
+  return (Object.hasOwn(result, "safetyBrake") && result.safetyBrake === true)
+    || (Object.hasOwn(result, "stopReason") && result.stopReason === "safety_brake");
+}
+
+function mayRunAfterSafetyBrake(tool, args) {
+  const { name } = tool;
+  if (tool.mutating === true || MUTATING_TOOLS.has(name) || name === "seek_video" || name === "highlight_quote") return false;
+  if (name === "chrome_call") {
+    // The Chrome bridge exposes both reads and writes; allow only known read verbs.
+    return /\.(?:get(?:[A-Z]\w*)?|query|search|detectLanguage)$/.test(safeArgText(args.method).trim());
+  }
+  const category = toolCategory(name, args);
+  if (category) return category === "read";
+  const spec = normalizeToolCall(name, args);
+  return !spec.isStatefulAction && (spec.isReadOnly || tool.readOnly === true);
 }
 
 function safeArgText(value) {
@@ -151,7 +190,7 @@ export function ensureRepeatLedger(gate, history) {
 
 export function assessChromeToolRepeat(gate, { name, rawArgs, history, repeatLimit = REPEAT_TOOL_LIMIT } = {}) {
   const ledger = ensureRepeatLedger(gate, history);
-  return assessToolCall(ledger, {
+  const assessment = assessToolCall(ledger, {
     name,
     rawArgs,
     isReadOnlyShell: isShellCommandWhitelisted,
@@ -159,6 +198,22 @@ export function assessChromeToolRepeat(gate, { name, rawArgs, history, repeatLim
     lookupRepeatLimit: REPEAT_LOOKUP_TOOL_LIMIT,
     blindPaginationCap: PAGINATION_REPEAT_LIMIT,
   });
+  const covered = assessment.coveredBy;
+  if (covered) {
+    const cachedSummary = gate?.resultDigest?.get(covered.canonicalSig)?.summary;
+    if (untrustedSource(cachedSummary)) {
+      assessment.coveredBy = { ...covered, summary: cachedSummary };
+    } else if (untrustedSource(covered.summary)) {
+      assessment.coveredBy = {
+        ...covered,
+        summary: extractToolResultDigest(covered.name, covered.args, covered.summary, DIGEST_SUMMARY_CHARS),
+      };
+    }
+  }
+  if (untrustedSource(assessment.error)) {
+    assessment.error = extractToolResultDigest(name, rawArgs, assessment.error, DIGEST_SUMMARY_CHARS);
+  }
+  return assessment;
 }
 
 function clip(text, max) {
@@ -167,8 +222,8 @@ function clip(text, max) {
   return `${s.slice(0, Math.max(0, max - 1))}…`;
 }
 
-export function extractToolDigest(content) {
-  const text = safeText(content);
+export function extractToolDigest(content, { name, args } = {}) {
+  const text = safeText(content?.content ?? content?.text ?? content);
   const handleMatch = HANDLE_RE.exec(text);
   const urls = [];
   const seen = new Set();
@@ -180,7 +235,9 @@ export function extractToolDigest(content) {
     if (urls.length >= 8) break;
   }
   return {
-    summary: clip(text, DIGEST_SUMMARY_CHARS),
+    summary: untrustedSource(text, content, name)
+      ? extractToolResultDigest(name, args, content, DIGEST_SUMMARY_CHARS)
+      : clip(text, DIGEST_SUMMARY_CHARS),
     handle: handleMatch ? handleMatch[1] : "",
     urls,
   };
@@ -188,7 +245,7 @@ export function extractToolDigest(content) {
 
 function argsPreview(args) {
   try {
-    return clip(safeJsonStringify(args ?? {}), 160);
+    return clip(safeJsonStringify(args ?? {}).replaceAll("<", "&lt;"), 160);
   } catch {
     return "";
   }
@@ -213,8 +270,8 @@ function rememberTriedQuery(gate, name, args) {
 }
 
 function recordDigest(gate, { name, sig, args, content }) {
-  if (!gate) return extractToolDigest(content);
-  const digest = extractToolDigest(content);
+  const digest = extractToolDigest(content, { name, args });
+  if (!gate) return digest;
   const entry = {
     tool: name,
     argsPreview: argsPreview(args),
@@ -236,13 +293,16 @@ function recordDigest(gate, { name, sig, args, content }) {
 
 export function formatGateDigestLedger(gate, maxChars = 2400) {
   const rows = Array.isArray(gate?.digestLedger) ? gate.digestLedger : [];
-  if (!rows.length) return "";
-  const lines = ["已取得的工具摘要（请基于这些证据作答，不要再重复同一检索）："];
-  rows.forEach((row, i) => {
+  const heading = "已取得的工具摘要（请基于这些证据作答，不要再重复同一检索）：";
+  if (!rows.length || maxChars < heading.length) return "";
+  let ledger = heading;
+  for (const [i, row] of rows.entries()) {
     const handle = row.handle ? ` Handle=${row.handle}` : "";
-    lines.push(`${i + 1}. ${row.tool} ${row.argsPreview || ""} — ${row.summary || "（无摘要）"}${handle}`);
-  });
-  return clip(lines.join("\n"), maxChars);
+    const line = `\n${i + 1}. ${row.tool} ${row.argsPreview || ""} — ${row.summary || "（无摘要）"}${handle}`;
+    if (ledger.length + line.length > maxChars) break;
+    ledger += line;
+  }
+  return ledger;
 }
 
 function triedQueryList(gate, name, limit = 10) {
@@ -432,11 +492,11 @@ export function finalizeChromeToolTurn(gate, { calls, results } = {}) {
   gate.turnHistoryLookupCalls = 0;
   gate.turnHistoryNonEmpty = 0;
   gate.turnFreshUrls = 0;
-  if (!Array.isArray(calls) || !calls.length) return;
   const hadPaginationProgress = Boolean(gate.turnHadPaginationProgress);
   gate.turnHadPaginationProgress = false;
+  if (!Array.isArray(calls) || !calls.length) return;
   const rows = Array.isArray(results) ? results : [];
-  const blockedFlags = calls.map((_, i) => isBlockedContent(resultContent(rows[i])));
+  const blockedFlags = calls.map((_, i) => rows[i]?.skipped === "safety_brake" || isBlockedContent(resultContent(rows[i])));
   const allBlocked = blockedFlags.length === calls.length && blockedFlags.every(Boolean);
   const allLookup = calls.every((c) => isLookupTool(safeArgText(c?.name)));
   if (allBlocked) {
@@ -558,6 +618,7 @@ export async function executeChromeToolCalls({
   const results = [];
   let turnActionStuck = false;
   let turnOutcomeChanged = false;
+  let waveSafetyBrake = false;
   for (const call of toolCalls || []) {
     if (signal?.aborted) {
       results.push({
@@ -587,11 +648,24 @@ export async function executeChromeToolCalls({
     let archiveHandle = "";
     let gateBlocked = false;
     let assessed = false;
+    let safetyBrake = false;
+    let markedSource = "";
+    const visualFrames = [];
     let args = {};
     try {
       args = call.input && typeof call.input === "object" ? { ...call.input } : {};
     } catch {
       args = {};
+    }
+    if (waveSafetyBrake && tool && !mayRunAfterSafetyBrake(tool, args)) {
+      results.push({
+        toolCallId: call.toolCallId,
+        name: call.name,
+        ok: false,
+        content: SAFETY_BRAKE_SKIP,
+        skipped: "safety_brake",
+      });
+      continue;
     }
     const t0 = Date.now();
     onEvent({ type: "tools_start", name: call.name, args });
@@ -601,8 +675,10 @@ export async function executeChromeToolCalls({
         ok = false;
         content = `unknown tool: ${call.name}`;
       } else {
+        if (signal?.aborted) throw new Error("aborted");
         if (typeof host.interceptToolCall === "function") {
           const check = await host.interceptToolCall({ tool, args, call: chromeCall, signal });
+          if (signal?.aborted) throw new Error("aborted");
           if (check && check.allow === false) {
             ok = false;
             content = safeText(check.reason) || `[安全拦截] 用户拒绝或未授权执行工具: ${safeArgText(call.name)}`;
@@ -688,7 +764,42 @@ export async function executeChromeToolCalls({
           content = `已拦截：连续 ${gate.archivedSearch} 次搜索结果已归档且未翻页。请先 read_tool_page 或 search_tool_artifact，不要再开新的 rg。`;
           gate.forceAnswer = true;
         } else {
-          content = await tool.execute(args, { signal, callId: call.toolCallId });
+          let recordingVisualFrames = true;
+          const emitVisualFrame = (frame) => {
+            if (!recordingVisualFrames || signal?.aborted) return null;
+            const id = typeof frame === "string" ? frame : frame?.frameId ?? frame?.assetId ?? frame?.meta?.frameId;
+            if (typeof id !== "string" || !/^vf_[A-Za-z0-9_-]+$/.test(id)) return null;
+            visualFrames.push(frame);
+            return frame;
+          };
+          const recordVisualFrame = (frame) => {
+            if (!recordingVisualFrames || signal?.aborted) return null;
+            if (typeof frame?.dataUrl !== "string") return emitVisualFrame(frame);
+            return saveVisualFrame({
+              ...frame,
+              sessionId,
+              toolCallId: call.toolCallId,
+              sourceTool: frame.sourceTool || call.name,
+            }).then((stored) => {
+              emitVisualFrame(stored);
+              return stored;
+            });
+          };
+          if (signal?.aborted) throw new Error("aborted");
+          try {
+            content = await tool.execute(args, {
+              signal,
+              sessionId,
+              callId: call.toolCallId,
+              recordVisualFrame,
+              emitVisualFrame,
+            });
+          } finally {
+            recordingVisualFrames = false;
+          }
+          safetyBrake = hasSafetyBrake(tool, content);
+          waveSafetyBrake ||= safetyBrake;
+          markedSource = untrustedSource("", content, call.name) || untrustedSource("", tool, call.name);
         }
         if (gate && call.name === "run_shell") {
           if (!ok || isBlockedContent(content)) {
@@ -699,6 +810,9 @@ export async function executeChromeToolCalls({
           }
         }
         if (content != null && typeof content !== "string") content = safeJsonStringify(content);
+        if (markedSource && content) {
+          content = wrapUntrusted(content.replace(/<\s*\/?\s*untrusted_summary\b/gi, (tag) => tag.replace("<", "‹")), markedSource);
+        }
         rawContent = safeText(content);
         if (ok && content) {
           const guarded = await interceptToolOutput({
@@ -757,7 +871,12 @@ export async function executeChromeToolCalls({
       }
     }
     const durationMs = Date.now() - t0;
-    content = safeText(content).slice(0, TOOL_RESULT_CHARS);
+    content = safeText(content);
+    if (content.length > TOOL_RESULT_CHARS) {
+      content = untrustedSource(content)
+        ? extractToolResultDigest(call.name, args, content, TOOL_RESULT_CHARS)
+        : content.slice(0, TOOL_RESULT_CHARS);
+    }
     traceSteps.push({
       type: "tool_exec",
       turn,
@@ -778,7 +897,14 @@ export async function executeChromeToolCalls({
       preview: content.slice(0, 300),
       blocked: !ok && /拦截/.test(content),
     });
-    results.push({ toolCallId: call.toolCallId, name: call.name, ok, content });
+    results.push({
+      toolCallId: call.toolCallId,
+      name: call.name,
+      ok,
+      content,
+      ...(safetyBrake ? { safetyBrake: true } : {}),
+      ...(visualFrames.length ? { visualFrames } : {}),
+    });
     history.push({ role: "tool", tool_call_id: call.toolCallId, content });
   }
   if (!signal?.aborted) {
@@ -790,6 +916,8 @@ export async function executeChromeToolCalls({
       calls: (toolCalls || []).map((c) => ({ name: c.name, args: c.input })),
       results,
     });
+  } else {
+    finalizeChromeToolTurn(gate);
   }
   return results;
 }

@@ -3,7 +3,7 @@
  * 页面里合成的 DOM 事件是 untrusted，很多网站会忽略；这里发的是浏览器级输入事件。
  */
 
-import { dragMoveDelays, dragMoveEvents, keyEvents, mouseClickEvents } from "../cdp-input.js";
+import { dragMoveDelays, dragMoveEvents, keyEvents, mouseClickEvents, releaseKeyEvent } from "../cdp-input.js";
 import { inject, injectFrames, toToolText } from "../chrome.js";
 import { requireOptionalFeature } from "../optional-permissions.js";
 import { checkStates } from "./page-fns.js";
@@ -12,8 +12,24 @@ import { iframeRect, inspectActiveTarget, inspectPointTarget, isChildFrameAt, lo
 const MAX_SHOT_HEIGHT = 16000;
 const MAX_BATCH_STEPS = 60;
 const MAX_DRAG_SAMPLES = 60;
+const CLEANUP_COMMAND_TIMEOUT_MS = 500;
 const BATCH_OPS = ["click", "hover", "drag", "keys", "type", "wait"];
 const MOUSE_BUTTONS = ["left", "right", "middle"];
+const MOUSE_BUTTON_MASK = { left: 1, right: 2, middle: 4 };
+const MODIFIER_KEY_BITS = {
+  Alt: 1,
+  AltLeft: 1,
+  AltRight: 1,
+  Control: 2,
+  ControlLeft: 2,
+  ControlRight: 2,
+  Meta: 4,
+  MetaLeft: 4,
+  MetaRight: 4,
+  Shift: 8,
+  ShiftLeft: 8,
+  ShiftRight: 8,
+};
 const inputTurns = new WeakMap();
 const DIALOG_GUARDED = new Set([
   "click",
@@ -60,6 +76,60 @@ function isDebuggerBusy(err) {
 function asToolError(err) {
   if (isDebuggerBusy(err)) throw err;
   return toToolText({ ok: false, error: err?.message || String(err) });
+}
+
+function receiptExtras(receipt, hadHeldInput) {
+  if (!receipt || (!hadHeldInput && receipt.status !== "input_state_unknown")) return {};
+  return {
+    cleanupReceipt: receipt,
+    ...(receipt.status === "input_state_unknown" ? { inputStateUnknown: true } : {}),
+  };
+}
+
+function formatScopeError(err, { signal, receipt, hadHeldInput } = {}) {
+  if (isDebuggerBusy(err)) throw err;
+  const aborted = Boolean(signal?.aborted || err?.name === "AbortError");
+  return toToolText({
+    ok: false,
+    ...(aborted ? { aborted: true } : {}),
+    error: err?.message || (err != null ? String(err) : "操作已取消"),
+    ...receiptExtras(receipt, hadHeldInput),
+  });
+}
+
+function modifierBitForKey(entry) {
+  if (!entry) return 0;
+  if (Object.hasOwn(MODIFIER_KEY_BITS, entry.key)) return MODIFIER_KEY_BITS[entry.key];
+  if (Object.hasOwn(MODIFIER_KEY_BITS, entry.code)) return MODIFIER_KEY_BITS[entry.code];
+  return 0;
+}
+
+function sameKeyEntry(entry, event) {
+  const key = String(event?.key ?? "");
+  const code = String(event?.code ?? "");
+  const vk = event?.windowsVirtualKeyCode ?? 0;
+  if (code && entry.code) return entry.code === code && (entry.key === key || entry.windowsVirtualKeyCode === vk);
+  if (key && entry.key) return entry.key === key && entry.windowsVirtualKeyCode === vk;
+  return vk !== 0 && entry.windowsVirtualKeyCode === vk;
+}
+
+function raceSignal(promise, signal) {
+  if (!signal) return promise;
+  signal.throwIfAborted();
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(signal.reason);
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    );
+  });
 }
 
 function isPurePoint(spec) {
@@ -521,13 +591,6 @@ export function createCdpTools(ctx, { cdp, resolveTabId, getRefItem, captureGrid
     };
   }
 
-  const mouse = (tabId, events) =>
-    events.reduce((p, e) => p.then(() => cdp.send(tabId, "Input.dispatchMouseEvent", e)), Promise.resolve());
-  const keys = async (tabId, combos) => {
-    for (const combo of combos) {
-      for (const event of keyEvents(combo)) await cdp.send(tabId, "Input.dispatchKeyEvent", event);
-    }
-  };
   const hasTarget = (a) =>
     a?.index != null || a?.selector || a?.text || (a?.x != null && a?.y != null);
 
@@ -555,22 +618,8 @@ export function createCdpTools(ctx, { cdp, resolveTabId, getRefItem, captureGrid
     cdp.endChooserIntercept?.(tabId);
   }
 
-  async function cleanupSend(tabId, method, params) {
-    try {
-      if (typeof cdp.sendIfAttached === "function") {
-        await cdp.sendIfAttached(tabId, method, params);
-        return;
-      }
-      if (typeof cdp.isAttached !== "function" || cdp.isAttached(tabId)) {
-        await cdp.send(tabId, method, params);
-      }
-    } catch {
-      /* 清理命令失败也不重新 attach */
-    }
-  }
-
   function withInputScope(tabId, options, fn) {
-    const { signal } = options;
+    const { signal } = options || {};
     signal?.throwIfAborted();
     let turns = inputTurns.get(cdp);
     if (!turns) {
@@ -597,9 +646,174 @@ export function createCdpTools(ctx, { cdp, resolveTabId, getRefItem, captureGrid
     });
   }
 
-  async function runInputScope(tabId, { pageEvents = false, emulateFocus = true, signal } = {}, fn) {
+  async function runInputScope(tabId, { pageEvents = false, emulateFocus = true, signal, onReceipt = null } = {}, fn) {
+    signal?.throwIfAborted();
     let lease = null;
     let focusApplied = false;
+    let cdpGeneration = null;
+    let attachedAtStart = false;
+    let scopeError = null;
+    const ledger = {
+      tabId,
+      cdpGeneration: null,
+      pressedButtons: new Map(), // button -> { button, x, y, clickCount, modifiers }
+      lastMousePoint: null, // { x, y }
+      pressedKeys: [], // LIFO stack of { key, code, windowsVirtualKeyCode, nativeVirtualKeyCode, modifiers }
+    };
+    const scope = {
+      ledger,
+      generation: null,
+      tabId,
+      isSessionActive() {
+        if (cdpGeneration != null) {
+          if (cdp.isAttached?.(tabId) === false) return false;
+          if (typeof cdp.getGeneration === "function") {
+            return cdp.getGeneration(tabId) === cdpGeneration;
+          }
+          return true;
+        }
+        if (attachedAtStart && cdp.isAttached?.(tabId) === false) return false;
+        return true;
+      },
+      async send(method, params = {}) {
+        if (cdpGeneration != null && typeof cdp.sendIfGeneration === "function") {
+          const res = await cdp.sendIfGeneration(tabId, cdpGeneration, method, params);
+          if (!res?.sent || !res?.ok) {
+            const err = res?.error instanceof Error
+              ? res.error
+              : new Error(res?.error || "调试会话已断开。");
+            if (res?.code != null && err.code == null) err.code = res.code;
+            throw err;
+          }
+          return res.result;
+        }
+        if (attachedAtStart && typeof cdp.isAttached === "function" && cdp.isAttached(tabId) === false) {
+          throw new Error("调试会话已断开。");
+        }
+        return await cdp.send(tabId, method, params);
+      },
+      async cleanupSend(method, params = {}, timeoutMs = CLEANUP_COMMAND_TIMEOUT_MS) {
+        let cmdPromise;
+        if (cdpGeneration != null && typeof cdp.sendIfGeneration === "function") {
+          cmdPromise = Promise.resolve()
+            .then(() => cdp.sendIfGeneration(tabId, cdpGeneration, method, params))
+            .then(
+              (res) => res || { sent: false, ok: false, generation: cdpGeneration },
+              (err) => ({
+                sent: true,
+                ok: false,
+                error: err?.message || String(err),
+                generation: typeof cdp.getGeneration === "function" ? cdp.getGeneration(tabId) : cdpGeneration,
+              }),
+            );
+        } else {
+          if (typeof cdp.isAttached === "function" && !cdp.isAttached(tabId)) {
+            return { sent: false, ok: false, generation: cdpGeneration };
+          }
+          const invoke = typeof cdp.sendIfAttached === "function"
+            ? () => cdp.sendIfAttached(tabId, method, params)
+            : () => cdp.send(tabId, method, params);
+          cmdPromise = Promise.resolve()
+            .then(invoke)
+            .then(
+              (result) => ({ sent: true, ok: true, result, generation: cdpGeneration }),
+              (err) => ({ sent: true, ok: false, error: err?.message || String(err), generation: cdpGeneration }),
+            );
+        }
+        let timer = null;
+        const limit = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : CLEANUP_COMMAND_TIMEOUT_MS;
+        const timeoutPromise = new Promise((resolve) => {
+          timer = setTimeout(() => {
+            resolve({
+              sent: true,
+              ok: false,
+              timedOut: true,
+              error: "清理命令超时",
+              generation: typeof cdp.getGeneration === "function" ? cdp.getGeneration(tabId) : cdpGeneration,
+            });
+          }, limit);
+        });
+        try {
+          return await Promise.race([cmdPromise, timeoutPromise]);
+        } finally {
+          if (timer != null) clearTimeout(timer);
+        }
+      },
+      async dispatchMouseEvent(event) {
+        if (!scope.isSessionActive()) throw new Error("调试会话已断开。");
+        if (event?.type === "mousePressed") {
+          const btn = event.button;
+          if (btn && btn !== "none") {
+            ledger.pressedButtons.set(btn, {
+              button: btn,
+              x: event.x,
+              y: event.y,
+              clickCount: event.clickCount ?? 1,
+              modifiers: event.modifiers ?? 0,
+            });
+          }
+          if (Number.isFinite(event.x) && Number.isFinite(event.y)) {
+            ledger.lastMousePoint = { x: event.x, y: event.y };
+          }
+        }
+        const result = await scope.send("Input.dispatchMouseEvent", event);
+        if (event?.type === "mouseMoved") {
+          ledger.lastMousePoint = { x: event.x, y: event.y };
+          for (const entry of ledger.pressedButtons.values()) {
+            entry.x = event.x;
+            entry.y = event.y;
+          }
+        } else if (event?.type === "mouseReleased") {
+          if (event.button && event.button !== "none") {
+            ledger.pressedButtons.delete(event.button);
+          }
+        }
+        return result;
+      },
+      async dispatchKeyEvent(event) {
+        if (!scope.isSessionActive()) throw new Error("调试会话已断开。");
+        if (event?.type === "keyDown" || event?.type === "rawKeyDown") {
+          ledger.pressedKeys.push({
+            key: String(event.key ?? ""),
+            code: String(event.code ?? ""),
+            windowsVirtualKeyCode: event.windowsVirtualKeyCode ?? 0,
+            nativeVirtualKeyCode: event.nativeVirtualKeyCode ?? event.windowsVirtualKeyCode ?? 0,
+            modifiers: event.modifiers ?? 0,
+          });
+        }
+        const result = await scope.send("Input.dispatchKeyEvent", event);
+        if (event?.type === "keyUp") {
+          for (let i = ledger.pressedKeys.length - 1; i >= 0; i -= 1) {
+            if (sameKeyEntry(ledger.pressedKeys[i], event)) {
+              ledger.pressedKeys.splice(i, 1);
+              break;
+            }
+          }
+        }
+        return result;
+      },
+      async dispatchMouseEvents(events, { signal: s = signal, delays, assertActive } = {}) {
+        for (let i = 0; i < events.length; i += 1) {
+          if (delays?.[i]) await sleepUntilAborted(delays[i], s);
+          s?.throwIfAborted();
+          assertActive?.();
+          await scope.dispatchMouseEvent(events[i]);
+          s?.throwIfAborted();
+          assertActive?.();
+        }
+      },
+      async dispatchKeyCombos(combos, { signal: s = signal, assertActive } = {}) {
+        for (const combo of combos) {
+          for (const event of keyEvents(combo)) {
+            s?.throwIfAborted();
+            assertActive?.();
+            await scope.dispatchKeyEvent(event);
+            s?.throwIfAborted();
+            assertActive?.();
+          }
+        }
+      },
+    };
     try {
       signal?.throwIfAborted();
       if (typeof cdp.acquire === "function") {
@@ -608,23 +822,103 @@ export function createCdpTools(ctx, { cdp, resolveTabId, getRefItem, captureGrid
         await cdp.ensure?.(tabId, pageEvents ? { pageEvents: true } : undefined);
         if (pageEvents && typeof cdp.ensurePageEvents === "function") await cdp.ensurePageEvents(tabId);
       }
+      cdpGeneration = Number.isInteger(lease?.generation)
+        ? lease.generation
+        : (typeof cdp.getGeneration === "function" ? cdp.getGeneration(tabId) : null);
+      attachedAtStart = typeof cdp.isAttached === "function" && cdp.isAttached(tabId) === true;
+      ledger.cdpGeneration = cdpGeneration;
+      scope.generation = cdpGeneration;
       signal?.throwIfAborted();
       if (emulateFocus) {
         try {
-          await cdp.send(tabId, "Emulation.setFocusEmulationEnabled", { enabled: true });
+          await scope.send("Emulation.setFocusEmulationEnabled", { enabled: true });
           focusApplied = true;
-          cdp.setFocusEmulated?.(tabId, true);
+          cdp.setFocusEmulated?.(tabId, true, cdpGeneration);
         } catch (err) {
           if (isDebuggerBusy(err)) throw err;
         }
+        signal?.throwIfAborted();
       }
-      return await fn();
+      return await fn(scope);
+    } catch (err) {
+      scopeError = err;
+      throw err;
     } finally {
+      const hadHeldInput = ledger.pressedButtons.size > 0 || ledger.pressedKeys.length > 0;
+      let releasedMouse = 0;
+      let releasedKeys = 0;
+      let unknown = false;
+      if (hadHeldInput) {
+        if (scopeError instanceof BatchSafetyStop) {
+          unknown = true;
+        } else {
+          let sessionLost = false;
+          for (const [btn, entry] of [...ledger.pressedButtons.entries()].reverse()) {
+            const pt = ledger.lastMousePoint || { x: entry.x, y: entry.y };
+            let remainingMask = 0;
+            for (const otherBtn of ledger.pressedButtons.keys()) {
+              if (otherBtn === btn) continue;
+              remainingMask |= Object.hasOwn(MOUSE_BUTTON_MASK, otherBtn) ? MOUSE_BUTTON_MASK[otherBtn] : 0;
+            }
+            const res = await scope.cleanupSend("Input.dispatchMouseEvent", {
+              type: "mouseReleased",
+              x: pt.x,
+              y: pt.y,
+              button: entry.button,
+              buttons: remainingMask,
+              clickCount: entry.clickCount ?? 1,
+            });
+            if (res.sent && res.ok) {
+              ledger.pressedButtons.delete(btn);
+              releasedMouse += 1;
+            } else {
+              unknown = true;
+              if (!res.sent) {
+                sessionLost = true;
+                break;
+              }
+            }
+          }
+          if (!sessionLost) {
+            for (let i = ledger.pressedKeys.length - 1; i >= 0; i -= 1) {
+              const entry = ledger.pressedKeys[i];
+              let remainingModifiers = 0;
+              for (let j = 0; j < i; j += 1) {
+                remainingModifiers |= modifierBitForKey(ledger.pressedKeys[j]);
+              }
+              let releaseEvt;
+              try {
+                releaseEvt = releaseKeyEvent(entry, { modifiers: remainingModifiers });
+              } catch {
+                unknown = true;
+                continue;
+              }
+              const res = await scope.cleanupSend("Input.dispatchKeyEvent", releaseEvt);
+              if (res.sent && res.ok) {
+                ledger.pressedKeys.splice(i, 1);
+                releasedKeys += 1;
+              } else {
+                unknown = true;
+                if (!res.sent) break;
+              }
+            }
+          }
+        }
+      }
+      const status = (!unknown && ledger.pressedButtons.size === 0 && ledger.pressedKeys.length === 0)
+        ? "clean"
+        : "input_state_unknown";
+      const receipt = {
+        status,
+        generation: cdpGeneration,
+        releasedMouse,
+        releasedKeys,
+      };
+      onReceipt?.(receipt, { hadHeldInput });
       if (focusApplied) {
-        const send = typeof cdp.sendIfAttached === "function" ? cdp.sendIfAttached.bind(cdp) : cdp.send.bind(cdp);
         try {
-          await send(tabId, "Emulation.setFocusEmulationEnabled", { enabled: false });
-          cdp.setFocusEmulated?.(tabId, false);
+          await scope.cleanupSend("Emulation.setFocusEmulationEnabled", { enabled: false });
+          cdp.setFocusEmulated?.(tabId, false, cdpGeneration);
         } catch {
           /* 关掉焦点模拟失败时吞掉，绝不再次 attach */
         }
@@ -680,54 +974,42 @@ export function createCdpTools(ctx, { cdp, resolveTabId, getRefItem, captureGrid
     const results = [];
     const progress = () => ({ completedSteps: results.length, totalSteps: plan.length, results });
     let failedStep;
+    let cleanupReceipt = null;
+    let hadHeldInput = false;
+    const onReceipt = (receipt, meta) => {
+      cleanupReceipt = receipt;
+      hadHeldInput = Boolean(meta?.hadHeldInput);
+    };
 
     try {
       signal?.throwIfAborted();
       const tabId = await resolveTabId(args);
-      const assertActive = () => {
-        signal?.throwIfAborted();
-        const dialog = cdp.pendingDialog?.(tabId);
-        if (dialog) throw new Error(dialogNote(dialog));
-        if (cdp.isAttached?.(tabId) === false) throw new Error("调试会话已断开。");
-      };
-      const send = async (method, params) => {
-        if (typeof cdp.sendIfAttached === "function") await cdp.sendIfAttached(tabId, method, params);
-        else await cdp.send(tabId, method, params);
-      };
-      const batchMouse = async (events, delays) => {
-        const method = "Input.dispatchMouseEvent";
-        let release;
-        try {
-          for (const [i, event] of events.entries()) {
-            if (delays?.[i]) await sleepUntilAborted(delays[i], signal);
+      const justCoordinates = ({ x, y }) => ({ x, y });
+
+      return toToolText(await withInputScope(tabId, { pageEvents: true, emulateFocus: true, signal, onReceipt }, async (scope) => {
+        const assertActive = () => {
+          signal?.throwIfAborted();
+          const dialog = cdp.pendingDialog?.(tabId);
+          if (dialog) throw new Error(dialogNote(dialog));
+          if (!scope.isSessionActive()) throw new Error("调试会话已断开。");
+        };
+        const batchMouse = (events, delays) =>
+          scope.dispatchMouseEvents(events, { signal, delays, assertActive });
+        const batchKeys = async (events, authorize) => {
+          for (const event of events) {
+            // Key-up handlers can act on a different element after a focus-changing key-down.
+            await authorize(event);
             assertActive();
-            if (event.type === "mousePressed") release = { ...event, type: "mouseReleased", buttons: 0 };
-            await send(method, event);
-            if (event.type === "mouseMoved" && release) release = { ...release, x: event.x, y: event.y };
-            if (event.type === "mouseReleased") release = null;
+            await scope.dispatchKeyEvent(event);
             assertActive();
           }
-        } finally {
-          if (release) await cleanupSend(tabId, method, release);
-        }
-      };
-      const batchKeys = async (events, authorize) => {
-        for (const event of events) {
-          // Key-up handlers can act on a different element after a focus-changing key-down.
-          await authorize(event);
+        };
+        const batchClick = (point, opts) => batchMouse(mouseClickEvents(point.x, point.y, opts));
+        const assertAllowed = (safety) => {
           assertActive();
-          await send("Input.dispatchKeyEvent", event);
-          assertActive();
-        }
-      };
-      const batchClick = (point, opts) => batchMouse(mouseClickEvents(point.x, point.y, opts));
-      const justCoordinates = ({ x, y }) => ({ x, y });
-      const assertAllowed = (safety) => {
-        assertActive();
-        if (safety?.allow === false) throw new BatchSafetyStop(safety);
-      };
+          if (safety?.allow === false) throw new BatchSafetyStop(safety);
+        };
 
-      return toToolText(await withInputScope(tabId, { pageEvents: true, emulateFocus: true, signal }, async () => {
         for (const [i, { step, hasTarget, keyInput, ms }] of plan.entries()) {
           assertActive();
           failedStep = i + 1;
@@ -830,7 +1112,7 @@ export function createCdpTools(ctx, { cdp, resolveTabId, getRefItem, captureGrid
                   await batchKeys(["Mod+A", "Delete"].flatMap((combo) => keyEvents(combo)), pinBeforeEdit);
                 }
                 await authorizeReceiver(null, { pinTarget: true });
-                await send("Input.insertText", { text: step.value });
+                await scope.send("Input.insertText", { text: step.value });
                 if (step.submit) await batchKeys(keyEvents("Enter"), pinBeforeEdit);
                 result.length = step.value.length;
               }
@@ -867,14 +1149,26 @@ export function createCdpTools(ctx, { cdp, resolveTabId, getRefItem, captureGrid
         return { ok: true, ...progress(), durationMs: Date.now() - startedAt, ...(grid ? { grid } : {}) };
       }));
     } catch (err) {
-      if (signal?.aborted) return toToolText({ ok: false, aborted: true, ...progress() });
+      const extras = receiptExtras(cleanupReceipt, hadHeldInput);
+      if (signal?.aborted) return toToolText({ ok: false, aborted: true, ...progress(), ...extras });
       if (err instanceof BatchSafetyStop) {
         return toToolText({
-          ok: false, stopReason: "safety_brake", needsConfirmation: err.needsConfirmation, safetyReason: err.message, ...progress(),
+          ok: false,
+          stopReason: "safety_brake",
+          needsConfirmation: err.needsConfirmation,
+          safetyReason: err.message,
+          ...progress(),
+          ...extras,
         });
       }
       if (isDebuggerBusy(err)) throw err;
-      return toToolText({ ok: false, error: err?.message || String(err), ...progress(), ...(failedStep ? { failedStep } : {}) });
+      return toToolText({
+        ok: false,
+        error: err?.message || String(err),
+        ...progress(),
+        ...(failedStep ? { failedStep } : {}),
+        ...extras,
+      });
     } finally {
       combined.cleanup();
     }
@@ -891,23 +1185,34 @@ export function createCdpTools(ctx, { cdp, resolveTabId, getRefItem, captureGrid
         button: { type: "string", enum: ["left", "right", "middle"] },
         double: { type: "boolean" },
       }),
-      async execute(args) {
+      async execute(args, runtime) {
         if (!hasTarget(args)) return "需要 index、selector、text 或 x,y 之一。";
-        const tabId = await resolveTabId(args);
-        let point;
+        const combined = combineSignals(runtime?.signal, ctx.getAbortSignal?.());
+        const { signal } = combined;
+        let cleanupReceipt = null;
+        let hadHeldInput = false;
+        const onReceipt = (receipt, meta) => {
+          cleanupReceipt = receipt;
+          hadHeldInput = Boolean(meta?.hadHeldInput);
+        };
         try {
-          point = await resolvePoint(tabId, args);
-        } catch (err) {
-          return asToolError(err);
-        }
-        try {
-          return await withInputScope(tabId, { pageEvents: true, emulateFocus: true }, async () => {
-            await mouse(tabId, mouseClickEvents(point.x, point.y, { button: args.button || "left", clickCount: args.double ? 2 : 1 }));
-            await sleep(60);
+          signal?.throwIfAborted();
+          const tabId = await resolveTabId(args);
+          signal?.throwIfAborted();
+          const point = await resolvePoint(tabId, args);
+          signal?.throwIfAborted();
+          return await withInputScope(tabId, { pageEvents: true, emulateFocus: true, signal, onReceipt }, async (scope) => {
+            await scope.dispatchMouseEvents(
+              mouseClickEvents(point.x, point.y, { button: args.button || "left", clickCount: args.double ? 2 : 1 }),
+              { signal },
+            );
+            await sleepUntilAborted(60, signal);
             return toToolText({ ok: true, action: args.double ? "double_click" : `${args.button || "left"}_click`, at: { x: point.x, y: point.y }, match: point.match });
           });
         } catch (err) {
-          return asToolError(err);
+          return formatScopeError(err, { signal, receipt: cleanupReceipt, hadHeldInput });
+        } finally {
+          combined.cleanup();
         }
       },
     },
@@ -921,41 +1226,55 @@ export function createCdpTools(ctx, { cdp, resolveTabId, getRefItem, captureGrid
         checked: { type: "boolean", description: "目标状态，默认 true（勾选）；false 为取消" },
         exact: { type: "boolean", description: "true 则标签必须完全相等" },
       }),
-      async execute(args) {
+      async execute(args, runtime) {
         const labels = (Array.isArray(args.labels) ? args.labels : []).map(String).filter(Boolean);
-        const tabId = await resolveTabId(args);
-        const want = args.checked !== false;
-        const read = async (label) =>
-          (await inject(tabId, checkStates, [{ labels: [label], exact: args.exact === true, scroll: true }]))?.results?.[0];
-        const describe = (label, st) => {
-          if (!st?.found) return { label, ok: false, error: "页面上没有匹配的复选项" };
-          if (st.ambiguous) return { label, ok: false, matched: st.label, error: "匹配到多个选项，请写得更完整或设 exact" };
-          if (st.disabled && st.checked !== want) return { label, ok: false, matched: st.label, checked: st.checked, error: "该选项被禁用" };
-          return { label, ok: st.checked === want, matched: st.label, checked: st.checked };
+        const combined = combineSignals(runtime?.signal, ctx.getAbortSignal?.());
+        const { signal } = combined;
+        let cleanupReceipt = null;
+        let hadHeldInput = false;
+        const onReceipt = (receipt, meta) => {
+          cleanupReceipt = receipt;
+          hadHeldInput = Boolean(meta?.hadHeldInput);
         };
         try {
+          signal?.throwIfAborted();
+          const tabId = await resolveTabId(args);
+          const want = args.checked !== false;
+          const read = async (label) =>
+            (await inject(tabId, checkStates, [{ labels: [label], exact: args.exact === true, scroll: true }]))?.results?.[0];
+          const describe = (label, st) => {
+            if (!st?.found) return { label, ok: false, error: "页面上没有匹配的复选项" };
+            if (st.ambiguous) return { label, ok: false, matched: st.label, error: "匹配到多个选项，请写得更完整或设 exact" };
+            if (st.disabled && st.checked !== want) return { label, ok: false, matched: st.label, checked: st.checked, error: "该选项被禁用" };
+            return { label, ok: st.checked === want, matched: st.label, checked: st.checked };
+          };
           if (!labels.length) {
             const listed = await inject(tabId, checkStates, [{}]);
             return toToolText({ ok: true, items: listed?.items || [] });
           }
           const prelim = [];
-          for (const label of labels) prelim.push({ label, st: await read(label) });
+          for (const label of labels) {
+            signal?.throwIfAborted();
+            prelim.push({ label, st: await read(label) });
+          }
           const needsClick = prelim.some(({ st }) => st?.found && !st.ambiguous && !st.disabled && st.checked !== want);
           if (!needsClick) {
             const results = prelim.map(({ label, st }) => describe(label, st));
             return toToolText({ ok: results.every((r) => r.ok), results });
           }
-          return await withInputScope(tabId, { pageEvents: true, emulateFocus: true }, async () => {
+          signal?.throwIfAborted();
+          return await withInputScope(tabId, { pageEvents: true, emulateFocus: true, signal, onReceipt }, async (scope) => {
             const results = [];
             for (const label of labels) {
+              signal?.throwIfAborted();
               let st = await read(label);
               if (!st?.found || st.ambiguous || (st.disabled && st.checked !== want)) {
                 results.push(describe(label, st));
                 continue;
               }
               for (let attempt = 0; attempt < 2 && st.checked !== want; attempt += 1) {
-                await mouse(tabId, mouseClickEvents(st.x, st.y));
-                await sleep(150);
+                await scope.dispatchMouseEvents(mouseClickEvents(st.x, st.y), { signal });
+                await sleepUntilAborted(150, signal);
                 st = (await read(label)) || st;
               }
               results.push(describe(label, st));
@@ -963,7 +1282,9 @@ export function createCdpTools(ctx, { cdp, resolveTabId, getRefItem, captureGrid
             return toToolText({ ok: results.every((r) => r.ok), results });
           });
         } catch (err) {
-          return asToolError(err);
+          return formatScopeError(err, { signal, receipt: cleanupReceipt, hadHeldInput });
+        } finally {
+          combined.cleanup();
         }
       },
     },
@@ -971,23 +1292,34 @@ export function createCdpTools(ctx, { cdp, resolveTabId, getRefItem, captureGrid
       name: "hover",
       description: "把真实鼠标移到目标上（触发悬停菜单、tooltip）。目标用 index / selector / text 或 x,y。",
       parameters: obj({ tabId: { type: "integer", minimum: 1 }, ...TARGET_PROPS }),
-      async execute(args) {
+      async execute(args, runtime) {
         if (!hasTarget(args)) return "需要 index、selector、text 或 x,y 之一。";
-        const tabId = await resolveTabId(args);
-        let point;
+        const combined = combineSignals(runtime?.signal, ctx.getAbortSignal?.());
+        const { signal } = combined;
+        let cleanupReceipt = null;
+        let hadHeldInput = false;
+        const onReceipt = (receipt, meta) => {
+          cleanupReceipt = receipt;
+          hadHeldInput = Boolean(meta?.hadHeldInput);
+        };
         try {
-          point = await resolvePoint(tabId, args);
-        } catch (err) {
-          return asToolError(err);
-        }
-        try {
-          return await withInputScope(tabId, { pageEvents: true, emulateFocus: true }, async () => {
-            await mouse(tabId, [{ type: "mouseMoved", x: point.x, y: point.y, button: "none", buttons: 0 }]);
-            await sleep(200);
+          signal?.throwIfAborted();
+          const tabId = await resolveTabId(args);
+          signal?.throwIfAborted();
+          const point = await resolvePoint(tabId, args);
+          signal?.throwIfAborted();
+          return await withInputScope(tabId, { pageEvents: true, emulateFocus: true, signal, onReceipt }, async (scope) => {
+            await scope.dispatchMouseEvents(
+              [{ type: "mouseMoved", x: point.x, y: point.y, button: "none", buttons: 0 }],
+              { signal },
+            );
+            await sleepUntilAborted(200, signal);
             return toToolText({ ok: true, action: "hover", at: { x: point.x, y: point.y }, match: point.match });
           });
         } catch (err) {
-          return asToolError(err);
+          return formatScopeError(err, { signal, receipt: cleanupReceipt, hadHeldInput });
+        } finally {
+          combined.cleanup();
         }
       },
     },
@@ -1005,21 +1337,32 @@ export function createCdpTools(ctx, { cdp, resolveTabId, getRefItem, captureGrid
         },
         ["value"],
       ),
-      async execute(args) {
-        const tabId = await resolveTabId(args);
-        let point = null;
-        if (hasTarget(args)) {
-          try {
-            point = await resolvePoint(tabId, args);
-          } catch (err) {
-            return asToolError(err);
-          }
-        }
+      async execute(args, runtime) {
+        const combined = combineSignals(runtime?.signal, ctx.getAbortSignal?.());
+        const { signal } = combined;
+        let cleanupReceipt = null;
+        let hadHeldInput = false;
+        const onReceipt = (receipt, meta) => {
+          cleanupReceipt = receipt;
+          hadHeldInput = Boolean(meta?.hadHeldInput);
+        };
         try {
-          return await withInputScope(tabId, { pageEvents: true, emulateFocus: true }, async () => {
-            if (point) await mouse(tabId, mouseClickEvents(point.x, point.y));
+          signal?.throwIfAborted();
+          const tabId = await resolveTabId(args);
+          let point = null;
+          if (hasTarget(args)) {
+            signal?.throwIfAborted();
+            point = await resolvePoint(tabId, args);
+          }
+          signal?.throwIfAborted();
+          return await withInputScope(tabId, { pageEvents: true, emulateFocus: true, signal, onReceipt }, async (scope) => {
+            if (point) {
+              await scope.dispatchMouseEvents(mouseClickEvents(point.x, point.y), { signal });
+            }
+            signal?.throwIfAborted();
             if (point && hasTarget(args) && !isPurePoint(args)) {
               const preFocus = await readPreFocus(tabId, point);
+              signal?.throwIfAborted();
               if (preFocus && (preFocus.focused === false || preFocus.matchesTarget === false)) {
                 return toToolText({
                   ok: false,
@@ -1034,10 +1377,12 @@ export function createCdpTools(ctx, { cdp, resolveTabId, getRefItem, captureGrid
               }
             }
             if (args.clear) {
-              await keys(tabId, ["Mod+A", "Delete"]);
+              await scope.dispatchKeyCombos(["Mod+A", "Delete"], { signal });
             }
-            await cdp.send(tabId, "Input.insertText", { text: String(args.value ?? "") });
-            if (args.submit) await keys(tabId, ["Enter"]);
+            signal?.throwIfAborted();
+            await scope.send("Input.insertText", { text: String(args.value ?? "") });
+            signal?.throwIfAborted();
+            if (args.submit) await scope.dispatchKeyCombos(["Enter"], { signal });
             let verified;
             if (hasTarget(args) && !isPurePoint(args)) {
               try {
@@ -1071,7 +1416,9 @@ export function createCdpTools(ctx, { cdp, resolveTabId, getRefItem, captureGrid
             });
           });
         } catch (err) {
-          return asToolError(err);
+          return formatScopeError(err, { signal, receipt: cleanupReceipt, hadHeldInput });
+        } finally {
+          combined.cleanup();
         }
       },
     },
@@ -1087,7 +1434,7 @@ export function createCdpTools(ctx, { cdp, resolveTabId, getRefItem, captureGrid
         },
         ["keys"],
       ),
-      async execute(args) {
+      async execute(args, runtime) {
         const combos = Array.isArray(args.keys) ? args.keys.map(String) : [String(args.keys || "")];
         if (!combos.length || combos.some((c) => !c.trim())) return "keys 不能为空。";
         try {
@@ -1095,23 +1442,32 @@ export function createCdpTools(ctx, { cdp, resolveTabId, getRefItem, captureGrid
         } catch (err) {
           return toToolText({ ok: false, error: err?.message || String(err) });
         }
-        const tabId = await resolveTabId(args);
-        let point = null;
-        if (hasTarget(args)) {
-          try {
-            point = await resolvePoint(tabId, args);
-          } catch (err) {
-            return asToolError(err);
-          }
-        }
+        const combined = combineSignals(runtime?.signal, ctx.getAbortSignal?.());
+        const { signal } = combined;
+        let cleanupReceipt = null;
+        let hadHeldInput = false;
+        const onReceipt = (receipt, meta) => {
+          cleanupReceipt = receipt;
+          hadHeldInput = Boolean(meta?.hadHeldInput);
+        };
         try {
-          return await withInputScope(tabId, { pageEvents: true, emulateFocus: true }, async () => {
-            if (point) await mouse(tabId, mouseClickEvents(point.x, point.y));
-            await keys(tabId, combos);
+          signal?.throwIfAborted();
+          const tabId = await resolveTabId(args);
+          let point = null;
+          if (hasTarget(args)) {
+            signal?.throwIfAborted();
+            point = await resolvePoint(tabId, args);
+          }
+          signal?.throwIfAborted();
+          return await withInputScope(tabId, { pageEvents: true, emulateFocus: true, signal, onReceipt }, async (scope) => {
+            if (point) await scope.dispatchMouseEvents(mouseClickEvents(point.x, point.y), { signal });
+            await scope.dispatchKeyCombos(combos, { signal });
             return toToolText({ ok: true, action: "press_keys", keys: combos });
           });
         } catch (err) {
-          return asToolError(err);
+          return formatScopeError(err, { signal, receipt: cleanupReceipt, hadHeldInput });
+        } finally {
+          combined.cleanup();
         }
       },
     },
@@ -1160,41 +1516,54 @@ export function createCdpTools(ctx, { cdp, resolveTabId, getRefItem, captureGrid
         },
         ["from", "to"],
       ),
-      async execute(args) {
+      async execute(args, runtime) {
         if (!hasTarget(args.from) || !hasTarget(args.to)) return "from 和 to 都需要 index、selector、text 或 x,y 之一。";
-        const tabId = await resolveTabId(args);
-        let from;
-        let to;
-        try {
-          from = await resolvePoint(tabId, args.from);
-          to = await resolvePoint(tabId, args.to);
-          if (!isPurePoint(args.from)) from = await resolvePoint(tabId, args.from, { noScroll: true });
-        } catch (err) {
-          return asToolError(err);
-        }
+        const combined = combineSignals(runtime?.signal, ctx.getAbortSignal?.());
+        const { signal } = combined;
+        let cleanupReceipt = null;
+        let hadHeldInput = false;
+        const onReceipt = (receipt, meta) => {
+          cleanupReceipt = receipt;
+          hadHeldInput = Boolean(meta?.hadHeldInput);
+        };
         let locked = false;
+        let tabId;
         try {
+          signal?.throwIfAborted();
+          tabId = await resolveTabId(args);
+          signal?.throwIfAborted();
+          let from = await resolvePoint(tabId, args.from);
+          signal?.throwIfAborted();
+          const to = await resolvePoint(tabId, args.to);
+          if (!isPurePoint(args.from)) {
+            signal?.throwIfAborted();
+            from = await resolvePoint(tabId, args.from, { noScroll: true });
+          }
+          signal?.throwIfAborted();
           if (!lockDrag(tabId)) return toToolText({ ok: false, error: "该标签已有拖拽进行中。" });
           locked = true;
-          return await withInputScope(tabId, { pageEvents: false, emulateFocus: true }, async () => {
-            await cdp.send(tabId, "Input.setInterceptDrags", { enabled: true });
+          return await withInputScope(tabId, { pageEvents: false, emulateFocus: true, signal, onReceipt }, async (scope) => {
+            await scope.send("Input.setInterceptDrags", { enabled: true });
             try {
-              await mouse(tabId, dragMoveEvents(from, to));
+              await scope.dispatchMouseEvents(dragMoveEvents(from, to), { signal });
+              signal?.throwIfAborted();
               const data = cdp.takeDragData?.(tabId);
               if (data) {
                 for (const type of ["dragEnter", "dragOver", "drop"]) {
-                  await cdp.send(tabId, "Input.dispatchDragEvent", { type, x: to.x, y: to.y, data });
+                  signal?.throwIfAborted();
+                  await scope.send("Input.dispatchDragEvent", { type, x: to.x, y: to.y, data });
                 }
               }
               return toToolText({ ok: true, action: "drag_drop", nativeDrag: Boolean(data), from: { x: from.x, y: from.y }, to: { x: to.x, y: to.y } });
             } finally {
-              await cleanupSend(tabId, "Input.setInterceptDrags", { enabled: false });
+              await scope.cleanupSend("Input.setInterceptDrags", { enabled: false });
             }
           });
         } catch (err) {
-          return asToolError(err);
+          return formatScopeError(err, { signal, receipt: cleanupReceipt, hadHeldInput });
         } finally {
           if (locked) unlockDrag(tabId);
+          combined.cleanup();
         }
       },
     },
@@ -1210,63 +1579,77 @@ export function createCdpTools(ctx, { cdp, resolveTabId, getRefItem, captureGrid
         },
         ["paths"],
       ),
-      async execute(args) {
+      async execute(args, runtime) {
         const files = (Array.isArray(args.paths) ? args.paths : []).map(String);
         if (!files.length) return "paths 不能为空。";
         if (files.some((p) => !/^(\/|[A-Za-z]:[\\/]|~\/)/.test(p))) return "paths 必须是绝对路径。";
         if (!hasTarget(args)) return "需要 index、selector 或 text 指出上传控件。";
-        const tabId = await resolveTabId(args);
+        const combined = combineSignals(runtime?.signal, ctx.getAbortSignal?.());
+        const { signal } = combined;
+        let cleanupReceipt = null;
+        let hadHeldInput = false;
+        const onReceipt = (receipt, meta) => {
+          cleanupReceipt = receipt;
+          hadHeldInput = Boolean(meta?.hadHeldInput);
+        };
         try {
+          signal?.throwIfAborted();
+          const tabId = await resolveTabId(args);
           if (args.selector && args.index == null) {
-            const directResult = await withInputScope(tabId, { pageEvents: false, emulateFocus: false }, async () => {
-              const direct = await cdp.send(tabId, "Runtime.evaluate", {
+            signal?.throwIfAborted();
+            const directResult = await withInputScope(tabId, { pageEvents: false, emulateFocus: false, signal, onReceipt }, async (scope) => {
+              const direct = await scope.send("Runtime.evaluate", {
                 expression: `(() => { const el = document.querySelector(${JSON.stringify(String(args.selector))}); return el; })()`,
               });
               const objectId = direct?.result?.objectId;
               if (!objectId) return null;
               try {
-                const kind = await cdp.send(tabId, "Runtime.callFunctionOn", {
+                signal?.throwIfAborted();
+                const kind = await scope.send("Runtime.callFunctionOn", {
                   objectId,
                   functionDeclaration: "function(){return this.tagName==='INPUT'&&this.type==='file'}",
                   returnByValue: true,
                 });
                 if (!kind?.result?.value) return null;
-                await cdp.send(tabId, "DOM.setFileInputFiles", { files, objectId });
+                signal?.throwIfAborted();
+                await scope.send("DOM.setFileInputFiles", { files, objectId });
                 return toToolText({ ok: true, action: "upload", via: "input", files: files.length });
               } finally {
-                await cleanupSend(tabId, "Runtime.releaseObject", { objectId });
+                await scope.cleanupSend("Runtime.releaseObject", { objectId });
               }
             });
             if (directResult) return directResult;
+            cleanupReceipt = null;
+            hadHeldInput = false;
           }
-          let point;
-          try {
-            point = await resolvePoint(tabId, args);
-          } catch (err) {
-            return asToolError(err);
-          }
+          signal?.throwIfAborted();
+          const point = await resolvePoint(tabId, args);
           let locked = false;
           try {
+            signal?.throwIfAborted();
             if (!lockChooser(tabId)) return toToolText({ ok: false, error: "该标签正在选择文件。" });
             locked = true;
-            return await withInputScope(tabId, { pageEvents: true, emulateFocus: true }, async () => {
-              await cdp.send(tabId, "Page.setInterceptFileChooserDialog", { enabled: true });
+            return await withInputScope(tabId, { pageEvents: true, emulateFocus: true, signal, onReceipt }, async (scope) => {
+              await scope.send("Page.setInterceptFileChooserDialog", { enabled: true });
               try {
                 const chooser = cdp.waitFileChooser(tabId);
                 chooser.catch(() => {});
-                await mouse(tabId, mouseClickEvents(point.x, point.y));
-                const event = await chooser;
-                await cdp.send(tabId, "DOM.setFileInputFiles", { files, backendNodeId: event.backendNodeId });
+                await scope.dispatchMouseEvents(mouseClickEvents(point.x, point.y), { signal });
+                const event = await raceSignal(chooser, signal);
+                signal?.throwIfAborted();
+                await scope.send("DOM.setFileInputFiles", { files, backendNodeId: event.backendNodeId });
                 return toToolText({ ok: true, action: "upload", via: "file_chooser", files: files.length });
               } finally {
-                await cleanupSend(tabId, "Page.setInterceptFileChooserDialog", { enabled: false });
+                await scope.cleanupSend("Page.setInterceptFileChooserDialog", { enabled: false });
               }
             });
           } finally {
             if (locked) unlockChooser(tabId);
           }
         } catch (err) {
-          return asToolError(err);
+          return formatScopeError(err, { signal, receipt: cleanupReceipt, hadHeldInput });
+        } finally {
+          combined.cleanup();
         }
       },
     },
