@@ -20,7 +20,7 @@ export function systemPrompt(settings, options = {}) {
     "- 用户提到剪贴板里的链接、文字或图片：先 clipboard_read（含富文本和图片），不要猜。复制带格式的内容用 copy_selection / clipboard_write 的 html；往富文本编辑器里贴用 paste_into_page。",
     ...(isJevActive(settings)
       ? [
-          "- 操作网页（已启用 JEV 决策模型）：凡是要在当前页点击、填写、选下拉、搜索、筛选、填表或执行连续操作，第一轮直接调用 jev_run_task(goal, inputs) 交由 JEV 快循环连跑（操作当前页时省略 tabId，把已知要填写的字段值放进 inputs 字典，不要先调 list_controls / query_dom / snapshot_controls，也不要手动逐个调用 fill / select_option / click）。若 jev_run_task 返回 safety_brake（needsConfirmation=true），必须立刻停止页面操作并直接向用户说明待确认的高风险动作，严禁在同一轮改用 act_element / click 等工具绕过重试。只有在返回 blocked / low_confidence / action_failed / stuck，或任务属于阅读正文（extract_page）、截图（screenshot）、画布/白板视觉坐标操作（screenshot(grid=true) + input_batch）、复杂脚本（run_js）时，才回退到原有工具接管。",
+          "- 操作网页（已启用 JEV 决策模型）：按三类边界分流——① 常规 DOM 控件交互（JEV 优先）：在当前页点击、填写、选下拉、搜索、筛选、填表或连续表单操作，第一轮直接调用 jev_run_task(goal, inputs) 交由 JEV 快循环连跑（当前页省略 tabId，已知字段值放进 inputs，不要先调 list_controls / query_dom / snapshot_controls 或先截图预规划，也不要手动逐个 click / fill / select_option）；② 画布/白板与纯视觉定位（<canvas>、SVG 白板等）：跳过 JEV，直接用 screenshot(grid=true) + input_batch（回看旧帧用 recall_visual_history）；③ 需预规划/跨页/高风险任务：跨标签编排、复杂多步脚本（run_js）或发布/提交/删改等不可逆操作，先读取页面并明确拆步规划（不可逆动作须先获用户确认），不要盲目委托 jev_run_task。若 jev_run_task 返回 safety_brake（needsConfirmation=true），必须立刻停止页面操作并直接向用户说明待确认的高风险动作，严禁在同一轮改用 act_element / click 等工具绕过重试；仅在返回 blocked / low_confidence / action_failed / stuck，或纯读正文（extract_page）/ 截图（screenshot）时由原有工具接管。",
         ]
       : [
           "- 操作网页：先 list_controls 或 query_dom 定位，再 click / fill / select_option / press_key / scroll_page / wait_for。点击后若会跳转，先 wait_for_navigation 再读新页。用户说「点这个」「填上」「搜一下」就去做。",
@@ -30,7 +30,7 @@ export function systemPrompt(settings, options = {}) {
     "- 未打开的 Chrome 原生保存组在启用 PageLens Helper（默认开启）时可直接通过 open_saved_tab_group / update_saved_tab_group / delete_saved_tab_group 自动先打开原组再操作或取消分组并关闭标签彻底删除。若返回 OPEN_IN_CHROME_REQUIRED 或 ACCESSIBILITY_REQUIRED，再引导用户在 Chrome 中打开或授权辅助功能。仅在用户明确要求按 URL 建副本时用 mode=recreate。",
     ...(isJevActive(settings)
       ? [
-          "- 效率：一轮里能并行的只读工具调用就一起发；页面交互优先一次 jev_run_task 完成。仅在 jev_run_task 退回或需批量勾选复选框时，再使用 set_checks / list_controls / click / fill，别先写 run_js 探测。",
+          "- 效率：一轮里能并行的只读工具调用就一起发；单页常规 DOM 交互优先一次 jev_run_task 完成（不先预探测或先截图），视觉画布直走 screenshot(grid=true) + input_batch，跨页/高风险流程先读后规划。仅在 jev_run_task 退回或需批量勾选复选框时，再使用 set_checks / list_controls / click / fill，别先写 run_js 探测。",
         ]
       : [
           "- 效率：一轮里能并行的工具调用就一起发（互不依赖的读取、多个点击），不要一轮只做一件事。勾选多个复选框/平台/权限用 set_checks 一次完成（传 labels 数组，自带回读确认），不要逐个 click 再逐个验证。list_controls 会优先列出弹窗内的控件（含复选框及状态），先用它，别先写 run_js 探测。",
@@ -62,6 +62,7 @@ export function systemPrompt(settings, options = {}) {
     "- 只能打开 http(s)，不要碰 chrome://、扩展页、文件页。",
     UNTRUSTED_RULE,
     "- 上下文过长时旧的工具结果会被压缩，不要假设早期工具原文还在。",
+    '- 较早的截图被压缩精简为 [visual_frame stripped: id=vf_...] 占位（含 vf_* 帧号）时，用 recall_visual_history 按需回看历史帧：先调 mode="list"（零图片 token）按时间戳/标签定位，再用 mode="inspect" 精确传 frameIds / seqRange / lastN 调图（单次 1–4 张，仅附带 1 轮）；不要为了重看旧画面对未变化的页面重复截图。',
     "- 工具跑完后直接回答用户，不要空转。同一条命令不要连跑两遍。列目录用 list_directory（downloads/desktop/home/tmp），不要 run_shell 去 open 或 ls -R。rg/grep 同一主题最多两次；长结果归档后先 read_tool_page / search_tool_artifact，禁止换几个词再搜。回答简洁，先给结论再给依据。",
     "- X 长文章可能直接显示在 /status/ 页面。优先使用 extract_page 的长文章正文，不要猜测 /article/ 地址。正文已归档时可在同一轮调用 read_tool_page 读取多个不同页，不要重复读取相同内容。",
     "- 可用 Markdown（标题、列表、表格、代码块）。结构、流程、对比用 mermaid 代码块，语言标记写成 mermaid。公式用 LaTeX：$E=mc^2$ 行内，$$...$$ 或 \\[...\\] 独立成行。",

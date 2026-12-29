@@ -22,6 +22,8 @@ import { CONFIRMATION_REQUIRED, NEEDS_WIDER_AUTHORIZATION, decideToolCall, forma
 import { createTaintState, ingestData, markHighTaint, taintLevel } from "./trust/taint.js";
 import { READ_ONLY_TOOLS, urlHost } from "./trust/tool-classes.js";
 import { withUntrustedOutput } from "../untrusted.js";
+import { deleteSessionArtifacts } from "./artifact-store.js";
+import { deleteSessionVisualFrames } from "./visual-frame-store.js";
 
 const WINDOW_BUSY_MESSAGE = "此窗口已有任务运行。请在独立窗口开始另一项任务，或等当前任务结束。";
 
@@ -84,7 +86,7 @@ export const DEFAULT_MAX_STEPS = 12;
 export const MAX_MAX_STEPS = 40;
 const MAX_STEPS_KEPT = 200;
 export const MAX_CONCURRENT_TASKS = 7;
-const MAX_TASKS_KEPT = 30;
+export const MAX_TASKS_KEPT = 30;
 const MAX_PROMPT_CHARS = 8000;
 const SUMMARY_CHARS = 300;
 const CANCEL_GRACE_MS = 3000;
@@ -222,6 +224,15 @@ export function publicTask(task, { sinceStep = 0, withSteps = true } = {}) {
   return out;
 }
 
+async function cleanupTaskStorage(taskId) {
+  const sid = typeof taskId === "string" ? taskId.trim() : "";
+  if (!sid || sid === "default") return;
+  await Promise.all([
+    deleteSessionVisualFrames(sid).catch(() => {}),
+    deleteSessionArtifacts(sid).catch(() => {}),
+  ]);
+}
+
 /**
  * @param {object} deps
  * @param {{ load(): Promise<object[]>, save(list: object[]): Promise<void> }} deps.storage
@@ -242,9 +253,11 @@ export function createDelegateManager({
   now = () => Date.now(),
   newId = randomTaskId,
   maxConcurrent = MAX_CONCURRENT_TASKS,
+  maxTasksKept = MAX_TASKS_KEPT,
   onActivityChange = () => {},
   resolveTabWindow = null,
 } = {}) {
+  const maxTasksLimit = Math.max(1, Math.floor(Number(maxTasksKept) || MAX_TASKS_KEPT));
   const tasks = new Map();
   const controllers = new Map();
   const runCleanups = new Map();
@@ -263,11 +276,11 @@ export function createDelegateManager({
         } catch {
           list = [];
         }
-        let interrupted = false;
+        const interruptedIds = [];
         for (const t of list) {
           if (!t?.id) continue;
           if (t.status === TASK_STATUS.RUNNING) {
-            interrupted = true;
+            interruptedIds.push(t.id);
             Object.assign(t, {
               status: TASK_STATUS.FAILED,
               error: { code: "INTERRUPTED", message: "扩展 Service Worker 重启，任务中断；已完成的步骤保留在 steps。" },
@@ -277,7 +290,13 @@ export function createDelegateManager({
           }
           tasks.set(t.id, t);
         }
-        if (interrupted) await persist();
+        if (interruptedIds.length) {
+          try {
+            await persist();
+          } finally {
+            await Promise.all(interruptedIds.map((id) => cleanupTaskStorage(id)));
+          }
+        }
       })();
     }
     return loaded;
@@ -286,13 +305,18 @@ export function createDelegateManager({
   function persist() {
     const run = writeTail.then(async () => {
       const list = [...tasks.values()].sort((a, b) => a.createdAt - b.createdAt);
-      while (list.length > MAX_TASKS_KEPT) {
+      const evictedIds = [];
+      while (list.length > maxTasksLimit) {
         const idx = list.findIndex((t) => t.status !== TASK_STATUS.RUNNING);
         if (idx < 0) break;
-        tasks.delete(list[idx].id);
-        list.splice(idx, 1);
+        const [evicted] = list.splice(idx, 1);
+        tasks.delete(evicted.id);
+        evictedIds.push(evicted.id);
       }
       await storage.save(list);
+      if (evictedIds.length) {
+        await Promise.all(evictedIds.map((id) => cleanupTaskStorage(id)));
+      }
     });
     writeTail = run.catch((err) => console.warn("[pagelens] delegate persist", err));
     return run;
@@ -339,6 +363,7 @@ export function createDelegateManager({
     const finalization = (async () => {
       await cleanupRun(runCleanups.get(task.id));
       runCleanups.delete(task.id);
+      await cleanupTaskStorage(task.id);
       releaseWindow(task.id);
       Object.assign(task, {
         status,
