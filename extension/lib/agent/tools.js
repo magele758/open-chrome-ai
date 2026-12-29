@@ -2487,7 +2487,7 @@ export function createAgentTools(ctx) {
       {
         name: "jev_run_task",
         description:
-          "【JEV 已启用·网页交互首选】由 JEV 驱动的页内多步快速执行循环（搜索、筛选、填表单、选自动补全/下拉选项、连续点击）。只要需要在当前页操作控件，第一轮直接调用本工具（无需先调 list_controls / query_dom / snapshot_controls，也不要手动分步 click / fill / select_option）。传入完整目标 goal，把已知表单字段键值放进 inputs（零大模型开销自动填表）。会在不可逆按钮（提交订单/发布/删除）、密码框、未授权跨源跳转或低置信度时自动触发 safety_brake 停下回报，返回逐步记录和最终页面快照。",
+          "【JEV 已启用·网页交互首选】由 JEV 驱动的页内多步快速执行循环（搜索、筛选、填表单、选自动补全/下拉选项、连续点击）。只要需要在当前页操作控件，第一轮直接调用本工具（操作当前页时省略 tabId，切勿把网址端口号当成 tabId；无需先调 list_controls / query_dom / snapshot_controls，也不要手动分步 click / fill / select_option）。传入完整目标 goal，把已知表单字段键值放进 inputs（零大模型开销自动填表）。会在不可逆按钮（提交订单/发布/删除）、密码框、未授权跨源跳转或低置信度时自动触发 safety_brake 停下回报，返回逐步记录和最终页面快照；触发 safety_brake 时必须先征求用户确认，不可改用其他点击工具绕过。",
         parameters: obj(
           {
             tabId: tabIdProp(),

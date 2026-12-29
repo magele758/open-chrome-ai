@@ -401,7 +401,11 @@ export async function runJevFastLoop({
 
       function pauseDecision(stopReason, details = {}) {
         record({ ok: false, status: details.safetyReason ?? stopReason });
-        return finish(stopReason, { pendingDecision: decision, ...details });
+        const safetyNote =
+          stopReason === "safety_brake" && details.needsConfirmation !== false && !details.note
+            ? { note: "已触发安全刹车，请直接向用户说明待确认的高风险操作并等待明确授权，不要在同一轮改用其他工具继续点击或提交。" }
+            : {};
+        return finish(stopReason, { pendingDecision: decision, ...safetyNote, ...details });
       }
 
       if (operation === "DONE") {

@@ -20,7 +20,7 @@ export function systemPrompt(settings, options = {}) {
     "- 用户提到剪贴板里的链接、文字或图片：先 clipboard_read（含富文本和图片），不要猜。复制带格式的内容用 copy_selection / clipboard_write 的 html；往富文本编辑器里贴用 paste_into_page。",
     ...(isJevActive(settings)
       ? [
-          "- 操作网页（已启用 JEV 决策模型）：凡是要在当前页点击、填写、选下拉、搜索、筛选、填表或执行连续操作，第一轮直接调用 jev_run_task(goal, inputs) 交由 JEV 快循环连跑（把已知要填写的字段值放进 inputs 字典，不要先调 list_controls / query_dom / snapshot_controls，也不要手动逐个调用 fill / select_option / click）。只有当 jev_run_task 返回 safety_brake（需先向用户确认）、blocked / low_confidence / action_failed / stuck，或任务属于阅读正文（extract_page）、截图（screenshot）、复杂脚本（run_js）时，才回退到原有工具接管。",
+          "- 操作网页（已启用 JEV 决策模型）：凡是要在当前页点击、填写、选下拉、搜索、筛选、填表或执行连续操作，第一轮直接调用 jev_run_task(goal, inputs) 交由 JEV 快循环连跑（操作当前页时省略 tabId，把已知要填写的字段值放进 inputs 字典，不要先调 list_controls / query_dom / snapshot_controls，也不要手动逐个调用 fill / select_option / click）。若 jev_run_task 返回 safety_brake（needsConfirmation=true），必须立刻停止页面操作并直接向用户说明待确认的高风险动作，严禁在同一轮改用 act_element / click 等工具绕过重试。只有在返回 blocked / low_confidence / action_failed / stuck，或任务属于阅读正文（extract_page）、截图（screenshot）、复杂脚本（run_js）时，才回退到原有工具接管。",
         ]
       : [
           "- 操作网页：先 list_controls 或 query_dom 定位，再 click / fill / select_option / press_key / scroll_page / wait_for。点击后若会跳转，先 wait_for_navigation 再读新页。用户说「点这个」「填上」「搜一下」就去做。",
