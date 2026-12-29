@@ -1398,12 +1398,12 @@ function wire() {
     refreshTab().catch(() => {});
   });
   window.addEventListener("pagehide", () => {
-    stopVoiceSession();
-    getVoiceReply()?.stop?.();
-    if (escInjectedTabId != null) {
+    if (typeof stopVoiceSession === "function") stopVoiceSession();
+    if (typeof getVoiceReply === "function") getVoiceReply()?.stop?.();
+    if (typeof escInjectedTabId !== "undefined" && escInjectedTabId != null) {
       const t = escInjectedTabId;
       escInjectedTabId = null;
-      detachContentPanicStop(t).catch(() => {});
+      if (typeof detachContentPanicStop === "function") detachContentPanicStop(t).catch(() => {});
     }
     if (state.dubPlaying && typeof stopDubPlayback === "function") stopDubPlayback();
     for (const session of listOpenSessions()) stopVideoToArticle(session);
@@ -1414,7 +1414,7 @@ function wire() {
     state.surfaceCoordinator?.dispose?.();
     utilityDock?.dispose?.();
     pacerBar?.dispose?.();
-    disposePanicStop();
+    if (typeof disposePanicStop === "function") disposePanicStop();
     persistAllSessions({ ifDirty: true });
     abortAllSessionsSideChats();
     state.recordAbort?.abort();
