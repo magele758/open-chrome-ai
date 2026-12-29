@@ -339,4 +339,48 @@ const used = new Set();
 match("Origin", two, used);
 assert.equal(used.size, 0, "caller owns usedKeys");
 
+// adaptive multi-op split on multi-field forms (2-way & 3-way constructive splits with high target certainty)
+assert.deepEqual(
+  evaluateJevConfidence({
+    operation: "TYPE_TEXT",
+    confidence: 0.553,
+    operationProbabilities: { TYPE_TEXT: 0.553, SELECT: 0.43, CLICK: 0.01, DONE: 0.004, BLOCKED: 0.003 },
+    targetConfidence: 0.996,
+    target: "2",
+  }),
+  { confident: true, reason: "adaptive_multi_op" },
+);
+assert.deepEqual(
+  evaluateJevConfidence({
+    operation: "TYPE_TEXT",
+    confidence: 0.44,
+    operationProbabilities: { TYPE_TEXT: 0.52, SELECT: 0.206, CLICK: 0.189, SCROLL_DOWN: 0.009, WAIT: 0.015, DONE: 0.01, BLOCKED: 0.051 },
+    targetConfidence: 0.995,
+    target: "4",
+  }),
+  { confident: true, reason: "adaptive_multi_op" },
+);
+assert.equal(
+  evaluateJevConfidence({
+    operation: "CLICK",
+    confidence: 0.52,
+    operationProbabilities: { CLICK: 0.52, BLOCKED: 0.45, DONE: 0.03 },
+    targetConfidence: 0.99,
+    target: "2",
+  }).confident,
+  false,
+  "split against BLOCKED/DONE must remain rejected",
+);
+assert.equal(
+  evaluateJevConfidence({
+    operation: "TYPE_TEXT",
+    confidence: 0.553,
+    operationProbabilities: { TYPE_TEXT: 0.553, SELECT: 0.43, CLICK: 0.017 },
+    targetConfidence: 0.7,
+    target: "2",
+  }).confident,
+  false,
+  "multi-op split still requires high target certainty (>= 0.85)",
+);
+
 console.log("test_jev_actions_compact ok");

@@ -280,7 +280,7 @@ function numberOr(value, fallback) {
   return Number.isFinite(n) ? n : fallback;
 }
 
-/** 自适应置信度：多候选把概率摊薄时，领先幅度足够或明显高于均匀分布也放行。 */
+/** 自适应置信度：多候选或多并行操作把概率摊薄时，目标高度明确或领先幅度足够也放行。 */
 export function evaluateJevConfidence(decision, options = {}) {
   const opts = options || {};
   const minOp = numberOr(opts.minConfidence, numberOr(opts.minOpConfidence, 0.6));
@@ -288,19 +288,54 @@ export function evaluateJevConfidence(decision, options = {}) {
   const minMargin = numberOr(opts.minTargetMargin, 0.12);
   const verdict = (confident, reason) => ({ confident, reason });
 
-  if (!(decision?.confidence >= minOp)) return verdict(false, "low_operation_confidence");
-
-  const op = decision.operation;
+  const op = decision?.operation;
   const hasTarget =
     !TARGETLESS_OPS.has(op) &&
     (TARGETED_OPS.has(op) ||
-      decision.target != null ||
-      decision.targetConfidence != null ||
-      decision.item != null);
+      decision?.target != null ||
+      decision?.targetConfidence != null ||
+      decision?.item != null);
+
+  let opConfident = decision?.confidence >= minOp;
+  let opAdaptiveReason = "";
+  if (!opConfident && TARGETED_OPS.has(op) && decision?.targetConfidence >= 0.85) {
+    // 多字段表单同时存在多个合法的交互编辑动作（如 TYPE_TEXT 0.52 / SELECT 0.21 / CLICK 0.19），
+    // 模型按熵校准的 confidence 会被摊薄至 0.44~0.55；当总交互动作概率高、终态/阻塞概率低且目标头高度确定时放行。
+    const probFloor = Math.max(minTarget, minOp - 0.15);
+    const confFloor = Math.max(0.35, minOp - 0.25);
+    const probs = decision?.operationProbabilities;
+    if (decision?.confidence >= confFloor && probs && typeof probs === "object") {
+      const ranked = Object.entries(probs)
+        .filter(([, p]) => typeof p === "number" && Number.isFinite(p))
+        .sort((a, b) => b[1] - a[1]);
+      const chosenProb = probs[op];
+      let constructiveMass = 0;
+      for (const key of TARGETED_OPS) {
+        if (typeof probs[key] === "number" && Number.isFinite(probs[key])) constructiveMass += probs[key];
+      }
+      const stopMass = ["DONE", "BLOCKED", "WAIT"].reduce(
+        (acc, key) => acc + (typeof probs[key] === "number" && Number.isFinite(probs[key]) ? probs[key] : 0),
+        0,
+      );
+      if (
+        ranked.length >= 2 &&
+        ranked[0][0] === op &&
+        chosenProb >= probFloor &&
+        TARGETED_OPS.has(ranked[1][0]) &&
+        constructiveMass >= 0.82 &&
+        stopMass <= 0.15 &&
+        (chosenProb - ranked[1][1] >= 0.1 - 1e-9 || ranked[0][1] + ranked[1][1] >= 0.85)
+      ) {
+        opConfident = true;
+        opAdaptiveReason = "adaptive_multi_op";
+      }
+    }
+  }
+  if (!opConfident) return verdict(false, "low_operation_confidence");
   if (!hasTarget) return verdict(true, "operation_confident");
 
   const targetConfidence = decision.targetConfidence;
-  if (targetConfidence >= minOp) return verdict(true, "target_confident");
+  if (targetConfidence >= minOp) return verdict(true, opAdaptiveReason || "target_confident");
   if (!(targetConfidence >= minTarget)) return verdict(false, "low_target_confidence");
 
   const alternatives = Array.isArray(decision.alternatives) ? decision.alternatives : [];
