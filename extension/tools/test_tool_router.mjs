@@ -140,4 +140,62 @@ assert(!readerNames.includes("search_history"), "plain reading does not load sea
 assert(!readerNames.includes("search_bookmarks"), "plain reading does not load search_bookmarks");
 assert(readerTools.length <= 13, "plain current-page query stays minimal");
 
+// 9. Canvas / whiteboard visual coordinate batch routing (input_batch in dom_interact)
+assert(TOOL_DOMAINS.dom_interact.includes("input_batch"), "TOOL_DOMAINS.dom_interact includes input_batch");
+assert(!TOOL_DOMAINS.core_reader.includes("input_batch"), "TOOL_DOMAINS.core_reader excludes input_batch");
+
+const cdpTools = createAgentTools({
+  getTabId: () => 1,
+  getWindowId: () => 1,
+  settings: { cdpInput: true },
+  cdp: {
+    send: async () => ({}),
+    isAttached: () => false,
+  },
+});
+
+const cdpReaderTools = resolveActiveTools({
+  userText: "总结一下这篇文章的核心观点",
+  tools: cdpTools,
+  hasVideo: false,
+});
+const cdpReaderNames = cdpReaderTools.map((t) => t.name);
+assert(!cdpReaderNames.includes("input_batch"), "pure reading prompt excludes input_batch");
+assert(cdpReaderTools.length <= 13, "CDP pure reading tools count <= 13 (actual: " + cdpReaderTools.length + ")");
+
+const cdpDomTools = resolveActiveTools({
+  userText: "点击登录按钮并在输入框填写用户名",
+  tools: cdpTools,
+  hasVideo: false,
+});
+assert(cdpDomTools.map((t) => t.name).includes("input_batch"), "standard DOM interaction prompt includes input_batch");
+
+const canvasPrompts = [
+  "在白板上画一个流程图并用箭头连线",
+  "在 Excalidraw 画布上画两个矩形",
+  "Draw a wireframe diagram on the whiteboard canvas",
+  "用网格截图看看这个区域，然后框选拖动",
+];
+for (const prompt of canvasPrompts) {
+  const names = resolveActiveTools({
+    userText: prompt,
+    tools: cdpTools,
+    hasVideo: false,
+  }).map((t) => t.name);
+  for (const expected of ["input_batch", "drag_drop", "trusted_click", "press_keys", "screenshot"]) {
+    assert(names.includes(expected), `canvas prompt "${prompt}" exposes ${expected}`);
+  }
+}
+
+const requestedDomTools = resolveActiveTools({
+  userText: "总结一下这篇文章的核心观点",
+  tools: cdpTools,
+  hasVideo: false,
+  requestedDomains: ["dom_interact"],
+});
+assert(
+  requestedDomTools.map((t) => t.name).includes("input_batch"),
+  "requestedDomains=['dom_interact'] on pure reading prompt includes input_batch",
+);
+
 console.log("PASS test_tool_router.mjs");

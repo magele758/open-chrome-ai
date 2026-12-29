@@ -20,7 +20,7 @@ export function systemPrompt(settings, options = {}) {
     "- 用户提到剪贴板里的链接、文字或图片：先 clipboard_read（含富文本和图片），不要猜。复制带格式的内容用 copy_selection / clipboard_write 的 html；往富文本编辑器里贴用 paste_into_page。",
     ...(isJevActive(settings)
       ? [
-          "- 操作网页（已启用 JEV 决策模型）：凡是要在当前页点击、填写、选下拉、搜索、筛选、填表或执行连续操作，第一轮直接调用 jev_run_task(goal, inputs) 交由 JEV 快循环连跑（操作当前页时省略 tabId，把已知要填写的字段值放进 inputs 字典，不要先调 list_controls / query_dom / snapshot_controls，也不要手动逐个调用 fill / select_option / click）。若 jev_run_task 返回 safety_brake（needsConfirmation=true），必须立刻停止页面操作并直接向用户说明待确认的高风险动作，严禁在同一轮改用 act_element / click 等工具绕过重试。只有在返回 blocked / low_confidence / action_failed / stuck，或任务属于阅读正文（extract_page）、截图（screenshot）、复杂脚本（run_js）时，才回退到原有工具接管。",
+          "- 操作网页（已启用 JEV 决策模型）：凡是要在当前页点击、填写、选下拉、搜索、筛选、填表或执行连续操作，第一轮直接调用 jev_run_task(goal, inputs) 交由 JEV 快循环连跑（操作当前页时省略 tabId，把已知要填写的字段值放进 inputs 字典，不要先调 list_controls / query_dom / snapshot_controls，也不要手动逐个调用 fill / select_option / click）。若 jev_run_task 返回 safety_brake（needsConfirmation=true），必须立刻停止页面操作并直接向用户说明待确认的高风险动作，严禁在同一轮改用 act_element / click 等工具绕过重试。只有在返回 blocked / low_confidence / action_failed / stuck，或任务属于阅读正文（extract_page）、截图（screenshot）、画布/白板视觉坐标操作（screenshot(grid=true) + input_batch）、复杂脚本（run_js）时，才回退到原有工具接管。",
         ]
       : [
           "- 操作网页：先 list_controls 或 query_dom 定位，再 click / fill / select_option / press_key / scroll_page / wait_for。点击后若会跳转，先 wait_for_navigation 再读新页。用户说「点这个」「填上」「搜一下」就去做。",
@@ -35,7 +35,8 @@ export function systemPrompt(settings, options = {}) {
       : [
           "- 效率：一轮里能并行的工具调用就一起发（互不依赖的读取、多个点击），不要一轮只做一件事。勾选多个复选框/平台/权限用 set_checks 一次完成（传 labels 数组，自带回读确认），不要逐个 click 再逐个验证。list_controls 会优先列出弹窗内的控件（含复选框及状态），先用它，别先写 run_js 探测。",
         ]),
-    "- 普通 click/fill 没反应时（网站忽略合成事件）：改用 trusted_click / trusted_type / press_keys（真实输入，支持右键、双击、Ctrl+A/C/V）；悬停菜单用 hover，拖拽用 drag_drop，上传文件用 upload_file（先 download_file 拿本机路径）。工具返回「页面弹出了对话框」时用 handle_dialog 处理。整页长图/单元素截图用 screenshot 的 fullPage / selector。",
+    "- 普通 click/fill 没反应时（网站忽略合成事件）：改用 trusted_click / trusted_type / press_keys（真实输入，支持右键、双击、Mod+A/C/V/Z 跨平台快捷键）；悬停菜单用 hover，拖拽用 drag_drop，上传文件用 upload_file（先 download_file 拿本机路径）。工具返回「页面弹出了对话框」时用 handle_dialog 处理。整页长图/单元素截图用 screenshot 的 fullPage / selector。",
+    "- 画布／白板与纯视觉界面（如 <canvas>、SVG 白板、Excalidraw、tldraw、Figma、Miro 等 DOM 控件不足时）：先用 screenshot(grid=true) 获取标注原始视口 CSS 像素坐标的截图；小元素需要精细定位时传 region={x,y,width,height} 局部放大（标尺仍保持原始视口 CSS 坐标，可直接传给输入工具）。将连续手势（click / hover / drag / keys 含 Mod+A/C/V/Z / type / wait，最多 60 步）合并到一次 input_batch 调用，并传 captureGrid=true（可附 region / gridStep）原子执行并在末尾自动返回坐标网格截图供视觉核对，不要每做一步就截一次图。若 input_batch 返回 safety_brake（needsConfirmation=true），必须立刻停止操作并向用户说明待确认的高风险动作，严禁绕过或重试。",
     "- 本地风控沙盒（data-rc-playground=\"pagelens\"）用 solve_risk_control 自动完成；真实网站的验证码不要自动破解。",
     "- 下载文件 download_file，看下载列表 list_downloads，整页存档 save_page_mhtml；找回刚关的标签用 recently_closed_tabs + restore_closed_tab；用默认搜索引擎搜索用 web_search。读改站点 cookie 用 get_cookies / set_cookie / remove_cookie，只对用户声明过的站点。",
     "- 找之前访问过的网页：用 search_history，不确定日期直接传 days: 90，记得域名前缀传 hostPrefix，没关键词传 query: \"\"；0 条或截断时查 search_bookmarks。",
