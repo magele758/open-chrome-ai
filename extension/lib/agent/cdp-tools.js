@@ -127,7 +127,10 @@ export function readFocusedField(spec) {
     if ("expectedValue" in o) {
       const actual = hasValue ? value : text;
       const expected = String(o.expectedValue ?? "");
-      result.valueMatches = matchesTarget && (hasValue || isRichText) && (o.clear ? actual === expected : actual.includes(expected));
+      const norm = (s) => (isRichText ? s.replace(/\r\n/g, "\n").trim() : s);
+      const a = norm(actual);
+      const e = norm(expected);
+      result.valueMatches = matchesTarget && (hasValue || isRichText) && (o.clear ? a === e : a.includes(e));
     } else {
       result.valueMatches = false;
     }
@@ -560,7 +563,12 @@ export function createCdpTools(ctx, { cdp, resolveTabId, getRefItem }) {
                 });
               }
             }
-            if (args.clear) await keys(tabId, ["Control+A", "Delete"]);
+            if (args.clear) {
+              const selectAllCombo = /mac/i.test(globalThis.navigator?.platform || globalThis.navigator?.userAgent || "")
+                ? "Meta+A"
+                : "Control+A";
+              await keys(tabId, [selectAllCombo, "Delete"]);
+            }
             await cdp.send(tabId, "Input.insertText", { text: String(args.value ?? "") });
             if (args.submit) await keys(tabId, ["Enter"]);
             let verified;

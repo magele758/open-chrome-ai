@@ -277,7 +277,7 @@ assert.equal(readCall.args[0].clear, true);
 {
   const require = createRequire(import.meta.url);
   const { JSDOM } = require("jsdom");
-  const dom = new JSDOM('<body><input id="a" value="old"><input id="b" value="new"><div id="host">host text</div></body>');
+  const dom = new JSDOM('<body><input id="a" value="old"><input id="b" value="new"><div id="rich" contenteditable="true" tabindex="0">line1\nline2\n</div><div id="host">host text</div></body>');
   const prevDoc = globalThis.document;
   const prevStyle = globalThis.getComputedStyle;
   const prevRect = dom.window.Element.prototype.getBoundingClientRect;
@@ -290,6 +290,15 @@ assert.equal(readCall.args[0].clear, true);
   try {
     const a = dom.window.document.getElementById("a");
     const b = dom.window.document.getElementById("b");
+    const rich = dom.window.document.getElementById("rich");
+    rich.focus();
+    assert.deepEqual(readFocusedField({ selector: "#rich", expectedValue: "line1\nline2", clear: true }), {
+      focused: true,
+      valueLength: 0,
+      textLength: 12,
+      matchesTarget: true,
+      valueMatches: true,
+    });
     b.focus();
     assert.deepEqual(readFocusedField({ selector: "#a", expectedValue: "new", clear: true }), {
       focused: true,

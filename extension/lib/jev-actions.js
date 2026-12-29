@@ -298,11 +298,17 @@ export function evaluateJevConfidence(decision, options = {}) {
 
   let opConfident = decision?.confidence >= minOp;
   let opAdaptiveReason = "";
-  if (!opConfident && TARGETED_OPS.has(op) && decision?.targetConfidence >= 0.85) {
-    // 多字段表单同时存在多个合法的交互编辑动作（如 TYPE_TEXT 0.52 / SELECT 0.21 / CLICK 0.19），
-    // 模型按熵校准的 confidence 会被摊薄至 0.44~0.55；当总交互动作概率高、终态/阻塞概率低且目标头高度确定时放行。
-    const probFloor = Math.max(minTarget, minOp - 0.15);
-    const confFloor = Math.max(0.35, minOp - 0.25);
+  const alts = Array.isArray(decision?.alternatives) ? decision.alternatives : [];
+  const strongMultiOpTarget =
+    decision?.targetConfidence >= 0.85 ||
+    (decision?.targetConfidence >= 0.55 &&
+      alts.length >= 2 &&
+      alts[0]?.probability - alts[1]?.probability >= 0.3 - 1e-9);
+  if (!opConfident && TARGETED_OPS.has(op) && strongMultiOpTarget) {
+    // 多字段表单或带预填模板的弹窗同时存在多个合法动作（如 TYPE_TEXT vs CLICK / SELECT），
+    // 模型按熵校准的 confidence 会被摊薄至 0.28~0.55；当交互动作总概率高、终态/阻塞概率低且目标头明确领先时放行。
+    const probFloor = Math.max(0.4, minOp - 0.2);
+    const confFloor = Math.max(0.25, minOp - 0.35);
     const probs = decision?.operationProbabilities;
     if (decision?.confidence >= confFloor && probs && typeof probs === "object") {
       const ranked = Object.entries(probs)
@@ -474,7 +480,7 @@ function substringScore(a, b) {
   return short.norm.length / long.norm.length;
 }
 
-export function matchInputValue(item, inputs, usedKeys = new Set()) {
+export function matchInputValue(item, inputs, usedKeys = new Set(), options = {}) {
   const entries = inputEntries(inputs);
   if (!entries.length) return { matched: false };
   const used = usedKeys instanceof Set ? usedKeys : new Set(usedKeys || []);
@@ -502,10 +508,17 @@ export function matchInputValue(item, inputs, usedKeys = new Set()) {
     return field.kind === e.kind ? 2 : 1;
   };
 
-  const hit =
+  let hit =
     pick(named, (e) => (e.norm === field.norm ? 1 : 0)) ||
     pick(named, aliasScore) ||
     pick(named, (e) => substringScore(field, e)) ||
     pick(entries.filter((e) => e.fallback), (e) => (String(e.key).trim() === "*" ? 2 : 1));
+  if (!hit && options?.soleEditable === true && !item?.secret && !field.group) {
+    const unused = named.filter((e) => !used.has(e.key));
+    if (unused.length && unused.every((e) => !e.group && String(e.value ?? "") !== "")) {
+      const uniqueValues = new Set(unused.map((e) => String(e.value)));
+      if (uniqueValues.size === 1) hit = unused[0];
+    }
+  }
   return hit ? { matched: true, key: hit.key, value: hit.value } : { matched: false };
 }

@@ -444,7 +444,8 @@ export async function runJevFastLoop({
       let matchedInput;
       let newlyUsedInput = false;
       if (action === "fill") {
-        matchedInput = matchInputValue(item, inputs, usedInputKeys);
+        const soleEditable = Object.keys(space.targets?.TYPE_TEXT || {}).length === 1;
+        matchedInput = matchInputValue(item, inputs, usedInputKeys, { soleEditable });
         if (matchedInput.matched) {
           value = matchedInput.value;
           newlyUsedInput = !usedInputKeys.has(matchedInput.key);
@@ -487,7 +488,7 @@ export async function runJevFastLoop({
       let via = action === "wait" ? null : (retryUnobservedClickViaCdp ? "cdp" : "synthetic");
       try {
         if (action === "wait") {
-          await sleep(350, signal);
+          await sleep(900, signal);
           result = { ok: true, action: "wait" };
         } else if (retryUnobservedClickViaCdp) {
           needsFinalSnapshot = true;
@@ -529,7 +530,7 @@ export async function runJevFastLoop({
         }
         result = { ok: false, error: "页面动作执行失败。" };
       }
-      if (action === "click" && via === "synthetic" && result?.ok !== false && result?.effectObserved === false) {
+      if (action === "click" && via === "synthetic" && result?.ok !== false) {
         lastUnobservedClick = { fingerprint, key: clickKey };
       } else {
         lastUnobservedClick = null;

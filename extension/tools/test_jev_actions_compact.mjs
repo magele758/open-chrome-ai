@@ -389,4 +389,73 @@ assert.match(
   "NEXT_ACTION_RULES should prevent CLICK vs TYPE_TEXT split on editable comboboxes",
 );
 
+// symmetric 2-way constructive split (e.g. prefilled editor modal: TYPE_TEXT 0.444 vs CLICK 0.429)
+assert.deepEqual(
+  evaluateJevConfidence({
+    operation: "TYPE_TEXT",
+    confidence: 0.305,
+    operationProbabilities: { CLICK: 0.429, TYPE_TEXT: 0.444, WAIT: 0.06, DONE: 0.039, BLOCKED: 0.027 },
+    targetConfidence: 1,
+    target: "32",
+  }),
+  { confident: true, reason: "adaptive_multi_op" },
+);
+
+// busy-page strong-margin CLICK multi-op split (targetConfidence 0.584 with 16x lead over #2)
+assert.equal(
+  evaluateJevConfidence({
+    operation: "CLICK",
+    confidence: 0.504,
+    operationProbabilities: { CLICK: 0.54, TYPE_TEXT: 0.35, WAIT: 0.04, DONE: 0.03, BLOCKED: 0.04 },
+    targetConfidence: 0.584,
+    target: "37",
+    alternatives: [
+      { target: "37", label: "Insert", probability: 0.594 },
+      { target: "32", label: "Editor", probability: 0.037 },
+    ],
+  }).confident,
+  true,
+);
+
+// soleEditable fallback only for unlabeled non-secret field with one unique generic unused input
+assert.deepEqual(
+  matchInputValue(
+    { label: "flowchart TD A [ Christmas ]", role: "textbox" },
+    { "Mermaid 语法": "flowchart TD\nA-->B", mermaid: "flowchart TD\nA-->B" },
+    new Set(),
+    { soleEditable: true },
+  ),
+  { matched: true, key: "Mermaid 语法", value: "flowchart TD\nA-->B" },
+);
+assert.equal(
+  matchInputValue(
+    { label: "Where to?", role: "textbox" },
+    { origin: "Shanghai" },
+    new Set(),
+    { soleEditable: true },
+  ).matched,
+  false,
+  "classified fields must never fall back to a conflicting group input",
+);
+assert.equal(
+  matchInputValue(
+    { label: "raw editor", role: "textbox", secret: true },
+    { code: "secret-val" },
+    new Set(),
+    { soleEditable: true },
+  ).matched,
+  false,
+  "secret fields must never use soleEditable fallback",
+);
+assert.equal(
+  matchInputValue(
+    { label: "raw editor", role: "textbox" },
+    { a: "first", b: "second" },
+    new Set(),
+    { soleEditable: true },
+  ).matched,
+  false,
+  "ambiguous distinct unused values must not guess",
+);
+
 console.log("test_jev_actions_compact ok");

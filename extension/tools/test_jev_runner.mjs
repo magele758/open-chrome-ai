@@ -836,3 +836,41 @@ test("limits clamp to the runner budget and the budget exit refreshes the final 
   assert.equal(maximum.progress[0].maxSteps, 25);
   assert.equal(maximum.requests[0].state.page.text.length, 4000);
 });
+
+test("sole unlabeled editable field uses unique unused generic input and unchanged synthetic click escalates to CDP", async () => {
+  const editorPage = snapshot([
+    field("flowchart TD A[Sample] --> B[End]", { value: "flowchart TD A[Sample] --> B[End]" }),
+    button("Insert"),
+  ]);
+  const editedPage = snapshot([
+    field("flowchart TD X --> Y", { value: "flowchart TD X --> Y" }),
+    button("Insert"),
+  ]);
+  const cdpCalls = [];
+  const app = harness({
+    snapshots: [editorPage, editedPage, editedPage, resultsPage],
+    decisions: [
+      { operation: "TYPE_TEXT", target: 1 },
+      { operation: "CLICK", target: 2 },
+      { operation: "CLICK", target: 2 },
+      done,
+    ],
+    results: [
+      { ok: true, verified: true },
+      { ok: true, effectObserved: true },
+    ],
+    inputs: { "Mermaid 语法": "flowchart TD\nX --> Y" },
+    resolveTextValue: unexpected,
+    fallbackCdpAction: async (call) => {
+      cdpCalls.push(call);
+      return { ok: true };
+    },
+  });
+  const output = await app.run();
+  assert.equal(output.stopReason, "done");
+  assert.equal(app.actions[0].value, "flowchart TD\nX --> Y");
+  assert.equal(cdpCalls.length, 1);
+  assert.equal(cdpCalls[0].action, "click");
+  assert.equal(output.steps[1].via, "synthetic");
+  assert.equal(output.steps[2].via, "cdp");
+});
