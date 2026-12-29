@@ -17,7 +17,7 @@ const MUTATING_TOOLS = {
   dom: [
     "click", "trusted_click", "act_element", "fill", "trusted_type", "select_option",
     "set_checks", "press_key", "press_keys", "scroll_page", "hover", "drag_drop",
-    "upload_file", "paste_into_page", "jev_next_action", "navigate_tab", "reload_tab",
+    "upload_file", "paste_into_page", "jev_next_action", "jev_run_task", "navigate_tab", "reload_tab",
     "switch_tab", "open_tab", "handle_dialog", "run_js",
   ],
   tabs: [

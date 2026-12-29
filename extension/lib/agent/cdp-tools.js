@@ -18,6 +18,7 @@ const DIALOG_GUARDED = new Set([
   "run_js",
   "act_element",
   "jev_next_action",
+  "jev_run_task",
   "paste_into_page",
   "trusted_click",
   "set_checks",

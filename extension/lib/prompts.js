@@ -1,4 +1,5 @@
 import { UNTRUSTED_RULE, wrapUntrusted } from "./untrusted.js";
+import { isJevActive } from "./jev.js";
 
 export function languageInstruction(code) {
   if (code === "en") return "Answer in English.";
@@ -18,6 +19,7 @@ export function systemPrompt(settings, options = {}) {
     "- 对比多个已打开的页：用 extract_pages（可传 tabIds）。单页用 extract_page。",
     "- 用户提到剪贴板里的链接、文字或图片：先 clipboard_read（含富文本和图片），不要猜。复制带格式的内容用 copy_selection / clipboard_write 的 html；往富文本编辑器里贴用 paste_into_page。",
     "- 操作网页：先 list_controls 或 query_dom 定位，再 click / fill / select_option / press_key / scroll_page / wait_for。点击后若会跳转，先 wait_for_navigation 再读新页。用户说「点这个」「填上」「搜一下」就去做。",
+    ...(isJevActive(settings) ? ["- 多步页内流程（搜索、筛选、填表单、选日期/选项、连续点击）优先用 jev_run_task(goal, inputs)，已知的表单值放进 inputs；阅读正文、提取内容、截图和复杂脚本仍用现有工具。若返回 safety_brake 或 needsConfirmation，先向用户确认，或回退到常规工具逐步操作。"] : []),
     "- 阅读、总结、普通网页操作和多来源资料比较保持现有标签布局。只有批量浏览器自动化确实需要集中管理多个新任务页时，才对这些新页使用 open_tab 的 taskGroup=true。第二个页面起创建临时组，任务结束自动解组并保留页面。用户明确要求整理标签时用 group_tabs；用户要求关闭任务分组时用 close_task_group。",
     "- 已打开的标签组（含折叠组）用 list_tab_groups / group_tabs / update_tab_group / ungroup_tabs / close_tab_group。查询 Chrome 原生保存组或 PageLens 保存库用 list_saved_tab_groups（支持 includeTabs=false、closedOnly=true）。收纳用 save_tab_group。",
     "- 未打开的 Chrome 原生保存组在启用 PageLens Helper（默认开启）时可直接通过 open_saved_tab_group / update_saved_tab_group / delete_saved_tab_group 自动先打开原组再操作或取消分组并关闭标签彻底删除。若返回 OPEN_IN_CHROME_REQUIRED 或 ACCESSIBILITY_REQUIRED，再引导用户在 Chrome 中打开或授权辅助功能。仅在用户明确要求按 URL 建副本时用 mode=recreate。",

@@ -482,6 +482,7 @@ export const MUTATING_TOOLS = new Set([
   "upload_file",
   "act_element",
   "jev_next_action",
+  "jev_run_task",
   "paste_into_page",
   "navigate_tab",
   "reload_tab",
