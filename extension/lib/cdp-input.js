@@ -25,8 +25,8 @@ const EDIT_COMMANDS = { a: "selectAll", c: "copy", v: "paste", x: "cut", z: "und
 
 export function parseKey(token) {
   const name = String(token || "").trim();
-  const named = NAMED_KEYS[name.toLowerCase()];
-  if (named) return { ...named };
+  const lower = name.toLowerCase();
+  if (Object.hasOwn(NAMED_KEYS, lower)) return { ...NAMED_KEYS[lower] };
   const fn = /^f(\d{1,2})$/i.exec(name);
   if (fn && Number(fn[1]) >= 1 && Number(fn[1]) <= 12) {
     return { key: `F${fn[1]}`, code: `F${fn[1]}`, vk: 111 + Number(fn[1]) };
@@ -40,24 +40,29 @@ export function parseKey(token) {
   throw new Error(`不认识的按键：${name}`);
 }
 
-/** "Control+Shift+A" / "Enter" / "Meta+V" → { modifiers, key } */
-export function parseCombo(combo) {
+/** "Control+Shift+A" / "Enter" / "Mod+V" → { modifiers, key }；Mod 在 macOS 用 Meta，其他平台用 Control。 */
+export function parseCombo(combo, { platform } = {}) {
   const parts = String(combo || "").split("+").map((p) => p.trim()).filter(Boolean);
   if (!parts.length) throw new Error("按键不能为空");
   // 单独的 "+" 键写成 "Shift++" 这种情形不支持，请用 "Shift+=".
   const keyToken = parts.pop();
   let modifiers = 0;
   for (const part of parts) {
-    const bit = MODIFIER_BITS[part.toLowerCase()];
-    if (!bit) throw new Error(`不认识的修饰键：${part}`);
-    modifiers |= bit;
+    const name = part.toLowerCase();
+    if (name === "mod") {
+      const currentPlatform = platform ?? (globalThis.navigator?.platform || globalThis.navigator?.userAgent || "");
+      modifiers |= /mac/i.test(currentPlatform) ? MODIFIER_BITS.meta : MODIFIER_BITS.ctrl;
+      continue;
+    }
+    if (!Object.hasOwn(MODIFIER_BITS, name)) throw new Error(`不认识的修饰键：${part}`);
+    modifiers |= MODIFIER_BITS[name];
   }
   return { modifiers, key: parseKey(keyToken) };
 }
 
 /** 一个组合键的 CDP 事件序列。 */
-export function keyEvents(combo) {
-  const { modifiers, key } = parseCombo(combo);
+export function keyEvents(combo, { platform } = {}) {
+  const { modifiers, key } = parseCombo(combo, { platform });
   const accel = modifiers & (MODIFIER_BITS.ctrl | MODIFIER_BITS.meta);
   const printable = key.text && !accel && !(modifiers & MODIFIER_BITS.alt);
   const base = {

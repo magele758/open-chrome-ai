@@ -3,13 +3,18 @@
  * 页面里合成的 DOM 事件是 untrusted，很多网站会忽略；这里发的是浏览器级输入事件。
  */
 
-import { dragMoveEvents, keyEvents, mouseClickEvents } from "../cdp-input.js";
+import { dragMoveDelays, dragMoveEvents, keyEvents, mouseClickEvents } from "../cdp-input.js";
 import { inject, injectFrames, toToolText } from "../chrome.js";
 import { requireOptionalFeature } from "../optional-permissions.js";
 import { checkStates } from "./page-fns.js";
 import { iframeRect, locateElement } from "./page-snapshot.js";
 
 const MAX_SHOT_HEIGHT = 16000;
+const MAX_BATCH_STEPS = 60;
+const MAX_DRAG_SAMPLES = 60;
+const BATCH_OPS = ["click", "hover", "drag", "keys", "type", "wait"];
+const MOUSE_BUTTONS = ["left", "right", "middle"];
+const inputTurns = new WeakMap();
 const DIALOG_GUARDED = new Set([
   "click",
   "fill",
@@ -26,6 +31,7 @@ const DIALOG_GUARDED = new Set([
   "trusted_type",
   "press_keys",
   "drag_drop",
+  "input_batch",
   "upload_file",
 ]);
 
@@ -36,6 +42,7 @@ const CDP_INPUT_TOOLS = new Set([
   "trusted_type",
   "press_keys",
   "drag_drop",
+  "input_batch",
   "upload_file",
 ]);
 
@@ -140,6 +147,45 @@ export function readFocusedField(spec) {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+function combineSignals(first, second) {
+  if (!first || !second || first === second) {
+    return { signal: first || second, cleanup() {} };
+  }
+  const controller = new AbortController();
+  const onFirst = () => controller.abort(first.reason);
+  const onSecond = () => controller.abort(second.reason);
+  if (first.aborted) onFirst();
+  else if (second.aborted) onSecond();
+  else {
+    first.addEventListener("abort", onFirst, { once: true });
+    second.addEventListener("abort", onSecond, { once: true });
+  }
+  return {
+    signal: controller.signal,
+    cleanup() {
+      first.removeEventListener("abort", onFirst);
+      second.removeEventListener("abort", onSecond);
+    },
+  };
+}
+
+function sleepUntilAborted(ms, signal) {
+  signal?.throwIfAborted();
+  if (ms <= 0) return;
+  if (!signal) return sleep(ms);
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal.reason);
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 function obj(properties, required = []) {
   return { type: "object", properties, additionalProperties: false, required };
 }
@@ -153,6 +199,68 @@ const TARGET_PROPS = {
   y: { type: "number" },
 };
 
+function validateBatchTarget(spec, required = true) {
+  const hasCoordinates = spec?.x != null || spec?.y != null;
+  const hasDomTarget = spec?.index != null || spec?.selector != null || spec?.text != null;
+  if (hasCoordinates) {
+    if (hasDomTarget || !Number.isFinite(spec.x) || !Number.isFinite(spec.y)) {
+      throw new Error("请提供有效的 x,y 坐标，或使用 index、selector、text 定位。");
+    }
+    return true;
+  }
+  if (hasDomTarget) {
+    const { index, selector, text, nth } = spec;
+    if (
+      (index != null && (!Number.isInteger(index) || index < 1)) ||
+      (selector != null && (typeof selector !== "string" || !selector.trim())) ||
+      (text != null && (typeof text !== "string" || !text.trim())) ||
+      (nth != null && (!Number.isInteger(nth) || nth < 0))
+    ) throw new Error("DOM 目标的 index、selector、text 或 nth 无效。");
+    return true;
+  }
+  if (required) throw new Error("需要 index、selector、text 或 x,y 指定目标。");
+  return false;
+}
+
+function planBatchStep(step) {
+  if (!BATCH_OPS.includes(step?.op)) throw new Error("未知的 op，支持 click、hover、drag、keys、type、wait。");
+  switch (step.op) {
+    case "click":
+      if (step.button !== undefined && !MOUSE_BUTTONS.includes(step.button)) throw new Error("不认识的鼠标按键。");
+      if (step.double !== undefined && typeof step.double !== "boolean") throw new Error("double 必须是布尔值。");
+      validateBatchTarget(step);
+      return { step };
+    case "hover":
+      validateBatchTarget(step);
+      return { step };
+    case "drag":
+      validateBatchTarget(step.from);
+      validateBatchTarget(step.to);
+      if (step.dragSteps !== undefined && (!Number.isInteger(step.dragSteps) || step.dragSteps < 1 || step.dragSteps > MAX_DRAG_SAMPLES)) {
+        throw new Error(`dragSteps 必须是 1 到 ${MAX_DRAG_SAMPLES} 的整数。`);
+      }
+      if (step.ease !== undefined && typeof step.ease !== "boolean") throw new Error("ease 必须是布尔值。");
+      return { step };
+    case "keys": {
+      const hasTarget = validateBatchTarget(step, false);
+      if (!Array.isArray(step.keys) || !step.keys.length) throw new Error("keys 必须是非空按键组合数组。");
+      const keyInput = Array.from(step.keys).flatMap((combo) => {
+        if (typeof combo !== "string") throw new Error("keys 中的按键组合必须是字符串。");
+        return keyEvents(combo);
+      });
+      return { step, hasTarget, keyInput };
+    }
+    case "type":
+      if (typeof step.value !== "string") throw new Error("type 需要字符串 value。");
+      if (step.clear !== undefined && typeof step.clear !== "boolean") throw new Error("clear 必须是布尔值。");
+      if (step.submit !== undefined && typeof step.submit !== "boolean") throw new Error("submit 必须是布尔值。");
+      return { step, hasTarget: validateBatchTarget(step, false) };
+    case "wait":
+      if (!Number.isFinite(step.ms)) throw new Error("wait 需要有限数字 ms。");
+      return { step, ms: Math.min(3000, Math.max(0, step.ms)) };
+  }
+}
+
 export function dialogNote(dialog) {
   return `页面弹出了 ${dialog.type} 对话框：「${String(dialog.message).slice(0, 200)}」。操作可能还没完成，用 handle_dialog（accept=true 确认 / false 取消）处理后再继续。`;
 }
@@ -165,18 +273,18 @@ export function withDialogGuard(tools, { cdp, resolveTabId, enabled, eagerAttach
     const cdpTool = CDP_INPUT_TOOLS.has(tool.name);
     return {
       ...tool,
-      async execute(args) {
+      async execute(args, runtime) {
         let tabId;
         try {
           tabId = await resolveTabId(args);
         } catch {
-          return tool.execute(args);
+          return tool.execute(args, runtime);
         }
         const attached = typeof cdp.isAttached === "function" && Boolean(cdp.isAttached(tabId));
         const multiStep = tool.name === "jev_run_task";
-        const explicit = eagerAttach || args?.expectDialog === true || multiStep;
+        const explicit = tool.name !== "input_batch" && (eagerAttach || args?.expectDialog === true || multiStep);
         // 普通 DOM 工具不再预先 ensure。只有可信输入、多步快循环、会话已经挂着，或调用方点名要听弹窗时才监听。
-        if (!cdpTool && !attached && !explicit) return tool.execute(args);
+        if (!cdpTool && !attached && !explicit) return tool.execute(args, runtime);
         const existing = cdp.pendingDialog?.(tabId);
         if (existing) return dialogNote(existing);
         let dialogLease = null;
@@ -191,20 +299,21 @@ export function withDialogGuard(tools, { cdp, resolveTabId, enabled, eagerAttach
             }
           } catch (err) {
             if (isDebuggerBusy(err) && !multiStep) throw err;
-            if (!attached) return tool.execute(args);
+            if (!attached) return tool.execute(args, runtime);
           }
         }
         if (typeof cdp.watchDialog !== "function") {
           try {
-            return await tool.execute(args);
+            return await tool.execute(args, runtime);
           } finally {
             dialogLease?.release?.();
           }
         }
         const watch = cdp.watchDialog(tabId);
         const dialogAbort = typeof AbortController === "function" ? new AbortController() : null;
+        const combined = combineSignals(runtime?.signal, dialogAbort?.signal);
         try {
-          const run = Promise.resolve().then(() => tool.execute(args, { signal: dialogAbort?.signal }));
+          const run = Promise.resolve().then(() => tool.execute(args, { ...runtime, signal: combined.signal }));
           run.catch(() => {});
           const first = await Promise.race([
             run.then((value) => ({ value })),
@@ -218,6 +327,7 @@ export function withDialogGuard(tools, { cdp, resolveTabId, enabled, eagerAttach
           const pending = cdp.pendingDialog?.(tabId);
           return pending ? `${value}\n\n${dialogNote(pending)}` : value;
         } finally {
+          combined.cleanup();
           watch.cancel();
           dialogLease?.release?.();
         }
@@ -257,7 +367,7 @@ export async function cdpScreenshot(cdp, tabId, { fullPage = false, selector = "
   }
 }
 
-export function createCdpTools(ctx, { cdp, resolveTabId, getRefItem }) {
+export function createCdpTools(ctx, { cdp, resolveTabId, getRefItem, captureGridShot, checkStepSafety }) {
   const webNavigation = () => globalThis.chrome?.webNavigation;
 
   async function frameOffset(tabId, frameId) {
@@ -366,16 +476,46 @@ export function createCdpTools(ctx, { cdp, resolveTabId, getRefItem }) {
     }
   }
 
-  async function withInputScope(tabId, { pageEvents = false, emulateFocus = true } = {}, fn) {
+  function withInputScope(tabId, options, fn) {
+    const { signal } = options;
+    signal?.throwIfAborted();
+    let turns = inputTurns.get(cdp);
+    if (!turns) {
+      turns = new Map();
+      inputTurns.set(cdp, turns);
+    }
+    // The debugger lease keeps the session attached. Serialize input scopes too, including same-session callers.
+    const previous = turns.get(tabId);
+    let onAbort;
+    const run = Promise.resolve(previous).then(() => {
+      if (onAbort) signal.removeEventListener("abort", onAbort);
+      return runInputScope(tabId, options, fn);
+    });
+    const settled = run.catch(() => {});
+    turns.set(tabId, settled);
+    settled.then(() => {
+      if (turns.get(tabId) === settled) turns.delete(tabId);
+    });
+    if (!previous || !signal) return run;
+    return new Promise((resolve, reject) => {
+      onAbort = () => reject(signal.reason);
+      signal.addEventListener("abort", onAbort, { once: true });
+      run.then(resolve, reject);
+    });
+  }
+
+  async function runInputScope(tabId, { pageEvents = false, emulateFocus = true, signal } = {}, fn) {
     let lease = null;
     let focusApplied = false;
     try {
+      signal?.throwIfAborted();
       if (typeof cdp.acquire === "function") {
         lease = await cdp.acquire(tabId, { pageEvents, idleMs: cdp.shortIdleMs });
       } else {
         await cdp.ensure?.(tabId, pageEvents ? { pageEvents: true } : undefined);
         if (pageEvents && typeof cdp.ensurePageEvents === "function") await cdp.ensurePageEvents(tabId);
       }
+      signal?.throwIfAborted();
       if (emulateFocus) {
         try {
           await cdp.send(tabId, "Emulation.setFocusEmulationEnabled", { enabled: true });
@@ -401,6 +541,187 @@ export function createCdpTools(ctx, { cdp, resolveTabId, getRefItem }) {
       } catch {
         /* release 失败不影响工具结果 */
       }
+    }
+  }
+
+  async function readPreFocus(tabId, point) {
+    try {
+      const read = await inject(tabId, readFocusedField, [{ ...(point.verifyTarget || {}) }], { frameId: point.frameId || 0 });
+      if (read && typeof read.focused === "boolean") return read;
+    } catch {
+      /* 极简环境无回读时不阻断 */
+    }
+  }
+
+  async function runInputBatch(args, runtime) {
+    const { steps, defaultDelayMs = 25, captureGrid, region, gridStep } = args ?? {};
+    let plan;
+    try {
+      if (!Array.isArray(steps) || !steps.length || steps.length > MAX_BATCH_STEPS) {
+        throw new Error(`steps 必须包含 1 到 ${MAX_BATCH_STEPS} 步。`);
+      }
+      if (!Number.isInteger(defaultDelayMs) || defaultDelayMs < 0 || defaultDelayMs > 500) {
+        throw new Error("defaultDelayMs 必须是 0 到 500 的整数。");
+      }
+      if (captureGrid !== undefined && typeof captureGrid !== "boolean") throw new Error("captureGrid 必须是布尔值。");
+      if (gridStep !== undefined && (!Number.isInteger(gridStep) || gridStep < 25 || gridStep > 200)) {
+        throw new Error("gridStep 必须是 25 到 200 的整数。");
+      }
+      if (region !== undefined && (
+        ![region?.x, region?.y, region?.width, region?.height].every(Number.isFinite) || region.width <= 0 || region.height <= 0
+      )) throw new Error("region 需要有效的 x、y、width、height，宽高必须大于 0。");
+      plan = Array.from(steps, (step, i) => {
+        try {
+          return planBatchStep(step);
+        } catch (err) {
+          throw new Error(`第 ${i + 1} 步：${err.message}`);
+        }
+      });
+    } catch (err) {
+      return asToolError(err);
+    }
+
+    const combined = combineSignals(runtime?.signal, ctx.getAbortSignal?.());
+    const { signal } = combined;
+    const startedAt = Date.now();
+    const results = [];
+    const progress = () => ({ completedSteps: results.length, totalSteps: plan.length, results });
+    let failedStep;
+
+    try {
+      signal?.throwIfAborted();
+      const tabId = await resolveTabId(args);
+      const assertActive = () => {
+        signal?.throwIfAborted();
+        const dialog = cdp.pendingDialog?.(tabId);
+        if (dialog) throw new Error(dialogNote(dialog));
+        if (cdp.isAttached?.(tabId) === false) throw new Error("调试会话已断开。");
+      };
+      const send = async (method, params) => {
+        if (typeof cdp.sendIfAttached === "function") await cdp.sendIfAttached(tabId, method, params);
+        else await cdp.send(tabId, method, params);
+      };
+      const dispatch = async (method, events, delays) => {
+        let release;
+        try {
+          for (const [i, event] of events.entries()) {
+            if (delays?.[i]) await sleepUntilAborted(delays[i], signal);
+            assertActive();
+            if (event.type === "mousePressed") release = { ...event, type: "mouseReleased", buttons: 0 };
+            if (event.type === "keyDown" || event.type === "rawKeyDown") release = events[i + 1];
+            await send(method, event);
+            if (event.type === "mouseMoved" && release) release = { ...release, x: event.x, y: event.y };
+            if (event.type === "mouseReleased" || event.type === "keyUp") release = null;
+            assertActive();
+          }
+        } finally {
+          if (release) await cleanupSend(tabId, method, release);
+        }
+      };
+      const batchMouse = (events, delays) => dispatch("Input.dispatchMouseEvent", events, delays);
+      const batchKeys = (events) => dispatch("Input.dispatchKeyEvent", events);
+      const batchClick = (point, opts) => batchMouse(mouseClickEvents(point.x, point.y, opts));
+      const justCoordinates = ({ x, y }) => ({ x, y });
+
+      return toToolText(await withInputScope(tabId, { pageEvents: true, emulateFocus: true, signal }, async () => {
+        for (const [i, { step, hasTarget, keyInput, ms }] of plan.entries()) {
+          assertActive();
+          failedStep = i + 1;
+          const { op } = step;
+          ctx.onToolProgress?.({ toolName: "input_batch", progressLabel: `第 ${i + 1}/${plan.length} 步`, preview: op });
+          assertActive();
+
+          const needsPoint = hasTarget || op === "click" || op === "hover";
+          const targets = op === "drag" ? [step.from, step.to] : needsPoint ? [step] : [];
+          const points = [];
+          for (const target of targets) {
+            assertActive();
+            points.push(await resolvePoint(tabId, target));
+          }
+          if (op === "drag" && !isPurePoint(step.from)) {
+            assertActive();
+            points[0] = await resolvePoint(tabId, step.from, { noScroll: true });
+          }
+          if (checkStepSafety) {
+            for (const [targetIndex, target] of targets.entries()) {
+              if (isPurePoint(target)) continue;
+              assertActive();
+              const safety = await checkStepSafety({ op, step, match: points[targetIndex].match, tabId });
+              assertActive();
+              if (safety?.allow === false) {
+                return { ok: false, stopReason: "safety_brake", needsConfirmation: safety.needsConfirmation ?? true, safetyReason: safety.reason, ...progress() };
+              }
+            }
+          }
+
+          const [point, to] = points;
+          const result = { op };
+          switch (op) {
+            case "click":
+              await batchClick(point, { button: step.button, clickCount: step.double ? 2 : 1 });
+              result.at = justCoordinates(point);
+              break;
+            case "hover":
+              await batchMouse([{ type: "mouseMoved", x: point.x, y: point.y, button: "none", buttons: 0 }]);
+              result.at = justCoordinates(point);
+              break;
+            case "drag": {
+              const options = { steps: step.dragSteps, ease: step.ease };
+              await batchMouse(dragMoveEvents(point, to, options), dragMoveDelays(point, to, options));
+              result.from = justCoordinates(point);
+              result.to = justCoordinates(to);
+              break;
+            }
+            case "keys":
+            case "type": {
+              if (point) {
+                await batchClick(point);
+                if (!isPurePoint(step)) {
+                  assertActive();
+                  const preFocus = await readPreFocus(tabId, point);
+                  if (preFocus?.focused === false || preFocus?.matchesTarget === false) {
+                    throw new Error("当前焦点不在目标控件上，未发送按键或写入文字。");
+                  }
+                }
+              }
+              if (op === "keys") {
+                await batchKeys(keyInput);
+                result.keyCount = keyInput.length / 2;
+              } else {
+                if (step.clear) await batchKeys(["Mod+A", "Delete"].flatMap((combo) => keyEvents(combo)));
+                assertActive();
+                await send("Input.insertText", { text: step.value });
+                if (step.submit) await batchKeys(keyEvents("Enter"));
+                result.length = step.value.length;
+              }
+              break;
+            }
+            case "wait":
+              await sleepUntilAborted(ms, signal);
+              result.ms = ms;
+              break;
+          }
+          results.push(result);
+          failedStep = undefined;
+          if (i + 1 < plan.length) await sleepUntilAborted(defaultDelayMs, signal);
+        }
+
+        assertActive();
+        let grid;
+        if (captureGrid === true && typeof captureGridShot === "function") {
+          await sleepUntilAborted(220, signal);
+          assertActive();
+          grid = await captureGridShot(tabId, { region, gridStep });
+          assertActive();
+        }
+        return { ok: true, ...progress(), durationMs: Date.now() - startedAt, ...(grid ? { grid } : {}) };
+      }));
+    } catch (err) {
+      if (signal?.aborted) return toToolText({ ok: false, aborted: true, ...progress() });
+      if (isDebuggerBusy(err)) throw err;
+      return toToolText({ ok: false, error: err?.message || String(err), ...progress(), ...(failedStep ? { failedStep } : {}) });
+    } finally {
+      combined.cleanup();
     }
   }
 
@@ -543,13 +864,7 @@ export function createCdpTools(ctx, { cdp, resolveTabId, getRefItem }) {
           return await withInputScope(tabId, { pageEvents: true, emulateFocus: true }, async () => {
             if (point) await mouse(tabId, mouseClickEvents(point.x, point.y));
             if (point && hasTarget(args) && !isPurePoint(args)) {
-              let preFocus;
-              try {
-                const read = await inject(tabId, readFocusedField, [{ ...(point.verifyTarget || {}) }], { frameId: point.frameId || 0 });
-                if (read && typeof read.focused === "boolean") preFocus = read;
-              } catch {
-                /* 极简环境无回读时不阻断 */
-              }
+              const preFocus = await readPreFocus(tabId, point);
               if (preFocus && (preFocus.focused === false || preFocus.matchesTarget === false)) {
                 return toToolText({
                   ok: false,
@@ -564,10 +879,7 @@ export function createCdpTools(ctx, { cdp, resolveTabId, getRefItem }) {
               }
             }
             if (args.clear) {
-              const selectAllCombo = /mac/i.test(globalThis.navigator?.platform || globalThis.navigator?.userAgent || "")
-                ? "Meta+A"
-                : "Control+A";
-              await keys(tabId, [selectAllCombo, "Delete"]);
+              await keys(tabId, ["Mod+A", "Delete"]);
             }
             await cdp.send(tabId, "Input.insertText", { text: String(args.value ?? "") });
             if (args.submit) await keys(tabId, ["Enter"]);
@@ -611,7 +923,7 @@ export function createCdpTools(ctx, { cdp, resolveTabId, getRefItem }) {
     {
       name: "press_keys",
       description:
-        "发送真实键盘组合键，按顺序执行。写法：Enter、Tab、Escape、ArrowDown、F5、Control+A、Control+C、Control+V、Shift+Tab、Meta+K（Mac 用 Meta）。Control/Meta+A/C/V/X/Z 会触发真正的全选/复制/粘贴/剪切/撤销。给目标会先点击聚焦。",
+        "发送真实键盘组合键，按顺序执行。写法：Enter、Tab、Escape、ArrowDown、F5、Mod+A、Shift+Tab、Control+K、Meta+K。Mod+A/C/V/X/Z 跨平台触发全选/复制/粘贴/剪切/撤销。给目标会先点击聚焦。",
       parameters: obj(
         {
           tabId: { type: "integer", minimum: 1 },
@@ -647,6 +959,39 @@ export function createCdpTools(ctx, { cdp, resolveTabId, getRefItem }) {
           return asToolError(err);
         }
       },
+    },
+    {
+      name: "input_batch",
+      description: "在同一 CDP 会话中顺序执行 1–60 步真实鼠标和键盘操作（click、hover、drag、keys、type、wait），适用于画布绘图、白板多元素编辑和复杂手势。用 Mod+A/C/V/Z 发送跨平台快捷键，captureGrid=true 在全部执行后获取坐标网格截图。",
+      parameters: obj({
+        tabId: { type: "integer", minimum: 1 },
+        steps: {
+          type: "array", minItems: 1, maxItems: MAX_BATCH_STEPS,
+          items: obj({
+            op: { type: "string", enum: BATCH_OPS },
+            ...TARGET_PROPS,
+            button: { type: "string", enum: MOUSE_BUTTONS },
+            double: { type: "boolean" },
+            from: obj(TARGET_PROPS),
+            to: obj(TARGET_PROPS),
+            dragSteps: { type: "integer", minimum: 1, maximum: MAX_DRAG_SAMPLES, description: "drag 的移动采样数，默认 8" },
+            ease: { type: "boolean", description: "drag 是否缓动" },
+            keys: { type: "array", minItems: 1, items: { type: "string" }, description: "keys 的按键组合，例如 [\"Mod+A\", \"Escape\"]" },
+            value: { type: "string", description: "type 的输入文字" },
+            clear: { type: "boolean" },
+            submit: { type: "boolean" },
+            ms: { type: "number", description: "wait 的毫秒数，限制在 0 到 3000" },
+          }, ["op"]),
+        },
+        defaultDelayMs: { type: "integer", minimum: 0, maximum: 500, default: 25, description: "步骤之间的等待毫秒数" },
+        captureGrid: { type: "boolean" },
+        region: obj({
+          x: { type: "number" }, y: { type: "number" },
+          width: { type: "number", exclusiveMinimum: 0 }, height: { type: "number", exclusiveMinimum: 0 },
+        }, ["x", "y", "width", "height"]),
+        gridStep: { type: "integer", minimum: 25, maximum: 200 },
+      }, ["steps"]),
+      execute: runInputBatch,
     },
     {
       name: "drag_drop",
