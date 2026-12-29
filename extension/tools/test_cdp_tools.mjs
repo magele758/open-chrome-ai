@@ -200,19 +200,39 @@ assert.equal(typedCalls[0].params.text, "你好");
 assert.ok(calls.filter((c) => c.method === "Input.dispatchKeyEvent").some((c) => c.params.commands?.[0] === "selectAll"), "clear selects all first");
 assert.ok(calls.some((c) => c.method === "Input.dispatchKeyEvent" && c.params.key === "Enter"), "submit presses Enter");
 
-// trusted_type 回读未聚焦、焦点错误或值不匹配时返回 ok: false；submit=true 或完整核验通过时保留 ok: true
+// trusted_type 点击后若未聚焦或焦点落到错误字段，必须在发全选/删除/写入前中止；submit=true 提交后失焦仍返回 ok: true
+calls.length = 0;
 scriptHandler = (opts) => {
   if (opts.func.name === "locateElement") return [{ result: located() }];
   if (opts.func.name === "readFocusedField") return [{ result: { focused: false, matchesTarget: false, valueMatches: false, valueLength: 0, textLength: 0 } }];
   return [{ result: null }];
 };
 const unfocusedType = JSON.parse(await by.trusted_type.execute({ selector: "#ed", value: "你好", clear: true }));
-assert.equal(unfocusedType.ok, false, "unfocused trusted_type readback must not report ok: true");
-assert.equal(unfocusedType.dispatched, true);
+assert.equal(unfocusedType.ok, false, "unfocused trusted_type must fail before dispatching edits");
+assert.equal(unfocusedType.dispatched, false, "must not dispatch clear/insertText when target lacks focus");
+assert.equal(calls.filter((c) => /^Input\.(insertText|dispatchKeyEvent)$/.test(c.method)).length, 0, "no delete or insertText sent on unfocused target");
 assert.equal(unfocusedType.verified.focused, false);
 assert.ok(unfocusedType.error);
+
+calls.length = 0;
+let submitReadCount = 0;
+scriptHandler = (opts) => {
+  if (opts.func.name === "locateElement") return [{ result: located() }];
+  if (opts.func.name === "readFocusedField") {
+    submitReadCount += 1;
+    // First call is pre-focus verification (target focused), second call is post-submit (blurred by submit).
+    return [{
+      result: submitReadCount === 1
+        ? { focused: true, matchesTarget: true, valueMatches: false, valueLength: 0, textLength: 0 }
+        : { focused: false, matchesTarget: false, valueMatches: false, valueLength: 0, textLength: 0 },
+    }];
+  }
+  return [{ result: null }];
+};
 const submittedType = JSON.parse(await by.trusted_type.execute({ selector: "#ed", value: "你好", submit: true }));
-assert.equal(submittedType.ok, true, "submit may legitimately blur the field");
+assert.equal(submittedType.ok, true, "submit may legitimately blur the field after focused typing");
+
+calls.length = 0;
 scriptHandler = (opts) => {
   if (opts.func.name === "locateElement") return [{ result: located() }];
   if (opts.func.name === "readFocusedField") return [{ result: { focused: true, matchesTarget: false, valueMatches: false, valueLength: 5, textLength: 0 } }];
@@ -220,6 +240,9 @@ scriptHandler = (opts) => {
 };
 const wrongTargetType = JSON.parse(await by.trusted_type.execute({ selector: "#ed", value: "你好", clear: true }));
 assert.equal(wrongTargetType.ok, false, "wrong focused field must not report ok: true");
+assert.equal(wrongTargetType.dispatched, false, "wrong focused field must abort before deleting/inserting");
+assert.equal(calls.filter((c) => /^Input\.(insertText|dispatchKeyEvent)$/.test(c.method)).length, 0, "wrong focused field must remain untouched");
+
 scriptHandler = (opts) => {
   if (opts.func.name === "locateElement") return [{ result: located() }];
   if (opts.func.name === "readFocusedField") return [{ result: { focused: true, matchesTarget: true, valueMatches: false, valueLength: 5, textLength: 0 } }];
@@ -227,6 +250,7 @@ scriptHandler = (opts) => {
 };
 const staleValueType = JSON.parse(await by.trusted_type.execute({ selector: "#ed", value: "你好", clear: true }));
 assert.equal(staleValueType.ok, false, "mismatched/stale value must not report ok: true");
+assert.equal(staleValueType.dispatched, true);
 scriptCalls.length = 0;
 scriptHandler = (opts) => {
   if (opts.func.name === "iframeRect") return [{ result: { x: 100, y: 50 } }];
@@ -243,8 +267,11 @@ const frameType = JSON.parse(await by.trusted_type.execute({ selector: "#pay-inp
 assert.equal(frameType.ok, true);
 assert.equal(frameType.verified.matchesTarget, true);
 assert.equal(frameType.verified.valueMatches, true);
-const readCall = scriptCalls.find((c) => c.name === "readFocusedField");
-assert.deepEqual(readCall.target.frameIds, [7], "readFocusedField must run in the owning iframe");
+const readCalls = scriptCalls.filter((c) => c.name === "readFocusedField");
+assert.equal(readCalls.length, 2, "must run pre-focus check and post-type readback in the owning iframe");
+assert.deepEqual(readCalls[0].target.frameIds, [7], "pre-focus readFocusedField must run in the owning iframe");
+const readCall = readCalls[1];
+assert.deepEqual(readCall.target.frameIds, [7], "post-type readFocusedField must run in the owning iframe");
 assert.equal(readCall.args[0].expectedValue, "你好");
 assert.equal(readCall.args[0].clear, true);
 {

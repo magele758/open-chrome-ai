@@ -57,7 +57,6 @@ async function sleep(ms, signal) {
 function shouldTryCdp(action, result) {
   if (result?.stale || result?.disabled || result?.covered) return false;
   if (action === "fill" && result?.ok !== false && result?.verified === false) return true;
-  if (action === "click" && result?.ok !== false && result?.effectObserved === false) return true;
   return (action === "click" || action === "fill") && result?.ok === false;
 }
 
@@ -128,6 +127,7 @@ export async function runJevFastLoop({
   let staleStreak = 0;
   let unchangedStreak = 0;
   let prevFingerprint = null;
+  let lastUnobservedClick = null;
   let lastSnap = null;
   let needsFinalSnapshot = false;
   let totalJevMs = 0;
@@ -475,12 +475,28 @@ export async function runJevFastLoop({
 
       if (signal?.aborted) return pauseDecision("aborted");
       const actionStarted = Date.now();
+      const clickKey = action === "click" && item ? `${item.frameId ?? 0}:${item.node ?? ""}:${label}` : "";
+      const retryUnobservedClickViaCdp = Boolean(
+        action === "click"
+        && fallbackCdpAction
+        && lastUnobservedClick
+        && lastUnobservedClick.fingerprint === fingerprint
+        && lastUnobservedClick.key === clickKey,
+      );
       let result;
-      let via = action === "wait" ? null : "synthetic";
+      let via = action === "wait" ? null : (retryUnobservedClickViaCdp ? "cdp" : "synthetic");
       try {
         if (action === "wait") {
           await sleep(350, signal);
           result = { ok: true, action: "wait" };
+        } else if (retryUnobservedClickViaCdp) {
+          needsFinalSnapshot = true;
+          lastUnobservedClick = null;
+          result = await fallbackCdpAction({ item, action: "click", value: null });
+          if (signal?.aborted) {
+            record({ ok: false, status: "aborted", value, actionMs: Date.now() - actionStarted, via, result });
+            return finish("aborted");
+          }
         } else {
           needsFinalSnapshot = true;
           result = await performAction({ item: item ?? null, option: option ?? null, action, value, submit: false });
@@ -512,6 +528,11 @@ export async function runJevFastLoop({
           return finish("aborted");
         }
         result = { ok: false, error: "页面动作执行失败。" };
+      }
+      if (action === "click" && via === "synthetic" && result?.ok !== false && result?.effectObserved === false) {
+        lastUnobservedClick = { fingerprint, key: clickKey };
+      } else {
+        lastUnobservedClick = null;
       }
       if (signal?.aborted) {
         record({ ok: false, status: "aborted", value, actionMs: Date.now() - actionStarted, via, result });

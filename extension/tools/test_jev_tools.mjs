@@ -889,6 +889,65 @@ assert.equal((await runJsInTab(5, runJs, "3")).result, 3, "no fallback when eval
     assert.equal(jevCallsAfterDialog, 1, "aborted loop must not request another JEV decision after dialog closes");
     assert.equal(actCallsAfterDialog, 1, "aborted loop must not execute step 2 after dialog closes");
     assert.equal(cdpFallbackCalls, 0, "aborted loop must not run CDP fallback after dialog closes");
+
+    // 7) 首次运行调试器尚未附着时，jev_run_task 也必须提前挂载弹窗监听并可立即中止
+    let firstRunListener = null;
+    let firstRunRelease;
+    let firstRunAcquireOpts = null;
+    let firstRunReleased = false;
+    let firstRunJevCalls = 0;
+    const coldDialogCdp = {
+      shortIdleMs: 100,
+      isAttached: () => false,
+      pendingDialog: () => null,
+      acquire: async (_tabId, opts) => {
+        firstRunAcquireOpts = opts;
+        return { release: () => { firstRunReleased = true; } };
+      },
+      send: async () => ({}),
+      sendIfAttached: async () => {},
+      setFocusEmulated: () => {},
+      watchDialog: () => {
+        let canceled = false;
+        const promise = new Promise((resolve) => {
+          firstRunListener = (dialog) => {
+            if (!canceled) resolve(dialog);
+          };
+        });
+        return { promise, cancel: () => { canceled = true; } };
+      },
+    };
+    scriptHandler = (opts) => {
+      if (opts.func.name === "snapshotControls") return [{ frameId: 0, result: step1Snap }];
+      if (opts.func.name === "actOnRef") {
+        return new Promise((resolve) => {
+          firstRunRelease = () => resolve([{ result: { ok: true, action: "click", effectObserved: false } }]);
+          firstRunListener?.({ type: "confirm", message: "首次弹窗" });
+        });
+      }
+      return [{ result: null }];
+    };
+    globalThis.fetch = async (_url, init) => {
+      firstRunJevCalls += 1;
+      const body = JSON.parse(init.body);
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ answers: buildAnswers(body.questions, { operation: "CLICK", target: "2" }) }),
+      };
+    };
+    const coldDialogTools = createAgentTools({
+      getTabId: () => 5,
+      cdp: coldDialogCdp,
+      settings: { jev: tailscaleJev, cdpInput: true },
+    });
+    const coldDialogMsg = await coldDialogTools.find((t) => t.name === "jev_run_task").execute({ goal: "点击搜索", maxSteps: 5 });
+    assert.match(coldDialogMsg, /confirm 对话框：「首次弹窗」/);
+    assert.equal(firstRunAcquireOpts?.pageEvents, true, "first-run jev_run_task attaches page events for dialog guard");
+    assert.equal(firstRunReleased, true, "dialog guard releases debugger lease");
+    firstRunRelease();
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(firstRunJevCalls, 1, "first-run dialog abort stops subsequent JEV steps");
   } finally {
     globalThis.fetch = savedFetch;
     globalThis.chrome.tabs.get = savedTabsGet;

@@ -170,21 +170,34 @@ export function withDialogGuard(tools, { cdp, resolveTabId, enabled, eagerAttach
           return tool.execute(args);
         }
         const attached = typeof cdp.isAttached === "function" && Boolean(cdp.isAttached(tabId));
-        const explicit = eagerAttach || args?.expectDialog === true;
-        // 普通 DOM 工具不再预先 ensure。只有可信输入真正执行、会话已经挂着，或调用方点名要听弹窗时才监听。
+        const multiStep = tool.name === "jev_run_task";
+        const explicit = eagerAttach || args?.expectDialog === true || multiStep;
+        // 普通 DOM 工具不再预先 ensure。只有可信输入、多步快循环、会话已经挂着，或调用方点名要听弹窗时才监听。
         if (!cdpTool && !attached && !explicit) return tool.execute(args);
         const existing = cdp.pendingDialog?.(tabId);
         if (existing) return dialogNote(existing);
+        let dialogLease = null;
         if (explicit || (attached && !cdpTool)) {
           try {
-            if (typeof cdp.ensurePageEvents === "function") await cdp.ensurePageEvents(tabId);
-            else if (explicit) await cdp.ensure?.(tabId);
+            if (multiStep && !attached && typeof cdp.acquire === "function") {
+              dialogLease = await cdp.acquire(tabId, { pageEvents: true, idleMs: cdp.shortIdleMs });
+            } else if (typeof cdp.ensurePageEvents === "function") {
+              await cdp.ensurePageEvents(tabId);
+            } else if (explicit) {
+              await cdp.ensure?.(tabId);
+            }
           } catch (err) {
-            if (isDebuggerBusy(err)) throw err;
+            if (isDebuggerBusy(err) && !multiStep) throw err;
             if (!attached) return tool.execute(args);
           }
         }
-        if (typeof cdp.watchDialog !== "function") return tool.execute(args);
+        if (typeof cdp.watchDialog !== "function") {
+          try {
+            return await tool.execute(args);
+          } finally {
+            dialogLease?.release?.();
+          }
+        }
         const watch = cdp.watchDialog(tabId);
         const dialogAbort = typeof AbortController === "function" ? new AbortController() : null;
         try {
@@ -203,6 +216,7 @@ export function withDialogGuard(tools, { cdp, resolveTabId, enabled, eagerAttach
           return pending ? `${value}\n\n${dialogNote(pending)}` : value;
         } finally {
           watch.cancel();
+          dialogLease?.release?.();
         }
       },
     };
@@ -525,6 +539,27 @@ export function createCdpTools(ctx, { cdp, resolveTabId, getRefItem }) {
         try {
           return await withInputScope(tabId, { pageEvents: true, emulateFocus: true }, async () => {
             if (point) await mouse(tabId, mouseClickEvents(point.x, point.y));
+            if (point && hasTarget(args) && !isPurePoint(args)) {
+              let preFocus;
+              try {
+                const read = await inject(tabId, readFocusedField, [{ ...(point.verifyTarget || {}) }], { frameId: point.frameId || 0 });
+                if (read && typeof read.focused === "boolean") preFocus = read;
+              } catch {
+                /* 极简环境无回读时不阻断 */
+              }
+              if (preFocus && (preFocus.focused === false || preFocus.matchesTarget === false)) {
+                return toToolText({
+                  ok: false,
+                  action: "type",
+                  length: String(args.value ?? "").length,
+                  dispatched: false,
+                  verified: preFocus,
+                  error: preFocus.focused === false
+                    ? "目标输入框未获得焦点，未执行删除或输入"
+                    : "当前焦点不在目标输入框上，未执行删除或输入",
+                });
+              }
+            }
             if (args.clear) await keys(tabId, ["Control+A", "Delete"]);
             await cdp.send(tabId, "Input.insertText", { text: String(args.value ?? "") });
             if (args.submit) await keys(tabId, ["Enter"]);

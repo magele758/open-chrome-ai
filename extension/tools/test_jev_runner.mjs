@@ -404,11 +404,30 @@ test("unverified synthetic fill fails unless CDP returns a verified fill result"
   }
 });
 
-test("ignored synthetic click triggers CDP fallback while observed click does not", async () => {
-  const ignoredFallbackCalls = [];
-  const ignoredApp = harness({
+test("delayed click handler is not double-clicked; genuinely ignored click falls back to CDP on unchanged retry", async () => {
+  // 1) Delayed handler (e.g. 100ms async Add-to-Cart): effectObserved=false during short synthetic probe,
+  //    but page updates by the next snapshot -> must NEVER fire a duplicate CDP click.
+  const delayedFallbackCalls = [];
+  const delayedApp = harness({
     snapshots: [searchPage, resultsPage],
     decisions: [click, done],
+    results: [{ ok: true, action: "click", effectObserved: false }],
+    fallbackCdpAction: async (args) => {
+      delayedFallbackCalls.push(args);
+      return { ok: true, action: "left_click" };
+    },
+  });
+  const delayedOutput = await delayedApp.run();
+  assert.equal(delayedOutput.stopReason, "done");
+  assert.equal(delayedFallbackCalls.length, 0, "must not duplicate-click delayed handlers in the same step");
+  assert.equal(delayedOutput.steps[0].via, "synthetic");
+
+  // 2) Truly ignored synthetic click: page stays unchanged after settle and JEV picks the same button again ->
+  //    second step uses CDP fallback directly instead of repeating an ignored synthetic click.
+  const ignoredFallbackCalls = [];
+  const ignoredApp = harness({
+    snapshots: [searchPage, searchPage, resultsPage],
+    decisions: [click, click, done],
     results: [{ ok: true, action: "click", effectObserved: false }],
     fallbackCdpAction: async (args) => {
       ignoredFallbackCalls.push(args);
@@ -419,7 +438,8 @@ test("ignored synthetic click triggers CDP fallback while observed click does no
   assert.equal(ignoredOutput.stopReason, "done");
   assert.equal(ignoredFallbackCalls.length, 1);
   assert.equal(ignoredFallbackCalls[0].action, "click");
-  assert.equal(ignoredOutput.steps[0].via, "cdp");
+  assert.equal(ignoredOutput.steps[0].via, "synthetic");
+  assert.equal(ignoredOutput.steps[1].via, "cdp");
 
   const observedApp = harness({
     snapshots: [searchPage, resultsPage],
