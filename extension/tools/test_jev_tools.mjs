@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createAgentTools, resolveActiveTools } from "../lib/agent/tools.js";
-import { runJsInTab } from "../lib/chrome.js";
+import { inject, injectFrames, runJsInTab } from "../lib/chrome.js";
+import { systemPrompt } from "../lib/prompts.js";
 import { runJs } from "../lib/agent/page-fns.js";
 import { JEV_MAX_CONCURRENCY, askJev, isJevActive, isJevConfigured, testJevConnection } from "../lib/jev.js";
 import {
@@ -948,6 +949,30 @@ assert.equal((await runJsInTab(5, runJs, "3")).result, 3, "no fallback when eval
     firstRunRelease();
     await new Promise((r) => setTimeout(r, 80));
     assert.equal(firstRunJevCalls, 1, "first-run dialog abort stops subsequent JEV steps");
+
+    // 8) Chrome MV3 executeScript 参数消毒：省略可选参数时不得向 executeScript 传入 undefined
+    const seenExecArgs = [];
+    const prevExec = globalThis.chrome.scripting.executeScript;
+    globalThis.chrome.scripting.executeScript = async (opts) => {
+      seenExecArgs.push(opts.args);
+      return [{ frameId: 0, result: { ok: true } }];
+    };
+    try {
+      await inject(5, () => {}, [undefined, { limit: undefined, keep: 1 }]);
+      await injectFrames(5, () => {}, [{ limit: undefined, textLimit: 1000 }]);
+    } finally {
+      globalThis.chrome.scripting.executeScript = prevExec;
+    }
+    assert.deepEqual(seenExecArgs[0], [null, { keep: 1 }], "inject converts top-level undefined to null and strips undefined keys");
+    assert.deepEqual(seenExecArgs[1], [{ textLimit: 1000 }], "injectFrames strips undefined keys");
+
+    // 9) systemPrompt 在开启 JEV 时优先引导 jev_run_task 且不与先 list_controls 冲突；关闭 JEV 时保持原提示词
+    const activePrompt = systemPrompt({ answerLanguage: "zh-CN", jev: tailscaleJev });
+    assert.match(activePrompt, /操作网页（已启用 JEV 决策模型）：.*直接调用 jev_run_task/);
+    assert.doesNotMatch(activePrompt, /- 操作网页：先 list_controls 或 query_dom 定位/);
+    const inactivePrompt = systemPrompt({ answerLanguage: "zh-CN", jev: { ...tailscaleJev, enabled: false } });
+    assert.match(inactivePrompt, /- 操作网页：先 list_controls 或 query_dom 定位/);
+    assert.doesNotMatch(inactivePrompt, /jev_run_task/);
   } finally {
     globalThis.fetch = savedFetch;
     globalThis.chrome.tabs.get = savedTabsGet;

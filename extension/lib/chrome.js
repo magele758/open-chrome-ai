@@ -259,10 +259,25 @@ async function assertInjectable(tabId, { windowId, expectedUrl } = {}) {
   if (hostDenied) throw Object.assign(new Error(hostDenied), { code: "PAGE_ACCESS_DENIED" });
 }
 
+function sanitizeScriptArg(value) {
+  if (value === undefined) return null;
+  if (value === null || typeof value !== "object") return value;
+  if (Array.isArray(value)) return value.map((item) => sanitizeScriptArg(item));
+  const out = {};
+  for (const [k, v] of Object.entries(value)) {
+    if (v !== undefined) out[k] = sanitizeScriptArg(v);
+  }
+  return out;
+}
+
+function sanitizeScriptArgs(args) {
+  return Array.isArray(args) ? args.map((item) => sanitizeScriptArg(item)) : [];
+}
+
 export async function inject(tabId, func, args = [], { world, frameId, windowId, expectedUrl, injectImmediately } = {}) {
   await assertInjectable(tabId, { windowId, expectedUrl });
   const target = Number.isInteger(frameId) && frameId > 0 ? { tabId, frameIds: [frameId] } : { tabId };
-  const opts = { target, func, args };
+  const opts = { target, func, args: sanitizeScriptArgs(args) };
   if (world) opts.world = world;
   if (injectImmediately) opts.injectImmediately = true;
   const [entry] = await chrome.scripting.executeScript(opts);
@@ -272,7 +287,7 @@ export async function inject(tabId, func, args = [], { world, frameId, windowId,
 /** 在标签的所有 frame（含跨域 iframe）里各执行一次，返回 [{ frameId, result }]。 */
 export async function injectFrames(tabId, func, args = [], { world } = {}) {
   await assertInjectable(tabId);
-  const opts = { target: { tabId, allFrames: true }, func, args };
+  const opts = { target: { tabId, allFrames: true }, func, args: sanitizeScriptArgs(args) };
   if (world) opts.world = world;
   const entries = (await chrome.scripting.executeScript(opts)) || [];
   return entries.map((e) => ({ frameId: Number.isInteger(e.frameId) ? e.frameId : 0, result: e.result }));
