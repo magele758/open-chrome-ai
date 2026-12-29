@@ -59,6 +59,13 @@ export function modelLimits(raw) {
   };
 }
 
+function reasoningSupportFields(raw) {
+  const support = raw?.reasoningSupport;
+  return support && typeof support === "object" && !Array.isArray(support)
+    ? { reasoningSupport: { ...support } }
+    : {};
+}
+
 export function parseRemoteModelList(payload) {
   if (!payload || typeof payload !== "object") return [];
   const rec = payload;
@@ -81,7 +88,7 @@ export function parseRemoteModelList(payload) {
     if (!id || seen.has(id)) continue;
     seen.add(id);
     const ownedBy = String(item.owned_by || item.display_name || item.ownedBy || "").trim();
-    out.push({ id, ...(ownedBy ? { ownedBy } : {}), ...modelLimits(item) });
+    out.push({ id, ...(ownedBy ? { ownedBy } : {}), ...modelLimits(item), ...reasoningSupportFields(item) });
   }
   return out;
 }
@@ -100,6 +107,7 @@ export function normalizeCatalogModel(raw) {
     enabled: raw.enabled !== false,
     ...(ownedBy ? { ownedBy } : {}),
     ...modelLimits(raw),
+    ...reasoningSupportFields(raw),
   };
 }
 
@@ -144,6 +152,8 @@ export function mergeScannedModels(existing, scanned) {
       ...(ownedBy ? { ownedBy } : {}),
       ...modelLimits(prev),
       ...modelLimits(item),
+      ...reasoningSupportFields(prev),
+      ...reasoningSupportFields(item),
     });
   }
   for (const prev of existing || []) {
@@ -162,7 +172,7 @@ export function providerFromLegacyText(text) {
     preset: text?.preset || "custom",
     baseUrl: text?.baseUrl || "",
     apiKey: text?.apiKey || "",
-    models: model ? [{ id: model, enabled: true, ...modelLimits(text) }] : [],
+    models: model ? [{ id: model, enabled: true, ...modelLimits(text), ...reasoningSupportFields(text) }] : [],
   });
 }
 
@@ -193,8 +203,9 @@ export function pickDefaultRef(providers, preferred) {
 export function textSlotFromRef(providers, ref, prevText = {}) {
   const provider = (providers || []).find((p) => p.id === ref?.providerId);
   const selected = provider?.models?.find(m => m.id === ref?.modelId);
+  const { reasoningSupport: _previousSupport, ...text } = prevText;
   return {
-    ...prevText,
+    ...text,
     preset: provider?.preset || prevText.preset || "custom",
     baseUrl: provider?.baseUrl || "",
     apiKey: provider ? provider.apiKey : "",
@@ -203,6 +214,7 @@ export function textSlotFromRef(providers, ref, prevText = {}) {
     contextWindowTokens: selected?.contextWindowTokens ?? null,
     maxInputTokens: selected?.maxInputTokens ?? null,
     maxOutputTokens: selected?.maxOutputTokens ?? null,
+    ...reasoningSupportFields(selected),
   };
 }
 
