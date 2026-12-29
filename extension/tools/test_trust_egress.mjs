@@ -254,9 +254,18 @@ assert.deepEqual(shellNetworkDestinations("rsync -a ./ backup.host.io:/srv").hos
   t += 20_000;
   assert.equal(await q.get(e3.id), null, "entries expire");
   const big = createApprovalQueue({ storage: memoryAdapter(), max: 3 });
-  for (let i = 0; i < 5; i += 1) await big.enqueue({ toolName: "t", args: { i } });
-  assert.equal((await big.list()).length, 3, "queue is capped");
+  const q0 = await big.enqueue({ toolName: "t", args: { i: 0 } });
+  const q1 = await big.enqueue({ toolName: "t", args: { i: 1 } });
+  await big.enqueue({ toolName: "t", args: { i: 2 } });
+  await assert.rejects(
+    () => big.enqueue({ toolName: "t", args: { i: 3 } }),
+    (err) => err?.code === "APPROVAL_QUEUE_FULL",
+    "full pending queue applies backpressure instead of silently dropping pending approvals",
+  );
+  await big.resolve(q0.id, false);
   const long = await big.enqueue({ toolName: "t", args: { s: "x".repeat(1000) } });
+  assert.equal((await big.list()).length, 3, "queue stays capped by evicting non-pending entries first");
+  assert.ok(await big.get(q1.id), "existing pending entries remain intact");
   assert.ok(long.argsPreview.length < 410, "args preview is truncated");
 }
 

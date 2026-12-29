@@ -117,7 +117,7 @@ export function createCdp({
     const s = session(tabId);
     if (s.attached) return s;
     if (!s.attaching) {
-      const gen = s.generation;
+      const startGen = s.generation;
       const flight = (async () => {
         try {
           await api.attach({ tabId }, PROTOCOL);
@@ -128,7 +128,7 @@ export function createCdp({
           if (/already attached/i.test(message)) throw busyError();
           throw new Error(`无法附加调试器：${message}`);
         }
-        if (s.generation !== gen) {
+        if (s.generation !== startGen) {
           try {
             await api.detach({ tabId });
           } catch {
@@ -136,6 +136,7 @@ export function createCdp({
           }
           return;
         }
+        s.generation += 1;
         s.attached = true;
       })();
       s.attaching = flight;
@@ -170,17 +171,22 @@ export function createCdp({
   }
 
   async function ensure(tabId, { pageEvents = false } = {}) {
-    await attachOnly(tabId);
+    const attached = await attachOnly(tabId);
+    const attachedGen = attached.generation;
     if (pageEvents) await enablePageEvents(tabId);
     const s = session(tabId);
-    if (s.attached && s.holders === 0 && !s.dialog) armIdle(tabId, s.idleOverrideMs ?? idleMs);
+    if (!s.attached || s.generation !== attachedGen) throw new Error("调试会话已断开");
+    if (s.holders === 0 && !s.dialog) armIdle(tabId, s.idleOverrideMs ?? idleMs);
     return s;
   }
 
   async function ensurePageEvents(tabId) {
-    await attachOnly(tabId);
+    const attached = await attachOnly(tabId);
+    const attachedGen = attached.generation;
     await enablePageEvents(tabId);
-    return session(tabId);
+    const s = session(tabId);
+    if (!s.attached || s.generation !== attachedGen) throw new Error("调试会话已断开");
+    return s;
   }
 
   function hold(tabId) {
@@ -225,9 +231,46 @@ export function createCdp({
     return result;
   }
 
+  function getGeneration(tabId) {
+    return sessions.get(tabId)?.generation ?? 0;
+  }
+
+  async function sendIfGeneration(tabId, expectedGeneration, method, params = {}) {
+    const s = sessions.get(tabId);
+    const currentGen = s?.generation ?? 0;
+    if (!s?.attached || !Number.isInteger(expectedGeneration) || expectedGeneration <= 0 || currentGen !== expectedGeneration) {
+      return {
+        sent: false,
+        ok: false,
+        generation: currentGen,
+        error: !s?.attached ? "调试会话已断开" : "调试会话代次已变更",
+      };
+    }
+    try {
+      const result = await rawSend(tabId, method, params);
+      const cur = sessions.get(tabId);
+      const afterGen = cur?.generation ?? 0;
+      if (cur?.attached && afterGen === expectedGeneration) {
+        trackFocus(cur, method, params);
+        return { sent: true, ok: true, result, generation: afterGen };
+      }
+      return { sent: true, ok: false, result, error: "调试会话已断开", generation: afterGen };
+    } catch (err) {
+      const afterGen = sessions.get(tabId)?.generation ?? 0;
+      return {
+        sent: true,
+        ok: false,
+        error: err?.message || String(err),
+        ...(err?.code ? { code: err.code } : {}),
+        generation: afterGen,
+      };
+    }
+  }
+
   async function acquire(tabId, { pageEvents = false, idleMs: override } = {}) {
     await ensure(tabId, { pageEvents });
     const s = session(tabId);
+    if (!s.attached) throw new Error("调试会话已断开");
     if (override != null) s.idleOverrideMs = override;
     const gen = s.generation;
     s.holders += 1;
@@ -340,7 +383,13 @@ export function createCdp({
     closeSession(s);
   }
 
-  function setFocusEmulated(tabId, enabled) {
+  function setFocusEmulated(tabId, enabled, expectedGeneration) {
+    if (expectedGeneration != null) {
+      const s = sessions.get(tabId);
+      if (!s?.attached || s.generation !== expectedGeneration) return Boolean(s?.focusEmulated);
+      s.focusEmulated = Boolean(enabled);
+      return s.focusEmulated;
+    }
     const s = session(tabId);
     s.focusEmulated = Boolean(enabled);
     return s.focusEmulated;
@@ -382,9 +431,11 @@ export function createCdp({
     waitFileChooser,
     takeDragData,
     isAttached: (id) => Boolean(sessions.get(id)?.attached),
+    getGeneration,
     acquire,
     ensurePageEvents,
     sendIfAttached,
+    sendIfGeneration,
     setFocusEmulated,
     tryBeginDragIntercept,
     endDragIntercept,

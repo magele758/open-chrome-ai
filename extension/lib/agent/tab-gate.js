@@ -19,7 +19,7 @@ const EXCLUSIVE = Object.freeze({ tabMode: "exclusive", needsFocus: false, needs
 const CLIPBOARD_TOOLS = new Set(["paste_into_page", "clipboard_write", "copy_selection"]);
 
 /** These tools use browser-wide, window, or session state without targeting a tab. */
-const TAB_INDEPENDENT_TOOLS = new Set([
+export const TAB_INDEPENDENT_TOOLS = new Set([
   "list_tabs",
   "list_tab_groups",
   "list_saved_tab_groups",

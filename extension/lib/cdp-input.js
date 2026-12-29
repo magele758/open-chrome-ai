@@ -88,6 +88,55 @@ export function keyEvents(combo, { platform } = {}) {
   return [down, { ...base, type: "keyUp" }];
 }
 
+function fallbackKeyInfo(key) {
+  if (key === " ") return NAMED_KEYS.space;
+  try {
+    return parseKey(key);
+  } catch {
+    return null;
+  }
+}
+
+/** 构造干净的 keyUp 释放事件（不含 text、unmodifiedText、commands），默认 modifiers 为 0。 */
+export function releaseKeyEvent(spec, { modifiers = 0, platform } = {}) {
+  const cleanModifiers = Number.isInteger(modifiers) && modifiers >= 0 ? modifiers : 0;
+  if (typeof spec === "string") {
+    const [, up] = keyEvents(spec, { platform });
+    return {
+      type: "keyUp",
+      modifiers: cleanModifiers,
+      key: up.key,
+      code: up.code,
+      windowsVirtualKeyCode: up.windowsVirtualKeyCode,
+      nativeVirtualKeyCode: up.nativeVirtualKeyCode,
+    };
+  }
+  const source = spec && typeof spec === "object" && spec.key && typeof spec.key === "object" ? spec.key : spec;
+  if (!source || typeof source !== "object" || typeof source.key !== "string" || !source.key) {
+    throw new Error("按键释放事件需要有效的按键名或按键对象");
+  }
+  const key = source.key;
+  const needsFallback =
+    typeof source.code !== "string" ||
+    (!Number.isInteger(source.windowsVirtualKeyCode) && !Number.isInteger(source.nativeVirtualKeyCode) && !Number.isInteger(source.vk));
+  const fallback = needsFallback ? fallbackKeyInfo(key) : null;
+  const code = typeof source.code === "string" ? source.code : (fallback?.code ?? "");
+  const rawWinVk = Number.isInteger(source.windowsVirtualKeyCode) ? source.windowsVirtualKeyCode : null;
+  const rawNativeVk = Number.isInteger(source.nativeVirtualKeyCode) ? source.nativeVirtualKeyCode : null;
+  const rawVk = Number.isInteger(source.vk) ? source.vk : null;
+  const fallbackVk = Number.isInteger(fallback?.vk) ? fallback.vk : 0;
+  const windowsVirtualKeyCode = rawWinVk ?? rawVk ?? rawNativeVk ?? fallbackVk;
+  const nativeVirtualKeyCode = rawNativeVk ?? rawVk ?? rawWinVk ?? fallbackVk;
+  return {
+    type: "keyUp",
+    modifiers: cleanModifiers,
+    key,
+    code,
+    windowsVirtualKeyCode,
+    nativeVirtualKeyCode,
+  };
+}
+
 export function mouseClickEvents(x, y, { button = "left", clickCount = 1 } = {}) {
   const mask = { left: 1, right: 2, middle: 4 }[button];
   if (!mask) throw new Error(`不认识的鼠标按键：${button}`);
