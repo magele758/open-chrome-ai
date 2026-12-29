@@ -52,8 +52,16 @@ import {
 import { solveRiskControlPlayground } from "./risk-control-solver.js";
 import { actOnRef, scrollContainerOf, scrollViewport, snapshotControls } from "./page-snapshot.js";
 import { cdpAvailable, getCdp } from "../cdp.js";
-import { cdpScreenshot, createCdpTools, withDialogGuard } from "./cdp-tools.js";
+import { cdpScreenshot, clearGuideBeforeCapture, createCdpTools, markGuideForCaptureCleanup, withDialogGuard } from "./cdp-tools.js";
 import { overlayCoordinateGrid } from "./visual-grid.js";
+import {
+  DEFAULT_GUIDE_TTL_MS,
+  GUIDE_HOST_ID,
+  GUIDE_KINDS,
+  MAX_GUIDE_MARKS,
+  MAX_GUIDE_TTL_MS,
+  showVisualGuide,
+} from "./visual-guide.js";
 import { closedTabHttpUrl, createBrowserApiTools } from "./browser-api-tools.js";
 import { createCookieTools } from "./cookie-tools.js";
 import { createSettingsTools } from "./settings-tools.js";
@@ -763,7 +771,10 @@ async function backgroundShot(cdp, tabId) {
   const timeout = new Promise((resolve) => {
     timer = setTimeout(() => resolve(null), BACKGROUND_SHOT_TIMEOUT_MS);
   });
-  const shot = cdpScreenshot(cdp, tabId).then((r) => r.dataUrl, () => null);
+  const shot = cdpScreenshot(cdp, tabId).then((r) => r.dataUrl, (err) => {
+    if (err?.code === "VISUAL_GUIDE_CLEAR_FAILED") throw err;
+    return null;
+  });
   try {
     return await Promise.race([shot, timeout]);
   } finally {
@@ -898,6 +909,8 @@ export function createAgentTools(ctx) {
   // 未绑定会话时，普通工具仍不占会话身份；screenshot 必须有稳定 id，内层 runFocus 才能重入外层焦点锁。
   const focusSessionFallback = `pl-shot-${Math.random().toString(36).slice(2)}`;
   const gateSessionId = (toolName) => {
+    // 同一会话里的并行视觉引导也必须等独占截图或输入批次完成后再绘制。
+    if (toolName === "visual_guide") return null;
     const sid = ctx.getSessionId?.();
     if (sid != null && sid !== "") return sid;
     return toolName === "screenshot" ? focusSessionFallback : sid;
@@ -1191,11 +1204,13 @@ export function createAgentTools(ctx) {
             sessionId: gateSessionId("screenshot"),
             sessionTitle: ctx.getSessionTitle?.() || "",
           };
-          const dataUrl = background
-            ? background
-            : ctx.capture && !research
+          let dataUrl = background;
+          if (!dataUrl) {
+            await clearGuideBeforeCapture(tabId);
+            dataUrl = ctx.capture && !research
               ? await withCaptureFocusOwner(windowId, focusOwner, () => ctx.capture(tabId))
               : await captureTab(tabId, windowId, focusOwner);
+          }
           if (!dataUrl) return "截图失败：未获取到页面画面。";
           const { url, title, incognito } = await readTabFrameMeta(tabId, tab);
           if (wantGrid) {
@@ -1270,6 +1285,63 @@ export function createAgentTools(ctx) {
           return recorded.tag ? `${plainNote} ${recorded.tag}` : plainNote;
         } catch (err) {
           return `截图失败：${err?.message || String(err)}`;
+        }
+      },
+    },
+    {
+      name: "visual_guide",
+      description: "在当前标签页临时标出要看的位置或要做的手势，供用户跟随操作。叠层不抢焦点、不拦截鼠标，使用视口 CSS 像素坐标。传 clear=true 提前清除。",
+      parameters: obj({
+        tabId: tabIdProp(),
+        marks: {
+          type: "array",
+          minItems: 1,
+          maxItems: MAX_GUIDE_MARKS,
+          description: "显示引导时必填。box 用 x,y,w,h；ellipse 用 cx,cy,rx,ry；arrow 用 x1,y1,x2,y2；label 用 x,y,text（只显示编号时用空 text 和 n）；ghost 用 op 和 from（drag 还需要 to）。",
+          items: obj({
+            kind: { type: "string", enum: GUIDE_KINDS },
+            x: { type: "number" },
+            y: { type: "number" },
+            w: { type: "number", exclusiveMinimum: 0 },
+            h: { type: "number", exclusiveMinimum: 0 },
+            cx: { type: "number" },
+            cy: { type: "number" },
+            rx: { type: "number", exclusiveMinimum: 0 },
+            ry: { type: "number", exclusiveMinimum: 0 },
+            x1: { type: "number" },
+            y1: { type: "number" },
+            x2: { type: "number" },
+            y2: { type: "number" },
+            color: { type: "string" },
+            strokeWidth: { type: "number", exclusiveMinimum: 0 },
+            label: { type: "string", description: "附在框、椭圆或箭头旁的短说明" },
+            text: { type: "string", description: "label 的短文字" },
+            n: { oneOf: [{ type: "number" }, { type: "string" }], description: "可选编号" },
+            anchor: obj({ x: { type: "number" }, y: { type: "number" } }, ["x", "y"]),
+            op: { type: "string", enum: ["click", "drag", "hover"] },
+            from: obj({ x: { type: "number" }, y: { type: "number" } }, ["x", "y"]),
+            to: obj({ x: { type: "number" }, y: { type: "number" } }, ["x", "y"]),
+            ttlMs: { type: "integer", description: "ghost 手势持续毫秒数，100–600" },
+          }, ["kind"]),
+        },
+        ttlMs: { type: "integer", minimum: 500, maximum: MAX_GUIDE_TTL_MS, default: DEFAULT_GUIDE_TTL_MS },
+        clear: { type: "boolean", description: "为 true 时清除现有标记，可省略 marks" },
+      }),
+      async execute(args) {
+        const { tabId, windowId, tab } = await resolveTabTarget(ctx, args, true);
+        const options = {
+          injectImpl: ({ func, args: scriptArgs, world }) =>
+            inject(tabId, func, scriptArgs, { world, windowId, expectedUrl: tab.url }),
+        };
+        if (args?.clear !== true) {
+          const result = await showVisualGuide(tabId, args, options);
+          if (result.ok) markGuideForCaptureCleanup(tabId);
+          return result;
+        }
+        try {
+          return { ...(await clearGuideBeforeCapture(tabId, options)), hostId: GUIDE_HOST_ID };
+        } catch (err) {
+          return { ok: false, cleared: false, waitedMs: 0, error: err?.message || String(err), hostId: GUIDE_HOST_ID };
         }
       },
     },
@@ -3149,6 +3221,12 @@ export function createAgentTools(ctx) {
       checkActive();
       let dataUrl = "";
       if (cdp.isAttached?.(tabId)) {
+        const guide = await clearGuideBeforeCapture(tabId);
+        if (guide.cleared) {
+          const blocked = await checkAllowed();
+          if (blocked) return blocked;
+        }
+        checkActive();
         const shot = await cdp.send(tabId, "Page.captureScreenshot", {
           format: "jpeg",
           quality: 80,
@@ -3963,6 +4041,7 @@ export const TOOL_DOMAINS = {
     "extract_pages",
     "get_page_info",
     "screenshot",
+    "visual_guide",
     "get_selection",
     "get_links",
     "find_in_page",

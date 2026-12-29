@@ -8,12 +8,17 @@ import { inject, injectFrames, toToolText } from "../chrome.js";
 import { requireOptionalFeature } from "../optional-permissions.js";
 import { checkStates } from "./page-fns.js";
 import { iframeRect, inspectActiveTarget, inspectPointTarget, isChildFrameAt, locateElement } from "./page-snapshot.js";
+import { clearGuideInPage, clearVisualGuide } from "./visual-guide.js";
+import { decodeDataUrlToLumaGrid, diffLumaGrids, shouldCheckpointStep, WATCHDOG_DEFAULTS } from "./visual-watchdog.js";
 
 const MAX_SHOT_HEIGHT = 16000;
 const MAX_BATCH_STEPS = 60;
 const MAX_DRAG_SAMPLES = 60;
 const CLEANUP_COMMAND_TIMEOUT_MS = 500;
+const GUIDE_CLEANUP_TIMEOUT_MS = 2000;
+const GUIDE_RETRY_PAINT_MS = 32;
 const BATCH_OPS = ["click", "hover", "drag", "keys", "type", "wait"];
+const BATCH_WATCHDOG_MODES = ["off", "canvas", "form"];
 const MOUSE_BUTTONS = ["left", "right", "middle"];
 const MOUSE_BUTTON_MASK = { left: 1, right: 2, middle: 4 };
 const MODIFIER_KEY_BITS = {
@@ -31,6 +36,7 @@ const MODIFIER_KEY_BITS = {
   ShiftRight: 8,
 };
 const inputTurns = new WeakMap();
+const pendingGuideCleanupTabs = new Set();
 const DIALOG_GUARDED = new Set([
   "click",
   "fill",
@@ -134,6 +140,22 @@ function raceSignal(promise, signal) {
 
 function isPurePoint(spec) {
   return spec?.x != null && spec?.y != null && spec?.index == null && !spec?.selector && !spec?.text;
+}
+
+function isVisualInterrupt(diff) {
+  return diff.class === "external_disturbance" || diff.class === "unexpected_modal";
+}
+
+function nearestDragPoint(rect, from, to) {
+  const dx = to.x - from.x;
+  const dy = to.y - from.y;
+  const distanceSquared = dx * dx + dy * dy;
+  if (distanceSquared === 0) return from;
+  const centerX = rect.x + rect.width / 2;
+  const centerY = rect.y + rect.height / 2;
+  const projection = ((centerX - from.x) * dx + (centerY - from.y) * dy) / distanceSquared;
+  const fraction = Math.max(0, Math.min(1, projection));
+  return { x: from.x + dx * fraction, y: from.y + dy * fraction };
 }
 
 /** 注入页面，校验当前焦点控件是否就是目标控件且值/文本匹配预期。必须自包含。 */
@@ -414,6 +436,42 @@ export function withDialogGuard(tools, { cdp, resolveTabId, enabled, eagerAttach
   });
 }
 
+export function markGuideForCaptureCleanup(tabId) {
+  if (Number.isInteger(tabId) && tabId > 0) pendingGuideCleanupTabs.add(tabId);
+}
+
+export async function clearGuideBeforeCapture(tabId, { injectImpl } = {}) {
+  const removeGuide = async (details) => {
+    const { target, func, args, world } = details;
+    const response = await raceSignal(
+      injectImpl ? injectImpl(details) : inject(target.tabId, func, args, { world }),
+      AbortSignal.timeout(GUIDE_CLEANUP_TIMEOUT_MS),
+    );
+    const cleared = Array.isArray(response) ? response[0]?.result : response;
+    if (typeof cleared !== "boolean") throw new Error("未能确认视觉引导的清除结果。");
+    return cleared;
+  };
+  let result = await clearVisualGuide(tabId, { injectImpl: removeGuide });
+  // The page's TTL can outlive the host timer. An injection failure can also
+  // erase the host marker while the page still contains a guide.
+  if (result.skipped && pendingGuideCleanupTabs.has(tabId)) {
+    try {
+      const cleared = await removeGuide({ target: { tabId }, func: clearGuideInPage, args: [], world: "ISOLATED" });
+      const waitedMs = cleared ? GUIDE_RETRY_PAINT_MS : 0;
+      await sleepUntilAborted(waitedMs);
+      result = { ok: true, cleared, waitedMs };
+    } catch (err) {
+      result = { ok: false, error: err?.message || String(err) };
+    }
+  }
+  if (!result.ok) {
+    markGuideForCaptureCleanup(tabId);
+    throw Object.assign(new Error(`未能清除视觉引导：${result.error}`), { code: "VISUAL_GUIDE_CLEAR_FAILED" });
+  }
+  pendingGuideCleanupTabs.delete(tabId);
+  return result;
+}
+
 export async function cdpScreenshot(cdp, tabId, { fullPage = false, selector = "", quality = 80 } = {}) {
   let clip;
   if (selector) {
@@ -428,6 +486,7 @@ export async function cdpScreenshot(cdp, tabId, { fullPage = false, selector = "
       const size = metrics.cssContentSize || metrics.contentSize;
       clip = { x: 0, y: 0, width: Math.ceil(size.width), height: Math.min(Math.ceil(size.height), MAX_SHOT_HEIGHT), scale: 1 };
     }
+    await clearGuideBeforeCapture(tabId);
     const shot = await cdp.send(tabId, "Page.captureScreenshot", {
       format: "jpeg",
       quality,
@@ -940,8 +999,60 @@ export function createCdpTools(ctx, { cdp, resolveTabId, getRefItem, captureGrid
     }
   }
 
+  async function captureWatchdogGrid(scope, { signal, stepIndex, assertActive, assertCaptureAllowed }) {
+    const { tabId } = scope;
+    await assertCaptureAllowed();
+    const guide = await raceSignal(clearGuideBeforeCapture(tabId), signal);
+    if (guide.cleared) await assertCaptureAllowed();
+    assertActive();
+    let sample;
+    try {
+      if (typeof ctx.captureWatchdogGrid === "function") {
+        sample = await raceSignal(Promise.resolve(ctx.captureWatchdogGrid(tabId, { signal, stepIndex })), signal);
+      } else {
+        const screenshot = await raceSignal(scope.send("Page.captureScreenshot", { format: "jpeg", quality: 50 }), signal);
+        if (screenshot?.data) {
+          sample = await raceSignal(decodeDataUrlToLumaGrid(`data:image/jpeg;base64,${screenshot.data}`), signal);
+        }
+      }
+    } catch (err) {
+      if (isDebuggerBusy(err)) throw err;
+    }
+    await assertCaptureAllowed();
+    if (!sample || sample.ok === false) return null;
+    const grid = sample.grid ?? sample;
+    const gridW = sample.gridW ?? WATCHDOG_DEFAULTS.gridW;
+    const gridH = sample.gridH ?? WATCHDOG_DEFAULTS.gridH;
+    if ((!Array.isArray(grid) && !ArrayBuffer.isView(grid)) ||
+        !Number.isInteger(gridW) || gridW <= 0 || !Number.isInteger(gridH) || gridH <= 0 ||
+        grid.length !== gridW * gridH) {
+      return null;
+    }
+    const tiles = Array.from(grid);
+    if (!tiles.every(Number.isFinite)) return null;
+
+    let viewport = sample.viewport;
+    if (!viewport) {
+      try {
+        const metrics = await raceSignal(scope.send("Page.getLayoutMetrics"), signal);
+        viewport = metrics?.cssVisualViewport ?? metrics?.cssLayoutViewport;
+      } catch (err) {
+        if (isDebuggerBusy(err)) throw err;
+      }
+      assertActive();
+    }
+    const width = viewport?.width ?? viewport?.clientWidth ?? viewport?.viewportWidth ?? sample.srcWidth;
+    const height = viewport?.height ?? viewport?.clientHeight ?? viewport?.viewportHeight ?? sample.srcHeight;
+    return {
+      grid: tiles,
+      gridW,
+      gridH,
+      viewport: Number.isFinite(width) && width > 0 && Number.isFinite(height) && height > 0 ? { width, height } : null,
+    };
+  }
+
   async function runInputBatch(args, runtime) {
-    const { steps, defaultDelayMs = 25, captureGrid, region, gridStep } = args ?? {};
+    const { steps, defaultDelayMs = 25, captureGrid, region, gridStep, watchdog = "off" } = args ?? {};
     let plan;
     try {
       if (!Array.isArray(steps) || !steps.length || steps.length > MAX_BATCH_STEPS) {
@@ -950,6 +1061,7 @@ export function createCdpTools(ctx, { cdp, resolveTabId, getRefItem, captureGrid
       if (!Number.isInteger(defaultDelayMs) || defaultDelayMs < 0 || defaultDelayMs > 500) {
         throw new Error("defaultDelayMs 必须是 0 到 500 的整数。");
       }
+      if (!BATCH_WATCHDOG_MODES.includes(watchdog)) throw new Error("watchdog 必须是 off、canvas 或 form。");
       if (captureGrid !== undefined && typeof captureGrid !== "boolean") throw new Error("captureGrid 必须是布尔值。");
       if (gridStep !== undefined && (!Number.isInteger(gridStep) || gridStep < 25 || gridStep > 200)) {
         throw new Error("gridStep 必须是 25 到 200 的整数。");
@@ -973,6 +1085,7 @@ export function createCdpTools(ctx, { cdp, resolveTabId, getRefItem, captureGrid
     const startedAt = Date.now();
     const results = [];
     const progress = () => ({ completedSteps: results.length, totalSteps: plan.length, results });
+    const watchdogState = {};
     let failedStep;
     let cleanupReceipt = null;
     let hadHeldInput = false;
@@ -984,6 +1097,8 @@ export function createCdpTools(ctx, { cdp, resolveTabId, getRefItem, captureGrid
     try {
       signal?.throwIfAborted();
       const tabId = await resolveTabId(args);
+      signal?.throwIfAborted();
+      await raceSignal(clearGuideBeforeCapture(tabId), signal);
       const justCoordinates = ({ x, y }) => ({ x, y });
 
       return toToolText(await withInputScope(tabId, { pageEvents: true, emulateFocus: true, signal, onReceipt }, async (scope) => {
@@ -1009,6 +1124,20 @@ export function createCdpTools(ctx, { cdp, resolveTabId, getRefItem, captureGrid
           assertActive();
           if (safety?.allow === false) throw new BatchSafetyStop(safety);
         };
+        const assertCaptureAllowed = async () => {
+          assertActive();
+          if (checkPageSafety) assertAllowed(await checkPageSafety({ op: "screenshot", step: null, tabId }));
+        };
+        const sample = (stepIndex) => captureWatchdogGrid(scope, { signal, stepIndex, assertActive, assertCaptureAllowed });
+        let watchdogGrid = null;
+        if (watchdog !== "off") {
+          watchdogGrid = await sample(null);
+          if (!watchdogGrid) watchdogState.watchdogStatus = "watchdog_unavailable";
+        }
+        const watchdogSummary = { mode: watchdog, checkpoints: 0, classes: {} };
+        let prevDiff = null;
+        let lastPoint = null;
+        let cumulativeDragPx = 0;
 
         for (const [i, { step, hasTarget, keyInput, ms }] of plan.entries()) {
           assertActive();
@@ -1126,16 +1255,56 @@ export function createCdpTools(ctx, { cdp, resolveTabId, getRefItem, captureGrid
           results.push(result);
           failedStep = undefined;
           if (i + 1 < plan.length) await sleepUntilAborted(defaultDelayMs, signal);
+          if (!watchdogGrid) continue;
+          if (point) lastPoint = justCoordinates(point);
+          if (to) {
+            cumulativeDragPx += Math.hypot(to.x - point.x, to.y - point.y);
+            lastPoint = { x: (point.x + to.x) / 2, y: (point.y + to.y) / 2 };
+          }
+          const nextOp = plan[i + 1]?.step;
+          const expectVisual = (op === "click" && nextOp?.op === "type") ||
+            (op === "type" && isPurePoint(step)) || (op === "drag" && watchdog === "canvas");
+          if (!expectVisual && !shouldCheckpointStep({
+            op: step, index: i, nextOp, mode: watchdog, totalSteps: plan.length, cumulativeDragPx,
+          })) continue;
+
+          const nextGrid = await sample(i);
+          assertActive();
+          if (!nextGrid || nextGrid.gridW !== watchdogGrid.gridW || nextGrid.gridH !== watchdogGrid.gridH) {
+            watchdogGrid = null;
+            watchdogState.watchdogStatus = "watchdog_unavailable";
+            continue;
+          }
+          const { gridW, gridH, viewport } = nextGrid;
+          const diffOptions = { gridW, gridH, viewport, lastActionPointCss: viewport ? lastPoint : null, expectVisual, prevDiff };
+          let diff = diffLumaGrids(watchdogGrid.grid, nextGrid.grid, diffOptions);
+          if (to && viewport && isVisualInterrupt(diff) && !diff.shiftDetected) {
+            // A large update near either drag endpoint can be far from the midpoint.
+            const lastActionPointCss = nearestDragPoint(diff.changedRectCss, point, to);
+            diff = diffLumaGrids(watchdogGrid.grid, nextGrid.grid, { ...diffOptions, lastActionPointCss });
+          }
+          const diffClass = diff.class;
+          watchdogSummary.checkpoints += 1;
+          watchdogSummary.classes[diffClass] = (watchdogSummary.classes[diffClass] ?? 0) + 1;
+          if (diffClass === "zero_change" && expectVisual) {
+            return { ok: false, stopReason: "silent_no_visual_change", failedStep: i, ...progress(), watchdog: diff };
+          }
+          if (isVisualInterrupt(diff)) {
+            return { ok: false, stopReason: "visual_interrupt", failedStep: i, ...progress(), watchdog: diff };
+          }
+          watchdogGrid = nextGrid;
+          prevDiff = diff;
+          cumulativeDragPx = 0;
         }
 
         assertActive();
         let grid;
         if (captureGrid === true && typeof captureGridShot === "function") {
           await sleepUntilAborted(220, signal);
+          await assertCaptureAllowed();
+          const guide = await raceSignal(clearGuideBeforeCapture(tabId), signal);
+          if (guide.cleared) await assertCaptureAllowed();
           assertActive();
-          if (checkPageSafety) {
-            assertAllowed(await checkPageSafety({ op: "screenshot", step: null, tabId }));
-          }
           grid = await captureGridShot(
             tabId,
             { region, gridStep },
@@ -1143,14 +1312,21 @@ export function createCdpTools(ctx, { cdp, resolveTabId, getRefItem, captureGrid
           );
           assertActive();
           if (grid?.stopReason === "safety_brake") {
-            return { ok: false, stopReason: "safety_brake", needsConfirmation: grid.needsConfirmation ?? true, safetyReason: grid.safetyReason, ...progress() };
+            return { ok: false, stopReason: "safety_brake", needsConfirmation: grid.needsConfirmation ?? true, safetyReason: grid.safetyReason, ...progress(), ...watchdogState };
           }
         }
-        return { ok: true, ...progress(), durationMs: Date.now() - startedAt, ...(grid ? { grid } : {}) };
+        return {
+          ok: true,
+          ...progress(),
+          durationMs: Date.now() - startedAt,
+          ...(grid ? { grid } : {}),
+          ...(watchdog !== "off" ? { watchdog: watchdogSummary } : {}),
+          ...watchdogState,
+        };
       }));
     } catch (err) {
       const extras = receiptExtras(cleanupReceipt, hadHeldInput);
-      if (signal?.aborted) return toToolText({ ok: false, aborted: true, ...progress(), ...extras });
+      if (signal?.aborted) return toToolText({ ok: false, aborted: true, ...progress(), ...watchdogState, ...extras });
       if (err instanceof BatchSafetyStop) {
         return toToolText({
           ok: false,
@@ -1158,6 +1334,7 @@ export function createCdpTools(ctx, { cdp, resolveTabId, getRefItem, captureGrid
           needsConfirmation: err.needsConfirmation,
           safetyReason: err.message,
           ...progress(),
+          ...watchdogState,
           ...extras,
         });
       }
@@ -1167,6 +1344,7 @@ export function createCdpTools(ctx, { cdp, resolveTabId, getRefItem, captureGrid
         error: err?.message || String(err),
         ...progress(),
         ...(failedStep ? { failedStep } : {}),
+        ...watchdogState,
         ...extras,
       });
     } finally {
@@ -1495,6 +1673,7 @@ export function createCdpTools(ctx, { cdp, resolveTabId, getRefItem, captureGrid
           }, ["op"]),
         },
         defaultDelayMs: { type: "integer", minimum: 0, maximum: 500, default: 25, description: "步骤之间的等待毫秒数" },
+        watchdog: { type: "string", enum: BATCH_WATCHDOG_MODES, default: "off", description: "批次中检测视觉变化：canvas 用于画布，form 用于表单。" },
         captureGrid: { type: "boolean" },
         region: obj({
           x: { type: "number" }, y: { type: "number" },
