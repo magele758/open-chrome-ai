@@ -714,7 +714,7 @@ export function createCdpTools(ctx, { cdp, resolveTabId, getRefItem, captureGrid
       const batchKeys = async (events, authorize) => {
         for (const event of events) {
           // Key-up handlers can act on a different element after a focus-changing key-down.
-          await authorize();
+          await authorize(event);
           assertActive();
           await send("Input.dispatchKeyEvent", event);
           assertActive();
@@ -803,7 +803,7 @@ export function createCdpTools(ctx, { cdp, resolveTabId, getRefItem, captureGrid
                 }
                 await batchClick(point);
               }
-              const authorizeReceiver = async () => {
+              const authorizeReceiver = async (event = null, { pinTarget = false } = {}) => {
                 assertActive();
                 if (checkPageSafety) assertAllowed(await checkPageSafety({ op, step, tabId }));
                 if (checkStepSafety) {
@@ -813,7 +813,7 @@ export function createCdpTools(ctx, { cdp, resolveTabId, getRefItem, captureGrid
                     defaultMatch: "焦点",
                   }));
                 }
-                if (point && !isPurePoint(step)) {
+                if (pinTarget && event?.type !== "keyUp" && point && !isPurePoint(step)) {
                   const preFocus = await readPreFocus(tabId, point, { requireDocumentFocus: true });
                   if (preFocus?.matchesTarget !== true) {
                     throw new Error("当前焦点不在目标控件上，未继续发送按键或写入文字。");
@@ -822,15 +822,16 @@ export function createCdpTools(ctx, { cdp, resolveTabId, getRefItem, captureGrid
                 assertActive();
               };
               if (op === "keys") {
-                await batchKeys(keyInput, authorizeReceiver);
+                await batchKeys(keyInput, (event) => authorizeReceiver(event, { pinTarget: false }));
                 result.keyCount = keyInput.length / 2;
               } else {
+                const pinBeforeEdit = (event) => authorizeReceiver(event, { pinTarget: event?.type !== "keyUp" });
                 if (step.clear) {
-                  await batchKeys(["Mod+A", "Delete"].flatMap((combo) => keyEvents(combo)), authorizeReceiver);
+                  await batchKeys(["Mod+A", "Delete"].flatMap((combo) => keyEvents(combo)), pinBeforeEdit);
                 }
-                await authorizeReceiver();
+                await authorizeReceiver(null, { pinTarget: true });
                 await send("Input.insertText", { text: step.value });
-                if (step.submit) await batchKeys(keyEvents("Enter"), authorizeReceiver);
+                if (step.submit) await batchKeys(keyEvents("Enter"), pinBeforeEdit);
                 result.length = step.value.length;
               }
               break;

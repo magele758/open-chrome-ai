@@ -104,6 +104,26 @@ const toolMessages = (seen) => seen.flatMap((s) => s.messages.filter((m) => m.ro
   });
   await manager.wait(task.id);
   assert.deepEqual(destinations, [true, true, true, false]);
+
+  // session.allowUrl narrows sibling subdomains even when capsule allows apex domain
+  let narrowed;
+  const subMgr = createDelegateManager({
+    storage: memoryTaskStorage(),
+    loadSettings: async () => ({}),
+    createRun: async ({ getBatchEgressPolicy }) => {
+      narrowed = ["https://www.zhihu.com/p/1", "https://zhuanlan.zhihu.com/p/1"]
+        .map((url) => getBatchEgressPolicy().isAllowed(url));
+      return { tools: [], model: scriptedModel([], []) };
+    },
+  });
+  const subTask = await subMgr.start({
+    prompt: "编辑知乎页",
+    sourceUrl: "https://www.zhihu.com/write",
+    capsule: { actions: ["input"], origins: ["zhihu.com"] },
+    session: { allowUrl: (u) => u.startsWith("https://www.zhihu.com/") },
+  });
+  await subMgr.wait(subTask.id);
+  assert.deepEqual(narrowed, [true, false], "getBatchEgressPolicy must intersect with session.allowUrl");
 }
 
 // Retry a panel tool call (e.g. a restored checkpoint) without starting another worker.

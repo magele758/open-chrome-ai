@@ -871,4 +871,39 @@ for (const matchesTarget of [false, true]) {
   assert.equal(batch.lifecycle.at(-1).action, "release");
 }
 
+// Regression: type(submit=true) blurring on Enter keyDown, keys(Tab) moving focus on keyDown, and keys on non-focusable <canvas>
+{
+  let focusedAfterKeyDown = true;
+  const batch = createBatchHarness({
+    scriptHandler: (opts) => {
+      if (opts.func.name === "locateElement") {
+        const isCanvas = opts.args?.[0]?.selector === "canvas";
+        return [{ result: located({ editable: !isCanvas, tag: isCanvas ? "canvas" : "input" }) }];
+      }
+      if (opts.func.name === "readFocusedField") {
+        return [{ result: { focused: focusedAfterKeyDown, matchesTarget: focusedAfterKeyDown, valueMatches: true, valueLength: 2, textLength: 0 } }];
+      }
+      return [{ result: null }];
+    },
+  });
+  batch.handleCommand((method, params) => {
+    if (method === "Input.dispatchKeyEvent" && (params.key === "Enter" || params.key === "Tab") && params.type !== "keyUp") {
+      focusedAfterKeyDown = false;
+    }
+    return {};
+  });
+  const submitBlur = JSON.parse(await batch.inputBatch.execute({
+    steps: [
+      { op: "type", selector: "#search", value: "go", submit: true },
+      { op: "keys", selector: "canvas", keys: ["r"] },
+    ],
+    defaultDelayMs: 0,
+  }));
+  assert.equal(submitBlur.ok, true, "submit blur on Enter keyDown and canvas keys must complete without aborting keyUp");
+  assert.equal(submitBlur.completedSteps, 2);
+  const keyTypes = batch.sent.filter((c) => c.method === "Input.dispatchKeyEvent").map((c) => `${c.params.key}:${c.params.type}`);
+  assert.ok(keyTypes.includes("Enter:keyUp"), "Enter keyUp must still be dispatched after submit blur");
+  assert.ok(keyTypes.includes("r:keyDown") && keyTypes.includes("r:keyUp"), "canvas shortcut keys must complete");
+}
+
 console.log("test_cdp_tools ok");

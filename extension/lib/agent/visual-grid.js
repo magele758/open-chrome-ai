@@ -398,9 +398,11 @@ export async function overlayCoordinateGrid(dataUrl, options = {}) {
     return fallbackResult(dataUrl, spec);
   }
 
+  const ownsImage = typeof options.loadImage !== "function";
+  let img = null;
   try {
-    const loader = typeof options.loadImage === "function" ? options.loadImage : defaultLoadImage;
-    const img = await loader(dataUrl);
+    const loader = ownsImage ? defaultLoadImage : options.loadImage;
+    img = await loader(dataUrl);
     const src = imageSize(img);
     if (!img || src.width <= 0 || src.height <= 0) return fallbackResult(dataUrl, spec);
 
@@ -439,5 +441,13 @@ export async function overlayCoordinateGrid(dataUrl, options = {}) {
     return { dataUrl: outDataUrl, ...spec, annotated: true };
   } catch {
     return fallbackResult(dataUrl, spec);
+  } finally {
+    if (ownsImage) {
+      try {
+        img?.close?.();
+      } catch {
+        /* ImageBitmap 清理失败不影响返回值 */
+      }
+    }
   }
 }

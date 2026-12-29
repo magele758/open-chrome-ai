@@ -1534,6 +1534,26 @@ await withMockCanvasEnv({ imageWidth: 2560, imageHeight: 1600 }, async ({ canvas
     assert.equal(res.aborted, true);
     assert.equal(h.images.length, 0, "aborted post-batch capture must never attach an image");
   });
+
+  // 8j. Dragging on an irreversible Publish/Delete button must trigger safety_brake
+  {
+    const h = createHarness({
+      scriptHandler: (opts) => {
+        if (opts.func.name === "locateElement") {
+          return [{ result: { ok: true, x: 100, y: 120, match: "button 删除账号", editable: false, frameId: 0 } }];
+        }
+        return canvasProbe(opts);
+      },
+    });
+    const res = JSON.parse(await h.by.input_batch.execute({
+      steps: [{ op: "drag", from: { selector: "#delete-btn", text: "删除账号" }, to: { selector: "#delete-btn", text: "删除账号" } }],
+      defaultDelayMs: 0,
+    }));
+    assert.equal(res.ok, false);
+    assert.equal(res.stopReason, "safety_brake");
+    assert.equal(res.needsConfirmation, true);
+    assert.equal(h.cdpCalls.filter((c) => c.method === "Input.dispatchMouseEvent").length, 0, "drag on irreversible button must stop before mousePressed");
+  }
 }
 
 console.log("PASS test_canvas_visual_batch.mjs");

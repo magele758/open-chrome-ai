@@ -2577,7 +2577,7 @@ export function createAgentTools(ctx) {
     const { url: targetUrl, readable } = await readTabUrl(tabId);
     const topEgressBlock = checkUrlAllowed(targetUrl, "目标页面", { requireUrl: readable || requiresBatchPolicy });
     if (topEgressBlock) return topEgressBlock;
-    if (documentUrl && documentUrl !== targetUrl) {
+    if (readable && documentUrl && documentUrl !== targetUrl) {
       return { allow: false, needsConfirmation: true, reason: "探测后目标页面地址已变化，需要人工确认。" };
     }
     const needsFrameCheck = inFrame || frameId > 0 || Boolean(frameUrl);
@@ -2608,18 +2608,21 @@ export function createAgentTools(ctx) {
           : "无法探测目标位置控件，需要人工确认。",
       };
     }
-    // keys/type 附带非可编辑 DOM 目标时 cdp-tools 会先真实点击，必须同时按点击检查不可逆动作。
+    // drag 或附带非可编辑 DOM 目标的 keys/type 会派发真实鼠标按下/抬起，必须同时按点击检查不可逆动作。
     const effectiveTool = BATCH_OP_TO_TOOL[op] || op;
     const urlsToCheck = needsFrameCheck && frameUrl && frameUrl !== targetUrl ? [targetUrl, frameUrl] : [targetUrl];
     const toolsToCheck =
-      (op === "keys" || op === "type") && editable !== true
+      op === "drag" || ((op === "keys" || op === "type") && editable !== true)
         ? ["trusted_click", effectiveTool]
         : [effectiveTool];
+    const stepText =
+      step?.text ??
+      (op === "drag" ? [step?.from?.text, step?.to?.text].filter(Boolean).join(" ") || undefined : undefined);
     for (const url of urlsToCheck) {
       for (const toolName of toolsToCheck) {
         const hit = matchIrreversible(
           toolName,
-          { text: step?.text },
+          { text: stepText },
           ctx.settings || {},
           { elementText: match, targetUrl: url },
         );

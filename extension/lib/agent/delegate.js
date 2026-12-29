@@ -489,12 +489,19 @@ export function createDelegateManager({
         task,
         settings,
         signal,
-        getBatchEgressPolicy: () => buildEgressPolicy({
-          capsule: task.capsule,
-          sourceUrl: task.sourceUrl,
-          tokenEgress: Array.isArray(session?.egress) ? session.egress : [],
-          taint: taintLevel(taint),
-        }),
+        getBatchEgressPolicy: () => {
+          const policy = buildEgressPolicy({
+            capsule: task.capsule,
+            sourceUrl: task.sourceUrl,
+            tokenEgress: Array.isArray(session?.egress) ? session.egress : [],
+            taint: taintLevel(taint),
+          });
+          if (typeof session?.allowUrl !== "function") return policy;
+          return {
+            ...policy,
+            isAllowed: (url) => Boolean(policy.isAllowed(url) && session.allowUrl(url)),
+          };
+        },
       });
       if (signal.aborted || task.status !== TASK_STATUS.RUNNING) {
         await cleanupRun(run.cleanup);
