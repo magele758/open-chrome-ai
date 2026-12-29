@@ -1,5 +1,5 @@
 import { enabledModelOptions } from "../lib/text-providers.js";
-import { isModelReady, isAsrReady, isTtsReady, normalizeDuplexSettings } from "../lib/storage.js";
+import { isModelReady, isAsrReady, isTtsReady, normalizeDuplexSettings, normalizeVoiceSettings } from "../lib/storage.js";
 import { normalizeJevSettings, isJevConfigured, testJevConnection } from "../lib/jev.js";
 
 const SETTINGS_DISCLOSURE_PREFIX = "pagelens.settingsDisclosure.";
@@ -110,6 +110,13 @@ export function createSettingsPage({ root, getSettings, onModelChange }) {
     if (find("duplex-post-reflect")) find("duplex-post-reflect").checked = duplex.postReflect;
     if (find("duplex-watchdog")) find("duplex-watchdog").value = duplex.watchdogMode;
     if (find("duplex-tighten-taint")) find("duplex-tighten-taint").checked = duplex.tightenTaintHighCapsule;
+    if (find("duplex-esc-page-inject")) find("duplex-esc-page-inject").checked = duplex.escPageInject;
+    const voice = normalizeVoiceSettings(settings.voice);
+    if (find("voice-input-enabled")) find("voice-input-enabled").checked = voice.enabled;
+    if (find("voice-input-mode")) find("voice-input-mode").value = voice.mode;
+    if (find("voice-input-autosend")) find("voice-input-autosend").checked = voice.autoSend;
+    if (find("voice-reply-tts")) find("voice-reply-tts").checked = voice.ttsReply;
+    if (find("voice-realtime-enabled")) find("voice-realtime-enabled").checked = voice.realtimeEnabled;
     root.querySelector('[data-k="text.summaryInputTokens"]').value = settings.text?.summaryInputTokens || 200000;
     refreshModels();
   }
@@ -190,11 +197,28 @@ export function createSettingsPage({ root, getSettings, onModelChange }) {
       postReflect: find("duplex-post-reflect") ? find("duplex-post-reflect").checked : current.postReflect,
       watchdogMode: find("duplex-watchdog") ? find("duplex-watchdog").value : current.watchdogMode,
       tightenTaintHighCapsule: find("duplex-tighten-taint") ? find("duplex-tighten-taint").checked : current.tightenTaintHighCapsule,
+      escPageInject: find("duplex-esc-page-inject") ? find("duplex-esc-page-inject").checked : current.escPageInject,
     });
     refreshSummary();
   }
-  for (const id of ["duplex-enabled", "duplex-fast-thinking", "duplex-post-reflect", "duplex-watchdog", "duplex-tighten-taint"]) {
+  for (const id of ["duplex-enabled", "duplex-fast-thinking", "duplex-post-reflect", "duplex-watchdog", "duplex-tighten-taint", "duplex-esc-page-inject"]) {
     find(id)?.addEventListener("change", writeDuplex);
+  }
+  function writeVoice() {
+    const settings = getSettings();
+    const current = normalizeVoiceSettings(settings.voice);
+    settings.voice = normalizeVoiceSettings({
+      ...current,
+      enabled: find("voice-input-enabled") ? find("voice-input-enabled").checked : current.enabled,
+      mode: find("voice-input-mode") ? find("voice-input-mode").value : current.mode,
+      autoSend: find("voice-input-autosend") ? find("voice-input-autosend").checked : current.autoSend,
+      ttsReply: find("voice-reply-tts") ? find("voice-reply-tts").checked : current.ttsReply,
+      realtimeEnabled: find("voice-realtime-enabled") ? find("voice-realtime-enabled").checked : current.realtimeEnabled,
+    });
+    refreshSummary();
+  }
+  for (const id of ["voice-input-enabled", "voice-input-mode", "voice-input-autosend", "voice-reply-tts", "voice-realtime-enabled"]) {
+    find(id)?.addEventListener("change", writeVoice);
   }
   root.addEventListener("input", (event) => {
     if (!event.target.matches("[data-theme-color], #mx-approval-enabled")) {

@@ -18,6 +18,7 @@ import {
   changeCompactRate,
   clearCurrentDubbingCache,
   closeCompactPlayer,
+  compactController,
   downloadCompactAudio,
   generateFullCompactAudio,
   getCompactDuration,
@@ -28,7 +29,7 @@ import {
   toggleCompactPlayback,
   toggleDubPlayback,
 } from "./compact-player.js";
-import { bindComposer, consumePending, renderAttach } from "./composer.js";
+import { bindComposer, consumePending, getVoiceReply, renderAttach, stopVoiceSession, syncVoiceControls } from "./composer.js";
 import { $, on } from "./dom.js";
 import {
   exportAll,
@@ -134,11 +135,13 @@ import { ACTIVITY_KEY, clearActivity, readActivity } from "../lib/agent/inbox-ac
 import { isResumableRun } from "../lib/agent/context.js";
 import { DELEGATE_STORAGE_KEY } from "../lib/agent/delegate.js";
 import { APPROVAL_STORAGE_KEY } from "../lib/agent/trust/approval-queue.js";
+import { PANIC_STOP_BROADCAST_MSG, attachContentPanicStop, detachContentPanicStop } from "../lib/agent/content-panic-stop.js";
 import { markVisualGuideCleared } from "../lib/agent/visual-guide.js";
 import { cleanExpiredMediaArchives } from "../lib/audio-composer.js";
 import { runStorageMigrationOnce } from "../lib/storage-maintenance.js";
 import { injectVideo } from "../lib/chrome.js";
 import { debugLog, exportDebugLogFresh, flushDebugLog, setDebugLogContext } from "../lib/debug-log.js";
+import { InterpretState } from "../lib/interpret-controller.js";
 import { SYNC_APPLIED_MSG, SYNC_NOW_MSG, SYNC_STATUS_MSG } from "../lib/interpret-sync.js";
 import { testLangfuseConnection } from "../lib/langfuse.js";
 import { clearSavedHandle, pickLibraryFolder, setLibraryPath, syncPackToLibrary } from "../lib/library.js";
@@ -170,6 +173,7 @@ import {
   modifySettings,
   normalizeDuplexSettings,
   normalizeSettings,
+  normalizeVoiceSettings,
   resolveModel,
 } from "../lib/storage.js";
 import { getSharedAudioContext } from "../lib/streaming-audio-player.js";
@@ -179,6 +183,40 @@ let focusSidebar = null;
 let pagePicker = null;
 let windowMailUi = null;
 let focusHandoffChain = Promise.resolve();
+let escInjectedTabId = null;
+
+function isAnyInterpretRunning() {
+  return Boolean(
+    interpretController.isRunning?.()
+    || interpretController.fsmState === InterpretState.RUNNING
+    || compactController.isRunning?.()
+    || compactController.fsmState === InterpretState.RUNNING
+  );
+}
+
+function syncContentPanicStop(nextTabId = state.tab?.id) {
+  const want = state.settings?.duplex?.escPageInject === true;
+  const validNext = Number.isInteger(nextTabId) && nextTabId >= 0 ? nextTabId : null;
+  if (!want) {
+    if (escInjectedTabId != null) {
+      const oldTab = escInjectedTabId;
+      escInjectedTabId = null;
+      detachContentPanicStop(oldTab).catch(() => {});
+    }
+    return;
+  }
+  if (escInjectedTabId != null && escInjectedTabId !== validNext) {
+    const oldTab = escInjectedTabId;
+    escInjectedTabId = null;
+    detachContentPanicStop(oldTab).catch(() => {});
+  }
+  if (validNext != null && escInjectedTabId !== validNext) {
+    escInjectedTabId = validNext;
+    attachContentPanicStop(validNext).catch(() => {
+      if (escInjectedTabId === validNext) escInjectedTabId = null;
+    });
+  }
+}
 
 function handoffTargetId(handoff) {
   const raw = handoff?.targetTabId ?? handoff?.tabId;
@@ -535,7 +573,7 @@ function wire() {
     const json = await exportDebugLogFresh();
     downloadText(`pagelens-debug-${Date.now()}.json`, json, "application/json");
   });
-  bindComposer();
+  bindComposer({ isInterpretRunning: isAnyInterpretRunning });
   initSessionTabs();
   const pacerBar = initOriginPacerBar();
   const utilityDock = initUtilityDock();
@@ -547,6 +585,8 @@ function wire() {
     },
     onGlobalPanicStop: () => {
       stopAllSessions();
+      stopVoiceSession();
+      getVoiceReply()?.stop?.();
     },
   });
   let openCatalog;
@@ -1042,8 +1082,18 @@ function wire() {
         postReflect: $("duplex-post-reflect") ? $("duplex-post-reflect").checked : prevDuplex.postReflect,
         watchdogMode: $("duplex-watchdog") ? $("duplex-watchdog").value : prevDuplex.watchdogMode,
         tightenTaintHighCapsule: $("duplex-tighten-taint") ? $("duplex-tighten-taint").checked : prevDuplex.tightenTaintHighCapsule,
+        escPageInject: $("duplex-esc-page-inject") ? $("duplex-esc-page-inject").checked : prevDuplex.escPageInject,
       };
       state.settings.duplex = normalizeDuplexSettings({ ...prevDuplex, ...duplexUi });
+      const prevVoice = normalizeVoiceSettings(state.settings.voice);
+      const voiceUi = {
+        enabled: $("voice-input-enabled") ? $("voice-input-enabled").checked : prevVoice.enabled,
+        mode: $("voice-input-mode") ? $("voice-input-mode").value : prevVoice.mode,
+        autoSend: $("voice-input-autosend") ? $("voice-input-autosend").checked : prevVoice.autoSend,
+        ttsReply: $("voice-reply-tts") ? $("voice-reply-tts").checked : prevVoice.ttsReply,
+        realtimeEnabled: $("voice-realtime-enabled") ? $("voice-realtime-enabled").checked : prevVoice.realtimeEnabled,
+      };
+      state.settings.voice = normalizeVoiceSettings({ ...prevVoice, ...voiceUi });
       const pathErrors = await applyFolderPathsFromInputs();
       const form = {
         skillsEnabled: state.settings.skillsEnabled,
@@ -1066,6 +1116,7 @@ function wire() {
         researchWindowCleanup: state.settings.researchWindowCleanup,
         irreversibleActions: state.settings.irreversibleActions,
         duplex: duplexUi,
+        voice: voiceUi,
       };
       state.settings = await modifySettings((latest) => ({
         ...latest,
@@ -1096,6 +1147,7 @@ function wire() {
         researchWindowCleanup: form.researchWindowCleanup,
         irreversibleActions: form.irreversibleActions,
         duplex: normalizeDuplexSettings({ ...normalizeDuplexSettings(latest.duplex), ...form.duplex }),
+        voice: normalizeVoiceSettings({ ...normalizeVoiceSettings(latest.voice), ...form.voice }),
       }));
       applyUiFont(state.settings.uiFont);
       renderModelLine();
@@ -1108,6 +1160,8 @@ function wire() {
       $("save-status").textContent = "已保存到本机";
       $("save-status").className = "status ok";
       settingsPage?.refreshSummary();
+      syncVoiceControls();
+      syncContentPanicStop();
     } catch (error) {
       $("save-status").textContent = "保存失败，请重试：" + (error.message || String(error));
       $("save-status").className = "status bad";
@@ -1208,10 +1262,19 @@ function wire() {
       applyUiFont(state.settings.uiFont);
       applyUiTheme(state.settings.uiTheme, state.settings.uiThemeColors);
       renderModelLine();
+      syncVoiceControls();
+      syncContentPanicStop();
       if (state.view === "settings") renderSettingsForm();
     }
   });
-  chrome.runtime?.onMessage?.addListener((msg) => {
+  chrome.runtime?.onMessage?.addListener((msg, sender) => {
+    if (msg?.type === PANIC_STOP_BROADCAST_MSG) {
+      if (sender?.id !== chrome.runtime.id) return false;
+      stopAllSessions();
+      stopVoiceSession();
+      getVoiceReply()?.stop?.();
+      return false;
+    }
     if (msg?.type === FOCUS_SESSION_MSG) {
       queueFocusHandoff(msg);
       return false;
@@ -1292,22 +1355,33 @@ function wire() {
     renderAttach();
   });
   initFocusUi();
-  chrome.tabs?.onActivated?.addListener(({ windowId }) => {
+  chrome.tabs?.onActivated?.addListener(({ windowId, tabId }) => {
     if (state.surfaceMode === "tab") return;
-    if (windowId === state.windowId) refreshTab();
+    if (windowId === state.windowId) {
+      refreshTab();
+      syncContentPanicStop(tabId);
+    }
   });
   chrome.tabs?.onUpdated?.addListener((tabId, info, tab) => {
-    if (info?.url || info?.status === "loading") markVisualGuideCleared(tabId);
+    if (info?.url || info?.status === "loading") {
+      markVisualGuideCleared(tabId);
+      if (escInjectedTabId === tabId && info?.status === "loading") escInjectedTabId = null;
+    }
     if (state.surfaceMode === "tab") {
-      if (tabId === state.pinnedTabId && (info?.status === "complete" || info?.title || info?.url)) refreshTab();
+      if (tabId === state.pinnedTabId && (info?.status === "complete" || info?.title || info?.url)) {
+        refreshTab();
+        if (info?.status === "complete") syncContentPanicStop(tabId);
+      }
       return;
     }
     if (tab?.windowId === state.windowId && tab.active && (info?.status === "complete" || info?.title || info?.url)) {
       refreshTab();
+      if (info?.status === "complete") syncContentPanicStop(tabId);
     }
   });
   chrome.tabs?.onRemoved?.addListener((tabId) => {
     markVisualGuideCleared(tabId);
+    if (escInjectedTabId === tabId) escInjectedTabId = null;
     if (tabId === state.pinnedTabId) clearPinnedTab().catch(() => {});
   });
   chrome.tabs?.onAttached?.addListener((tabId, attachInfo) => {
@@ -1324,6 +1398,13 @@ function wire() {
     refreshTab().catch(() => {});
   });
   window.addEventListener("pagehide", () => {
+    stopVoiceSession();
+    getVoiceReply()?.stop?.();
+    if (escInjectedTabId != null) {
+      const t = escInjectedTabId;
+      escInjectedTabId = null;
+      detachContentPanicStop(t).catch(() => {});
+    }
     if (state.dubPlaying && typeof stopDubPlayback === "function") stopDubPlayback();
     for (const session of listOpenSessions()) stopVideoToArticle(session);
     revokeAllArticleObjectUrls();
@@ -1392,6 +1473,8 @@ async function boot() {
     renderComposerChip();
     syncComposerHints();
     renderModelLine();
+    syncVoiceControls();
+    syncContentPanicStop();
     updateHitlBadge();
     renderSkills();
     renderMessages();
@@ -1399,7 +1482,7 @@ async function boot() {
   } catch (err) {
     console.error("[pagelens] boot ui", err);
     try {
-      bindComposer();
+      bindComposer({ isInterpretRunning: isAnyInterpretRunning });
       markWired();
     } catch (bindErr) {
       console.error("[pagelens] bindComposer", bindErr);
@@ -1467,7 +1550,7 @@ async function boot() {
 boot().catch((err) => {
   console.error("[pagelens] boot", err);
   try {
-    bindComposer();
+    bindComposer({ isInterpretRunning: isAnyInterpretRunning });
     markWired();
   } catch {
     /* ignore */

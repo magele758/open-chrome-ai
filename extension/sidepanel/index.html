@@ -55,6 +55,7 @@
     <symbol id="i-activity" viewBox="0 0 24 24"><path d="M3 12h4l3-7 4 14 3-7h4"/></symbol>
     <symbol id="i-windows" viewBox="0 0 24 24"><rect x="3" y="4" width="12" height="10" rx="2"/><path d="M9 14v4a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2v-8a2 2 0 0 0-2-2h-4"/></symbol>
     <symbol id="i-layers" viewBox="0 0 24 24"><polygon points="12 3 3 8 12 13 21 8 12 3"/><polyline points="3 13 12 18 21 13"/><polyline points="3 18 12 23 21 18"/></symbol>
+    <symbol id="i-mic" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0"/><line x1="12" y1="18" x2="12" y2="21"/><line x1="9" y1="21" x2="15" y2="21"/></symbol>
   </svg>
 
   <div id="app">
@@ -661,6 +662,9 @@
                 <button class="ghost hidden" type="button" id="btn-interpret-bar" title="同声传译">译</button>
                 <button class="ghost hidden" type="button" id="btn-compact-bar" title="纯享音频播放器">🎧</button>
                 <textarea id="input" placeholder="问这页 · Enter 发送 · ⇧Enter 换行"></textarea>
+                <button class="ghost mic-btn hidden" type="button" id="btn-mic" data-tooltip="按住说话 / 点击开始语音" aria-label="语音输入" aria-pressed="false" hidden>
+                  <svg class="ico"><use href="#i-mic"/></svg>
+                </button>
                 <button class="stop hidden" type="button" id="btn-stop" data-tooltip="停止" aria-label="停止" hidden>■</button>
                 <button class="send" type="button" id="btn-send" data-tooltip="发送" aria-label="发送">
                   <svg class="ico"><use href="#i-up"/></svg>
@@ -929,6 +933,7 @@
                   </select>
                 </label>
                 <label class="check"><input id="duplex-tighten-taint" type="checkbox" checked /> 高污染状态下收紧已有胶囊权限</label>
+                <label class="check"><input id="duplex-esc-page-inject" type="checkbox" /> 网页活动标签按需注入 Esc 急停监听</label>
               </div>
             </details>
 
@@ -956,6 +961,21 @@
                   <h4>中文配音（TTS）</h4>
                   <p>为译文生成中文配音；不配置也可显示中文字幕。</p>
                   <details class="plain-detail"><summary>使用说明</summary><p class="lead">Index-TTS 2.5 Gradio：<code>/gen_single</code>，用参考 wav 克隆同一把声音。不配时「同声传译」仍出中文字幕。参考音可上传或从当前视频截取；同传时关掉原片声音，只播中文配音。</p></details>
+                </div>
+                <div class="divider"></div>
+                <div class="block" id="block-voice-input">
+                  <h4>对话框语音输入（实验，默认关闭）</h4>
+                  <p>按住说话或免提 VAD 打断；复用上方 ASR 服务转写。Realtime WebSocket 仅作为语音前端（不向远端暴露浏览器工具）。</p>
+                  <label class="check"><input id="voice-input-enabled" type="checkbox" /> 开启对话框语音输入与打断</label>
+                  <label class="field">语音输入模式
+                    <select id="voice-input-mode">
+                      <option value="ptt">按住说话（PTT）</option>
+                      <option value="hands_free">免提 VAD 打断</option>
+                    </select>
+                  </label>
+                  <label class="check"><input id="voice-input-autosend" type="checkbox" checked /> 识别后自动发送/改向</label>
+                  <label class="check"><input id="voice-reply-tts" type="checkbox" /> 对话回复使用系统朗读 chrome.tts</label>
+                  <label class="check"><input id="voice-realtime-enabled" type="checkbox" /> 启用 Realtime WebSocket 语音前端</label>
                 </div>
               </div>
             </details>

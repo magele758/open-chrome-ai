@@ -102,6 +102,24 @@ export function normalizeDuplexSettings(raw) {
   };
 }
 
+export function defaultVoiceSettings() {
+  return normalizeVoiceSettings();
+}
+
+export function normalizeVoiceSettings(raw) {
+  return {
+    enabled: raw?.enabled === true,
+    mode: raw?.mode === "hands_free" ? "hands_free" : "ptt",
+    autoSend: raw?.autoSend !== false,
+    ttsReply: raw?.ttsReply === true,
+    realtimeEnabled: raw?.realtimeEnabled === true,
+    realtimeProvider: raw?.realtimeProvider === "gemini_live" ? "gemini_live" : "openai_realtime",
+    realtimeBaseUrl: typeof raw?.realtimeBaseUrl === "string" ? raw.realtimeBaseUrl.trim() : "",
+    realtimeModel: typeof raw?.realtimeModel === "string" ? raw.realtimeModel.trim() : "",
+    realtimeApiKey: typeof raw?.realtimeApiKey === "string" ? raw.realtimeApiKey.trim() : "",
+  };
+}
+
 export function defaultSettings() {
   return {
     text: { ...emptyModel(), summaryInputTokens: SUMMARY_INPUT_TOKENS },
@@ -111,6 +129,7 @@ export function defaultSettings() {
     langfuse: emptyLangfuse(),
     jev: normalizeJevSettings(),
     duplex: defaultDuplexSettings(),
+    voice: defaultVoiceSettings(),
     multimodalSameAsText: false,
     answerLanguage: "zh-CN",
     uiFont: "md",
@@ -143,6 +162,7 @@ export function normalizeSettings(raw) {
   const merged = { ...base, ...(raw || {}) };
   merged.jev = normalizeJevSettings(raw?.jev);
   merged.duplex = normalizeDuplexSettings(raw?.duplex);
+  merged.voice = normalizeVoiceSettings(raw?.voice);
   merged.dailyNotesFolder = typeof raw?.dailyNotesFolder === "string"
     ? raw.dailyNotesFolder.trim().replace(/^\/+|\/+$/g, "")
     : (base.dailyNotesFolder || "Daily");
