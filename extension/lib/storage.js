@@ -86,6 +86,22 @@ export function normalizeSummaryInputTokens(value) {
   return Number.isFinite(tokens) && tokens > 0 ? Math.min(2000000, Math.max(1000, Math.round(tokens))) : SUMMARY_INPUT_TOKENS;
 }
 
+export function defaultDuplexSettings() {
+  return normalizeDuplexSettings();
+}
+
+export function normalizeDuplexSettings(raw) {
+  return {
+    enabled: raw?.enabled === true,
+    fastVisualThinking: raw?.fastVisualThinking !== false,
+    postReflect: raw?.postReflect !== false,
+    watchdogMode: ["canvas", "form"].includes(raw?.watchdogMode) ? raw.watchdogMode : "off",
+    liveWatch: raw?.liveWatch === true,
+    tightenTaintHighCapsule: raw?.tightenTaintHighCapsule !== false,
+    escPageInject: raw?.escPageInject === true,
+  };
+}
+
 export function defaultSettings() {
   return {
     text: { ...emptyModel(), summaryInputTokens: SUMMARY_INPUT_TOKENS },
@@ -94,6 +110,7 @@ export function defaultSettings() {
     tts: emptyTts(),
     langfuse: emptyLangfuse(),
     jev: normalizeJevSettings(),
+    duplex: defaultDuplexSettings(),
     multimodalSameAsText: false,
     answerLanguage: "zh-CN",
     uiFont: "md",
@@ -125,6 +142,7 @@ export function normalizeSettings(raw) {
   const base = defaultSettings();
   const merged = { ...base, ...(raw || {}) };
   merged.jev = normalizeJevSettings(raw?.jev);
+  merged.duplex = normalizeDuplexSettings(raw?.duplex);
   merged.dailyNotesFolder = typeof raw?.dailyNotesFolder === "string"
     ? raw.dailyNotesFolder.trim().replace(/^\/+|\/+$/g, "")
     : (base.dailyNotesFolder || "Daily");
@@ -133,7 +151,7 @@ export function normalizeSettings(raw) {
   const catalog = hydrateTextCatalog(raw || merged, merged.text);
   merged.textProviders = catalog.textProviders;
   merged.textRef = catalog.textRef;
-  merged.text = { ...merged.text, ...catalog.text };
+  merged.text = catalog.text;
   merged.text.summaryInputTokens = normalizeSummaryInputTokens(merged.text.summaryInputTokens);
   merged.multimodal = { ...base.multimodal, ...(raw?.multimodal || {}) };
   merged.asr = { ...base.asr, ...(raw?.asr || {}) };
@@ -264,6 +282,7 @@ export async function applyOptionalLocalSettings() {
       if (extra.tts && typeof extra.tts === "object" && !Array.isArray(extra.tts)) next.tts = { ...cur.tts, ...extra.tts };
       if (extra.langfuse && typeof extra.langfuse === "object" && !Array.isArray(extra.langfuse)) next.langfuse = { ...cur.langfuse, ...extra.langfuse };
       if (extra.jev && typeof extra.jev === "object" && !Array.isArray(extra.jev)) next.jev = { ...cur.jev, ...extra.jev };
+      if (extra.duplex && typeof extra.duplex === "object" && !Array.isArray(extra.duplex)) next.duplex = { ...cur.duplex, ...extra.duplex };
       return next;
     });
     await chrome.storage.local.set({ plLocalApplied: extra.rev });
