@@ -52,14 +52,14 @@ conda run -n pagelens-media python tools/media_helper.py --ensure
 
 首次使用需要在 Hugging Face 账户接受 [community-1 模型条件](https://huggingface.co/pyannote/speaker-diarization-community-1)，并使启动媒体服务的环境能读取 HF_TOKEN。令牌只用于模型下载，不传给浏览器。模型下载后使用本机缓存。安装与验证使用 pyannote.audio 4.0.7、transformers 4.57.6；依赖范围见 requirements-audio.txt。重启旧媒体服务后健康接口版本应为 4。
 
-伴奏分离使用 Demucs 4.0.1 / htdemucs。
+伴奏分离使用 Demucs 4.0.1 / htdemucs。默认仅在含背景音乐的讲话片段达到阈值（`music >= 0.15`、单段 `≥ 0.5s` 且累计 `≥ 5.0s`）时启用，偶发极短片段自动跳过以降低 GPU 与内存占用；可通过 `PAGELENS_ENABLE_DEMUCS` 与 `PAGELENS_DEMUCS_*` 环境变量调整（见 [转写与配音说明](advanced-asr-tts.md)）。
 
-模型：[pyannote.audio](https://github.com/pyannote/pyannote-audio)、[MIT AST](https://huggingface.co/MIT/ast-finetuned-audioset-10-10-0.4593)。处理在本机 CPU 进行，音轨不会发给这两个模型的托管服务；ASR、文本翻译、TTS 仍使用用户设置的服务。说话人是视频内的匿名编号，不代表已识别真实身份。
+模型：[pyannote.audio](https://github.com/pyannote/pyannote-audio)、[MIT AST](https://huggingface.co/MIT/ast-finetuned-audioset-10-10-0.4593)。处理在本机（自动按 CUDA / MPS / CPU 选择，默认低优先级与显存水位限制）进行，音轨不会发给这两个模型的托管服务；ASR、文本翻译、TTS 仍使用用户设置的服务。说话人是视频内的匿名编号，不代表已识别真实身份。
 
 ## 当前边界
 
 - 这是点播流程，不支持未结束的直播。
-- 混合音乐使用 Demucs 分离；分离可能残留原人声或损伤乐器，不能保证录音室级效果。没有被检测出的弱背景音乐可能随原声一起静音。
+- 混合音乐在满足上述默认阈值（或 `PAGELENS_ENABLE_DEMUCS=force`）时使用 Demucs 分离；分离可能残留原人声或损伤乐器，不能保证录音室级效果。未达到阈值、关闭分离或没有被检测出的弱背景音乐会随原声一起静音（不输出伴奏轨）。
 - 重叠讲话被标注并避免混用音色，但尚不能保证从混合声音中恢复每个人的每句话。
 - 句段时间戳来自 ASR；缺少结束时间时使用窗口/下一段边界估计，不宣称逐字强制对齐。
 - 自动检查能发现结构性的漏段/重复/跨人合并，不能证明翻译语义绝对无误。校对可通过修改本句完成。

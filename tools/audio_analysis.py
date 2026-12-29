@@ -3,10 +3,14 @@
 Model weights are downloaded from Hugging Face; HF_TOKEN is read only here.
 """
 import argparse
+import gc
 import hashlib
 import json
+import math
 import os
+import re
 import shutil
+import sys
 import tempfile
 import time
 import wave
@@ -140,25 +144,95 @@ def _diarize(diarizer, torch, audio):
             for turn, _, speaker in output.speaker_diarization.itertracks(yield_label=True)]
 
 
+def _configure_diarizer_batches(diarizer, device):
+    requested = _env_int('PAGELENS_DIARIZATION_BATCH_SIZE', 8 if device == 'mps' else None)
+    if requested is None:
+        return
+    target = max(1, requested)
+    for attr in ('segmentation_batch_size', 'embedding_batch_size'):
+        current = getattr(diarizer, attr, None)
+        if type(current) is int and current > target:
+            setattr(diarizer, attr, target)
+
+
+def _release_accelerator_memory(torch, device):
+    gc.collect()
+    if device not in ('mps', 'cuda'):
+        return
+    for method in ('synchronize', 'empty_cache'):
+        try:
+            operation = getattr(getattr(torch, device, None), method, None)
+            if callable(operation):
+                operation()
+        except (AttributeError, RuntimeError, AssertionError):
+            # PyTorch also asserts when CUDA is requested on a build without CUDA support.
+            pass
+
+
+def _gpu_yield_seconds():
+    return max(0.0, min(_env_float('PAGELENS_GPU_YIELD_MS', 25.0), 1000.0)) / 1000
+
+
+def _classify_chunk_size():
+    return max(1, _env_int('PAGELENS_CLASSIFY_CHUNK_SIZE', 32))
+
+
+def _yield_gpu(torch, device):
+    _release_accelerator_memory(torch, device)
+    delay = _gpu_yield_seconds()
+    if delay > 0:
+        time.sleep(delay)
+
+
 def _classify(inputs, classifier_factory, device):
+    import torch
+
     model = 'MIT/ast-finetuned-audioset-10-10-0.4593'
     if classifier_factory is None:
         from transformers import pipeline
+        classifier = None
         try:
             classifier = _with_hf_offline_fallback(lambda: pipeline('audio-classification', model=model, device=device))
+            chunk_size = _classify_chunk_size()
+            if len(inputs) <= chunk_size:
+                return classifier(inputs, top_k=None, batch_size=8)
+            results = []
+            for start in range(0, len(inputs), chunk_size):
+                end = start + chunk_size
+                results.extend(classifier(inputs[start:end], top_k=None, batch_size=8))
+                if end < len(inputs) and device in ('mps', 'cuda'):
+                    _yield_gpu(torch, device)
+            return results
         except Exception:
             if device == 'cpu':
-                raise
-        else:
-            try:
-                return classifier(inputs, top_k=None, batch_size=8)
-            except Exception:
-                if device == 'cpu':
-                    return [classifier(item, top_k=None) for item in inputs]
-                del classifier
+                if classifier is None:
+                    raise
+                return [classifier(item, top_k=None) for item in inputs]
+        finally:
+            del classifier
+            _release_accelerator_memory(torch, device)
         classifier_factory = lambda task, **kwargs: _with_hf_offline_fallback(lambda: pipeline(task, **kwargs))
     classifier = classifier_factory('audio-classification', model=model, device=-1)
-    return [classifier(item, top_k=None) for item in inputs]
+    try:
+        return [classifier(item, top_k=None) for item in inputs]
+    finally:
+        del classifier
+        _release_accelerator_memory(torch, 'cpu')
+
+
+def _env_float(name, default):
+    try:
+        value = float(os.environ.get(name, default))
+    except (TypeError, ValueError):
+        return default
+    return value if math.isfinite(value) else default
+
+
+def _env_int(name, default):
+    try:
+        return int(os.environ.get(name, default))
+    except (TypeError, ValueError):
+        return default
 
 
 _NATIVE_THREAD_VARS = (
@@ -177,12 +251,51 @@ def _cap_native_threads():
         os.environ.setdefault(key, cap)
 
 
-def _analysis_max_threads():
-    raw = os.environ.get('PAGELENS_ANALYSIS_THREADS', '2') or '2'
+_STRTOD_PREFIX_RE = re.compile(
+    r'^[ \t\n\v\f\r]*'
+    r'(?P<value>[+-]?(?:'
+    r'(?P<hex>0[xX](?:[0-9a-fA-F]+(?:\.[0-9a-fA-F]*)?|\.[0-9a-fA-F]+)(?:[pP][+-]?[0-9]+)?)'
+    r'|(?P<dec>(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?)'
+    r'))'
+)
+
+
+def _parse_strtod_prefix(raw):
+    """Match C strtod() prefix parsing in the C locale for finite values."""
+    if raw is None:
+        return 0.0
+    match = _STRTOD_PREFIX_RE.match(str(raw))
+    if not match:
+        return 0.0
+    token = match.group('value')
     try:
-        requested = int(raw)
-    except (TypeError, ValueError):
-        requested = 2
+        value = float.fromhex(token) if match.group('hex') else float(token)
+    except (ValueError, OverflowError):
+        return 0.0
+    return value if math.isfinite(value) else 0.0
+
+
+def _cap_mps_watermarks():
+    high_key = 'PYTORCH_MPS_HIGH_WATERMARK_RATIO'
+    low_key = 'PYTORCH_MPS_LOW_WATERMARK_RATIO'
+    if high_key in os.environ:
+        return
+
+    high_default, low_default = 0.35, 0.2
+    high = _env_float('PAGELENS_MPS_HIGH_WATERMARK_RATIO', high_default)
+    low = _env_float('PAGELENS_MPS_LOW_WATERMARK_RATIO', low_default)
+    high = high if 0.0 <= high <= 1.0 else high_default
+    low = low if 0.0 <= low <= 1.0 else low_default
+    if high > 0.0:
+        low = min(low, high)
+        if low_key in os.environ and _parse_strtod_prefix(os.environ[low_key]) > high:
+            return
+    os.environ.setdefault(high_key, str(high))
+    os.environ.setdefault(low_key, str(low))
+
+
+def _analysis_max_threads():
+    requested = _env_int('PAGELENS_ANALYSIS_THREADS', 2)
     return max(1, min(requested, os.cpu_count() or 1))
 
 
@@ -194,11 +307,75 @@ def _configure_torch_threads(torch):
         pass
 
 
+def _demucs_policy():
+    requested = os.environ.get('PAGELENS_ENABLE_DEMUCS', 'auto').strip().lower()
+    if requested in ('0', 'false', 'off', 'no'):
+        mode = 'off'
+    elif requested in ('force', 'always'):
+        mode = 'force'
+    else:
+        mode = 'auto'
+    return {
+        'mode': mode,
+        'min_score': max(0.0, min(_env_float('PAGELENS_DEMUCS_MIN_SCORE', 0.15), 1.0)),
+        'min_span_seconds': max(0.0, _env_float('PAGELENS_DEMUCS_MIN_SPAN_SECONDS', 0.5)),
+        'min_seconds': max(0.0, _env_float('PAGELENS_DEMUCS_MIN_SECONDS', 5.0)),
+    }
+
+
+_DURATION_EPSILON = 1e-6
+
+
+def _select_demucs_spans(spans, policy):
+    if policy['mode'] == 'off':
+        return []
+    force = policy['mode'] == 'force'
+    candidates = [
+        span for span in spans
+        if span['kind'] == 'speech'
+        and span.get('music', 0) >= policy['min_score']
+        and (force or (span['end'] - span['start']) + _DURATION_EPSILON >= policy['min_span_seconds'])
+    ]
+    if force or sum(span['end'] - span['start'] for span in candidates) + _DURATION_EPSILON >= policy['min_seconds']:
+        return candidates
+    return []
+
+
+def _clear_background_wavs(root):
+    for stale in Path(root).glob('background-*.wav'):
+        try:
+            stale.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _demucs_policy_tag(policy):
+    return json.dumps(policy, sort_keys=True, separators=(',', ':'))
+
+
+def _lower_process_priority():
+    delta = max(0, min(_env_int('PAGELENS_ANALYSIS_NICE', 10), 19))
+    if delta == 0:
+        return
+    try:
+        os.nice(delta)
+    except (AttributeError, OSError):
+        pass
+    if sys.platform == 'darwin':
+        try:
+            import ctypes
+
+            libc = ctypes.CDLL(None)
+            libc.setiopolicy_np(0, 0, 4)  # IOPOL_TYPE_DISK, IOPOL_SCOPE_PROCESS, IOPOL_UTILITY
+        except Exception:
+            pass
+
+
 def _analysis_cache_dir():
     return Path.home() / '.cache/pagelens-media/analysis'
 
 
-def _part_identity(files, model_name):
+def _part_identity(files, model_name, policy_tag):
     parts = []
     for file in files:
         st = file.stat()
@@ -209,7 +386,7 @@ def _part_identity(files, model_name):
             'size': st.st_size,
             'mtime_ns': st.st_mtime_ns,
         })
-    return {'model_name': model_name, 'parts': parts}
+    return {'model_name': model_name, 'demucs_policy': policy_tag, 'parts': parts}
 
 
 def _sidecar_path(identity):
@@ -236,15 +413,17 @@ def _replay_cached(cached, cache, root, files, progress_path):
     if cached.get('background'):
         for i in range(len(files)):
             shutil.copyfile(cache.with_name(cache.stem + f'-bg-{i}.wav'), root / f'background-{i:05d}.wav')
+    else:
+        _clear_background_wavs(root)
     if progress_path is not None:
         _write_json_atomic(progress_path, cached)
     return cached
 
 
-def _load_warm_cache(files, model_name):
+def _load_warm_cache(files, model_name, policy_tag):
     """Skip PCM reads when part size/mtime still point at a fresh analysis JSON."""
     try:
-        identity = _part_identity(files, model_name)
+        identity = _part_identity(files, model_name, policy_tag)
         sidecar = _sidecar_path(identity)
         if not sidecar.is_file():
             return None
@@ -263,9 +442,9 @@ def _load_warm_cache(files, model_name):
         return None
 
 
-def _write_part_sidecar(files, model_name, cache_name):
+def _write_part_sidecar(files, model_name, policy_tag, cache_name):
     try:
-        identity = _part_identity(files, model_name)
+        identity = _part_identity(files, model_name, policy_tag)
         sidecar = _sidecar_path(identity)
         sidecar.parent.mkdir(parents=True, exist_ok=True)
         _write_json_atomic(sidecar, {'identity': identity, 'cache_name': cache_name})
@@ -276,10 +455,13 @@ def _write_part_sidecar(files, model_name, cache_name):
 def analyze(root, classifier_factory=None, diarizer_factory=None, progress_path=None, partial_seconds=None):
     _sanitize_tls_env()
     _cap_native_threads()
+    _cap_mps_watermarks()
     root = Path(root)
     files = sorted(root.glob('part-*.wav'))
     model_name = os.environ.get('PAGELENS_DIARIZATION_MODEL', 'pyannote/speaker-diarization-community-1')
-    warm = _load_warm_cache(files, model_name)
+    demucs_policy = _demucs_policy()
+    policy_tag = _demucs_policy_tag(demucs_policy)
+    warm = _load_warm_cache(files, model_name, policy_tag)
     if warm is not None:
         cached, cache = warm
         return _replay_cached(cached, cache, root, files, progress_path)
@@ -295,11 +477,11 @@ def analyze(root, classifier_factory=None, diarizer_factory=None, progress_path=
     audio = np.concatenate(chunks)
     del chunks
     fingerprint = hashlib.sha256(audio.tobytes()).hexdigest()
-    cache_name = hashlib.sha256((fingerprint + model_name + ':2').encode()).hexdigest()
+    cache_name = hashlib.sha256(f'{fingerprint}:{model_name}:2:{policy_tag}'.encode()).hexdigest()
     cache = _analysis_cache_dir() / (cache_name + '.json')
     cached = _cached_analysis(cache, len(files))
     if cached is not None:
-        _write_part_sidecar(files, model_name, cache_name)
+        _write_part_sidecar(files, model_name, policy_tag, cache_name)
         return _replay_cached(cached, cache, root, files, progress_path)
 
     import torch
@@ -320,7 +502,10 @@ def analyze(root, classifier_factory=None, diarizer_factory=None, progress_path=
             if diarization_device == 'cpu':
                 raise
             diarization_device = 'cpu'
+        if diarization_device != device:
             move_diarizer(torch.device('cpu'))
+            _release_accelerator_memory(torch, device)
+    _configure_diarizer_batches(diarizer, diarization_device)
 
     def diarize(samples):
         nonlocal diarization_device
@@ -330,7 +515,8 @@ def analyze(root, classifier_factory=None, diarizer_factory=None, progress_path=
             if diarization_device == 'cpu':
                 raise
             diarization_device = 'cpu'
-            move_diarizer(torch.device('cpu'))
+        move_diarizer(torch.device('cpu'))
+        _release_accelerator_memory(torch, device)
         return _diarize(diarizer, torch, samples)
 
     total_duration = len(audio) / 16000
@@ -348,6 +534,8 @@ def analyze(root, classifier_factory=None, diarizer_factory=None, progress_path=
         _write_json_atomic(progress_path, milestone('partial', 1, partition(partial_turns, total_duration)))
 
     turns = diarize(audio)
+    del diarize, move_diarizer, diarizer
+    _release_accelerator_memory(torch, diarization_device)
     if partial_turns:
         turns = align_speaker_labels(partial_turns, turns, window_end=partial_window)
     spans = partition(turns, total_duration)
@@ -381,8 +569,10 @@ def analyze(root, classifier_factory=None, diarizer_factory=None, progress_path=
             # Ambiguity stays in the ASR path, not silently discarded.
             if not item['speakers'] and music >= .65 and speech < .05:
                 item['kind'] = 'music'
+        del inputs, classifiable
+        _release_accelerator_memory(torch, device)
 
-    mixed = [s for s in result if s['kind'] == 'speech' and s.get('music', 0) >= .1]
+    mixed = _select_demucs_spans(result, demucs_policy)
     if mixed:
         from demucs.pretrained import get_model
         from demucs.apply import apply_model
@@ -394,7 +584,7 @@ def analyze(root, classifier_factory=None, diarizer_factory=None, progress_path=
             if interval['kind'] == 'music':
                 start, end = round(interval['start'] * 16000), round(interval['end'] * 16000)
                 background[start:end] = audio[start:end]
-        for span in mixed:
+        for span_index, span in enumerate(mixed, start=1):
             start, end = round(span['start'] * 16000), round(span['end'] * 16000)
             lo, hi = max(0, start - 32000), min(len(audio), end + 32000)
             resampled = resample_poly(audio[lo:hi], 441, 160).astype('float32')
@@ -403,19 +593,27 @@ def analyze(root, classifier_factory=None, diarizer_factory=None, progress_path=
             scale = tensor.std().clamp_min(1e-6)
             normalized = (tensor - mean) / scale
             with torch.inference_mode():
+                attempted_device = separation_device
                 try:
                     stems = apply_model(model, normalized, device=separation_device, shifts=0, split=True, progress=False)[0]
                 except Exception:
                     if separation_device == 'cpu':
                         raise
                     separation_device = 'cpu'
+                if separation_device != attempted_device:
                     model.cpu()
+                    _release_accelerator_memory(torch, attempted_device)
                     stems = apply_model(model, normalized, device='cpu', shifts=0, split=True, progress=False)[0]
                 stems = stems.cpu() * scale + mean
             accompaniment = sum(stems[i] for i, name in enumerate(model.sources) if name != 'vocals').mean(dim=0).numpy()
             separated = resample_poly(accompaniment, 160, 441)
             offset = start - lo
             background[start:end] = separated[offset:offset + end - start]
+            del resampled, tensor, normalized, stems, accompaniment, separated, mean, scale
+            if span_index < len(mixed) and separation_device in ('mps', 'cuda'):
+                _yield_gpu(torch, separation_device)
+            else:
+                _release_accelerator_memory(torch, separation_device)
         cursor = 0
         cache.parent.mkdir(parents=True, exist_ok=True)
         for i, count in enumerate(part_lengths):
@@ -428,12 +626,18 @@ def analyze(root, classifier_factory=None, diarizer_factory=None, progress_path=
                 with wave.open(str(path), 'wb') as wav:
                     wav.setparams((1, 2, 16000, 0, 'NONE', 'not compressed'))
                     wav.writeframes(pcm.tobytes())
+                del pcm
+            del samples
             shutil.copyfile(path, cache.with_name(cache.stem + f'-bg-{i}.wav'))
             cursor += count
+        del model, background
+        _release_accelerator_memory(torch, separation_device)
+    else:
+        _clear_background_wavs(root)
     payload = milestone('complete', 3, result, background=bool(mixed))
     cache.parent.mkdir(parents=True, exist_ok=True)
     _write_json_atomic(cache, payload)
-    _write_part_sidecar(files, model_name, cache_name)
+    _write_part_sidecar(files, model_name, policy_tag, cache_name)
     if progress_path is not None:
         _write_json_atomic(progress_path, payload)
     return payload
@@ -444,4 +648,5 @@ if __name__ == '__main__':
     parser.add_argument('directory')
     parser.add_argument('output')
     args = parser.parse_args()
+    _lower_process_priority()
     analyze(args.directory, progress_path=args.output)
