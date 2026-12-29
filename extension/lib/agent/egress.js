@@ -135,7 +135,7 @@ export function shellNetworkDestinations(command) {
   return { network, hosts: [...hosts] };
 }
 
-const INPUT_DATA_TOOLS = new Set(["fill", "trusted_type", "paste_into_page", "jev_run_task"]);
+const INPUT_DATA_TOOLS = new Set(["fill", "trusted_type", "paste_into_page", "jev_run_task", "input_batch"]);
 const BUILTIN_NON_WECHAT = new Set(BUILTIN_MULTI_PLATFORM_IDS);
 
 function doocsPageUrl(args) {

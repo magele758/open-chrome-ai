@@ -35,6 +35,7 @@ const EXCLUSIVE_TAB_TOOLS = new Set([
   "trusted_type",
   "press_keys",
   "drag_drop",
+  "input_batch",
   "upload_file",
   "handle_dialog",
   "navigate_tab",
