@@ -60,6 +60,18 @@ function shouldTryCdp(action, result) {
   return (action === "click" || action === "fill") && result?.ok === false;
 }
 
+function isFillVerified(result, expectedValue = null) {
+  const verified = result?.verified;
+  if (verified === true) return true;
+  if (verified && typeof verified === "object") {
+    if (verified.focused !== true) return false;
+    const expectedLen = expectedValue == null ? 0 : String(expectedValue).length;
+    if (expectedLen === 0) return true;
+    return Number(verified.valueLength) > 0 || Number(verified.textLength) > 0;
+  }
+  return false;
+}
+
 /** Run JEV decisions against fresh snapshots. Browser access is supplied by the caller. */
 export async function runJevFastLoop({
   goal,
@@ -114,13 +126,80 @@ export async function runJevFastLoop({
     return unchangedStreak >= 2;
   }
 
+  async function isOriginAuthorized(url) {
+    const origin = urlOrigin(url);
+    if (!origin) return false;
+    if (allowedOrigins instanceof Set) return allowedOrigins.has(origin);
+    if (typeof allowedOrigins === "function") {
+      try {
+        return (await allowedOrigins(url)) === true;
+      } catch (error) {
+        if (isAborted(error, signal)) throw error;
+        // A failing origin check cannot grant permission.
+        return false;
+      }
+    }
+    return false;
+  }
+
+  async function inspectSnapshotSafety(snap, { allowInitial = false } = {}) {
+    const origin = urlOrigin(snap.url);
+    if (initialOrigin === null && allowInitial) {
+      if (allowedOrigins != null) {
+        const allowed = await isOriginAuthorized(snap.url);
+        if (signal?.aborted) return { aborted: true };
+        if (!allowed) {
+          return {
+            needsConfirmation: true,
+            safetyReason: "起始页面未获授权，需要人工确认。",
+          };
+        }
+      }
+      initialOrigin = origin;
+    } else if (origin !== initialOrigin) {
+      const allowed = await isOriginAuthorized(snap.url);
+      if (signal?.aborted) return { aborted: true };
+      if (!allowed) {
+        return {
+          needsConfirmation: true,
+          safetyReason: "页面已跳转到未获授权的来源，需要人工确认。",
+        };
+      }
+    }
+    if (detectInjection(snap.text)) {
+      return {
+        needsConfirmation: true,
+        safetyReason: "页面正文包含疑似提示词注入，需要人工确认。",
+      };
+    }
+    return null;
+  }
+
   async function finish(stopReason, details = {}) {
+    let finalOverride = null;
     if (needsFinalSnapshot && stopReason !== "aborted" && !signal?.aborted) {
       try {
         const finalSnap = await readSnapshot();
-        if (finalSnap) {
-          lastSnap = finalSnap;
-          if (stopReason === "max_steps" && isStuck(snapshotFingerprint(finalSnap))) stopReason = "stuck";
+        if (signal?.aborted) {
+          stopReason = "aborted";
+        } else if (finalSnap) {
+          const safetyIssue = await inspectSnapshotSafety(finalSnap);
+          if (safetyIssue?.aborted || signal?.aborted) {
+            stopReason = "aborted";
+          } else if (safetyIssue) {
+            stopReason = "safety_brake";
+            lastSnap = null;
+            finalOverride = {
+              finalUrl: finalSnap.url ?? null,
+              finalTitle: null,
+              finalPage: "",
+              needsConfirmation: true,
+              safetyReason: safetyIssue.safetyReason,
+            };
+          } else {
+            lastSnap = finalSnap;
+            if (stopReason === "max_steps" && isStuck(snapshotFingerprint(finalSnap))) stopReason = "stuck";
+          }
         }
       } catch (error) {
         if (!isAborted(error, signal)) throw error;
@@ -142,7 +221,7 @@ export async function runJevFastLoop({
       finalTitle: lastSnap?.title ?? null,
       finalPage: formatSnapshot(lastSnap),
       note: null,
-      ...(stopReason === "aborted" ? {} : details),
+      ...(stopReason === "aborted" ? {} : { ...details, ...finalOverride }),
     };
   }
 
@@ -150,43 +229,22 @@ export async function runJevFastLoop({
     for (let step = 1; step <= maxSteps; step += 1) {
       if (signal?.aborted) return finish("aborted");
       const snap = await readSnapshot();
-      if (snap) {
-        lastSnap = snap;
-        needsFinalSnapshot = false;
-      }
       if (signal?.aborted) return finish("aborted");
       if (!snap) return finish("no_snapshot");
+      needsFinalSnapshot = false;
 
-      const origin = urlOrigin(snap.url);
-      if (initialOrigin === null) {
-        initialOrigin = origin;
-      } else if (origin !== initialOrigin) {
-        let allowed = false;
-        if (origin) {
-          if (allowedOrigins instanceof Set) allowed = allowedOrigins.has(origin);
-          else if (typeof allowedOrigins === "function") {
-            try {
-              allowed = (await allowedOrigins(snap.url)) === true;
-            } catch (error) {
-              if (isAborted(error, signal)) throw error;
-              // A failing origin check cannot grant permission.
-            }
-          }
-        }
-        if (signal?.aborted) return finish("aborted");
-        if (!allowed) {
-          return finish("safety_brake", {
-            needsConfirmation: true,
-            safetyReason: "页面已跳转到未获授权的来源，需要人工确认。",
-          });
-        }
-      }
-      if (detectInjection(snap.text)) {
+      const safetyIssue = await inspectSnapshotSafety(snap, { allowInitial: true });
+      if (safetyIssue?.aborted || signal?.aborted) return finish("aborted");
+      if (safetyIssue) {
         return finish("safety_brake", {
+          finalUrl: snap.url ?? null,
+          finalTitle: null,
+          finalPage: "",
           needsConfirmation: true,
-          safetyReason: "页面正文包含疑似提示词注入，需要人工确认。",
+          safetyReason: safetyIssue.safetyReason,
         });
       }
+      lastSnap = snap;
 
       const fingerprint = snapshotFingerprint(snap);
       if (isStuck(fingerprint)) return finish("stuck");
@@ -309,7 +367,8 @@ export async function runJevFastLoop({
           if (!signal?.aborted && fallbackCdpAction && shouldTryCdp(action, result)) {
             try {
               const fallback = await fallbackCdpAction({ item, action, value });
-              if (fallback?.ok === true && !fallback.stale && !fallback.disabled && !fallback.covered && fallback.verified !== false) {
+              const verifiedOk = action !== "fill" || isFillVerified(fallback, value);
+              if (fallback?.ok === true && !fallback.stale && !fallback.disabled && !fallback.covered && verifiedOk) {
                 result = fallback;
                 via = "cdp";
               }
@@ -328,7 +387,8 @@ export async function runJevFastLoop({
       }
       const actionMs = Date.now() - actionStarted;
       const stale = result?.stale === true;
-      const ok = !stale && result?.ok !== false;
+      const unverifiedFill = action === "fill" && result?.verified === false;
+      const ok = !stale && result?.ok !== false && !unverifiedFill;
       const entry = { action, text: label, ok };
       history.push(entry);
       if (history.length > 10) history.shift();

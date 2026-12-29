@@ -452,12 +452,14 @@ export function createCdpTools(ctx, { cdp, resolveTabId, getRefItem }) {
                 /* 回读失败不影响已发出的输入 */
               }
             }
+            const ok = Boolean(args.submit) || verified?.focused !== false;
             return toToolText({
-              ok: true,
+              ok,
               action: "type",
               length: String(args.value ?? "").length,
               dispatched: true,
               ...(verified ? { verified } : {}),
+              ...(!ok ? { error: "目标输入框未获得焦点，输入可能未生效" } : {}),
             });
           });
         } catch (err) {

@@ -198,6 +198,29 @@ assert.equal(typedCalls[0].params.text, "你好");
 assert.ok(calls.filter((c) => c.method === "Input.dispatchKeyEvent").some((c) => c.params.commands?.[0] === "selectAll"), "clear selects all first");
 assert.ok(calls.some((c) => c.method === "Input.dispatchKeyEvent" && c.params.key === "Enter"), "submit presses Enter");
 
+// trusted_type 回读未聚焦时返回 ok: false；submit=true 或 focused=true 时保留 ok: true
+scriptHandler = (opts) => {
+  if (opts.func.name === "locateElement") return [{ result: located() }];
+  if (opts.func.name === "readFocusedField") return [{ result: { focused: false, valueLength: 0, textLength: 0 } }];
+  return [{ result: null }];
+};
+const unfocusedType = JSON.parse(await by.trusted_type.execute({ selector: "#ed", value: "你好", clear: true }));
+assert.equal(unfocusedType.ok, false, "unfocused trusted_type readback must not report ok: true");
+assert.equal(unfocusedType.dispatched, true);
+assert.equal(unfocusedType.verified.focused, false);
+assert.ok(unfocusedType.error);
+const submittedType = JSON.parse(await by.trusted_type.execute({ selector: "#ed", value: "你好", submit: true }));
+assert.equal(submittedType.ok, true, "submit may legitimately blur the field");
+scriptHandler = (opts) => {
+  if (opts.func.name === "locateElement") return [{ result: located() }];
+  if (opts.func.name === "readFocusedField") return [{ result: { focused: true, valueLength: 2, textLength: 0 } }];
+  return [{ result: null }];
+};
+const focusedType = JSON.parse(await by.trusted_type.execute({ selector: "#ed", value: "你好" }));
+assert.equal(focusedType.ok, true);
+assert.equal(focusedType.verified.focused, true);
+scriptHandler = () => [{ result: located() }];
+
 // 拖拽：原生拖放被拦截后补发 drag 事件
 handler = (method, params) => {
   if (method === "Input.dispatchMouseEvent" && params.type === "mouseMoved" && params.buttons === 1) {

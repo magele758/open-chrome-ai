@@ -393,6 +393,24 @@ assert.equal((await runJsInTab(5, runJs, "3")).result, 3, "no fallback when eval
   const routedNames = routed.map((t) => t.name);
   assert.ok(routedNames.includes("jev_run_task"), "multi-step search prompt routes to jev_run_task");
 
+  for (const searchPrompt of ["搜索去东京的机票", "Search for flights to Tokyo"]) {
+    const names = resolveActiveTools({
+      userText: searchPrompt,
+      tools: tailscaleTools,
+      hasVideo: false,
+    }).map((t) => t.name);
+    assert.ok(names.includes("jev_run_task"), `common search prompt routes to jev_run_task: ${searchPrompt}`);
+  }
+  for (const historyPrompt of ["搜索历史记录", "search my bookmarks"]) {
+    const names = resolveActiveTools({
+      userText: historyPrompt,
+      tools: tailscaleTools,
+      hasVideo: false,
+    }).map((t) => t.name);
+    assert.ok(!names.includes("jev_run_task"), `browser history/bookmark search stays out of dom_interact: ${historyPrompt}`);
+    assert.ok(names.includes("search_history"), `browser management stays available: ${historyPrompt}`);
+  }
+
   const readerOnly = resolveActiveTools({
     userText: "总结一下这篇文章的核心观点",
     tools: tailscaleTools,
@@ -676,7 +694,7 @@ assert.equal((await runJsInTab(5, runJs, "3")).result, 3, "no fallback when eval
       getEgressPolicy: () => ({
         isAllowed: (url) => {
           allowedChecks.push(url);
-          return url.startsWith("https://partner.example/");
+          return url.startsWith("https://flights.example/") || url.startsWith("https://partner.example/");
         },
       }),
     });
@@ -690,7 +708,41 @@ assert.equal((await runJsInTab(5, runJs, "3")).result, 3, "no fallback when eval
     assert.match(miniPrompts[0], /出发城市/);
     assert.match(miniPrompts[0], /填写行程/);
     assert.ok(cdpSent.some((c) => c.method === "Input.insertText" && c.params?.text === "上海"));
-    assert.deepEqual(allowedChecks, ["https://partner.example/results"]);
+    assert.deepEqual(allowedChecks, ["https://flights.example/form", "https://partner.example/results"]);
+
+    // 3b) starting origin denied by egress policy stops before JEV or filling
+    const deniedActCalls = [];
+    const deniedChecks = [];
+    scriptHandler = (opts) => {
+      if (opts.func.name === "snapshotControls") return [{ frameId: 0, result: cdpSnaps[0] }];
+      if (opts.func.name === "actOnRef") {
+        deniedActCalls.push(opts.args);
+        return [{ result: { ok: true } }];
+      }
+      return [{ result: null }];
+    };
+    globalThis.fetch = async () => {
+      assert.fail("JEV must not be called when starting origin is denied");
+    };
+    const deniedTools = createAgentTools({
+      getTabId: () => 5,
+      settings: { jev: tailscaleJev },
+      getEgressPolicy: () => ({
+        isAllowed: (url) => {
+          deniedChecks.push(url);
+          return url.startsWith("https://partner.example/");
+        },
+      }),
+    });
+    const deniedResult = JSON.parse(
+      await deniedTools.find((t) => t.name === "jev_run_task").execute({ goal: "从上海出发查机票", inputs: { 出发城市: "上海" } }),
+    );
+    assert.equal(deniedResult.ok, false);
+    assert.equal(deniedResult.stopReason, "safety_brake");
+    assert.equal(deniedResult.needsConfirmation, true);
+    assert.equal(deniedResult.finalPage, "");
+    assert.equal(deniedActCalls.length, 0);
+    assert.deepEqual(deniedChecks, ["https://flights.example/form"]);
 
     // 4) CDP 被占用时回退不抛异常，保留原始动作失败
     const busyCdp = {

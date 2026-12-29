@@ -2867,7 +2867,7 @@ export function resolveActiveTools({
 
   // DOM 页面交互意图
   if (
-    /点击|填写|输入|按键|滚动|选择|登录|提交|按钮|控件|下拉|粘贴|复制|剪贴|悬停|拖|上传|对话框|弹窗|右键|双击|快捷键|组合键|整页|长图|click|fill|submit|input|button|scroll|paste|copy|clipboard|hover|drag|upload|dialog|shortcut|风控|验证码|拼图|playground|搜一下|查一下|找一下|筛选|填表|查机票|订机票|预订|操作网页|帮我点|帮我填|帮我搜|自动填|filter|booking/i.test(
+    /点击|填写|输入|按键|滚动|选择|登录|提交|按钮|控件|下拉|粘贴|复制|剪贴|悬停|拖|上传|对话框|弹窗|右键|双击|快捷键|组合键|整页|长图|click|fill|submit|input|button|scroll|paste|copy|clipboard|hover|drag|upload|dialog|shortcut|风控|验证码|拼图|playground|搜一下|查一下|找一下|筛选|填表|查机票|订机票|预订|操作网页|帮我点|帮我填|帮我搜|自动填|filter|booking|搜索(?!\s*(?:我的)?(?:历史|书签|标签|下载|浏览记录))|\bsearch\b(?!\s+(?:the\s+|my\s+)?(?:history|bookmarks?|tabs?|downloads?))/i.test(
       text,
     )
   ) {
