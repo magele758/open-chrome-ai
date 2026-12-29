@@ -131,7 +131,10 @@ function pickToolArgs(ev, fallback) {
 }
 
 function toolStatusLabel(item) {
-  if (item.status === "running") return "进行中";
+  if (item.status === "running") {
+    const label = typeof item.progressLabel === "string" ? item.progressLabel.trim() : "";
+    return label ? `执行中 · ${label}` : "执行中";
+  }
   if (item.ok === false || item.status === "fail") {
     return /拦截/.test(String(item.preview || "")) ? "已拦截" : "失败";
   }
@@ -147,6 +150,16 @@ function pushTraceItem(botMsg, item) {
   botMsg.trace.push({ id: String(botMsg._traceSeq), ...item });
 }
 
+function updateTraceToolProgress(botMsg, { name, preview, progressLabel } = {}) {
+  if (!botMsg || !name) return null;
+  const running = [...(botMsg.trace || [])].reverse().find((t) => t.name === name && t.status === "running");
+  if (!running) return null;
+  if (typeof preview === "string") running.preview = preview;
+  if (typeof progressLabel === "string") running.progressLabel = progressLabel;
+  running._rev = (running._rev || 0) + 1;
+  return running;
+}
+
 function finishTraceTool(botMsg, ev) {
   const running = [...(botMsg.trace || [])].reverse().find((t) => t.name === ev.name && t.status === "running");
   const ok = ev.name === "run_parallel_tasks" && ev.ok !== false ? toolResultOk(ev.content || "") : ev.ok;
@@ -160,8 +173,12 @@ function finishTraceTool(botMsg, ev) {
     durationMs: ev.durationMs || 0,
     archived: Boolean(ev.archived),
   };
-  if (running) Object.assign(running, next);
-  else pushTraceItem(botMsg, next);
+  if (running) {
+    Object.assign(running, next);
+    delete running.progressLabel;
+  } else {
+    pushTraceItem(botMsg, next);
+  }
 }
 
 function fillToolTrace(root, items, { live = false } = {}) {
@@ -1216,6 +1233,7 @@ export {
   pickToolArgs,
   toolStatusLabel,
   pushTraceItem,
+  updateTraceToolProgress,
   finishTraceTool,
   fillToolTrace,
   createToolCard,
