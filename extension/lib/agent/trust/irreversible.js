@@ -82,8 +82,20 @@ export function isExecutableDownload(url, filename) {
 const CLICK_TOOLS = new Set(["click", "trusted_click", "act_element"]);
 const PAGE_ACT_TOOLS = new Set([
   "click", "trusted_click", "act_element", "fill", "trusted_type", "press_key", "press_keys",
-  "select_option", "paste_into_page", "run_js", "drag_drop",
+  "select_option", "paste_into_page", "run_js", "drag_drop", "input_batch", "set_checks", "hover", "jev_run_task",
 ]);
+const CHECKED_BATCH_OPS = new Set(["click", "type", "keys"]);
+
+function batchStepTexts(steps) {
+  if (!Array.isArray(steps)) return [];
+  return steps.flatMap((step) => {
+    if (!CHECKED_BATCH_OPS.has(step?.op)) return [];
+    return [
+      step.text, step.label, step.targetText, step.target, step.target?.text, step.target?.label,
+      step.op === "type" ? step.value : null,
+    ].filter((text) => typeof text === "string" && text.trim());
+  });
+}
 
 /**
  * 命中的清单项。ctx.elementText：按编号或 CSS 选择器点到的控件可见文字；ctx.targetUrl：目标标签 URL。
@@ -95,6 +107,7 @@ export function matchIrreversible(toolName, args = {}, settings = {}, ctx = {}) 
   const hits = [];
   const buttonText = [args?.text, ctx.elementText].filter((x) => typeof x === "string" && x.trim()).join(" ").slice(0, 200);
   const isClick = CLICK_TOOLS.has(toolName) && (toolName !== "act_element" || String(args?.action || "") === "click");
+  const batchTexts = toolName === "input_batch" ? batchStepTexts(args?.steps) : [];
 
   if (toolName === "cose_publish") hits.push(item("publish_send", "COSE 发布到外部平台"));
   if (toolName === "article_multi_draft" && args?.mode === "publish") {
@@ -107,6 +120,7 @@ export function matchIrreversible(toolName, args = {}, settings = {}, ctx = {}) 
     }
   }
   if (isClick && buttonText && PUBLISH_TEXT_RE.test(buttonText)) hits.push(item("publish_send", `点击「${buttonText.slice(0, 40)}」`));
+  if (batchTexts.some((text) => PUBLISH_TEXT_RE.test(text))) hits.push(item("publish_send", "输入批次包含发布、发送或提交订单相关操作"));
 
   if (toolName === "close_task_group") hits.push(item("delete", "批量关闭任务分组标签"));
   if (toolName === "close_tab_group") hits.push(item("delete", "关闭整个标签组及其中的标签"));
@@ -118,6 +132,7 @@ export function matchIrreversible(toolName, args = {}, settings = {}, ctx = {}) 
   }
   if (toolName === "write_library" && ctx.overwrite === true) hits.push(item("delete", "覆盖已有文稿"));
   if (isClick && buttonText && DELETE_TEXT_RE.test(buttonText)) hits.push(item("delete", `点击「${buttonText.slice(0, 40)}」`));
+  if (batchTexts.some((text) => DELETE_TEXT_RE.test(text))) hits.push(item("delete", "输入批次包含删除相关操作"));
 
   if (toolName === "download_file" && isExecutableDownload(args?.url, args?.filename)) {
     hits.push(item("executable_download", "下载可执行文件"));

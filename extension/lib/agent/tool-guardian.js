@@ -12,6 +12,7 @@ export const SKIP_GUARDIAN_TOOLS = new Set([
   "search_tool_artifact",
   "read_tool_page",
   "recall",
+  "recall_visual_history",
   "remember",
   "read_artifact_page",
   "search_artifact_content",
@@ -20,13 +21,19 @@ export const SKIP_GUARDIAN_TOOLS = new Set([
 
 function balanceUntrustedPreview(original, preview) {
   if (!/^\s*<untrusted_page\b/i.test(String(original ?? ""))) return preview;
+  if (!/^<untrusted_page\b[^>]*>/i.test(preview)) return "";
   if (/<\/untrusted_page>\s*$/i.test(preview)) return preview;
   return `${preview}\n</untrusted_page>`;
 }
 
+function truncatePreview(text, previewChars) {
+  const limit = Number.isFinite(previewChars) ? Math.max(0, previewChars) : PREVIEW_CHARS;
+  const preview = balanceUntrustedPreview(text, text.slice(0, limit).trim());
+  return text.length > limit ? `${preview}\n…` : preview;
+}
+
 export function formatToolArchivePreview(manifest, fullText, previewChars = PREVIEW_CHARS) {
-  const preview = balanceUntrustedPreview(fullText, fullText.slice(0, previewChars).trim());
-  const truncated = fullText.length > previewChars ? "\n…" : "";
+  const preview = truncatePreview(fullText, previewChars);
   return (
     `【工具结果 · 已归档为分页本地文档】\n` +
     `来源工具: ${manifest.sourceTool}\n` +
@@ -35,7 +42,7 @@ export function formatToolArchivePreview(manifest, fullText, previewChars = PREV
     `💡 下一步必须先读这份归档，不要换关键词再搜一遍：\n` +
     `  • 搜索关键内容: search_tool_artifact(query="...", handle="${manifest.handle}")\n` +
     `  • 翻阅指定页数: read_tool_page(handle="${manifest.handle}", page=1)\n\n` +
-    `前瞻预览：\n${preview}${truncated}`
+    `前瞻预览：\n${preview}`
   );
 }
 
@@ -79,8 +86,9 @@ export async function interceptToolOutput({
   } catch (err) {
     console.warn("[tool-guardian] failed to archive tool result:", err?.message || err);
     return {
-      intercepted: false,
-      content: text,
+      intercepted: true,
+      archiveFailed: true,
+      content: `【工具结果 · 归档失败】\n仅返回预览，未生成归档句柄。\n\n${truncatePreview(text, previewChars)}`,
       originalLength: text.length,
     };
   }

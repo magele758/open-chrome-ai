@@ -18,6 +18,29 @@ const EXCLUSIVE = Object.freeze({ tabMode: "exclusive", needsFocus: false, needs
 
 const CLIPBOARD_TOOLS = new Set(["paste_into_page", "clipboard_write", "copy_selection"]);
 
+/** These tools use browser-wide, window, or session state without targeting a tab. */
+const TAB_INDEPENDENT_TOOLS = new Set([
+  "list_tabs",
+  "list_tab_groups",
+  "list_saved_tab_groups",
+  "list_task_windows",
+  "read_window_inbox",
+  "search_tool_artifact",
+  "read_tool_page",
+  "request_toolsets",
+  "get_settings",
+  "list_downloads",
+  "search_bookmarks",
+  "search_history",
+  "recently_closed_tabs",
+  "recall",
+  "recall_visual_history",
+  "library_info",
+  "hub_list_agents",
+  "hub_get_status",
+  "hub_find_reference",
+]);
+
 /** Named mutating tools. scroll_page is classified read-only for trust, but it changes scroll position. */
 const EXCLUSIVE_TAB_TOOLS = new Set([
   "click",
@@ -71,6 +94,7 @@ function screenshotNeedsFocus(args) {
 
 export function lockModeForTool(toolName, args = {}) {
   const safe = argObject(args);
+  if (TAB_INDEPENDENT_TOOLS.has(toolName)) return { ...NONE };
   if (toolName === "switch_tab") {
     return { tabMode: "exclusive", needsFocus: true, needsClipboard: false };
   }
@@ -634,23 +658,13 @@ export function createTabGate({
         ...tool,
         async execute(args, runtime) {
           const mode = lockModeForTool(tool.name, args);
-          // 不占任何锁的工具直接执行。没有活动标签时 resolveTabId 会抛错，
-          // list_tabs / open_tab({ url }) / create_window / remember 还没进工具就会失败。
+          // 不占任何锁的工具直接执行，也适用于没有活动标签的会话。
           if (mode.tabMode === "none" && !mode.needsFocus && !mode.needsClipboard) {
             return original.call(tool, args, runtime);
           }
-          // list_tabs 按只读会占 shared 标签锁，但它枚举窗口，不绑定某一个标签。
-          if (tool.name === "list_tabs") {
-            return original.call(tool, args, runtime);
-          }
-          let tabId = null;
-          if (mode.tabMode !== "none") {
-            try {
-              tabId = await readContextValue(ctx.resolveTabId, args, tool);
-            } catch {
-              return original.call(tool, args, runtime);
-            }
-          }
+          const tabId = mode.tabMode === "none"
+            ? null
+            : await readContextValue(ctx.resolveTabId, args, tool);
           const windowId = await readContextValue(ctx.getWindowId, args, tool);
           const sessionId = await readContextValue(ctx.getSessionId, args, tool);
           const sessionTitle = await readContextValue(ctx.getSessionTitle, args, tool);
