@@ -2241,6 +2241,73 @@ def extract_frames(job, url, media_url, timestamps, width, quality, fmt):
 
 ANALYSIS_LOCK = threading.Lock()
 
+
+def _parse_mps_ratio(raw, default):
+    try:
+        value = float(str(raw).strip())
+    except (TypeError, ValueError, AttributeError):
+        return default
+    if not math.isfinite(value) or value < 0.0 or value > 1.0:
+        return default
+    return value
+
+
+def _format_mps_ratio(value):
+    return str(value)
+
+
+_STRTOD_PREFIX_RE = re.compile(
+    r'^[ \t\n\v\f\r]*'
+    r'(?P<value>[+-]?(?:'
+    r'(?P<hex>0[xX](?:[0-9a-fA-F]+(?:\.[0-9a-fA-F]*)?|\.[0-9a-fA-F]+)(?:[pP][+-]?[0-9]+)?)'
+    r'|(?P<dec>(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?)'
+    r'))'
+)
+
+
+def _parse_strtod_prefix(raw):
+    """Match C strtod() prefix parsing in the C locale for finite values."""
+    if raw is None:
+        return 0.0
+    match = _STRTOD_PREFIX_RE.match(str(raw))
+    if not match:
+        return 0.0
+    token = match.group('value')
+    try:
+        value = float.fromhex(token) if match.group('hex') else float(token)
+    except (ValueError, OverflowError):
+        return 0.0
+    return value if math.isfinite(value) else 0.0
+
+
+def _apply_analysis_resource_env(env, source_env=None):
+    """Fill analysis subprocess env with anti-stutter defaults; never override explicit values."""
+    source = env if source_env is None else source_env
+    high_set = 'PYTORCH_MPS_HIGH_WATERMARK_RATIO' in env
+    low_set = 'PYTORCH_MPS_LOW_WATERMARK_RATIO' in env
+    high = _parse_mps_ratio(source.get('PAGELENS_MPS_HIGH_WATERMARK_RATIO', '0.35'), 0.35)
+    low = _parse_mps_ratio(source.get('PAGELENS_MPS_LOW_WATERMARK_RATIO', '0.2'), 0.2)
+    if high > 0.0 and low > high:
+        low = high
+    if not high_set:
+        formatted_high = _format_mps_ratio(high)
+        emitted_high = float(formatted_high)
+        skip_high = False
+        if low_set and emitted_high > 0.0:
+            existing_low = _parse_strtod_prefix(env['PYTORCH_MPS_LOW_WATERMARK_RATIO'])
+            if existing_low > emitted_high:
+                # Preserve PyTorch's own high watermark rather than colliding with the caller's low watermark.
+                skip_high = True
+        if not skip_high:
+            env['PYTORCH_MPS_HIGH_WATERMARK_RATIO'] = formatted_high
+            if not low_set:
+                env['PYTORCH_MPS_LOW_WATERMARK_RATIO'] = _format_mps_ratio(low)
+
+    env.setdefault('PAGELENS_ANALYSIS_NICE', '10')
+    env.setdefault('PAGELENS_GPU_YIELD_MS', '25')
+    return env
+
+
 def analyze_job(job):
     try:
         with ANALYSIS_LOCK:
@@ -2251,6 +2318,7 @@ def analyze_job(job):
             thread_cap = os.environ.get('PAGELENS_ANALYSIS_THREADS', '2')
             for key in ('OMP_NUM_THREADS', 'MKL_NUM_THREADS', 'OPENBLAS_NUM_THREADS', 'NUMEXPR_NUM_THREADS', 'VECLIB_MAXIMUM_THREADS'):
                 env.setdefault(key, thread_cap)
+            _apply_analysis_resource_env(env)
             run(job, [sys.executable, str(Path(__file__).with_name('audio_analysis.py')), job['dir'], str(output)], env=env)
             job['analysis'] = json.loads(output.read_text(encoding='utf-8'))
             job['analysisStatus'] = 'ready'
@@ -2425,6 +2493,8 @@ class Handler(BaseHTTPRequestHandler):
         if len(pieces) == 4 and pieces[2] == 'frame' and pieces[3].isdigit():
             return self.reply_frame(job, int(pieces[3]))
         if len(pieces) == 4 and pieces[2] in ('audio', 'background') and pieces[3].isdigit() and job['status'] == 'ready':
+            if pieces[2] == 'background' and isinstance(job.get('analysis'), dict) and not job['analysis'].get('background'):
+                return self.reply(404, {'error': '音轨尚未生成'})
             index = int(pieces[3])
             if index < len(job.get('parts', [])):
                 prefix = 'background' if pieces[2] == 'background' else 'part'
