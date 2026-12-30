@@ -19,7 +19,7 @@ import {
   updateThinkingBox,
   updateTraceToolProgress,
 } from "./messages.js";
-import { applyUiFont, renderModelLine, setModelLineMeta, setSendButton, skillsOn } from "./model-line.js";
+import { applyUiFont, flashModelLineMeta, renderModelLine, setModelLineMeta, setSendButton, skillsOn } from "./model-line.js";
 import { messageScroll, settingsPage } from "./panel-refs.js";
 import { ensureSessionId, persistSessionRecord, resolveWindowId, setView, currentPageMeta } from "./session.js";
 import {
@@ -1271,6 +1271,7 @@ function withTimeout(promise, ms, label) {
 async function sendPrompt(userText, options = {}) {
   const text = String(userText || "").trim();
   const session = options.session || getActiveSession();
+  if (isSessionActive(session)) renderModelLine();
   console.info("[pagelens] sendPrompt", text.slice(0, 80) || "(empty)");
   debugLog("prompt.send", {
     chars: text.length,
@@ -1658,7 +1659,7 @@ function submitActiveSteer(text, { session: sessionArg } = {}) {
   setSessionLivePhase(session, "waiting", "正在应用新指令");
   if (isSessionActive(session)) {
     renderMessages();
-    setModelLineMeta(narrowCheck?.narrow ? "已发送引导并收窄授权" : "已发送实时引导");
+    flashModelLineMeta(narrowCheck?.narrow ? "已发送引导并收窄授权" : "已发送实时引导");
   }
   void persistSessionRecord(session).catch(() => {});
   notifySessionStore();
@@ -1670,7 +1671,7 @@ function stopSession(session, reason = "user_stop") {
   session.stopIntent = "user";
   try { session.steering?.requestHardStop?.(reason); } catch { /* ignore */ }
   try { session.abort?.abort?.(); } catch { /* ignore */ }
-  if (isSessionActive(session)) setModelLineMeta("已请求停止当前会话");
+  if (isSessionActive(session)) flashModelLineMeta("已请求停止当前会话");
   return true;
 }
 
@@ -1683,7 +1684,7 @@ function stopAllSessions() {
   for (const s of listOpenSessions()) {
     if (stopSession(s, "panic_stop_all")) stopped += 1;
   }
-  if (stopped > 0) setModelLineMeta(`已请求停止全部 ${stopped} 个运行中会话`);
+  if (stopped > 0) flashModelLineMeta(`已请求停止全部 ${stopped} 个运行中会话`);
   return stopped;
 }
 

@@ -8,16 +8,20 @@ import {
   PANIC_STOP_BROADCAST_MSG,
   PANIC_STOP_COMMAND,
   PANIC_STOP_MSG,
+  SYNTHETIC_ESC_MSG,
   SYNTHETIC_ESC_SETTLE_MS,
   attachContentPanicStop,
   beginSyntheticEsc,
   detachContentPanicStop,
   endSyntheticEsc,
   installContentPanicStopInPage,
+  isEscapeKeyEvent,
   isSyntheticEscActive,
   removeContentPanicStopInPage,
   shouldAcceptContentPanicStop,
+  withSyntheticEsc,
 } from "../lib/agent/content-panic-stop.js";
+import { createCdpTools } from "../lib/agent/cdp-tools.js";
 import { createTabGate } from "../lib/agent/tab-gate.js";
 import { bindPanicStop, createPanicStopHandler } from "../sidepanel/panic-stop.js";
 import {
@@ -1127,6 +1131,59 @@ assert.equal(SYNTHETIC_ESC_SETTLE_MS, 120);
     assert.deepEqual(rejectedSend.responses, [{ ok: true }]);
     await new Promise((r) => prevSetTimeout(r, 10));
     assert.equal(unhandledRejections.length, 0);
+
+    // Cross-context SYNTHETIC_ESC_MSG IPC from sidepanel/full-tab suppresses pl.panicStop in SW,
+    // while spoofed SYNTHETIC_ESC_MSG from an untrusted web tab is strictly rejected.
+    harness.setSendMessageImpl(() => Promise.resolve({ ok: true }));
+    harness.sentMessages.length = 0;
+
+    const webSpoof = harness.dispatchMessage(
+      { type: SYNTHETIC_ESC_MSG, phase: "begin", tabId: 44 },
+      { id: harness.id, url: "https://evil.example/page", tab: { id: 44, url: "https://evil.example/page" } },
+    );
+    assert.deepEqual(webSpoof.responses, []);
+    assert.equal(isSyntheticEscActive(44, fakeNow), false);
+
+    const panelUrl = `chrome-extension://${harness.id}/sidepanel/index.html`;
+    const ipcBegin = harness.dispatchMessage(
+      { type: SYNTHETIC_ESC_MSG, phase: "begin", tabId: 44 },
+      { id: harness.id, url: panelUrl },
+    );
+    assert.equal(ipcBegin.responses.length, 1);
+    assert.equal(ipcBegin.responses[0].ok, true);
+    const swToken = ipcBegin.responses[0].token;
+    assert.ok(Number.isInteger(swToken));
+
+    const blockedByIpc = harness.dispatchMessage(
+      { type: PANIC_STOP_MSG, tabId: 44, isDouble: false, ts: fakeNow },
+      { id: harness.id, tab: { id: 44, url: "https://excalidraw.com/" } },
+    );
+    assert.deepEqual(blockedByIpc.responses, [{ ok: true, ignored: true, reason: "synthetic_esc" }]);
+    assert.equal(harness.sentMessages.length, 0);
+
+    const ipcEnd = harness.dispatchMessage(
+      { type: SYNTHETIC_ESC_MSG, phase: "end", tabId: 44, token: swToken },
+      { id: harness.id, url: panelUrl, tab: { id: 99, url: panelUrl } },
+    );
+    assert.deepEqual(ipcEnd.responses, [{ ok: true }]);
+
+    fakeNow += SYNTHETIC_ESC_SETTLE_MS - 1;
+    const stillSettling = harness.dispatchMessage(
+      { type: PANIC_STOP_MSG, tabId: 44, isDouble: false, ts: fakeNow },
+      { id: harness.id, tab: { id: 44, url: "https://excalidraw.com/" } },
+    );
+    assert.deepEqual(stillSettling.responses, [{ ok: true, ignored: true, reason: "synthetic_esc" }]);
+    assert.equal(harness.sentMessages.length, 0);
+
+    fakeNow += 1;
+    const acceptedAfterIpcSettle = harness.dispatchMessage(
+      { type: PANIC_STOP_MSG, tabId: 44, isDouble: false, ts: fakeNow },
+      { id: harness.id, tab: { id: 44, url: "https://excalidraw.com/" } },
+    );
+    assert.deepEqual(acceptedAfterIpcSettle.responses, [{ ok: true }]);
+    assert.equal(harness.sentMessages.length, 1);
+    assert.equal(harness.sentMessages[0].type, PANIC_STOP_BROADCAST_MSG);
+    assert.equal(harness.sentMessages[0].tabId, 44);
   } finally {
     process.off("unhandledRejection", onUnhandled);
     Date.now = realNow;
@@ -1191,6 +1248,122 @@ assert.equal(SYNTHETIC_ESC_SETTLE_MS, 120);
     assert.deepEqual(lockCalls, [{ name: "pagelens-tab-42", mode: "exclusive" }]);
     assert.equal(executeCalls, 1);
   }
+}
+
+// --- 6. CDP press_keys / input_batch Escape notifies SW via withSyntheticEsc ---
+{
+  assert.equal(isEscapeKeyEvent({ key: "Escape" }), true);
+  assert.equal(isEscapeKeyEvent({ code: "Escape" }), true);
+  assert.equal(isEscapeKeyEvent({ windowsVirtualKeyCode: 27 }), true);
+  assert.equal(isEscapeKeyEvent({ key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 }), false);
+
+  const prevChrome = globalThis.chrome;
+  const order = [];
+  let activeInSw = false;
+  let panicBroadcasts = 0;
+  let nextSwTok = 100;
+  const swActive = new Set();
+
+  globalThis.chrome = {
+    permissions: { contains: async () => true },
+    runtime: {
+      id: "ext-cdp-esc-test",
+      sendMessage: async (msg) => {
+        if (msg?.type === SYNTHETIC_ESC_MSG) {
+          order.push(`${msg.phase}:${msg.tabId}`);
+          if (msg.phase === "begin") {
+            const token = nextSwTok++;
+            swActive.add(token);
+            activeInSw = swActive.size > 0;
+            return { ok: true, token };
+          }
+          if (msg.phase === "end") {
+            swActive.delete(msg.token);
+            activeInSw = swActive.size > 0;
+            return { ok: true };
+          }
+        }
+        if (msg?.type === PANIC_STOP_MSG) {
+          if (activeInSw) return { ok: true, ignored: true, reason: "synthetic_esc" };
+          panicBroadcasts += 1;
+          return { ok: true };
+        }
+        return { ok: true };
+      },
+    },
+    tabs: {
+      get: async (id) => ({ id, url: "https://excalidraw.com/", title: "Excalidraw" }),
+    },
+  };
+
+  try {
+    const cdp = {
+      shortIdleMs: 1000,
+      isAttached: () => true,
+      getGeneration: () => 1,
+      acquire: async () => ({ generation: 1, release() {} }),
+      setFocusEmulated() {},
+      async send(tabId, method, params) {
+        if (method === "Input.dispatchKeyEvent") {
+          order.push(`cdp:${params.type}:${params.key}`);
+          if (params.key === "Escape" && (params.type === "keyDown" || params.type === "rawKeyDown")) {
+            // Simulate content-page passive Escape listener firing synchronously on trusted CDP Escape.
+            await globalThis.chrome.runtime.sendMessage({ type: PANIC_STOP_MSG, tabId, isDouble: false, ts: Date.now() });
+          }
+        }
+        return {};
+      },
+      async sendIfGeneration(tabId, gen, method, params) {
+        const result = await this.send(tabId, method, params);
+        return { sent: true, ok: true, result, generation: gen };
+      },
+    };
+    const tools = createCdpTools({}, {
+      cdp,
+      resolveTabId: async () => 77,
+    });
+    const byName = Object.fromEntries(tools.map((t) => [t.name, t]));
+
+    // 1) Non-Escape key does NOT trigger syntheticEsc IPC
+    const enterRes = JSON.parse(await byName.press_keys.execute({ keys: ["Enter"] }));
+    assert.equal(enterRes.ok, true);
+    assert.equal(order.some((x) => x.startsWith("begin:")), false);
+
+    // 2) input_batch dispatching Escape wraps keyDown+keyUp in begin/end and blocks self-abort
+    order.length = 0;
+    const batchRes = JSON.parse(await byName.input_batch.execute({
+      steps: [{ op: "keys", keys: ["Escape"] }],
+      watchdog: "off",
+    }));
+    assert.equal(batchRes.ok, true);
+    assert.equal(panicBroadcasts, 0, "CDP Escape inside input_batch must never trigger panic stop");
+    assert.equal(order[0], "begin:77");
+    assert.equal(order[order.length - 1], "end:77");
+    assert.ok(order.some((x) => x.startsWith("cdp:") && x.endsWith(":Escape")));
+
+    // 3) Real user Escape outside syntheticEsc still triggers panic stop
+    await globalThis.chrome.runtime.sendMessage({ type: PANIC_STOP_MSG, tabId: 77, isDouble: false, ts: Date.now() });
+    assert.equal(panicBroadcasts, 1);
+
+    // 4) withSyntheticEsc stays safe when sendMessage throws or is absent
+    let ran = false;
+    await withSyntheticEsc(77, () => { ran = true; }, { runtimeSendMessage: async () => { throw new Error("sw down"); } });
+    assert.equal(ran, true);
+  } finally {
+    globalThis.chrome = prevChrome;
+  }
+}
+
+// --- 7. UI polish contracts: scoped button.stop CSS & auto-clearing footer status ---
+{
+  const stylesCss = fs.readFileSync(path.join(extDir, "sidepanel", "styles.css"), "utf8");
+  assert.doesNotMatch(stylesCss, /^\.stop\s*\{/m, "stop button rules must be scoped so .stat-reason.stop ('正常结束') is unaffected");
+  assert.match(stylesCss, /^button\.stop\s*\{/m);
+
+  const agentLoopJs = fs.readFileSync(path.join(extDir, "sidepanel", "agent-loop.js"), "utf8");
+  assert.match(agentLoopJs, /flashModelLineMeta\(narrowCheck\?\.narrow \? "已发送引导并收窄授权" : "已发送实时引导"\)/);
+  assert.match(agentLoopJs, /flashModelLineMeta\("已请求停止当前会话"\)/);
+  assert.match(agentLoopJs, /flashModelLineMeta\(`已请求停止全部 \$\{stopped\} 个运行中会话`\)/);
 }
 
 console.log("PASS test_panic_stop_esc_parity.mjs");
