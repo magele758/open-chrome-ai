@@ -7,6 +7,7 @@ import { dragMoveDelays, dragMoveEvents, keyEvents, mouseClickEvents, releaseKey
 import { inject, injectFrames, toToolText } from "../chrome.js";
 import { requireOptionalFeature } from "../optional-permissions.js";
 import { checkStates } from "./page-fns.js";
+import { isEscapeKeyEvent, withSyntheticEsc } from "./content-panic-stop.js";
 import { iframeRect, inspectActiveTarget, inspectPointTarget, isChildFrameAt, locateElement } from "./page-snapshot.js";
 import { clearGuideInPage, clearVisualGuide } from "./visual-guide.js";
 import { decodeDataUrlToLumaGrid, diffLumaGrids, shouldCheckpointStep, WATCHDOG_DEFAULTS } from "./visual-watchdog.js";
@@ -829,7 +830,7 @@ export function createCdpTools(ctx, { cdp, resolveTabId, getRefItem, captureGrid
         }
         return result;
       },
-      async dispatchKeyEvent(event) {
+      async dispatchKeyEvent(event, { syntheticEscHeld = false } = {}) {
         if (!scope.isSessionActive()) throw new Error("调试会话已断开。");
         if (event?.type === "keyDown" || event?.type === "rawKeyDown") {
           ledger.pressedKeys.push({
@@ -840,7 +841,10 @@ export function createCdpTools(ctx, { cdp, resolveTabId, getRefItem, captureGrid
             modifiers: event.modifiers ?? 0,
           });
         }
-        const result = await scope.send("Input.dispatchKeyEvent", event);
+        const dispatch = () => scope.send("Input.dispatchKeyEvent", event);
+        const result = (!syntheticEscHeld && isEscapeKeyEvent(event))
+          ? await withSyntheticEsc(tabId, dispatch)
+          : await dispatch();
         if (event?.type === "keyUp") {
           for (let i = ledger.pressedKeys.length - 1; i >= 0; i -= 1) {
             if (sameKeyEntry(ledger.pressedKeys[i], event)) {
@@ -863,12 +867,21 @@ export function createCdpTools(ctx, { cdp, resolveTabId, getRefItem, captureGrid
       },
       async dispatchKeyCombos(combos, { signal: s = signal, assertActive } = {}) {
         for (const combo of combos) {
-          for (const event of keyEvents(combo)) {
-            s?.throwIfAborted();
-            assertActive?.();
-            await scope.dispatchKeyEvent(event);
-            s?.throwIfAborted();
-            assertActive?.();
+          const events = keyEvents(combo);
+          const hasEsc = events.some(isEscapeKeyEvent);
+          const runCombo = async () => {
+            for (const event of events) {
+              s?.throwIfAborted();
+              assertActive?.();
+              await scope.dispatchKeyEvent(event, { syntheticEscHeld: hasEsc });
+              s?.throwIfAborted();
+              assertActive?.();
+            }
+          };
+          if (hasEsc) {
+            await withSyntheticEsc(tabId, runCombo);
+          } else {
+            await runCombo();
           }
         }
       },
@@ -952,7 +965,10 @@ export function createCdpTools(ctx, { cdp, resolveTabId, getRefItem, captureGrid
                 unknown = true;
                 continue;
               }
-              const res = await scope.cleanupSend("Input.dispatchKeyEvent", releaseEvt);
+              const cleanupDispatch = () => scope.cleanupSend("Input.dispatchKeyEvent", releaseEvt);
+              const res = isEscapeKeyEvent(releaseEvt)
+                ? await withSyntheticEsc(tabId, cleanupDispatch)
+                : await cleanupDispatch();
               if (res.sent && res.ok) {
                 ledger.pressedKeys.splice(i, 1);
                 releasedKeys += 1;

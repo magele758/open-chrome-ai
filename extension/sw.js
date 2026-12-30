@@ -30,6 +30,9 @@ import {
   PANIC_STOP_BROADCAST_MSG,
   PANIC_STOP_COMMAND,
   PANIC_STOP_MSG,
+  SYNTHETIC_ESC_MSG,
+  beginSyntheticEsc,
+  endSyntheticEsc,
   isSyntheticEscActive,
   shouldAcceptContentPanicStop,
 } from "./lib/agent/content-panic-stop.js";
@@ -205,6 +208,21 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       }
     })();
     return true;
+  }
+  if (msg?.type === SYNTHETIC_ESC_MSG) {
+    if (!isExtensionPanelSender(_sender)) return false;
+    const tabId = msg.tabId;
+    if (msg.phase === "begin") {
+      const token = beginSyntheticEsc(tabId);
+      sendResponse(token != null ? { ok: true, token } : { ok: false, error: "invalid_tab_id" });
+      return false;
+    }
+    if (msg.phase === "end") {
+      sendResponse({ ok: endSyntheticEsc(tabId, msg.token) });
+      return false;
+    }
+    sendResponse({ ok: false, error: "invalid_phase" });
+    return false;
   }
   if (msg?.type === PANIC_STOP_MSG) {
     if (_sender?.id !== chrome.runtime.id) return false;

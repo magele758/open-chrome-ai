@@ -5,13 +5,33 @@ import { escapeAttr } from "./text-providers-ui.js";
 import { isAsrReady, isModelReady, isSkillsEnabled, isTtsReady, resolveModel } from "../lib/storage.js";
 import { enabledModelOptions } from "../lib/text-providers.js";
 
+let flashMetaTimer = null;
+
+function clearFlashMetaTimer() {
+  if (flashMetaTimer != null) {
+    clearTimeout(flashMetaTimer);
+    flashMetaTimer = null;
+  }
+}
+
 function modelLineMetaEl() {
   return $("model-line-meta") || $("model-line");
 }
 
 function setModelLineMeta(text) {
+  clearFlashMetaTimer();
   const el = modelLineMetaEl();
   if (el) el.textContent = text || "";
+}
+
+function flashModelLineMeta(text, durationMs = 3000) {
+  setModelLineMeta(text);
+  const ms = Number.isFinite(durationMs) && durationMs > 0 ? durationMs : 3000;
+  flashMetaTimer = setTimeout(() => {
+    flashMetaTimer = null;
+    renderModelLine();
+  }, ms);
+  if (typeof flashMetaTimer?.unref === "function") flashMetaTimer.unref();
 }
 
 function modelExtras() {
@@ -138,6 +158,7 @@ function fitInput() {
 export {
   modelLineMetaEl,
   setModelLineMeta,
+  flashModelLineMeta,
   modelExtras,
   modelSummary,
   skillsOn,

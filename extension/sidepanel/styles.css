@@ -1622,7 +1622,7 @@ textarea:focus-visible {
   flex: none;
 }
 .send:disabled { opacity: 0.4; cursor: default; }
-.stop {
+button.stop {
   width: 29px;
   height: 29px;
   border: 1px solid var(--danger-line);
@@ -1637,15 +1637,15 @@ textarea:focus-visible {
   flex: none;
   padding: 0;
 }
-.stop:hover:not(:disabled) {
+button.stop:hover:not(:disabled) {
   background: color-mix(in srgb, var(--danger) 12%, var(--surface));
   border-color: var(--danger);
 }
-.stop:focus-visible {
+button.stop:focus-visible {
   outline: 2px solid var(--danger);
   outline-offset: 2px;
 }
-.stop:disabled { opacity: 0.4; cursor: default; }
+button.stop:disabled { opacity: 0.4; cursor: default; }
 .mic-btn {
   flex: none;
   position: relative;

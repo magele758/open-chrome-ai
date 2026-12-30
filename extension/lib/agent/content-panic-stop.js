@@ -11,7 +11,25 @@
 export const PANIC_STOP_MSG = "pl.panicStop";
 export const PANIC_STOP_BROADCAST_MSG = "pl.panicStop.broadcast";
 export const PANIC_STOP_COMMAND = "panic-stop-all";
+export const SYNTHETIC_ESC_MSG = "pl.panicStop.syntheticEsc";
 export const SYNTHETIC_ESC_SETTLE_MS = 120;
+const SYNTHETIC_ESC_IPC_TIMEOUT_MS = 200;
+
+/**
+ * 判断 CDP 键盘事件是否为 Escape 键。
+ *
+ * @param {unknown} event
+ * @returns {boolean}
+ */
+export function isEscapeKeyEvent(event) {
+  if (!event || typeof event !== "object") return false;
+  return (
+    event.key === "Escape"
+    || event.code === "Escape"
+    || Number(event.windowsVirtualKeyCode) === 27
+    || Number(event.nativeVirtualKeyCode) === 27
+  );
+}
 
 const syntheticEscByTab = new Map();
 let nextToken = 1;
@@ -81,6 +99,57 @@ export function isSyntheticEscActive(tabId, now = Date.now()) {
   if (ts < entry.settleUntil) return true;
   syntheticEscByTab.delete(tabId);
   return false;
+}
+
+/**
+ * 跨 MV3 上下文包裹一次由 Agent 经 CDP 派发的合成 Escape 键，
+ * 在本地和 Service Worker 中同步登记 begin/end 抑制窗口，避免内容页 Esc 急停误触发自中断。
+ *
+ * @template T
+ * @param {number} tabId
+ * @param {() => Promise<T> | T} fn
+ * @param {{ runtimeSendMessage?: ((msg: object) => Promise<any>) | null, timeoutMs?: number }} [options]
+ * @returns {Promise<T>}
+ */
+export async function withSyntheticEsc(tabId, fn, { runtimeSendMessage, timeoutMs = SYNTHETIC_ESC_IPC_TIMEOUT_MS } = {}) {
+  const localToken = beginSyntheticEsc(tabId);
+  const sendMessage =
+    typeof runtimeSendMessage === "function"
+      ? runtimeSendMessage
+      : (typeof globalThis.chrome?.runtime?.sendMessage === "function"
+        ? (msg) => globalThis.chrome.runtime.sendMessage(msg)
+        : null);
+  let swToken = null;
+  if (sendMessage && isValidTabId(tabId)) {
+    let timer = null;
+    try {
+      const reply = await Promise.race([
+        Promise.resolve(sendMessage({ type: SYNTHETIC_ESC_MSG, phase: "begin", tabId })).catch(() => null),
+        new Promise((resolve) => {
+          timer = setTimeout(() => resolve(null), Math.max(20, Number(timeoutMs) || SYNTHETIC_ESC_IPC_TIMEOUT_MS));
+        }),
+      ]);
+      if (reply && reply.ok === true && reply.token != null) {
+        swToken = reply.token;
+      }
+    } catch {
+      /* ignore IPC errors when SW is absent */
+    } finally {
+      if (timer != null) clearTimeout(timer);
+    }
+  }
+  try {
+    return await fn();
+  } finally {
+    endSyntheticEsc(tabId, localToken);
+    if (sendMessage && swToken != null) {
+      try {
+        Promise.resolve(sendMessage({ type: SYNTHETIC_ESC_MSG, phase: "end", tabId, token: swToken })).catch(() => {});
+      } catch {
+        /* ignore cleanup IPC failure */
+      }
+    }
+  }
 }
 
 /**
