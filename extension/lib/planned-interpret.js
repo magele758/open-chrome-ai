@@ -1530,6 +1530,15 @@ export async function runPlannedInterpret(opts) {
           }
         } else if (inFlight) {
           const resolved = resolveLineSpeakerFromSpans(line, plan.spans);
+          if (inFlight.speaker === undefined) {
+            if (resolved) {
+              line.speaker = resolved.speaker;
+              line.overlap = resolved.overlap;
+            }
+            if (prefetched?.line === line) prefetched = null;
+            kept.push(line);
+            continue;
+          }
           const nextSpeaker = resolved?.speaker || line.speaker;
           const refSpeakerMismatch = Boolean(
             inFlight.refMeta && nextSpeaker && !isLocalSpeaker(nextSpeaker) && (() => {
@@ -2078,6 +2087,7 @@ export async function runPlannedInterpret(opts) {
       return line.speaker === speakerId ? (references.get(speakerId)?.blob || null) : null;
     };
     const prepareAudioInputs = async line => {
+      const startRevision = analysisRevision;
       if (plan.spans.length) {
         const resolved = resolveLineSpeakerFromSpans(line, plan.spans);
         if (resolved) { line.speaker = resolved.speaker; line.overlap = resolved.overlap; }
@@ -2087,11 +2097,11 @@ export async function runPlannedInterpret(opts) {
       const stableAudioKey = await dubKey(stableAudioIdentity({ source: plan.sourceKey, line,
         tts: ttsAudioIdentity(settings.tts), configuredKey, background: plan.background }));
       const prepared = await readPreparedAudio(stableAudioKey);
-      if (prepared) return { prepared, speakerUsed, overlapUsed };
+      if (prepared) return { prepared, speakerUsed, overlapUsed, analysisRevision: startRevision };
 
       archivedLines ??= loadArchivedLines().catch(() => new Map());
       const archived = (await archivedLines).get(String(line.id));
-      if (archived?.blob && !archived.fallbackVoice && archived.zh === line.zh && archived.speaker === line.speaker) return { archived, speakerUsed, overlapUsed };
+      if (archived?.blob && !archived.fallbackVoice && archived.zh === line.zh && archived.speaker === line.speaker) return { archived, speakerUsed, overlapUsed, analysisRevision: startRevision };
 
       let refKey = configuredKey;
       const unknownVoice = isUnassignedSpeaker(line.speaker);
@@ -2137,7 +2147,7 @@ export async function runPlannedInterpret(opts) {
       const emotionKey = emotionBlob ? await dubBlobKey(emotionBlob) : 'none';
       const key = await dubKey({ source: plan.sourceKey, line, tts: ttsAudioIdentity(settings.tts), reference: refKey, emotion: emotionKey,
         background: Boolean(plan.background), version: INTERPRET_VERSION });
-      return { prepared: await readPreparedAudio(key), stableAudioKey, referenceBlob, refKey, key, emotionBlob, emotionKey, usedFallbackVoice, usedSharedVoice, refMeta, speakerUsed, overlapUsed };
+      return { prepared: await readPreparedAudio(key), stableAudioKey, referenceBlob, refKey, key, emotionBlob, emotionKey, usedFallbackVoice, usedSharedVoice, refMeta, speakerUsed, overlapUsed, analysisRevision: startRevision };
     };
     const prefetchInputs = line => {
       if (!line || !ttsOn || line.translationStatus === 'failed') return;
@@ -2145,6 +2155,7 @@ export async function runPlannedInterpret(opts) {
         line,
         speaker: line.speaker,
         overlap: Boolean(line.overlap),
+        analysisRevision,
         refEvictionEpoch,
         result: prepareAudioInputs(line).then(value => ({ value }), error => ({ error })),
       };
@@ -2156,6 +2167,16 @@ export async function runPlannedInterpret(opts) {
       if (isSuperseded()) return null;
       const productionStart = Date.now();
       let inputs = prefetchedInput;
+      if (inputs && inputs.analysisRevision !== analysisRevision) {
+        const resolvedNow = plan.spans.length ? resolveLineSpeakerFromSpans(line, plan.spans) : null;
+        if (resolvedNow && (resolvedNow.speaker !== inputs.speakerUsed || Boolean(resolvedNow.overlap) !== inputs.overlapUsed)) {
+          line.speaker = resolvedNow.speaker;
+          line.overlap = resolvedNow.overlap;
+          inputs = null;
+        } else if (line.speaker !== inputs.speakerUsed || Boolean(line.overlap) !== inputs.overlapUsed) {
+          inputs = null;
+        }
+      }
       for (let pass = 0; pass < 3; pass++) {
         if (isSuperseded()) return null;
         if (!inputs) {

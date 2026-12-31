@@ -922,29 +922,31 @@ async function generate(name, {
 }
 
 // Audit P0-B probe: an in-flight single-speaker line reassigned from known speaker A to B
-// while A's cached reference stays clean must be aborted and re-synthesized with B's timbre.
+// while A's cached reference (strictly 0..4 separated by 4..5 silence) stays clean under rev2.
 {
   const name = 'audit-p0-b-known-speaker-reassigned-inflight';
   const rev1 = {
-    duration: 12, stage: 'partial',
+    duration: 13, stage: 'partial',
     spans: [
       { start: 0, end: 4, kind: 'speech', speaker: 'A' },
-      { start: 4, end: 8, kind: 'speech', speaker: 'A' },
-      { start: 8, end: 12, kind: 'unknown', speaker: null },
+      { start: 4, end: 5, kind: 'silence', speaker: null },
+      { start: 5, end: 9, kind: 'speech', speaker: 'A' },
+      { start: 9, end: 13, kind: 'unknown', speaker: null },
     ],
   };
   const rev2 = {
-    duration: 12, stage: 'complete', complete: true,
+    duration: 13, stage: 'complete', complete: true,
     spans: [
       { start: 0, end: 4, kind: 'speech', speaker: 'A' },
-      { start: 4, end: 8, kind: 'speech', speaker: 'B' },
-      { start: 8, end: 12, kind: 'speech', speaker: 'A' },
+      { start: 4, end: 5, kind: 'silence', speaker: null },
+      { start: 5, end: 9, kind: 'speech', speaker: 'B' },
+      { start: 9, end: 13, kind: 'speech', speaker: 'A' },
     ],
   };
   const caps = [
     { id: 'r0', start: 0, end: 4, src: 'Hello.' },
-    { id: 'r1', start: 4, end: 8, src: 'welcome' },
-    { id: 'r2', start: 8, end: 12, src: 'back.' },
+    { id: 'r1', start: 5, end: 9, src: 'welcome' },
+    { id: 'r2', start: 9, end: 13, src: 'back.' },
   ];
   const finish = gate();
   const midTts = gate();
@@ -956,11 +958,11 @@ async function generate(name, {
     tabId: 1, sourceUrl: url(name), audioOnly: true, generateFull: true, ttsConcurrency: 1,
     signal: AbortSignal.timeout(5000), settings: { ...settings, asr: {} },
     video: async () => ({ ok: true }),
-    openSource: async () => source(caps, 12, {
+    openSource: async () => source(caps, 13, {
       analyze: ({ onUpdate }) => { update = onUpdate; onUpdate(rev1); return finish.promise; },
       slice: async (start, seconds) => ({
         start, seconds, end: start + seconds,
-        blob: new Blob([start < 4 ? `A@${start}` : start < 8 ? `B@${start}` : `A@${start}`]),
+        blob: new Blob([start < 4 ? `A@${start}` : start < 9 ? `B@${start}` : `A@${start}`]),
       }),
     }),
     getTtsRef: async () => null,
@@ -990,7 +992,7 @@ async function generate(name, {
   });
   midTts.release();
   assert.equal(result.complete, true);
-  assert.equal(requests.filter(([text]) => text === '欢迎').at(-1)?.[1], 'B@4', 'known-speaker reassignment A->B mid-TTS must re-synthesize with B@4');
+  assert.equal(requests.filter(([text]) => text === '欢迎').at(-1)?.[1], 'B@5', 'known-speaker reassignment A->B mid-TTS (with A ref clean at 0..4) must re-synthesize with B@5');
   assert.equal(published.filter(([zh]) => zh === '欢迎').length, 1);
   const saved = await archive(name);
   const savedWelcome = saved?.lines?.find(l => l.zh === '欢迎');
@@ -998,4 +1000,83 @@ async function generate(name, {
   assert.equal(saved?.hasFallbackVoice, false);
 }
 
-console.log('PASS multispeaker interpretation: staged diarization, live/in-TTS/cached re-split, voice recovery, entrypoint & baseline upgrade handling, reference revalidation, P0-1/2/3 & audit P0-A/B probes');
+// Audit P0-C probe: ttsConcurrency=1 prefetch awaiting previous.result when rev2 reassigns 5..9 A->B
+// while A's reference at 0..4 stays clean must invalidate the stale prefetch and synthesize B@5.
+{
+  const name = 'audit-p0-c-prefetch-await-reassignment';
+  const rev1 = {
+    duration: 13, stage: 'partial',
+    spans: [
+      { start: 0, end: 4, kind: 'speech', speaker: 'A' },
+      { start: 4, end: 5, kind: 'silence', speaker: null },
+      { start: 5, end: 9, kind: 'speech', speaker: 'A' },
+      { start: 9, end: 13, kind: 'unknown', speaker: null },
+    ],
+  };
+  const rev2 = {
+    duration: 13, stage: 'complete', complete: true,
+    spans: [
+      { start: 0, end: 4, kind: 'speech', speaker: 'A' },
+      { start: 4, end: 5, kind: 'silence', speaker: null },
+      { start: 5, end: 9, kind: 'speech', speaker: 'B' },
+      { start: 9, end: 13, kind: 'speech', speaker: 'A' },
+    ],
+  };
+  const caps = [
+    { id: 'pf0', start: 0, end: 4, src: 'Hello.' },
+    { id: 'pf1', start: 5, end: 9, src: 'welcome' },
+    { id: 'pf2', start: 9, end: 13, src: 'back.' },
+  ];
+  const finish = gate();
+  const holdPrefetch = gate();
+  let update;
+  let heldPrefetchOnce = false;
+  const requests = [];
+  const result = await runPlannedInterpret({
+    tabId: 1, sourceUrl: url(name), audioOnly: true, generateFull: true, ttsConcurrency: 1,
+    signal: AbortSignal.timeout(5000), settings: { ...settings, asr: {} },
+    video: async () => ({ ok: true }),
+    openSource: async () => source(caps, 13, {
+      analyze: ({ onUpdate }) => { update = onUpdate; onUpdate(rev1); return finish.promise; },
+      slice: async (start, seconds) => {
+        if (!heldPrefetchOnce && start >= 5 && start < 9) {
+          heldPrefetchOnce = true;
+          await holdPrefetch.promise;
+        }
+        return {
+          start, seconds, end: start + seconds,
+          blob: new Blob([start < 4 ? `A@${start}` : start < 9 ? `B@${start}` : `A@${start}`]),
+        };
+      },
+    }),
+    getTtsRef: async () => null,
+    voiceRef: async b => b,
+    chat: async (_, { messages }) => {
+      const { current } = JSON.parse(messages[1].content);
+      if (!current) return '';
+      return JSON.stringify({ lines: current.map(c => ({ ids: [c.id], zh: translations.get(c.src) || c.src })) });
+    },
+    synthesizeTts: async (_, text, { referenceBlob }) => {
+      const ref = await referenceBlob?.text();
+      requests.push([text, ref]);
+      if (text === '你好') {
+        // Let line 0 finish TTS so main loop enters await previous.result on line 1 (5..9),
+        // then inject rev2 (A->B) right before releasing the held prefetch slice!
+        setTimeout(() => {
+          update(rev2);
+          finish.release(rev2);
+          holdPrefetch.release();
+        }, 25);
+      }
+      return { blob: wav };
+    },
+  });
+  holdPrefetch.release();
+  assert.equal(result.complete, true);
+  assert.deepEqual(requests.find(([text]) => text === '欢迎'), ['欢迎', 'B@5'], 'stale prefetch resolved after rev2 A->B reassignment must not synthesize with A@0');
+  const saved = await archive(name);
+  assert.equal(saved?.lines?.find(l => l.zh === '欢迎')?.speaker, 'B');
+  assert.equal(saved?.hasFallbackVoice, false);
+}
+
+console.log('PASS multispeaker interpretation: staged diarization, live/in-TTS/cached re-split, voice recovery, entrypoint & baseline upgrade handling, reference revalidation, P0-1/2/3 & audit P0-A/B/C probes');
