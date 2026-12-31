@@ -1,7 +1,12 @@
 // Shared, deterministic policy for planning, production and the offline harness.
 export const INTERPRET_VERSION = 'planned-v4';
 // Saved full-audio archives from older voice/segmentation logic are regenerated, not replayed.
-export const dubArchiveVersion = asr => `${INTERPRET_VERSION}:speaker-timbre-v2:line-emotion:${asr?.interpretLanguage || 'auto'}`;
+export const dubArchiveVersion = asr => `${INTERPRET_VERSION}:speaker-timbre-v3:line-emotion:${asr?.interpretLanguage || 'auto'}`;
+export function archiveHasFallbackVoice(archive) {
+  if (!archive) return false;
+  if (archive.hasFallbackVoice === true) return true;
+  return Array.isArray(archive.lines) && archive.lines.some(line => Boolean(line?.fallbackVoice));
+}
 export function speechUnits(text) {
   const value = String(text || '');
   return (value.match(/\p{Script=Han}/gu) || []).length
@@ -28,7 +33,7 @@ export function bufferingTarget({ refill, configured = 30, latencySeconds = 0, p
 }
 
 export function stableAudioIdentity({ source, line, tts, configuredKey, background }) {
-  return { source, line, tts: ttsAudioIdentity(tts), configuredKey, background: Boolean(background), version: `${INTERPRET_VERSION}:audio:shared-voice:line-emotion` };
+  return { source, line, tts: ttsAudioIdentity(tts), configuredKey, background: Boolean(background), version: `${INTERPRET_VERSION}:audio:speaker-timbre-v3:line-emotion` };
 }
 
 export function ttsAudioIdentity(tts = {}) {

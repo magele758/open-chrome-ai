@@ -7,14 +7,14 @@ import { StreamingAudioPlayer } from './streaming-audio-player.js';
 import { synthesizeTts, getTtsRef, resolveTtsConcurrency } from './tts.js';
 import { linesToCaptions, stripTimeline, voiceRefFromBlob } from './interpret.js';
 import { withInterpretDeadline, unfinishedSpeech } from './interpret-semantic.js';
-import { validateAnalysis, recognitionWindows, translationBatches, validateDubTranslation, fitDub, continuousReadySeconds, voiceCandidates, parseTolerantJson, subtitleSpeaker, subtitleWindowEnd, subtitleSentenceWindowEnd, subtitleLeadGap, knownQuietUntil, reconcileAnalysisDuration } from './dub-timeline.js';
+import { validateAnalysis, recognitionWindows, translationBatches, validateDubTranslation, fitDub, continuousReadySeconds, voiceCandidates, parseTolerantJson, subtitleSpeaker, subtitleWindowEnd, subtitleSentenceWindowEnd, subtitleLeadGap, knownQuietUntil, reconcileAnalysisDuration, diarizedHorizon, lineSpansMultipleSpeakers } from './dub-timeline.js';
 import { buildTranslationInput, createInterpretContext } from './interpret-context.js';
 import { groupSentences, restoreSentenceBreaks, budgetChars, endsSentence, hanCount, sentenceUnitsFromRestore, resolveSentenceEdit } from './dub-sentences.js';
 import { dubKey, dubBlobKey, readDubCache, writeDubCache, pruneDubCache, createVideoDubCache, clearVideoDubAudioCache } from './dub-cache.js';
 import { composeCompactDubTrack, extractArchiveLineBlobs, loadFullMediaArchive, saveFullMediaArchive } from './audio-composer.js';
 import { videoIdentity } from './library.js';
 import { interpretSourceUrls } from './media-url.js';
-import { prepareSpeakerReference } from './interpret-reference.js';
+import { isSpeakerReferenceClean, prepareSpeakerReference } from './interpret-reference.js';
 import { stripSubtitleDirections } from './subtitle-text.js';
 import { retryInterpretRequest, hedgeInterpretRequest, isTransientInterpretError } from './interpret-retry.js';
 import { debugLog } from './debug-log.js';
@@ -36,6 +36,16 @@ const MAX_WINDOW_RETRIES = 3;
 const MIN_ASR_WINDOW_SECONDS = 0.35;
 const MIN_ASR_WARN_SECONDS = 2.5;
 const isRequestFailure = line => line?.translationStatus === 'failed' && line.failureReason === REQUEST_FAILED;
+const isUnassignedSpeaker = speaker => !speaker || String(speaker).startsWith('unassigned:');
+const isLocalSpeaker = speaker => !speaker || /^(unassigned|asr):/.test(String(speaker));
+function attachCueCaptionSources(validated, current) {
+  const byId = new Map(current.map(c => [String(c.id), c]));
+  return validated.map(line => {
+    if (Array.isArray(line.captionSources) && line.captionSources.length) return line;
+    const sources = (line.sourceIds || []).map(id => byId.get(String(id))).filter(Boolean).map(c => ({ ...c }));
+    return sources.length ? { ...line, captionSources: sources } : line;
+  });
+}
 
 function logEmptyAsrSpan(start, end, { skipped = false } = {}) {
   const duration = end - start;
@@ -557,7 +567,7 @@ export async function prepareDubPlan({ source, settings, signal, status = () => 
     const carried = cues.filter(cue => prefixIds.has(cue.id));
     const next = fresh[0];
     const tail = carried.at(-1);
-    if (next && tail && !tail.overlap && !next.overlap && next.start - tail.end <= SENTENCE_MERGE_OPTIONS.maxGap + 1e-6) {
+    if (next && tail && !tail.overlap && !next.overlap && next.start - tail.end <= SENTENCE_MERGE_OPTIONS.maxGap + 1e-6 && isLocalSpeaker(tail.speaker)) {
       const previous = tail.speaker;
       for (const cue of carried) if (cue.speaker === previous) cue.speaker = next.speaker;
     }
@@ -575,7 +585,7 @@ export async function prepareDubPlan({ source, settings, signal, status = () => 
   if (cached) {
     for (const line of cached.lines) translationContext?.commit(line.src, line.zh, line.terms || []);
     await onLines(cached.lines);
-    return { ...cached, incompleteRecognition, spans, sourceKey, background: analysis.background };
+    return { ...cached, incompleteRecognition, spans, sourceKey, background: analysis.background, diarized: !windowed && diarizedHorizon(spans) > 0 };
   }
   if (!cues.length) return { lines: [], cues, context: '', deferredCues: [], incompleteRecognition, spans, sourceKey, background: analysis.background };
   let requestDeadline, requests = 0;
@@ -630,7 +640,7 @@ export async function prepareDubPlan({ source, settings, signal, status = () => 
     });
     const result = { lines: sentence.lines, cues, context: sentence.context, deferredCues: sentence.deferredCues, incompleteTranslation: sentence.lines.some(l => l.translationStatus === 'failed') };
     if (!result.incompleteTranslation) await cacheSet(translationKey, result);
-    return { ...result, incompleteRecognition, spans, sourceKey, background: analysis.background };
+    return { ...result, incompleteRecognition, spans, sourceKey, background: analysis.background, diarized: !windowed && diarizedHorizon(spans) > 0 };
   }
   const batches = translationBatches(cues);
   status('正在阅读全文并统一人物、术语与指代…');
@@ -676,13 +686,13 @@ export async function prepareDubPlan({ source, settings, signal, status = () => 
             const parsed = parseJson(response);
             if (Array.isArray(parsed?.lines)) parsed.lines = parsed.lines.map(l => ({ ...l, zh: typeof l.zh === 'string' ? stripSubtitleDirections(l.zh) : l.zh }));
             let result;
-            try { result = validateDubTranslation(parsed, current); } catch (error) {
+            try { result = attachCueCaptionSources(validateDubTranslation(parsed, current), current); } catch (error) {
               // Models often stop early on long batches. Keep the verified leading
               // lines and translate only the remainder instead of one cue at a time.
               const head = validatedPrefix(parsed, current);
               if (!head) throw error;
               const tail = await translateGroup(current.slice(head.count), [...(before || []), ...current.slice(0, head.count)].slice(-2), after);
-              return [...head.lines, ...tail];
+              return [...attachCueCaptionSources(head.lines, current.slice(0, head.count)), ...tail];
             }
             await cacheSet(groupKey, result);
             return result;
@@ -714,7 +724,7 @@ export async function prepareDubPlan({ source, settings, signal, status = () => 
   }
   const result = { lines, cues, context, incompleteTranslation: lines.some(l => l.translationStatus === 'failed') };
   if (!result.incompleteTranslation) await cacheSet(translationKey, result);
-  return { ...result, incompleteRecognition, spans, sourceKey, background: analysis.background };
+  return { ...result, incompleteRecognition, spans, sourceKey, background: analysis.background, diarized: !windowed && diarizedHorizon(spans) > 0 };
 }
 
 const PRUNE_DUB_CACHE_INTERVAL_MS = 15 * 60 * 1000;
@@ -873,11 +883,13 @@ export async function runPlannedInterpret(opts) {
   const audioOnly = opts.audioOnly === true;
   let source, held = false, muted = false, active = null, activeUrl = null;
   let background = null, backgroundUrl = null, backgroundStart = 0;
-  let production = Promise.resolve(), planning = Promise.resolve(), productionError, watching = false;
+  let production = Promise.resolve(), planning = Promise.resolve(), resplitJob = Promise.resolve(), productionError, watching = false;
   const completed = new Set(), ready = new Map();
   let revision, currentIndex = 0, shown = null;
   let playbackFrom, failed = false;
   let playhead = Number(opts.startAt) || 0;
+  let currentPlaybackRate = 1;
+  let productionFailure = null;
   const streamPlayer = isStreamMode ? (opts.streamPlayer || new StreamingAudioPlayer({
     gapMs: Number(settings?.tts?.gapMs) || 0,
     playbackRate: Number(settings?.tts?.playbackRate) || 1.0,
@@ -965,13 +977,17 @@ export async function runPlannedInterpret(opts) {
         const compactAudio = await composeCompactDubTrack(dubbedSegments, { sampleRate: 24000, gapMs: 250 });
         opts.signal?.throwIfAborted();
         if (superseded() || !fullyPrepared || snapshot.some((line, i) => line !== plan.lines[i]) || snapshot.length !== plan.lines.length) return;
+        const archiveLines = snapshot.map(line => {
+          const { fallbackVoice: _staleFallback, ...cleanLine } = line;
+          return ready.get(line.id)?.fallbackVoice ? { ...cleanLine, fallbackVoice: true } : cleanLine;
+        });
         const archive = await saveFullMediaArchive({
           videoId,
           title: opts.title || '视频同传',
           url: opts.sourceUrl,
           duration: source?.duration || 0,
           compactDuration: compactAudio.duration,
-          lines: snapshot,
+          lines: archiveLines,
           cues: linesToCaptions(snapshot).cues,
           compactCues: compactAudio.cues,
           compactAudioBlob: compactAudio.blob,
@@ -1116,7 +1132,7 @@ export async function runPlannedInterpret(opts) {
       let lastProgressSaveAt = 0;
       let progressDirty = false;
       saveProgress = ({ force = false } = {}) => {
-        if (plan.incompleteRecognition || plan.incompleteTranslation) return;
+        if (plan.incompleteRecognition || plan.incompleteTranslation || hasPendingResplit() || resplitAborted) return;
         if (!force) progressDirty = true;
         if (force && !progressDirty) return;
         const now = Date.now();
@@ -1127,24 +1143,133 @@ export async function runPlannedInterpret(opts) {
       };
     }
     let analysisRevision = 0;
+    let currentDiarizedHorizon = diarizedHorizon(plan.spans);
+    let analysisSettled = false;
+    let analysisDiarized = false;
+    let diarizationFailed = false;
+    let diarizationTimedOutRev = -1;
+    let activeDiarizationWait = null;
+    const analysisWaiters = new Set();
+    const notifyAnalysis = () => {
+      for (const wake of [...analysisWaiters]) wake();
+    };
+    const createCancelableWait = (waiterSet, ms) => {
+      let settled = false;
+      let timer;
+      let resolvePromise;
+      let rejectPromise;
+      const cleanup = () => {
+        clearTimeout(timer);
+        waiterSet.delete(finish);
+        signal.removeEventListener('abort', fail);
+      };
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolvePromise();
+      };
+      const fail = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        const reason = signal.reason;
+        rejectPromise(reason instanceof Error ? reason : new DOMException('The operation was aborted.', 'AbortError'));
+      };
+      const promise = new Promise((resolve, reject) => {
+        resolvePromise = resolve;
+        rejectPromise = reject;
+        if (signal.aborted) { fail(); return; }
+        timer = setTimeout(finish, ms);
+        waiterSet.add(finish);
+        signal.addEventListener('abort', fail);
+      });
+      const cancel = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolvePromise();
+      };
+      return { promise, cancel };
+    };
+    const waitAnalysisOrSleep = ms => createCancelableWait(analysisWaiters, ms).promise;
+    const isDiarizationDone = () => analysisSettled || analysisDiarized;
+    const isTimeCoveredByDiarization = time =>
+      isDiarizationDone() || (currentDiarizedHorizon > 0 && time <= currentDiarizedHorizon + 0.05);
+    const isLineCoveredByDiarization = line => isTimeCoveredByDiarization(line.end);
+    const waitForDiarizationAt = async targetTime => {
+      if (productionFailure || isTimeCoveredByDiarization(targetTime)) return false;
+      if (diarizationTimedOutRev === analysisRevision) return false;
+      const startRev = analysisRevision;
+      const parsedWait = opts.diarizationWaitMs != null ? Number(opts.diarizationWaitMs) : NaN;
+      const configuredWait = Number.isFinite(parsedWait)
+        ? Math.max(0, parsedWait)
+        : ((currentDiarizedHorizon > 0 || startRev > 0) ? 60000 : 20000);
+      if (configuredWait <= 0) {
+        diarizationTimedOutRev = startRev;
+        return false;
+      }
+      const now = Date.now();
+      if (!activeDiarizationWait || activeDiarizationWait.revision !== startRev) {
+        activeDiarizationWait = { revision: startRev, deadline: now + configuredWait };
+      }
+      const deadline = activeDiarizationWait.deadline;
+      let waited = false;
+      while (!signal.aborted) {
+        if (productionFailure || isTimeCoveredByDiarization(targetTime) || analysisRevision !== startRev) return waited;
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) {
+          if (analysisRevision === startRev && !isDiarizationDone()) diarizationTimedOutRev = startRev;
+          return waited;
+        }
+        waited = true;
+        await waitAnalysisOrSleep(Math.min(remaining, 1000));
+      }
+      signal.throwIfAborted();
+      return waited;
+    };
+    const resplitQueue = [];
+    const activeResplitItems = new Set();
+    const resplitRevisions = new WeakMap();
+    const resplitWaiters = new Set();
+    let resplitAborted = false;
+    const notifyResplit = () => {
+      for (const wake of [...resplitWaiters]) wake();
+    };
+    const hasPendingResplit = () => resplitQueue.length > 0 || activeResplitItems.size > 0;
+    const earliestResplitAfter = t => {
+      let earliest = Infinity;
+      for (const item of activeResplitItems) if (item.end > t && item.start < earliest) earliest = item.start;
+      for (const item of resplitQueue) if (item.end > t && item.start < earliest) earliest = item.start;
+      return earliest;
+    };
+    const waitResplitOrSleep = ms => createCancelableWait(resplitWaiters, ms).promise;
     let productionLatency = 0;
     const translationContext = createInterpretContext({ maxSentences: 12, maxChars: 3000 });
     for (const line of plan.lines.slice(-12)) translationContext.commit(line.src, line.zh);
     // Declared before analysis callbacks so a fast onUpdate cannot hit the temporal dead zone.
-    const failedSpeakers = new Set();
+    const references = new Map();
+    const speakerFailures = new Map();
+    const inFlightProduction = new Map();
+    let sharedVoice = null, sharedVoiceMeta = null, sharedVoiceSearched = false, sharedVoiceRounds = 0;
+    let refEvictionEpoch = 0;
     let prefetched = null;
     const ttsConcurrency = opts.ttsConcurrency != null
       ? Math.min(4, Math.max(1, Math.round(Number(opts.ttsConcurrency) || 1)))
       : resolveTtsConcurrency(settings.tts);
-    let resolveFirstAnalysis;
-    const firstAnalysisReady = new Promise(resolve => { resolveFirstAnalysis = resolve; });
     const resolveLineSpeakerFromSpans = (line, spans) => {
       if (!spans?.length || !line) return null;
-      if (!(!line.speaker || /^(unassigned|asr):/.test(line.speaker))) return null;
       const attr = subtitleSpeaker(line, spans, 0);
       const speaker = attr.speaker && !attr.speaker.startsWith('unassigned:') ? attr.speaker : (attr.dominantSpeaker || null);
       if (!speaker) return null;
       return { speaker, overlap: Boolean(attr.overlap || attr.crossSpeaker) };
+    };
+    const canResplitLine = (line, spans) => {
+      if (!line || !spans?.length || line.translationStatus === 'failed') return false;
+      if (resplitRevisions.get(line) === analysisRevision) return false;
+      if (!lineSpansMultipleSpeakers(line, spans)) return false;
+      if ((Array.isArray(line.captionSources) && line.captionSources.length >= 2) || isAsrReady(settings.asr)) return true;
+      return hasSubtitles && source.subtitles.filter(c => c.end > line.start + 0.05 && c.start < line.end - 0.05).length >= 2;
     };
     let refreshSpeakers = () => {};
     const applyAnalysis = analysis => {
@@ -1152,24 +1277,54 @@ export async function runPlannedInterpret(opts) {
       const nextSpans = reconcileAnalysisDuration(analysis, source.duration);
       plan.spans = nextSpans;
       plan.background = Boolean(analysis.background);
+      currentDiarizedHorizon = diarizedHorizon(nextSpans);
       analysisRevision++;
-      failedSpeakers.clear();
-      refreshSpeakers();
-      if (nextSpans.some(s => s.kind === 'speech' && s.speaker)) resolveFirstAnalysis();
+      if (analysis.complete === true || analysis.stage === 'diarized' || analysis.stage === 'complete' || currentDiarizedHorizon >= source.duration - 0.1) {
+        analysisDiarized = true;
+      }
+      const evictedSpeakers = new Set();
+      let sharedVoiceEvicted = false;
+      for (const [speakerId, entry] of [...references.entries()]) {
+        if (!isSpeakerReferenceClean(entry, nextSpans)) {
+          references.delete(speakerId);
+          evictedSpeakers.add(speakerId);
+        }
+      }
+      if (sharedVoice && (!sharedVoiceMeta || !isSpeakerReferenceClean(sharedVoiceMeta, nextSpans))) {
+        sharedVoice = null;
+        sharedVoiceMeta = null;
+        sharedVoiceEvicted = true;
+      }
+      if (evictedSpeakers.size > 0 || sharedVoiceEvicted) refEvictionEpoch++;
+      speakerFailures.clear();
+      if (!sharedVoice) {
+        sharedVoiceSearched = false;
+        sharedVoiceRounds = 0;
+      }
+      refreshSpeakers({ evictedSpeakers, sharedVoiceEvicted });
+      notifyAnalysis();
       return true;
     };
-    const recoverSavedSpeakers = !opts.plan && savedPlan && !plan.spans?.length && plan.lines?.some(l => !l.speaker || /^(unassigned|asr):/.test(l.speaker));
+    const recoverSavedSpeakers = !opts.plan && Boolean(savedPlan) && !plan.diarized && Array.isArray(plan.lines) && (
+      savedPlan.diarized === false
+      || plan.lines.some(l => isLocalSpeaker(l.speaker) || l.end > currentDiarizedHorizon + 0.05)
+    );
+    const waitForOfflineDiarization = ttsOn && audioOnly && opts.generateFull && (progressive || recoverSavedSpeakers);
     if (progressive || recoverSavedSpeakers) {
       // Whole-file diarization improves pending lines and later windows; it does not gate live first audio.
-      void Promise.resolve(source.analyze({ onUpdate: analysis => { try { applyAnalysis(analysis); } catch (err) { if (!signal.aborted) console.warn('[planned-interpret] Partial analysis ignored:', err.message); } } })).then(analysis => { applyAnalysis(analysis); }).catch(error => { if (!signal.aborted) { console.warn('[planned-interpret] Background voice analysis unavailable, fallback to progressive translation:', error.message); debugLog('interpret.diarization_failed', { level: 'warn', component: 'diarization', errorCode: 'DIARIZATION_FAILED', message: String(error?.message || '').slice(0, 300) }); } }).finally(() => { resolveFirstAnalysis(); });
-    } else resolveFirstAnalysis();
+      void Promise.resolve(source.analyze({ onUpdate: analysis => { try { applyAnalysis(analysis); } catch (err) { if (!signal.aborted) console.warn('[planned-interpret] Partial analysis ignored:', err.message); } } })).then(analysis => { applyAnalysis(analysis); analysisDiarized = true; }).catch(error => { diarizationFailed = true; if (!signal.aborted) { console.warn('[planned-interpret] Background voice analysis unavailable, fallback to progressive translation:', error.message); debugLog('interpret.diarization_failed', { level: 'warn', component: 'diarization', errorCode: 'DIARIZATION_FAILED', message: String(error?.message || '').slice(0, 300) }); } }).finally(() => { analysisSettled = true; notifyAnalysis(); });
+    } else {
+      analysisSettled = true;
+      analysisDiarized = Boolean(plan.diarized || currentDiarizedHorizon > 0);
+      notifyAnalysis();
+    }
     signal.throwIfAborted();
-    const references = new Map();
     const configuredRef = await (opts.getTtsRef || getTtsRef)();
     const configuredBlob = configuredRef?.buffer ? new Blob([configuredRef.buffer], { type: configuredRef.type || 'audio/wav' }) : undefined;
     const refKeys = new Map();
     configuredKey = configuredBlob ? await dubBlobKey(configuredBlob) : 'none';
     const lines = plan.lines;
+    const publishedLineIds = new Set(lines.map(l => l.id));
     const editsKey = await dubKey({ sourceKey: plan.sourceKey, ids: progressive ? 'progressive' : lines.map(l => [l.id, l.src]), version: 'edits-1' });
     const edits = await cacheGet(editsKey) || {};
     for (const line of lines) {
@@ -1177,8 +1332,146 @@ export async function runPlannedInterpret(opts) {
       if (typeof edited === 'string') line.zh = edited;
     }
     const pending = new Set(lines.map(l => l.id));
-    refreshSpeakers = () => {
-      // Published audio stays immutable. Pending lines still pick up a later diarization.
+    let resplitRunning = false;
+    const restoreResplitFallback = (line, rev) => {
+      const resolved = resolveLineSpeakerFromSpans(line, plan.spans);
+      const restored = resolved
+        ? { ...line, speaker: resolved.speaker, overlap: resolved.overlap }
+        : { ...line };
+      resplitRevisions.set(restored, rev);
+      if (!lines.some(existing => existing.id === restored.id)) {
+        lines.push(restored);
+        pending.add(restored.id);
+        lines.sort((a, b) => a.start - b.start);
+        notifyAnalysis();
+      }
+    };
+    const resplitOne = async line => {
+      const rev = analysisRevision;
+      const currentSpans = plan.spans;
+      if (!lineSpansMultipleSpeakers(line, currentSpans)) {
+        restoreResplitFallback(line, rev);
+        return;
+      }
+      let rawCues = Array.isArray(line.captionSources) && line.captionSources.length ? line.captionSources : null;
+      if (!rawCues && hasSubtitles) {
+        const ownedIds = new Set(lines.flatMap(l => (l.sourceIds || [l.id]).map(String)));
+        const overlapping = source.subtitles.filter(c => c.end > line.start + 0.05 && c.start < line.end - 0.05 && !ownedIds.has(String(c.id)));
+        rawCues = overlapping.length ? overlapping : [{ id: line.id, start: line.start, end: line.end, src: line.src }];
+      }
+      const cueStart = c => { const n = Number(c?.start); return Number.isFinite(n) ? n : line.start; };
+      const cueEnd = c => { const n = Number(c?.end); return Number.isFinite(n) ? n : line.end; };
+      const rawStart = rawCues?.length ? Math.min(line.start, ...rawCues.map(cueStart)) : line.start;
+      const rawEnd = rawCues?.length ? Math.max(line.end, ...rawCues.map(cueEnd)) : line.end;
+      const winStart = Math.max(0, rawStart);
+      const winEnd = Math.min(source.duration, rawEnd);
+      if (!(winEnd > winStart)) { restoreResplitFallback(line, rev); return; }
+      const spans = sliceWindowSpans(currentSpans, winStart, winEnd);
+      const fingerprint = await dubKey({
+        source: plan.sourceKey, resplit: 1, rev, start: winStart, end: winEnd,
+        ids: rawCues?.map(c => c.id) || [line.id],
+      });
+      const partSubtitles = rawCues
+        ? rawCues.map(c => ({ ...c, speaker: undefined, overlap: false, start: Math.max(0, cueStart(c) - winStart), end: Math.min(winEnd - winStart, cueEnd(c) - winStart) }))
+        : null;
+      const mode = dubContextMode(settings);
+      const part = await prepareDubPlan({
+        source: {
+          duration: winEnd - winStart,
+          subtitles: partSubtitles,
+          analyze: async () => ({ duration: winEnd - winStart, fingerprint, spans }),
+          slice: (offset, seconds) => source.slice(winStart + offset, seconds),
+        },
+        settings,
+        signal,
+        status: () => {},
+        recoveryStatus: status,
+        cacheGet,
+        cacheSet,
+        transcribe: opts.transcribe,
+        chat: opts.chat,
+        incrementalContext: mode === 'cue'
+          ? lines.filter(l => l.end <= winStart).slice(-12).map(l => `${l.src} → ${l.zh}`).join('\n').slice(-6000)
+          : undefined,
+        sourceOffset: winStart,
+        hedgeMs: opts.hedgeMs,
+        onMetric: metric => emit({ type: 'metric', ...metric }),
+        priorLines: lines.filter(l => l.end <= winStart + 0.001).slice(-12),
+        deferUnfinished: false,
+        windowed: true,
+        skipBrief: true,
+      });
+      signal.throwIfAborted();
+      const incoming = part.lines || [];
+      if (!incoming.length || incoming.every(l => l.translationStatus === 'failed')) {
+        restoreResplitFallback(line, rev);
+        return;
+      }
+      for (const original of incoming) {
+        const nextLine = shiftPlannedLine(original, winStart, fingerprint);
+        resplitRevisions.set(nextLine, rev);
+        if (lines.some(existing => existing.id === nextLine.id)) continue;
+        publishedLineIds.add(nextLine.id);
+        const edited = resolveSentenceEdit(nextLine, edits, [...lines, nextLine]);
+        if (typeof edited === 'string') { nextLine.zh = edited; nextLine.zhParts = undefined; nextLine.translationStatus = 'translated'; }
+        if (analysisRevision !== rev && canResplitLine(nextLine, plan.spans)) {
+          resplitQueue.push(nextLine);
+          continue;
+        }
+        if (analysisRevision !== rev) {
+          const resolved = resolveLineSpeakerFromSpans(nextLine, plan.spans);
+          if (resolved) { nextLine.speaker = resolved.speaker; nextLine.overlap = resolved.overlap; }
+        }
+        lines.push(nextLine);
+        pending.add(nextLine.id);
+        if (nextLine.translationStatus === 'failed') {
+          plan.incompleteTranslation = true;
+          status(audioOnly || isStreamMode ? '本段翻译无法确认。' : '本段翻译无法确认，播放到该句时将暂停画面。');
+        }
+      }
+      lines.sort((a, b) => a.start - b.start);
+      notifyAnalysis();
+    };
+    const scheduleResplit = () => {
+      if (resplitRunning || signal.aborted || !resplitQueue.length) return;
+      resplitRunning = true;
+      resplitJob = (async () => {
+        try {
+          while (!signal.aborted && resplitQueue.length) {
+            resplitQueue.sort((a, b) => a.start - b.start || a.end - b.end);
+            const audioPlayhead = Number(opts.getAudioPlayhead?.()) || 0;
+            const currentPlayhead = Math.max(isStreamMode && streamPlayer ? streamPlayer.getCurrentSourceTime() : playhead, audioPlayhead);
+            const idx = resplitQueue.findIndex(item => item.end > currentPlayhead);
+            const item = resplitQueue.splice(idx >= 0 ? idx : 0, 1)[0];
+            if (!item) break;
+            activeResplitItems.add(item);
+            try {
+              await resplitOne(item);
+            } catch (error) {
+              if (signal.aborted || error?.name === 'AbortError') {
+                resplitAborted = true;
+                throw error;
+              }
+              restoreResplitFallback(item, analysisRevision);
+            } finally {
+              activeResplitItems.delete(item);
+              notifyResplit();
+              notifyAnalysis();
+            }
+          }
+        } catch (error) {
+          if (!signal.aborted && error?.name !== 'AbortError') productionError = error;
+        } finally {
+          resplitRunning = false;
+          notifyResplit();
+          notifyAnalysis();
+          if (!signal.aborted && resplitQueue.length) scheduleResplit();
+        }
+      })();
+    };
+    refreshSpeakers = ({ evictedSpeakers = new Set(), sharedVoiceEvicted = false } = {}) => {
+      // Published audio stays immutable. Pending lines and in-flight cross-speaker merges
+      // that have not yet published audio still pick up a later diarization.
       // Reopen only inferred subtitle gaps contradicted by new speech evidence.
       // Already committed line ranges and already watched source time stay intact.
       const revised = [];
@@ -1195,15 +1488,51 @@ export async function runPlannedInterpret(opts) {
         revised.push(...pieces);
       }
       coverage.splice(0, coverage.length, ...revised.sort((a, b) => a.start - b.start));
-      for (const line of lines) {
-        if (!pending.has(line.id) || ready.has(line.id)) continue;
-        const resolved = resolveLineSpeakerFromSpans(line, plan.spans);
-        if (!resolved) continue;
-        line.speaker = resolved.speaker;
-        line.overlap = resolved.overlap;
-        if (prefetched?.line === line) prefetched = null;
+      if (prefetched && (sharedVoiceEvicted
+          || evictedSpeakers.has(prefetched.line.speaker)
+          || evictedSpeakers.has(prefetched.speaker))) {
+        prefetched = null;
       }
-      emit({ type: 'metric', stage: 'analysis', revision: analysisRevision, invalidated: 0 });
+      let invalidated = 0;
+      const kept = [];
+      for (const line of lines) {
+        if (ready.has(line.id)) {
+          kept.push(line);
+          continue;
+        }
+        const isPending = pending.has(line.id);
+        const inFlight = !isPending ? inFlightProduction.get(line.id) : null;
+        if (!isPending && !inFlight) {
+          kept.push(line);
+          continue;
+        }
+        if (canResplitLine(line, plan.spans)) {
+          if (isPending) pending.delete(line.id);
+          if (inFlight) {
+            inFlight.superseded = true;
+            inFlight.controller.abort(new DOMException('Line superseded by diarization', 'AbortError'));
+          }
+          resplitQueue.push(line);
+          invalidated++;
+          if (prefetched?.line === line) prefetched = null;
+          continue;
+        }
+        if (isPending) {
+          const resolved = resolveLineSpeakerFromSpans(line, plan.spans);
+          if (resolved) {
+            const changed = line.speaker !== resolved.speaker || Boolean(line.overlap) !== resolved.overlap;
+            line.speaker = resolved.speaker;
+            line.overlap = resolved.overlap;
+            if (changed && prefetched?.line === line) prefetched = null;
+          }
+        }
+        kept.push(line);
+      }
+      if (invalidated > 0) {
+        lines.splice(0, lines.length, ...kept);
+        scheduleResplit();
+      }
+      emit({ type: 'metric', stage: 'analysis', revision: analysisRevision, invalidated });
     };
     if (plan.spans?.some(s => s.kind === 'speech' && s.speaker)) refreshSpeakers();
     // A window whose translation request stalled or died is retried from the
@@ -1216,9 +1545,20 @@ export async function runPlannedInterpret(opts) {
       for (const original of incoming) {
         if (gate && isRequestFailure(original) && windowRetries < MAX_WINDOW_RETRIES) { gate.blocked = true; break; }
         const line = shiftPlannedLine(original, start, fingerprint);
-        if (lines.some(existing => existing.id === line.id)) continue;
+        if (publishedLineIds.has(line.id) || lines.some(existing => existing.id === line.id)) continue;
+        publishedLineIds.add(line.id);
         const edited = resolveSentenceEdit(line, edits, [...lines, line]);
         if (typeof edited === 'string') { line.zh = edited; line.zhParts = undefined; line.translationStatus = 'translated'; }
+        if (plan.spans.length) {
+          if (canResplitLine(line, plan.spans)) {
+            resplitQueue.push(line);
+            scheduleResplit();
+            if (line.end > start) coverage.push({ start: Math.min(start, line.start), end: line.end });
+            continue;
+          }
+          const resolved = resolveLineSpeakerFromSpans(line, plan.spans);
+          if (resolved) { line.speaker = resolved.speaker; line.overlap = resolved.overlap; }
+        }
         lines.push(line); pending.add(line.id);
         if (line.translationStatus === 'failed') {
           plan.incompleteTranslation = true;
@@ -1299,7 +1639,6 @@ export async function runPlannedInterpret(opts) {
         return out;
       };
       while (!signal.aborted) {
-        const windowRevision = analysisRevision;
         const audioPlayhead = Number(opts.getAudioPlayhead?.()) || 0;
         const currentPlayhead = Math.max(
           isStreamMode && streamPlayer ? streamPlayer.getCurrentSourceTime() : playhead,
@@ -1316,15 +1655,22 @@ export async function runPlannedInterpret(opts) {
         const bufferLimit = Math.max(120, (Number(settings.tts?.bufferSeconds) || 30) * 4);
         const bufferedAhead = scheduledAudioTime - currentPlayhead;
         const aheadLimit = sentenceMode ? translateAheadSeconds(settings) : bufferLimit;
-        const waiting = sentenceMode
+        const planTargetTime = Math.min(source.duration, start + 0.1);
+        const beyondDiarized = !isTimeCoveredByDiarization(planTargetTime);
+        const firstPlanned = lines.find(l => l.end > currentPlayhead);
+        const speechAnchor = firstPlanned ? Math.max(currentPlayhead, firstPlanned.start) : start;
+        const undiarizedAhead = Math.max(30, (Number(settings.tts?.bufferSeconds) || 30) * Math.max(1, currentPlaybackRate));
+        const waitingForDiarizedRoom = realtime && !opts.generateFull && beyondDiarized && start - speechAnchor >= undiarizedAhead;
+        const waiting = (sentenceMode
           ? (!opts.generateFull && start - currentPlayhead >= aheadLimit)
-          : (!opts.generateFull && start - currentPlayhead >= bufferLimit && (!isAudioActive || bufferedAhead >= 30));
+          : (!opts.generateFull && start - currentPlayhead >= bufferLimit && (!isAudioActive || bufferedAhead >= 30)))
+          || waitingForDiarizedRoom;
         if (start >= source.duration || waiting) {
           if (sentenceMode && hasSubtitles && !briefStarted && continuousReadySeconds(lines, ready, currentPlayhead, source.duration) >= 30) {
             briefStarted = true;
             void rememberSubtitleBrief({ subtitles: source.subtitles, chat: opts.chat || completeChat, model: resolveModel(settings, 'text'), signal, briefBox }).catch(() => {});
           }
-          await sleep(100);
+          await waitAnalysisOrSleep(100);
           continue;
         }
         if (hasSubtitles) {
@@ -1336,17 +1682,26 @@ export async function runPlannedInterpret(opts) {
             continue;
           }
         }
+        if (waitForOfflineDiarization && beyondDiarized && diarizationTimedOutRev !== analysisRevision) {
+          if (await waitForDiarizationAt(planTargetTime)) continue;
+        }
         if (!sentenceMode) {
           // Small first window; subsequent windows retain paragraph context without a whole-file barrier.
-          const desiredEnd = Math.min(source.duration, start + (coverage.length ? 24 : 12), ...coverage.filter(r => r.start > start).map(r => r.start));
+          const horizonCap = !isDiarizationDone() && currentDiarizedHorizon > start + 0.5 ? currentDiarizedHorizon : source.duration;
+          const desiredEnd = Math.min(source.duration, horizonCap, start + (coverage.length ? 24 : 12), ...coverage.filter(r => r.start > start).map(r => r.start));
           const end = hasSubtitles ? subtitleWindowEnd(source.subtitles, start, desiredEnd, source.duration) : desiredEnd;
+          const partSubtitles = source.subtitles ? source.subtitles.filter(c => c.end > start && c.start < end) : null;
+          if (hasSubtitles && !partSubtitles.length) {
+            coverage.push({ start, end }); coverage.sort((a, b) => a.start - b.start);
+            await saveProgress?.();
+            continue;
+          }
           const slice = hasSubtitles ? null : await source.slice(start, end - start);
           if (!hasSubtitles && !slice) throw new Error('原音轨切片缺失');
           const fingerprint = hasSubtitles ? await dubKey({ source: plan.sourceKey, start, end, subtitlesHash: await getSubtitlesHash() }) : await dubBlobKey(slice.blob);
           const spans = sliceWindowSpans(plan.spans, start, end);
           const context = lines.filter(l => l.end <= start).slice(-12).map(l => `${l.src} → ${l.zh}`).join('\n').slice(-6000);
           status(hasSubtitles ? `正在准备 ${Math.floor(start)}–${Math.ceil(end)} 秒的口播翻译与配音…` : `正在后台准备 ${Math.floor(start)}–${Math.ceil(end)} 秒的中文配音…`);
-          const partSubtitles = source.subtitles ? source.subtitles.filter(c => c.end > start && c.start < end) : null;
           const gate = { blocked: false };
           const part = await prepareDubPlan({ source: {
             duration: end - start,
@@ -1378,29 +1733,46 @@ export async function runPlannedInterpret(opts) {
               Math.max(0, coveredUntil(currentPlayhead) - currentPlayhead)) : 0;
           const warm = playableSpeech && speechAhead >= (progressive ? 3 : Math.max(5, Number(settings.tts?.bufferSeconds) || 30));
           const maxLookahead = currentPlayhead + translateAheadSeconds(settings);
-          const desiredEnd = Math.min(source.duration, warm
+          const unDiarizedWindow = !isDiarizationDone() && newStart >= currentDiarizedHorizon - 0.5;
+          const horizonCap = !isDiarizationDone() && currentDiarizedHorizon > newStart + 0.5 ? currentDiarizedHorizon : source.duration;
+          const desiredEnd = Math.min(source.duration, horizonCap, warm && !unDiarizedWindow
             ? Math.max(newStart + 24, Math.min(newStart + 120, maxLookahead))
             : newStart + (playableSpeech ? 24 : 12));
           const nextCoverage = Math.min(source.duration, ...coverage.filter(r => r.start > newStart).map(r => r.start));
+          const maxEnd = Math.min(nextCoverage, horizonCap);
+          const baseEnd = subtitleWindowEnd(source.subtitles, newStart, Math.min(desiredEnd, maxEnd), source.duration);
+          const sentenceCues = plan.spans.length
+            ? source.subtitles.filter(cue => cue.end > newStart && cue.start < Math.min(source.duration, Math.max(baseEnd, maxEnd), baseEnd + 20) + 1e-6)
+              .map((cue, index) => ({ ...cue, src: stripSubtitleDirections(cue.src || cue.text || ''), ...subtitleSpeaker(cue, plan.spans, index) }))
+              .filter(cue => cue.src)
+            : source.subtitles;
           end = subtitleSentenceWindowEnd(
-            source.subtitles,
+            sentenceCues,
             newStart,
-            Math.min(desiredEnd, nextCoverage),
+            Math.min(desiredEnd, maxEnd),
             source.duration,
-            playableSpeech ? { maxEnd: nextCoverage } : { maxEnd: nextCoverage, maxExtra: 4, maxSentenceSeconds: 16 },
+            playableSpeech ? { maxEnd } : { maxEnd, maxExtra: 4, maxSentenceSeconds: 16 },
           );
           if (warm) {
             // Use the same speaker boundaries as prepareDubPlan. Otherwise null
             // speakers merge here but expand into dozens of units during translation.
             const windowCues = source.subtitles.filter(cue => cue.end > newStart && cue.start < end).map((cue, index) => ({ ...cue, src: stripSubtitleDirections(cue.src || cue.text || ''), ...subtitleSpeaker(cue, plan.spans, index) })).filter(cue => cue.src);
             const units = groupSentences(windowCues, SENTENCE_MERGE_OPTIONS);
-            if (units.length > 15) end = subtitleSentenceWindowEnd(source.subtitles, newStart, units[14].end, source.duration, { maxEnd: nextCoverage });
+            if (units.length > 15) end = subtitleSentenceWindowEnd(sentenceCues, newStart, units[14].end, source.duration, { maxEnd });
           }
         } else {
           const span = (coverage.length || carried.length) ? 24 : 12;
-          end = Math.min(source.duration, newStart + span, ...coverage.filter(r => r.start > newStart).map(r => r.start));
+          const horizonCap = !isDiarizationDone() && currentDiarizedHorizon > newStart + 0.5 ? currentDiarizedHorizon : source.duration;
+          end = Math.min(source.duration, horizonCap, newStart + span, ...coverage.filter(r => r.start > newStart).map(r => r.start));
         }
         if (!(end > newStart)) { await sleep(100); continue; }
+        const partSubtitles = hasSubtitles ? source.subtitles.filter(cue => cue.end > newStart && cue.start < end) : null;
+        if (hasSubtitles && !partSubtitles.length) {
+          coverage.push({ start: newStart, end });
+          coverage.sort((a, b) => a.start - b.start);
+          await saveProgress?.();
+          continue;
+        }
         const slice = hasSubtitles ? null : await source.slice(newStart, end - newStart);
         if (!hasSubtitles && !slice) throw new Error('原音轨切片缺失');
         const fingerprint = hasSubtitles ? await dubKey({ source: plan.sourceKey, start: newStart, end, subtitlesHash: await getSubtitlesHash() }) : await dubBlobKey(slice.blob);
@@ -1409,7 +1781,6 @@ export async function runPlannedInterpret(opts) {
           ? groupSentences(sliceLookaheadSubtitles(end, 32), SENTENCE_MERGE_OPTIONS).slice(0, 4).map(unit => ({ id: unit.id, src: unit.src }))
           : [];
         status(hasSubtitles ? `正在准备 ${Math.floor(newStart)}–${Math.ceil(end)} 秒的口播翻译与配音…` : `正在后台准备 ${Math.floor(newStart)}–${Math.ceil(end)} 秒的中文配音…`);
-        const partSubtitles = hasSubtitles ? source.subtitles.filter(cue => cue.end > newStart && cue.start < end) : null;
         const gate = { blocked: false };
         const part = await prepareDubPlan({ source: {
           duration: end - newStart,
@@ -1471,10 +1842,16 @@ export async function runPlannedInterpret(opts) {
     const full = settings.tts?.preparationMode === 'full';
     const target = Math.max(5, Math.min(120, Number(settings.tts?.bufferSeconds) || 30));
     const saveCompletedPlan = async () => {
+      if (hasPendingResplit() || resplitAborted || inFlightProduction.size > 0) return;
       if (progressive && coveredUntil(0) < source.duration) return;
       if (!fullyPrepared) {
         await saveProgress?.({ force: true });
         fullyPrepared = true;
+        const hasFallbackVoice = plan.lines.some(l => ready.get(l.id)?.fallbackVoice);
+        plan.diarized = Boolean(
+          analysisDiarized && !diarizationFailed && currentDiarizedHorizon > 0 && !hasFallbackVoice
+          && !plan.lines.some(l => isLocalSpeaker(l.speaker) || l.end > currentDiarizedHorizon + 0.05)
+        );
         if (!plan.incompleteRecognition && !plan.incompleteTranslation && !plan.incompleteAudio) await cacheSet(savedPlanKey, plan);
       }
       if (ready.size >= lines.length && lines.length && !archiveJob) {
@@ -1483,13 +1860,22 @@ export async function runPlannedInterpret(opts) {
       }
     };
     // One worker preserves voice-service capacity, while playback is independent.
-    let sharedVoice = null, sharedVoiceSearched = false, sharedVoiceRounds = 0;
     const extractReference = async line => {
       // Download time is not extraction time: slices block until the audio track is ready.
       await source.audioReady?.();
+      let selected = null;
       try {
-        return await withInterpretDeadline(s => prepareSpeakerReference({ line, spans: plan.spans,
-          source, signal: s, voiceRef: extractVoiceRef }), signal, opts.referenceTimeoutMs ?? 8000, { stage: '音色参考提取' });
+        const blob = await withInterpretDeadline(s => prepareSpeakerReference({
+          line, spans: plan.spans, source, signal: s, voiceRef: extractVoiceRef,
+          onSelected: info => { selected = info; },
+        }), signal, opts.referenceTimeoutMs ?? 8000, { stage: '音色参考提取' });
+        if (!blob) return null;
+        return {
+          blob,
+          start: selected ? selected.start : line.start,
+          end: selected ? selected.end : line.end,
+          speaker: selected ? selected.speaker : (isLocalSpeaker(line.speaker) ? null : line.speaker),
+        };
       } catch { signal.throwIfAborted(); return null; }
     };
     // Without diarization every cue is an unknown speaker. Sampling each cue's own
@@ -1511,14 +1897,27 @@ export async function runPlannedInterpret(opts) {
         // Rank by speech density, not length: long cues often span intro music,
         // applause or pauses, and the clone then imitates the slow delivery.
         const density = c => speechUnits(c.src || c.text || '') / Math.max(.1, c.end - c.start);
-        const pool = (source.subtitles?.length ? source.subtitles : lines).filter(c => c.end - c.start >= 3 && c.end - c.start <= 12);
+        const rawPool = (source.subtitles?.length ? source.subtitles : lines).filter(c => c.end - c.start >= 3 && c.end - c.start <= 12);
+        const cleanPool = plan.spans.length
+          ? rawPool.filter(c => { const attr = subtitleSpeaker(c, plan.spans, 0); return !attr.overlap && !attr.crossSpeaker; })
+          : rawPool;
+        const pool = cleanPool.length ? cleanPool : rawPool;
         const early = pool.filter(c => c.start < 300);
         candidates = [...(early.length ? early : pool).slice().sort((a, b) => density(b) - density(a)).slice(0, 4), ...candidates];
       }
       if (++sharedVoiceRounds >= 3) sharedVoiceSearched = true;
       for (const cand of candidates) {
-        const ref = await extractReference(cand);
-        if (ref) { sharedVoiceSearched = true; return (sharedVoice = ref); }
+        const startRev = analysisRevision;
+        // Strip legacy/untrusted speaker labels (e.g. 'spk:0') so prepareSpeakerReference
+        // treats the shared-voice candidate as an unlabeled clip instead of excluding all real speakers.
+        const candidate = await extractReference({ ...cand, speaker: null, overlap: Boolean(cand.overlap) });
+        if (candidate) {
+          const meta = { start: candidate.start, end: candidate.end, speaker: null };
+          if (analysisRevision !== startRev && !isSpeakerReferenceClean(meta, plan.spans)) continue;
+          sharedVoiceSearched = true;
+          sharedVoiceMeta = meta;
+          return (sharedVoice = candidate.blob);
+        }
       }
       return null;
     };
@@ -1553,7 +1952,11 @@ export async function runPlannedInterpret(opts) {
       if (clips.size) reusedArchiveAt = archive.createdAt;
       for (const line of archive.lines || []) {
         const clip = clips.get(String(line.id));
-        if (clip) { clip.zh = line.zh; clip.speaker = line.speaker; }
+        if (clip) {
+          clip.zh = line.zh;
+          clip.speaker = line.speaker;
+          clip.fallbackVoice = Boolean(line.fallbackVoice);
+        }
       }
       return clips;
     };
@@ -1581,45 +1984,87 @@ export async function runPlannedInterpret(opts) {
     // Prepare at most one following line while the current TTS request runs.
     // Timbre selection stays ordered; emotion extraction is independent of it.
     const referenceInflight = new Map();
+    const extractKnownSpeakerRef = async (speakerId, line) => {
+      for (let pass = 0; pass < 3; pass++) {
+        if (line.speaker !== speakerId) return null;
+        const existing = references.get(speakerId);
+        if (existing) return existing.blob;
+        const startRev = analysisRevision;
+        const failure = speakerFailures.get(speakerId);
+        if (failure && failure.revision === startRev) {
+          const retryable = failure.attempts < 3 && !line.overlap && (line.end - line.start) >= 1 && !failure.triedLineIds.has(line.id);
+          if (!retryable) return null;
+        }
+        let ref;
+        let waitedOtherLine = false;
+        const inflight = referenceInflight.get(speakerId);
+        if (inflight && inflight.revision === startRev) {
+          waitedOtherLine = inflight.lineId !== line.id;
+          ref = await inflight.promise;
+        } else {
+          const sampleLine = { ...line, speaker: speakerId, overlap: Boolean(line.overlap) };
+          const task = (async () => {
+            const candidate = await extractReference(sampleLine);
+            if (candidate) {
+              const stillClean = analysisRevision === startRev || isSpeakerReferenceClean(candidate, plan.spans);
+              if (stillClean && line.speaker === speakerId) {
+                references.set(speakerId, candidate);
+                speakerFailures.delete(speakerId);
+                return candidate.blob;
+              }
+              return null;
+            }
+            if (analysisRevision === startRev && line.speaker === speakerId) {
+              const prev = speakerFailures.get(speakerId);
+              const next = prev && prev.revision === startRev
+                ? prev
+                : { revision: startRev, attempts: 0, triedLineIds: new Set() };
+              next.attempts += 1;
+              if (line.id != null) next.triedLineIds.add(line.id);
+              speakerFailures.set(speakerId, next);
+            }
+            return null;
+          })();
+          const entry = { revision: startRev, lineId: line.id, promise: task };
+          referenceInflight.set(speakerId, entry);
+          try { ref = await task; } finally {
+            if (referenceInflight.get(speakerId) === entry) referenceInflight.delete(speakerId);
+          }
+        }
+        if (ref) return ref;
+        if (line.speaker !== speakerId) return null;
+        if (analysisRevision === startRev && !waitedOtherLine) return null;
+        // Analysis advanced while extraction was in flight, or another line's inflight failed and this line may still retry.
+      }
+      return line.speaker === speakerId ? (references.get(speakerId)?.blob || null) : null;
+    };
     const prepareAudioInputs = async line => {
-      if ((!line.speaker || /^(unassigned|asr):/.test(line.speaker)) && plan.spans.length) {
+      if (plan.spans.length) {
         const resolved = resolveLineSpeakerFromSpans(line, plan.spans);
         if (resolved) { line.speaker = resolved.speaker; line.overlap = resolved.overlap; }
       }
+      const speakerUsed = line.speaker;
+      const overlapUsed = Boolean(line.overlap);
       const stableAudioKey = await dubKey(stableAudioIdentity({ source: plan.sourceKey, line,
         tts: ttsAudioIdentity(settings.tts), configuredKey, background: plan.background }));
       const prepared = await readPreparedAudio(stableAudioKey);
-      if (prepared) return { prepared };
+      if (prepared) return { prepared, speakerUsed, overlapUsed };
 
       archivedLines ??= loadArchivedLines().catch(() => new Map());
       const archived = (await archivedLines).get(String(line.id));
-      if (archived?.blob && archived.zh === line.zh && archived.speaker === line.speaker) return { archived };
+      if (archived?.blob && !archived.fallbackVoice && archived.zh === line.zh && archived.speaker === line.speaker) return { archived, speakerUsed, overlapUsed };
 
       let refKey = configuredKey;
-      const unknownVoice = !line.speaker || line.speaker.startsWith('unassigned:');
+      const unknownVoice = isUnassignedSpeaker(line.speaker);
+      let usedFallbackVoice = false;
       const referenceStart = Date.now();
       const timbre = (async () => {
         let referenceBlob;
         if (unknownVoice) {
           referenceBlob = await videoVoice(line);
         } else {
-          referenceBlob = references.get(line.speaker);
-          if (!referenceBlob && !failedSpeakers.has(line.speaker)) {
-            const speakerId = line.speaker;
-            if (referenceInflight.has(speakerId)) referenceBlob = await referenceInflight.get(speakerId);
-            else {
-              const extraction = (async () => {
-                try {
-                  const ref = await extractReference(line);
-                  if (ref) references.set(speakerId, ref);
-                  else failedSpeakers.add(speakerId);
-                  return ref;
-                } finally { referenceInflight.delete(speakerId); }
-              })();
-              referenceInflight.set(speakerId, extraction);
-              referenceBlob = await extraction;
-            }
-          }
+          referenceBlob = await extractKnownSpeakerRef(line.speaker, line);
+          if (!referenceBlob) usedFallbackVoice = true;
         }
         emit({ type: 'metric', stage: 'reference', durationMs: Date.now() - referenceStart });
         referenceBlob ||= configuredBlob || (unknownVoice ? null : await videoVoice());
@@ -1633,27 +2078,58 @@ export async function runPlannedInterpret(opts) {
       const emotionKey = emotionBlob ? await dubBlobKey(emotionBlob) : 'none';
       const key = await dubKey({ source: plan.sourceKey, line, tts: ttsAudioIdentity(settings.tts), reference: refKey, emotion: emotionKey,
         background: Boolean(plan.background), version: INTERPRET_VERSION });
-      return { prepared: await readPreparedAudio(key), stableAudioKey, referenceBlob, refKey, key, emotionBlob, emotionKey };
+      return { prepared: await readPreparedAudio(key), stableAudioKey, referenceBlob, refKey, key, emotionBlob, emotionKey, usedFallbackVoice, speakerUsed, overlapUsed };
     };
     const prefetchInputs = line => {
       if (!line || !ttsOn || line.translationStatus === 'failed') return;
-      prefetched = { line, result: prepareAudioInputs(line).then(value => ({ value }), error => ({ error })) };
+      prefetched = {
+        line,
+        speaker: line.speaker,
+        overlap: Boolean(line.overlap),
+        refEvictionEpoch,
+        result: prepareAudioInputs(line).then(value => ({ value }), error => ({ error })),
+      };
     };
     // Produces one dubbed line. Returns the stream segment to enqueue (or null).
-    const produceLine = async (line, lineSignal, prefetchedInput = null, currentPlayhead = 0) => {
-      const i = lines.indexOf(line);
+    const produceLine = async (line, lineSignal, prefetchedInput = null, currentPlayhead = 0, inFlight = null) => {
+      const isSuperseded = () => Boolean(inFlight?.superseded || !lines.includes(line));
+      const effectiveSignal = inFlight ? AbortSignal.any([lineSignal, inFlight.controller.signal]) : lineSignal;
+      if (isSuperseded()) return null;
       const productionStart = Date.now();
-      const inputs = prefetchedInput || await prepareAudioInputs(line);
+      let inputs = prefetchedInput;
+      for (let pass = 0; pass < 3; pass++) {
+        if (isSuperseded()) return null;
+        if (!inputs) {
+          const evictionBefore = refEvictionEpoch;
+          const preparedInputs = await prepareAudioInputs(line);
+          if (isSuperseded()) return null;
+          if (refEvictionEpoch !== evictionBefore || line.speaker !== preparedInputs.speakerUsed || Boolean(line.overlap) !== preparedInputs.overlapUsed) {
+            continue;
+          }
+          inputs = preparedInputs;
+        }
+        break;
+      }
+      if (!inputs) {
+        if (isSuperseded()) return null;
+        inputs = await prepareAudioInputs(line);
+      }
+      if (isSuperseded()) return null;
       let { prepared } = inputs;
-      const { archived, stableAudioKey, referenceBlob, refKey, key, emotionBlob, emotionKey } = inputs;
+      const { archived, stableAudioKey, referenceBlob, refKey, key, emotionBlob, emotionKey, usedFallbackVoice } = inputs;
       // One GPU synthesis at a time; hide next-line I/O beneath that request.
       if (ttsConcurrency === 1) {
         const following = lines.filter(l => pending.has(l.id));
-        prefetchInputs(following.find(l => l.end > currentPlayhead) ?? following[0]);
+        const nextLine = following.find(l => l.end > currentPlayhead) ?? following[0];
+        const resplitFloor = isStreamMode || audioOnly ? 0 : (playbackFrom ?? currentPlayhead);
+        if (nextLine && earliestResplitAfter(resplitFloor) >= nextLine.start && (!waitForOfflineDiarization || isLineCoveredByDiarization(nextLine))) {
+          prefetchInputs(nextLine);
+        }
       }
 
       if (archived) {
-        prepared = await prepareClip(line, i, archived.blob, archived.audioSeconds);
+        prepared = await prepareClip(line, lines.indexOf(line), archived.blob, archived.audioSeconds);
+        if (isSuperseded()) return null;
         archiveLinesReused.add(line);
       }
       let ttsContentKey, storeReferences = false;
@@ -1666,38 +2142,45 @@ export async function runPlannedInterpret(opts) {
           version: `${INTERPRET_VERSION}:tts-content`,
         });
         const cachedContent = await cacheGet(ttsContentKey);
+        if (isSuperseded()) return null;
         if (cachedContent?.blob) {
           try {
             await cachedContent.blob.slice(0, 16).arrayBuffer();
             const seconds = cachedContent.audioSeconds || (await measureAudioDuration(cachedContent.blob));
+            if (isSuperseded()) return null;
             if (seconds > 0 && Number.isFinite(seconds)) {
-              prepared = await prepareClip(line, i, cachedContent.blob, seconds);
+              prepared = await prepareClip(line, lines.indexOf(line), cachedContent.blob, seconds);
+              if (isSuperseded()) return null;
               storeReferences = true;
             }
           } catch {
             lineSignal.throwIfAborted();
+            if (isSuperseded()) return null;
             prepared = null;
           }
         }
       }
 
       const wasReused = Boolean(prepared?.blob);
-      if (wasReused) reused++;
       if (!prepared) {
-        generated++;
+        if (isSuperseded()) return null;
         status(`正在准备中文配音 ${ready.size + 1}/${lines.length}…`);
         try {
           const output = await retryInterpretRequest(s => (opts.synthesizeTts || synthesizeTts)(settings.tts, line.zh, { signal: s, referenceBlob, emotionBlob, lang: settings.tts.lang || 'ZH' }), {
-            signal: lineSignal, stage: 'Index-TTS 配音', trace: { start: line.start, end: line.end }, attempts: realtime ? 2 : 3, timeoutMs: opts.ttsTimeoutMs ?? 90000,
+            signal: effectiveSignal, stage: 'Index-TTS 配音', trace: { start: line.start, end: line.end }, attempts: realtime ? 2 : 3, timeoutMs: opts.ttsTimeoutMs ?? 90000,
             onRetry: ({ attempt, attempts }) => status(`正在重试当前句配音（第 ${attempt + 1}/${attempts} 次），已完成内容保留…`),
           });
+          if (isSuperseded()) return null;
           if (!output?.blob) throw new Error('配音生成失败');
-          const seconds = await withInterpretDeadline(() => measureAudioDuration(output.blob), lineSignal, 5000, { stage: '配音时长解码' });
+          const seconds = await withInterpretDeadline(() => measureAudioDuration(output.blob), effectiveSignal, 5000, { stage: '配音时长解码' });
+          if (isSuperseded()) return null;
           if (!(seconds > 0) || !Number.isFinite(seconds)) throw new Error('配音时长无效');
-          prepared = await prepareClip(line, i, output.blob, seconds);
+          prepared = await prepareClip(line, lines.indexOf(line), output.blob, seconds);
+          if (isSuperseded()) return null;
           storeReferences = await cacheSet(ttsContentKey, { blob: output.blob, audioSeconds: seconds, zh: line.zh }) !== false;
         } catch (error) {
           lineSignal.throwIfAborted();
+          if (isSuperseded()) return null;
           plan.incompleteAudio = true;
           const ttsMessage = String(error?.message || '');
           const errorCode = /无法连接|failed to fetch|fetch failed|ECONNREFUSED|network/i.test(ttsMessage)
@@ -1724,24 +2207,32 @@ export async function runPlannedInterpret(opts) {
           return null;
         }
       }
+      if (isSuperseded()) return null;
       // Real-time delivery must not retranslate and re-synthesize an already
       // usable clip. Fit its measured duration when playing; never discard it.
       productionLatency = Math.max(productionLatency * .8, (Date.now() - productionStart) / 1000);
       emit({ type: 'metric', stage: 'tts-ready', durationMs: Date.now() - productionStart,
         audioSeconds: prepared.audioSeconds, sourceSeconds: line.end - line.start, holdSeconds: prepared.holdSeconds, reused: wasReused });
-      if (lines.includes(line)) {
+      if (!isSuperseded()) {
+        if (usedFallbackVoice) prepared = { ...prepared, fallbackVoice: true };
         if (storeReferences) {
           const { blob: _audio, backgroundBlob, ...metadata } = prepared;
           const reference = { ...metadata, audioRefKey: ttsContentKey };
           if (plan.background && backgroundBlob) {
             const backgroundRefKey = `${key}:bg`;
             const bgSaved = await cacheSet(backgroundRefKey, { backgroundBlob, __dubAudioRef: true });
+            if (isSuperseded()) return null;
             if (bgSaved !== false) reference.backgroundRefKey = backgroundRefKey;
             else reference.backgroundBlob = backgroundBlob;
           }
           await cacheSet(key, reference);
-          await cacheSet(stableAudioKey, reference);
+          if (isSuperseded()) return null;
+          // Never poison stableAudioKey (which omits refKey) when a known speaker fell back to another/fixed voice.
+          if (!usedFallbackVoice) await cacheSet(stableAudioKey, reference);
+          if (isSuperseded()) return null;
         }
+        if (wasReused) reused++;
+        else generated++;
         ready.set(line.id, prepared);
         emit({ type: 'generation_progress', reused, generated, ready: ready.size, total: lines.length,
           covered: progressive ? coveredUntil(0) : source.duration, duration: source.duration });
@@ -1775,7 +2266,6 @@ export async function runPlannedInterpret(opts) {
     };
     const activeWorkers = new Set();
     const productionAbort = new AbortController();
-    let productionFailure = null;
     const streamQueueOrder = [], streamResolved = new Map();
     const flushStreamQueue = () => {
       while (streamQueueOrder.length && streamResolved.has(streamQueueOrder[0])) {
@@ -1788,55 +2278,61 @@ export async function runPlannedInterpret(opts) {
     const abortProduction = () => productionAbort.abort(signal.reason);
     if (signal.aborted) abortProduction(); else signal.addEventListener('abort', abortProduction, { once: true });
     production = (async () => {
-      // Offline full-audio generation can wait for opening diarization. Live playback and streaming startup do not.
-      if (ttsOn && audioOnly && opts.generateFull && progressive && !plan.spans.length) {
-        const waitMs = opts.diarizationWaitMs ?? 20000;
-        let timer;
-        let onAbort;
-        try {
-          await new Promise((resolve, reject) => {
-            let settled = false;
-            const finish = () => { if (settled) return; settled = true; resolve(); };
-            const fail = () => {
-              if (settled) return;
-              settled = true;
-              const reason = signal.reason;
-              reject(reason instanceof Error ? reason : new DOMException('The operation was aborted.', 'AbortError'));
-            };
-            if (signal.aborted) { fail(); return; }
-            onAbort = fail;
-            timer = setTimeout(finish, waitMs);
-            firstAnalysisReady.then(finish, finish);
-            signal.addEventListener('abort', onAbort);
-          });
-        } finally {
-          clearTimeout(timer);
-          if (onAbort) signal.removeEventListener('abort', onAbort);
-        }
-      }
       try {
         while (!signal.aborted) {
         const audioPlayhead = Number(opts.getAudioPlayhead?.()) || 0;
-        const currentPlayhead = Math.max(
+        const livePlayhead = Math.max(
           isStreamMode && streamPlayer ? streamPlayer.getCurrentSourceTime() : playhead,
           audioPlayhead
         );
+        const unheardNext = !audioOnly && !isStreamMode && playbackFrom !== undefined
+          ? lines.find(l => l.end > playbackFrom && !completed.has(l.id))
+          : null;
+        const currentPlayhead = unheardNext ? Math.min(livePlayhead, unheardNext.start) : livePlayhead;
+        const resplitFloor = isStreamMode || audioOnly ? 0 : (playbackFrom ?? currentPlayhead);
         if (ttsConcurrency > 1) {
           if (productionFailure) break;
           if (activeWorkers.size >= ttsConcurrency) { await Promise.race(activeWorkers); continue; }
           if (!pending.size) {
-            if (activeWorkers.size === 0) {
-              if (!emittedDubComplete && lines.length > 0 && (progressive ? coveredUntil(0) >= source.duration : true)) {
+            if (activeWorkers.size === 0 && inFlightProduction.size === 0) {
+              if (!emittedDubComplete && !hasPendingResplit() && lines.length > 0 && (progressive ? coveredUntil(0) >= source.duration : true)) {
                 await saveCompletedPlan();
                 emittedDubComplete = true;
                 emit({ type: plan.incompleteRecognition || plan.incompleteTranslation || plan.incompleteAudio ? 'dub_partial' : 'dub_complete', totalLines: lines.length, duration: source.duration });
               }
-              await sleep(100);
+              await waitAnalysisOrSleep(100);
             } else await Promise.race([...activeWorkers, sleep(50)]);
             continue;
           }
           const candidates = lines.filter(l => pending.has(l.id));
           const line = candidates.find(l => l.end > currentPlayhead) ?? candidates[0];
+          const resplitBefore = earliestResplitAfter(resplitFloor);
+          if (resplitBefore < line.start) {
+            await waitResplitOrSleep(40);
+            continue;
+          }
+          if (ttsOn && line.translationStatus !== 'failed' && !isLineCoveredByDiarization(line)) {
+            if (waitForOfflineDiarization) {
+              if (diarizationTimedOutRev !== analysisRevision && await waitForDiarizationAt(line.end)) {
+                continue;
+              }
+            } else if (realtime && !opts.generateFull) {
+              const firstUpcoming = lines.find(l => l.end > currentPlayhead);
+              const readyAnchor = firstUpcoming ? Math.max(currentPlayhead, firstUpcoming.start) : currentPlayhead;
+              const hasReadyUpcoming = lines.some(l => l.end > currentPlayhead && ready.has(l.id));
+              const readyAhead = hasReadyUpcoming ? continuousReadySeconds(lines, ready, readyAnchor, source.duration) : 0;
+              const undiarizedAhead = Math.max(30, (Number(settings.tts?.bufferSeconds) || 30) * Math.max(1, currentPlaybackRate));
+              if (readyAhead >= undiarizedAhead) {
+                await waitAnalysisOrSleep(100);
+                continue;
+              }
+              if (activeWorkers.size >= 1) {
+                const waiter = createCancelableWait(analysisWaiters, 100);
+                try { await Promise.race([...activeWorkers, waiter.promise]); } finally { waiter.cancel(); }
+                continue;
+              }
+            }
+          }
           pending.delete(line.id);
           if (!ttsOn) {
             ready.set(line.id, { ...line, slotEnd: line.end });
@@ -1852,12 +2348,15 @@ export async function runPlannedInterpret(opts) {
           const streaming = isStreamMode && streamPlayer && ttsOn;
           const token = {};
           if (streaming) streamQueueOrder.push(token);
+          const inFlight = { line, controller: new AbortController(), superseded: false };
+          inFlightProduction.set(line.id, inFlight);
           const worker = (async () => {
             let segment = null;
-            try { segment = await produceLine(line, productionAbort.signal, null, currentPlayhead); }
+            try { segment = await produceLine(line, productionAbort.signal, null, currentPlayhead, inFlight); }
             catch (error) {
-              if (!productionFailure) { productionFailure = error; productionAbort.abort(error); }
+              if (!productionFailure) { productionFailure = error; productionAbort.abort(error); notifyAnalysis(); notifyResplit(); }
             } finally {
+              if (inFlightProduction.get(line.id) === inFlight) inFlightProduction.delete(line.id);
               if (streaming) { streamResolved.set(token, segment ? { segment } : null); flushStreamQueue(); }
             }
           })().finally(() => activeWorkers.delete(worker));
@@ -1865,17 +2364,39 @@ export async function runPlannedInterpret(opts) {
           continue;
         }
         if (!pending.size) {
-          if (!emittedDubComplete && lines.length > 0 && (progressive ? coveredUntil(0) >= source.duration : true)) {
+          if (inFlightProduction.size === 0 && !emittedDubComplete && !hasPendingResplit() && lines.length > 0 && (progressive ? coveredUntil(0) >= source.duration : true)) {
             await saveCompletedPlan();
             emittedDubComplete = true;
             emit({ type: plan.incompleteRecognition || plan.incompleteTranslation || plan.incompleteAudio ? 'dub_partial' : 'dub_complete', totalLines: lines.length, duration: source.duration });
           }
-          await sleep(100);
+          await waitAnalysisOrSleep(100);
           continue;
         }
         // Seek changes priority, never discards completed work.
         const candidates = lines.filter(l => pending.has(l.id));
         const line = candidates.find(l => l.end > currentPlayhead) ?? candidates[0];
+        const resplitBefore = earliestResplitAfter(resplitFloor);
+        if (resplitBefore < line.start) {
+          await waitResplitOrSleep(40);
+          continue;
+        }
+        if (ttsOn && line.translationStatus !== 'failed' && !isLineCoveredByDiarization(line)) {
+          if (waitForOfflineDiarization) {
+            if (diarizationTimedOutRev !== analysisRevision && await waitForDiarizationAt(line.end)) {
+              continue;
+            }
+          } else if (realtime && !opts.generateFull) {
+            const firstUpcoming = lines.find(l => l.end > currentPlayhead);
+            const readyAnchor = firstUpcoming ? Math.max(currentPlayhead, firstUpcoming.start) : currentPlayhead;
+            const hasReadyUpcoming = lines.some(l => l.end > currentPlayhead && ready.has(l.id));
+            const readyAhead = hasReadyUpcoming ? continuousReadySeconds(lines, ready, readyAnchor, source.duration) : 0;
+            const undiarizedAhead = Math.max(30, (Number(settings.tts?.bufferSeconds) || 30) * Math.max(1, currentPlaybackRate));
+            if (readyAhead >= undiarizedAhead) {
+              await waitAnalysisOrSleep(100);
+              continue;
+            }
+          }
+        }
         pending.delete(line.id);
         if (!ttsOn) {
           ready.set(line.id, { ...line, slotEnd: line.end });
@@ -1888,19 +2409,27 @@ export async function runPlannedInterpret(opts) {
           emit({ type: 'dub_gap', start: line.start, end: line.end, reason: line.failureReason });
           continue;
         }
-        let prefetchedInput = null;
-        if (prefetched) {
-          const previous = prefetched;
-          prefetched = null;
-          const result = await previous.result;
-          signal.throwIfAborted();
-          if (previous.line === line) {
-            if (result.error) throw result.error;
-            prefetchedInput = result.value;
+        const inFlight = { line, controller: new AbortController(), superseded: false };
+        inFlightProduction.set(line.id, inFlight);
+        try {
+          let prefetchedInput = null;
+          if (prefetched) {
+            const previous = prefetched;
+            prefetched = null;
+            const result = await previous.result;
+            signal.throwIfAborted();
+            if (inFlight.superseded || !lines.includes(line)) continue;
+            if (previous.line === line && previous.speaker === line.speaker && previous.overlap === Boolean(line.overlap) && previous.refEvictionEpoch === refEvictionEpoch) {
+              if (result.error) throw result.error;
+              prefetchedInput = result.value;
+            }
           }
+          if (inFlight.superseded || !lines.includes(line)) continue;
+          const segment = await produceLine(line, signal, prefetchedInput, currentPlayhead, inFlight);
+          if (segment) void streamPlayer.enqueue(segment);
+        } finally {
+          if (inFlightProduction.get(line.id) === inFlight) inFlightProduction.delete(line.id);
         }
-        const segment = await produceLine(line, signal, prefetchedInput, currentPlayhead);
-        if (segment) void streamPlayer.enqueue(segment);
       }
       if (activeWorkers.size) await Promise.allSettled([...activeWorkers]);
       if (productionFailure) throw productionFailure;
@@ -1913,7 +2442,7 @@ export async function runPlannedInterpret(opts) {
       while (!signal.aborted) {
         if (productionError) throw productionError;
         playhead = Number(opts.getAudioPlayhead?.()) || 0;
-        if (pending.size === 0 && activeWorkers.size === 0 && ready.size >= lines.length &&
+        if (pending.size === 0 && activeWorkers.size === 0 && inFlightProduction.size === 0 && !hasPendingResplit() && ready.size >= lines.length &&
             (!progressive || coveredUntil(0) >= source.duration)) {
           await saveCompletedPlan();
           emit({ type: plan.incompleteRecognition || plan.incompleteTranslation || plan.incompleteAudio ? 'dub_partial' : 'dub_complete', totalLines: lines.length, duration: source.duration });
@@ -1932,7 +2461,7 @@ export async function runPlannedInterpret(opts) {
 
         await speaker(wantOriginalAudio()).catch(() => {});
 
-        const allProduced = pending.size === 0 && activeWorkers.size === 0 && ready.size >= lines.length && (progressive ? coveredUntil(playhead) >= source.duration : true);
+        const allProduced = pending.size === 0 && activeWorkers.size === 0 && inFlightProduction.size === 0 && !hasPendingResplit() && ready.size >= lines.length && (progressive ? coveredUntil(playhead) >= source.duration : true);
         if (allProduced) await saveCompletedPlan();
         if (allProduced && !streamPlayer.streamClosed) {
           streamPlayer.closeStream();
@@ -1959,12 +2488,13 @@ export async function runPlannedInterpret(opts) {
       }
       revision = state.seekRevision;
       if (state.seeking) { active?.pause(); await sleep(50); continue; }
-      if (pending.size === 0 && activeWorkers.size === 0 && ready.size >= lines.length && (!progressive || coveredUntil(0) >= source.duration)) await saveCompletedPlan();
+      if (pending.size === 0 && activeWorkers.size === 0 && inFlightProduction.size === 0 && !hasPendingResplit() && ready.size >= lines.length && (!progressive || coveredUntil(0) >= source.duration)) await saveCompletedPlan();
       // Only an explicit seek can discard unheard sentences. Timer/injection
       // delays and overlapping cues must not move the delivery cursor forward.
       currentIndex = lines.findIndex(l => l.end > playbackFrom && !completed.has(l.id));
-      if (state.ended && !active && currentIndex < 0 && (!progressive || coveredUntil(playhead) >= source.duration)) break;
-      const quietUntil = (!active && progressive && !full && (currentIndex < 0 || lines[currentIndex].start > playhead + .04))
+      const resplitBarrier = earliestResplitAfter(playbackFrom ?? playhead);
+      if (state.ended && !active && currentIndex < 0 && !hasPendingResplit() && (!progressive || coveredUntil(playhead) >= source.duration)) break;
+      const quietUntil = (!active && progressive && !full && resplitBarrier > playhead + .04 && (currentIndex < 0 || lines[currentIndex].start > playhead + .04))
         ? knownQuietUntil(playhead, { lines, subtitles: source?.subtitles, spans: plan?.spans, subtitlesComplete: source?.subtitlesComplete === true })
         : null;
       if (quietUntil) {
@@ -1979,9 +2509,10 @@ export async function runPlannedInterpret(opts) {
         await sleep(state.userPaused ? 400 : 50);
         continue;
       }
-      const knownEnd = progressive ? coveredUntil(playhead) : source.duration;
+      const knownEnd = Math.min(progressive ? coveredUntil(playhead) : source.duration, resplitBarrier);
       const rate = Math.max(.25, Number(state.playbackRate) || 1);
-      if (progressive && knownEnd <= playhead && playhead < source.duration && !active) {
+      currentPlaybackRate = rate;
+      if ((progressive || resplitBarrier < Infinity) && knownEnd <= playhead && playhead < source.duration && !active) {
         if (!buffering) refill = true;
         buffering = true;
       }
@@ -1989,11 +2520,11 @@ export async function runPlannedInterpret(opts) {
       if (buffering) {
         const ahead = Math.min(continuousReadySeconds(lines, ready, playhead, source.duration), Math.max(0, knownEnd - playhead)) / rate;
         const bufferTarget = realtime ? bufferingTarget({ refill, configured: target, latencySeconds: productionLatency, playbackRate: rate, remaining: source.duration - playhead }) : target;
-        const nextReady = currentIndex >= 0 && ready.has(lines[currentIndex].id);
+        const nextReady = currentIndex >= 0 && lines[currentIndex].start < resplitBarrier && ready.has(lines[currentIndex].id);
         // Start with the first complete utterance. A refill deadline relaxes the
         // waterline, never advances past speech whose request is still pending.
         const waited = waitSince && Date.now() - waitSince >= (opts.playbackWaitMs ?? 8000);
-        const enough = full ? ready.size === lines.length :
+        const enough = full ? (!hasPendingResplit() && ready.size === lines.length) :
           (realtime && nextReady && (!refill || waited)) || ahead >= Math.min(bufferTarget, (source.duration - playhead) / rate);
         if (!enough) {
           if (!waitSince || state.userPaused) waitSince = Date.now();
@@ -2114,7 +2645,7 @@ export async function runPlannedInterpret(opts) {
     controller.abort(); preparing = false; clearAudio();
     streamPlayer?.stop();
     await preparationMonitor;
-    await Promise.all([production, planning]);
+    await Promise.all([production, planning, resplitJob]);
     if (!fullyPrepared) await saveProgress?.({ force: true });
     if (watching) {
       const state = await read().catch(() => null);

@@ -184,6 +184,7 @@ function archiveInfoOf(record) {
   const audioSize = bufferBytes(record.audioBuffer);
   const compactSize = bufferBytes(record.compactAudioBuffer);
   const subtitleOnly = record.timelineMode === "subtitle-only" && nonEmpty(record.lines);
+  const hasFallbackVoice = Array.isArray(record.lines) && record.lines.some((line) => Boolean(line?.fallbackVoice));
   return {
     id: record.videoId,
     url: record.url || "",
@@ -192,6 +193,7 @@ function archiveInfoOf(record) {
     expireAt: record.expireAt,
     complete: record.complete !== false,
     processingVersion: record.processingVersion ?? null,
+    hasFallbackVoice,
     status: "ready",
     playable: Boolean((audioSize > 100 || compactSize > 100 || subtitleOnly) && record.complete !== false),
     byteLength: audioSize + compactSize,

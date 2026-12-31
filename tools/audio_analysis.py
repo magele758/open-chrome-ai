@@ -520,7 +520,7 @@ def analyze(root, classifier_factory=None, diarizer_factory=None, progress_path=
         return _diarize(diarizer, torch, samples)
 
     total_duration = len(audio) / 16000
-    partial_window = float(partial_seconds if partial_seconds is not None else os.environ.get('PAGELENS_PARTIAL_SECONDS', '240'))
+    partial_window = float(partial_seconds if partial_seconds is not None else os.environ.get('PAGELENS_PARTIAL_SECONDS', '60'))
     partial_turns = []
 
     def milestone(stage, revision, spans, background=False):

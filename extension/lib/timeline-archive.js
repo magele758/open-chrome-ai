@@ -1,6 +1,7 @@
 import { loadFullMediaArchive, mapTimelineToCompact } from "./audio-composer.js";
 import { isPlayableAudioBuffer } from "./audio-codec.js";
 import { linesToCaptions } from "./interpret.js";
+import { archiveHasFallbackVoice } from "./interpret-policy.js";
 import { withInterpretDeadline } from "./interpret-semantic.js";
 import { videoIdentity } from "./library.js";
 
@@ -43,10 +44,12 @@ function indexTimelineLines(lines) {
   };
 }
 
-export async function loadTimelineArchive(url, { requireAudio = false } = {}) {
+export async function loadTimelineArchive(url, { requireAudio = false, processingVersion = null, allowFallbackVoice = !requireAudio } = {}) {
   const id = videoIdentity(url);
   const archive = await loadFullMediaArchive(id);
   if (!archive || archive.complete === false) return null;
+  if (processingVersion != null && archive.processingVersion !== processingVersion) return null;
+  if (!allowFallbackVoice && archiveHasFallbackVoice(archive)) return null;
   // Bilibili parts share a BV number but have independent audio timelines.
   if (id.startsWith("bili:")) {
     const part = value => new URL(value).searchParams.get("p") || "1";

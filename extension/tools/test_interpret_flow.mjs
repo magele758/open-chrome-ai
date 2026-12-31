@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import { archiveKeys, loadFullMediaArchive, saveFullMediaArchive } from '../lib/audio-composer.js';
 import { saveDubJob } from '../lib/dub-queue.js';
 import { videoIdentity } from '../lib/library.js';
+import { dubArchiveVersion } from '../lib/interpret-policy.js';
 import { preprocessAudio } from '../lib/preprocess-audio.js';
 import { loadTimelineArchive } from '../lib/timeline-archive.js';
 import { encodeMonoWav } from '../lib/tts.js';
@@ -414,6 +415,7 @@ const tab = { id: 7, url: 'https://video.test/watch?v=flow', title: 'Flow' };
   const done = { id, status: 'ready', title: '已完成', added: 123 };
   const archive = await saveFullMediaArchive({
     videoId: id, url: 'https://www.youtube.com/watch?v=alreadyDubbed', complete: true, duration: 38,
+    processingVersion: dubArchiveVersion(settings.asr),
     audioBlob: encodeMonoWav(new Float32Array(38 * 8000), 8000),
     lines: [{ id: 'cached', start: 10, end: 38, src: 'already translated', zh: '队列已有的译文' }],
   });

@@ -1,5 +1,5 @@
-import { loadArchiveMeta } from "./audio-composer.js";
-import { dubArchiveVersion } from "./interpret-policy.js";
+import { loadArchiveMeta, loadFullMediaArchive } from "./audio-composer.js";
+import { archiveHasFallbackVoice, dubArchiveVersion } from "./interpret-policy.js";
 import { runPlannedInterpret } from "./planned-interpret.js";
 import { isTtsReady } from "./storage.js";
 
@@ -7,9 +7,17 @@ export async function preprocessAudio(row, settings, progress, signal, hooks = {
   const archive = await loadArchiveMeta(row.id);
   signal?.throwIfAborted();
   const ttsOn = isTtsReady(settings?.tts);
-  // Audio archives are reusable with or without TTS. A subtitle-only archive is reusable only while TTS stays off; enabling TTS continues so dubbing can be filled in and dub-v2 translation cache is reused.
+  let hasFallbackVoice = archiveHasFallbackVoice(archive);
+  if (ttsOn && archive?.complete && archive.processingVersion === dubArchiveVersion(settings?.asr)
+      && archive.hasAudio && archive.hasCompactAudio && !Object.hasOwn(archive, "hasFallbackVoice")) {
+    const full = await loadFullMediaArchive(row.id);
+    signal?.throwIfAborted();
+    hasFallbackVoice = archiveHasFallbackVoice(full);
+  }
+  // Audio archives are reusable with or without TTS unless TTS is on and a speaker fell back.
+  // A subtitle-only archive is reusable only while TTS stays off; enabling TTS continues so dubbing can be filled in and dub-v2 translation cache is reused.
   if (archive?.complete && archive.processingVersion === dubArchiveVersion(settings?.asr)
-      && ((archive.hasAudio && archive.hasCompactAudio)
+      && ((archive.hasAudio && archive.hasCompactAudio && (!ttsOn || !hasFallbackVoice))
         || (!ttsOn && archive.timelineMode === "subtitle-only" && archive.playable))) {
     return archive.expireAt;
   }

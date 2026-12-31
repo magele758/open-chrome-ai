@@ -10,6 +10,8 @@ import unittest
 from unittest.mock import Mock, patch
 import wave
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
 from audio_analysis import (
     align_speaker_labels, analyze, partition, _analysis_max_threads, _cap_mps_watermarks,
     _cap_native_threads, _classify, _classify_chunk_size, _configure_diarizer_batches,
@@ -93,6 +95,144 @@ class SpeakerAlignmentTest(unittest.TestCase):
         target = [turn(2, 3, 'SPEAKER_00'), turn(3, 4, 'SPEAKER_02'), turn(5, 6, 'SPEAKER_00')]
         self.assertEqual([s['speaker'] for s in align_speaker_labels(base, target)],
                          ['SPEAKER_03', 'SPEAKER_02', 'SPEAKER_03'])
+
+    def test_sixty_second_window_keeps_two_speakers_when_full_run_swaps_and_adds_third(self):
+        base = [turn(0, 25, 'SPEAKER_00'), turn(25, 60, 'SPEAKER_01')]
+        target = [turn(0, 25, 'SPEAKER_01'), turn(25, 70, 'SPEAKER_00'), turn(70, 90, 'SPEAKER_02')]
+        original_base = [item.copy() for item in base]
+        original_target = [item.copy() for item in target]
+
+        aligned = align_speaker_labels(base, target, window_end=60)
+
+        self.assertEqual(aligned, [
+            turn(0, 25, 'SPEAKER_00'), turn(25, 70, 'SPEAKER_01'), turn(70, 90, 'SPEAKER_02'),
+        ])
+        self.assertEqual(base, original_base)
+        self.assertEqual(target, original_target)
+        self.assertEqual({item['speaker'] for item in aligned}, {'SPEAKER_00', 'SPEAKER_01', 'SPEAKER_02'})
+
+    def test_sixty_second_window_gives_late_third_speaker_a_non_conflicting_id(self):
+        base = [turn(0, 30, 'SPEAKER_00'), turn(30, 60, 'SPEAKER_01')]
+        target = [turn(0, 30, 'SPEAKER_02'), turn(30, 50, 'SPEAKER_00'), turn(70, 90, 'SPEAKER_01')]
+        aligned = align_speaker_labels(base, target, window_end=60)
+        self.assertEqual([item['speaker'] for item in aligned], ['SPEAKER_00', 'SPEAKER_01', 'SPEAKER_03'])
+        self.assertNotIn(aligned[2]['speaker'], {'SPEAKER_00', 'SPEAKER_01'})
+
+
+def write_mono_wav(path, seconds, sample=b'\x00\x01'):
+    frames = int(round(seconds * 16000))
+    with wave.open(str(path), 'wb') as wav:
+        wav.setparams((1, 2, 16000, 0, 'NONE', 'not compressed'))
+        wav.writeframes(sample * frames)
+
+
+class DefaultPartialWindowTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        if HAS_AUDIO_DEPS:
+            for module_name in ('numpy', 'torch'):
+                try:
+                    __import__(module_name)
+                except ImportError:
+                    pass
+
+    def setUp(self):
+        temporary = self.enterContext(tempfile.TemporaryDirectory())
+        self.root = Path(temporary)
+        self.progress = self.root / 'analysis.json'
+        self.enterContext(patch('audio_analysis.Path.home', return_value=self.root))
+
+    def fake_diarizer(self, opening, full, opening_samples):
+        def infer(request):
+            self.assertEqual(request['sample_rate'], 16000)
+            turns = opening if request['waveform'].shape[-1] == opening_samples else full
+            return SimpleNamespace(speaker_diarization=SimpleNamespace(itertracks=lambda **_: (
+                (SimpleNamespace(start=t['start'], end=t['end']), None, t['speaker']) for t in turns
+            )))
+        return infer
+
+    @needs_audio_deps
+    def test_default_sixty_second_window_emits_partial_on_ninety_second_multispeaker_audio(self):
+        write_mono_wav(self.root / 'part-00000.wav', 90)
+        opening = [turn(0, 25, 'SPEAKER_00'), turn(25, 60, 'SPEAKER_01')]
+        full = [turn(0, 25, 'SPEAKER_01'), turn(25, 70, 'SPEAKER_00'), turn(70, 90, 'SPEAKER_02')]
+        seen = []
+
+        def infer(request):
+            seen.append(int(request['waveform'].shape[-1]))
+            return self.fake_diarizer(opening, full, 60 * 16000)(request)
+
+        with (
+            clean_env(('PAGELENS_PARTIAL_SECONDS',), PAGELENS_AUDIO_DEVICE='cpu'),
+            patch('audio_analysis._write_json_atomic', wraps=_write_json_atomic) as write,
+        ):
+            final = analyze(
+                self.root, Mock(return_value=Mock(return_value=[])), Mock(return_value=infer),
+                progress_path=self.progress,
+            )
+
+        self.assertEqual(seen, [60 * 16000, 90 * 16000])
+        stages = [call.args[1] for call in write.call_args_list if call.args[0] == self.progress]
+        self.assertEqual([(s['stage'], s['revision'], s['complete']) for s in stages],
+                         [('partial', 1, False), ('diarized', 2, False), ('complete', 3, True)])
+        partial = stages[0]
+        self.assertEqual(partial['duration'], 90)
+        self.assertEqual([s['speaker'] for s in partial['spans'] if s['kind'] == 'speech'],
+                         ['SPEAKER_00', 'SPEAKER_01'])
+        self.assertEqual(partial['spans'][-1], {
+            'start': 60, 'end': 90, 'speaker': None, 'speakers': [], 'overlap': False, 'kind': 'unknown',
+        })
+        collapsed = []
+        for span in final['spans']:
+            if span['kind'] == 'speech' and (not collapsed or collapsed[-1] != span['speaker']):
+                collapsed.append(span['speaker'])
+        self.assertEqual(collapsed, ['SPEAKER_00', 'SPEAKER_01', 'SPEAKER_02'])
+        self.assertEqual(stages[-1], final)
+
+    @needs_audio_deps
+    def test_partial_window_env_and_argument_still_override_default(self):
+        write_mono_wav(self.root / 'part-00000.wav', 90)
+        opening_two = [turn(0, 1, 'SPEAKER_00'), turn(1, 2, 'SPEAKER_01')]
+        full = [turn(0, 1, 'SPEAKER_01'), turn(1, 3, 'SPEAKER_00'), turn(4, 9, 'SPEAKER_02')]
+        seen = []
+
+        def infer(request):
+            seen.append(int(request['waveform'].shape[-1]))
+            turns = opening_two if request['waveform'].shape[-1] == 2 * 16000 else full
+            return SimpleNamespace(speaker_diarization=SimpleNamespace(itertracks=lambda **_: (
+                (SimpleNamespace(start=t['start'], end=t['end']), None, t['speaker']) for t in turns
+            )))
+
+        with clean_env(PAGELENS_AUDIO_DEVICE='cpu', PAGELENS_PARTIAL_SECONDS='240',
+                       PAGELENS_DIARIZATION_MODEL='partial-env-240'):
+            analyze(self.root, Mock(return_value=Mock(return_value=[])), Mock(return_value=infer),
+                    progress_path=self.progress)
+        self.assertEqual(seen, [90 * 16000])
+
+        seen.clear()
+        with clean_env(('PAGELENS_PARTIAL_SECONDS',), PAGELENS_AUDIO_DEVICE='cpu',
+                       PAGELENS_DIARIZATION_MODEL='partial-arg-2'):
+            analyze(self.root, Mock(return_value=Mock(return_value=[])), Mock(return_value=infer),
+                    progress_path=self.progress, partial_seconds=2)
+        self.assertEqual(seen[0], 2 * 16000)
+        self.assertEqual(seen[-1], 90 * 16000)
+
+    @needs_audio_deps
+    def test_duration_at_or_below_seventy_five_seconds_skips_default_partial(self):
+        write_mono_wav(self.root / 'part-00000.wav', 75)
+        seen = []
+        full = [turn(0, 20, 'SPEAKER_00'), turn(20, 75, 'SPEAKER_01')]
+
+        def infer(request):
+            seen.append(int(request['waveform'].shape[-1]))
+            return SimpleNamespace(speaker_diarization=SimpleNamespace(itertracks=lambda **_: (
+                (SimpleNamespace(start=t['start'], end=t['end']), None, t['speaker']) for t in full
+            )))
+
+        with clean_env(('PAGELENS_PARTIAL_SECONDS',), PAGELENS_AUDIO_DEVICE='cpu'):
+            analyze(self.root, Mock(return_value=Mock(return_value=[])), Mock(return_value=infer),
+                    progress_path=self.progress)
+        self.assertEqual(seen, [75 * 16000])
 
 
 class DeviceSelectionTest(unittest.TestCase):

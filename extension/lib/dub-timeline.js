@@ -29,6 +29,19 @@ export function recognitionWindows(spans, maxSeconds = 30) {
   return out;
 }
 
+/** End of the available speaker analysis, excluding the unclassified tail. */
+export function diarizedHorizon(spans) {
+  if (!Array.isArray(spans) || !spans.some(span => span?.kind === 'speech'
+    && typeof span.speaker === 'string' && span.speaker.trim()
+    && !/^(unassigned|asr):/.test(span.speaker))) return 0;
+
+  // A partial result covers the full video by padding its end with unknown spans.
+  let index = spans.length - 1;
+  while (spans[index]?.kind === 'unknown' && !spans[index].speaker && !spans[index].overlap) index--;
+  const end = spans[index]?.end;
+  return Number.isFinite(end) && end > 0 ? end : 0;
+}
+
 // Older subtitle caches labeled every speaker spk:0. Only acoustic analysis
 // can establish a shared voice identity; otherwise keep references per cue.
 export function subtitleSpeaker(cue, spans, index) {
@@ -54,6 +67,24 @@ export function subtitleSpeaker(cue, spans, index) {
   const dominantSpeaker = topDur >= minSpeech ? topSpk : null;
   const known = !overlap && !crossSpeaker && Boolean(dominantSpeaker);
   return { speaker: known ? topSpk : unassigned, dominantSpeaker, overlap, crossSpeaker };
+}
+
+/** Detect different voices using the latest acoustic attribution of the line and its cues. */
+export function lineSpansMultipleSpeakers(line, spans) {
+  if (!line || !Array.isArray(spans) || !spans.length) return false;
+
+  if (Array.isArray(line.captionSources) && line.captionSources.length >= 2) {
+    const speakers = new Set();
+    for (const [index, cue] of line.captionSources.entries()) {
+      const { speaker, dominantSpeaker, crossSpeaker } = subtitleSpeaker(cue, spans, index);
+      if (crossSpeaker) return true;
+      const knownSpeaker = String(speaker).startsWith('unassigned:') ? dominantSpeaker : speaker;
+      if (knownSpeaker) speakers.add(knownSpeaker);
+      if (speakers.size >= 2) return true;
+    }
+  }
+
+  return subtitleSpeaker(line, spans, 0).crossSpeaker;
 }
 
 /**
