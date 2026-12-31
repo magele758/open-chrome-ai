@@ -47,9 +47,11 @@ function archiveInfo(record) {
   const compactSize = sizeOf(record.compactAudioBuffer, record.compactAudioBlob);
   const subtitleOnly = record.timelineMode === "subtitle-only" && Array.isArray(record.lines) && record.lines.length > 0;
   const playable = audioSize > 100 || compactSize > 100 || subtitleOnly;
+  const hasFallbackVoice = Array.isArray(record.lines) && record.lines.some(line => Boolean(line?.fallbackVoice));
   return { id: record.videoId, url: record.url, title: record.title, added: record.createdAt || 0,
     expireAt: record.expireAt, status: "ready", playable: Boolean(playable && record.complete !== false),
     complete: record.complete !== false, processingVersion: record.processingVersion ?? null,
+    hasFallbackVoice,
     byteLength: audioSize + compactSize, timelineMode: record.timelineMode || "direct",
     hasAudio: record.hasAudio ?? audioSize > 100, hasCompactAudio: record.hasCompactAudio ?? compactSize > 100,
     audioMime: record.audioMime || null, compactAudioMime: record.compactAudioMime || null };
@@ -526,6 +528,7 @@ async function readMediaArchive(videoId, { lockHeld = false } = {}) {
     compactAudioBlob,
     hasAudio: Boolean(audioBlob?.size > 100) || mapped,
     hasCompactAudio: Boolean(compactAudioBlob?.size > 100),
+    hasFallbackVoice: Boolean(item.hasFallbackVoice || (Array.isArray(item.lines) && item.lines.some(line => Boolean(line?.fallbackVoice)))),
     remainingDays,
     isValid: true,
   };

@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
 import { stripSubtitleDirections } from '../lib/subtitle-text.js';
-import { validateAnalysis, recognitionWindows, validateDubTranslation, fitDub, continuousReadySeconds, voiceCandidates, parseTolerantJson, subtitleLeadGap, knownQuietUntil, subtitleSpeaker, reconcileAnalysisDuration, subtitleSentenceWindowEnd } from '../lib/dub-timeline.js';
+import {
+  validateAnalysis, recognitionWindows, validateDubTranslation, fitDub, continuousReadySeconds, voiceCandidates,
+  parseTolerantJson, subtitleLeadGap, knownQuietUntil, subtitleSpeaker, reconcileAnalysisDuration,
+  subtitleSentenceWindowEnd, diarizedHorizon, lineSpansMultipleSpeakers,
+} from '../lib/dub-timeline.js';
 const spans = [
   {start:0,end:3,kind:'music',speaker:null},
   {start:3,end:8,kind:'speech',speaker:'A'},
@@ -144,6 +148,61 @@ assert.equal(knownQuietUntil(3, { lines: [], subtitles: null, spans: null }), nu
   assert.throws(() => validateAnalysis(mk(2016.51), 2017), /不一致/, 'validateAnalysis stays strict');
 }
 console.log('PASS subtitleSpeaker tolerance and reconcileAnalysisDuration');
+
+const span = (start, end, kind, speaker = null) => ({ start, end, kind, speaker });
+{
+  const unknownTail = [span(60, 90, 'unknown'), span(90, 120, 'unknown')];
+  assert.equal(diarizedHorizon(null), 0);
+  assert.equal(diarizedHorizon([]), 0);
+  assert.equal(diarizedHorizon(unknownTail), 0, 'unknown spans do not establish diarization');
+  assert.equal(diarizedHorizon([
+    span(0, 1, 'speech'),
+    span(1, 2, 'speech', 'unassigned:subtitle:0'),
+    span(2, 3, 'speech', 'asr:0:0'),
+    span(3, 4, 'unknown', 'A'),
+  ]), 0, 'only a real acoustic speaker on a speech span establishes diarization');
+
+  const opening = [span(0, 28, 'speech', 'A'), span(28, 60, 'speech', 'B')];
+  assert.equal(diarizedHorizon([...opening, ...unknownTail]), 60, 'a partial result excludes the entire unknown tail');
+  assert.equal(diarizedHorizon([...opening, span(60, 120, 'speech', 'A')]), 120, 'a full result reaches its last span end');
+  for (const kind of ['silence', 'music']) {
+    const withQuiet = [...opening, span(60, 90, kind)];
+    assert.equal(diarizedHorizon(withQuiet), 90, `a ${kind} tail is analyzed coverage`);
+    assert.equal(diarizedHorizon([...withQuiet, unknownTail[1]]), 90, `keep ${kind} just before an unknown tail`);
+  }
+  const overlap = { ...span(60, 90, 'unknown'), overlap: true };
+  assert.equal(diarizedHorizon([...opening, overlap, unknownTail[1]]), 90, 'overlap evidence stops unknown-tail trimming');
+}
+
+{
+  const speakers = [span(0, 5, 'speech', 'A'), span(5, 9, 'speech', 'B')];
+  const merged = (first, second) => ({
+    start: first.start,
+    end: second.end,
+    speaker: 'unassigned:subtitle:0',
+    captionSources: [first, second],
+  });
+  assert.equal(lineSpansMultipleSpeakers(null, speakers), false);
+  assert.equal(lineSpansMultipleSpeakers({ start: 0, end: 9 }, null), false);
+  assert.equal(lineSpansMultipleSpeakers({ start: 0, end: 9 }, []), false);
+  assert.equal(lineSpansMultipleSpeakers(merged({ start: 0, end: 2 }, { start: 2, end: 4 }), speakers), false, 'same-speaker fragments stay merged');
+  assert.equal(lineSpansMultipleSpeakers(merged({ start: 0, end: 5 }, { start: 5, end: 9 }), speakers), true, 're-attribute merged subtitle fragments to both speakers');
+  const shortReply = merged({ start: 0, end: 5 }, { start: 5, end: 5.3 });
+  assert.equal(lineSpansMultipleSpeakers(shortReply, speakers), true, 'a distinct short reply still has its own speaker');
+  assert.equal(lineSpansMultipleSpeakers({ start: 0, end: 5.3 }, speakers), false, 'the same bleed tolerated when no caption boundary supports a turn');
+  const singleCue = { start: 3, end: 7 };
+  assert.equal(lineSpansMultipleSpeakers({ ...singleCue, captionSources: [singleCue] }, speakers), true, 'one cue can still span two speakers');
+
+  const mixedFragment = merged({ start: 0, end: 0.45 }, { start: 0.45, end: 5 });
+  const briefTurn = [span(0, 0.15, 'speech', 'A'), span(0.15, 0.45, 'speech', 'B'), span(0.45, 5, 'speech', 'A')];
+  assert.equal(lineSpansMultipleSpeakers(mixedFragment, briefTurn), true, 'a mixed fragment can disclose a turn that the full line masks');
+
+  const overlapping = [span(0, 1, 'speech', 'A'), { ...span(1, 2, 'speech'), overlap: true }, span(2, 2.3, 'speech', 'B')];
+  assert.equal(lineSpansMultipleSpeakers(merged({ start: 0, end: 2 }, { start: 2, end: 2.3 }), overlapping), true, 'overlap can still leave a dominant speaker for a fragment');
+  const overlapOnly = [{ ...span(0, 2, 'speech'), overlap: true, speakers: ['A', 'B'] }];
+  assert.equal(lineSpansMultipleSpeakers(merged({ start: 0, end: 1 }, { start: 1, end: 2 }), overlapOnly), false, 'overlap alone does not establish separate speaker turns');
+}
+console.log('PASS diarizedHorizon and lineSpansMultipleSpeakers');
 
 {
   // fitDub gentle pacing floor: ease down against the line's own span, never against borrowed silence.

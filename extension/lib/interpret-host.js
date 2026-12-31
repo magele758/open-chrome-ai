@@ -8,6 +8,7 @@
  * messaging are proxied through the service worker.
  */
 import { loadTimelineArchive, playTimelineArchive } from "./timeline-archive.js";
+import { dubArchiveVersion } from "./interpret-policy.js";
 import { runPlannedInterpret } from "./planned-interpret.js";
 import { videoIdentity } from "./library.js";
 import { DubQueue } from "./dub-queue.js";
@@ -187,6 +188,10 @@ export function createInterpretHost({
         const ttsOn = isTtsReady(msg.settings?.tts);
         const subtitleOnly = Boolean(msg.subtitleOnly);
         const requireAudio = !subtitleOnly && ttsOn;
+        const archiveOptions = {
+          requireAudio,
+          ...(requireAudio ? { processingVersion: dubArchiveVersion(msg.settings?.asr), allowFallbackVoice: false } : {}),
+        };
         const archiveMatches = (archive, duration) => Boolean(archive &&
           !(archive.duration > 0 && duration > 0 && Math.abs(archive.duration - duration) > 3));
         let claimedLive = false;
@@ -207,7 +212,7 @@ export function createInterpretHost({
         const startup = new AbortController();
         pendingStarts.set(tab.id, startup);
         try {
-          const preArchive = await loadTimelineArchive(tab.url, { requireAudio });
+          const preArchive = await loadTimelineArchive(tab.url, archiveOptions);
           if (subtitleOnly && !preArchive && !startup.signal.aborted) {
             throw new Error("缓存已清除或过期，请重新加入队列");
           }
@@ -241,7 +246,7 @@ export function createInterpretHost({
           run: async opts => {
             opts.signal.throwIfAborted();
             if (job && deleting.has(job.id)) return;
-            const archive = await loadTimelineArchive(tab.url, { requireAudio });
+            const archive = await loadTimelineArchive(tab.url, archiveOptions);
             opts.signal.throwIfAborted();
             if (archive) {
               const player = await opts.video("state");

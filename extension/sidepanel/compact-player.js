@@ -605,8 +605,9 @@ async function performCompactToggle() {
   }
 
   const archive = ((typeof packForMedia === "function" && packForMedia()) || state.pack)?.archive;
-  // Older archives keep the previous voice/segmentation; regenerate (segment caches are reused).
-  const currentArchive = archive?.processingVersion === dubArchiveVersion(state.settings.asr) ? archive : null;
+  // Older archives or archives with speaker voice fallbacks are regenerated (clean segment caches are reused).
+  const hasFallbackVoice = Boolean(archive?.hasFallbackVoice || archive?.lines?.some(line => line?.fallbackVoice));
+  const currentArchive = archive?.processingVersion === dubArchiveVersion(state.settings.asr) && !hasFallbackVoice ? archive : null;
   let audioBlob = currentArchive?.compactAudioBlob || currentArchive?.audioBlob;
   if (audioBlob) {
     try {
@@ -746,7 +747,8 @@ async function generateFullCompactAudio() {
     if (revision !== compactRevision) return;
     compactSessionOpen = true;
     $("compact-player-bar")?.classList.remove("hidden");
-    if (archive?.complete && archive.compactAudioBlob && archive.processingVersion === dubArchiveVersion(state.settings.asr)) {
+    const hasFallbackVoice = Boolean(archive?.hasFallbackVoice || archive?.lines?.some(line => line?.fallbackVoice));
+    if (archive?.complete && archive.compactAudioBlob && archive.processingVersion === dubArchiveVersion(state.settings.asr) && !hasFallbackVoice) {
       const pack = typeof packForMediaWrite === "function" ? packForMediaWrite(tab.id) : (state.pack ||= {});
       if (pack) pack.archive = archive;
       compactGenerationMessage = "已复用完整音频，无需重新翻译或合成；可直接播放或下载。";
