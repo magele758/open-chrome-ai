@@ -2105,7 +2105,7 @@ export async function runPlannedInterpret(opts) {
 
       let refKey = configuredKey;
       const unknownVoice = isUnassignedSpeaker(line.speaker);
-      const diarizedBefore = isLineCoveredByDiarization(line) && !diarizationFailed && currentDiarizedHorizon > 0;
+      const coveredBefore = isLineCoveredByDiarization(line);
       let usedFallbackVoice = false;
       let usedSharedVoice = false;
       let refMeta = null;
@@ -2118,7 +2118,7 @@ export async function runPlannedInterpret(opts) {
             usedSharedVoice = true;
             refMeta = sharedVoiceMeta;
           }
-          if (!diarizedBefore || !isLineCoveredByDiarization(line) || diarizationFailed || currentDiarizedHorizon <= 0) {
+          if (!coveredBefore || !isLineCoveredByDiarization(line)) {
             usedFallbackVoice = true;
           }
         } else {
