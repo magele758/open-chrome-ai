@@ -2,10 +2,40 @@
 // in JSDOM against an in-memory chrome host. No network access.
 import assert from "node:assert/strict";
 import { setTimeout as delay } from "node:timers/promises";
+import { dubArchiveVersion } from "../lib/interpret-policy.js";
+import { encodeMonoWav } from "../lib/tts.js";
+import { installMemoryIndexedDB } from "./idb_mem.mjs";
 import { VIDEO_A, VIDEO_B, ARTICLE, VIDEO_REMOTE, mount, waitForTab, until, visible, taskFor } from "./panel_feedback_harness.mjs";
 
 const tests = [];
 const test = (name, run) => tests.push({ name, run });
+
+async function seedAudioArchive(win, {
+  videoId = "yt:AAAAAAAAAAA",
+  url = VIDEO_A.url,
+  processingVersion,
+  hasFallbackVoice = false,
+  lines,
+}) {
+  const audioBlob = encodeMonoWav(new Float32Array(8000), 8000);
+  const saved = await win.__pl.idbSet(win.__pl.ARCHIVE_PREFIX + videoId, {
+    videoId,
+    complete: true,
+    timelineMode: "direct",
+    url,
+    title: "Fixture",
+    duration: 1,
+    audioBlob,
+    hasAudio: true,
+    hasCompactAudio: false,
+    processingVersion,
+    hasFallbackVoice,
+    lines,
+    cues: [],
+    expireAt: Date.now() + 7 * 24 * 3600 * 1000,
+  });
+  assert.equal(saved, true, "audio archive stored");
+}
 
 test("async error followed by idle stays visible until the next start", async () => {
   const ctx = await mount();
@@ -313,6 +343,129 @@ test("same-tab refresh with keptArchive preserves dub-archive captions", async (
     assert.equal(dom.window.__pl.state.pack.archive, archive, "archive instance reused without IDB reload");
     assert.equal(dom.window.__pl.state.pack.captionsText, "已归档中文字幕");
     assert.equal(dom.window.__pl.state.pack.captionsComplete, true);
+  } finally { ctx.close(); }
+});
+
+test("no-ASR subtitle-first user starts interpret across stale archive version, fallback-voice archive, and cold start", async () => {
+  const ctx = await mount();
+  try {
+    const { host, $, click, dom } = ctx;
+    await waitForTab(ctx, 17);
+    installMemoryIndexedDB(dom.window);
+    const { settings } = ctx.state;
+    settings.text = { baseUrl: "https://model.invalid", model: "fixture", apiKey: "fixture" };
+    settings.tts = { preset: "index-tts-v1", baseUrl: "https://tts.invalid" };
+    settings.asr = { baseUrl: "", model: "" };
+
+    // 1. Stale speaker-timbre-v2 archive must not block subtitle-first start by demanding ASR.
+    await seedAudioArchive(dom.window, {
+      processingVersion: "planned-v4:speaker-timbre-v2:line-emotion:auto",
+      lines: [{ start: 0, end: 1, zh: "旧版归档" }],
+    });
+    click("btn-interpret");
+    await until(() => host.ops("start").length === 1, "start sent with stale archive");
+    assert.equal(host.ops("start")[0].tabId, 17);
+    assert.equal(ctx.state.view, "chat");
+    assert.doesNotMatch($("save-status").textContent, /语音转写|ASR/);
+    await host.emit({ type: "idle", tabId: 17 }, undefined, []);
+    assert.equal(ctx.state.interpretPending[17], undefined);
+
+    // 2. Current-version archive marked with fallbackVoice must also allow subtitle-first regeneration.
+    await seedAudioArchive(dom.window, {
+      processingVersion: dubArchiveVersion(settings.asr),
+      hasFallbackVoice: true,
+      lines: [{ start: 0, end: 1, zh: "回落音色", fallbackVoice: true }],
+    });
+    click("btn-interpret");
+    await until(() => host.ops("start").length === 2, "start sent with fallback-voice archive");
+    assert.equal(host.ops("start")[1].tabId, 17);
+    assert.equal(ctx.state.view, "chat");
+    assert.doesNotMatch($("save-status").textContent, /语音转写|ASR/);
+    await host.emit({ type: "idle", tabId: 17 }, undefined, []);
+    assert.equal(ctx.state.interpretPending[17], undefined);
+
+    // 3. Cold start on a tab with no archive (TTS on -> backend missing-subtitle error -> retry with TTS off).
+    host.activate(19);
+    await waitForTab(ctx, 19);
+    click("btn-interpret");
+    await until(() => host.ops("start").length === 3, "cold start sent with TTS on");
+    assert.equal(host.ops("start")[2].tabId, 19);
+    assert.equal(ctx.state.view, "chat");
+    assert.doesNotMatch($("save-status").textContent, /语音转写|ASR/);
+
+    const missingSubtitlesError = "当前视频未检测到字幕，请先配置语音识别（ASR）。";
+    await host.emit(
+      { type: "error", error: missingSubtitlesError, tabId: 19 },
+      { tabId: 19, fsmState: "idle", status: "error", error: missingSubtitlesError },
+      [],
+    );
+    await host.emit({ type: "idle", tabId: 19 }, undefined, []);
+    assert.match($("media-note").textContent, /当前视频未检测到字幕，请先配置语音识别（ASR）/);
+    assert.equal(ctx.state.interpretPending[19], undefined);
+    assert.equal($("btn-interpret").disabled, false);
+
+    settings.tts = { preset: "off", baseUrl: "" };
+    click("btn-interpret");
+    await until(() => host.ops("start").length === 4, "cold start sent with TTS off");
+    assert.equal(host.ops("start")[3].tabId, 19);
+    assert.equal(ctx.state.view, "chat");
+    assert.doesNotMatch($("save-status").textContent, /语音转写|ASR/);
+  } finally { ctx.close(); }
+});
+
+test("without text model, clean current archive replays while stale or fallback archive asks for text model instead of ASR", async () => {
+  const ctx = await mount();
+  try {
+    const { host, $, click, dom } = ctx;
+    await waitForTab(ctx, 17);
+    installMemoryIndexedDB(dom.window);
+    const { settings } = ctx.state;
+    settings.text = { baseUrl: "", model: "", apiKey: "" };
+    settings.asr = { baseUrl: "", model: "" };
+    settings.tts = { preset: "index-tts-v1", baseUrl: "https://tts.invalid" };
+
+    // 1. Stale speaker-timbre-v2 archive cannot replay; missing text model is reported instead of ASR.
+    await seedAudioArchive(dom.window, {
+      processingVersion: "planned-v4:speaker-timbre-v2:line-emotion:auto",
+      lines: [{ start: 0, end: 1, zh: "旧版归档" }],
+    });
+    click("btn-interpret");
+    await until(
+      () => $("msgs").textContent.includes("未配置文本模型") && ctx.state.interpretPending[17] === undefined,
+      "stale archive asks for text model",
+    );
+    assert.equal(host.ops("start").length, 0);
+    assert.equal(ctx.state.view, "chat");
+    assert.doesNotMatch($("save-status").textContent, /语音转写|ASR/);
+
+    // 2. Fallback-voice archive on current version also asks for text model instead of ASR.
+    await seedAudioArchive(dom.window, {
+      processingVersion: dubArchiveVersion(settings.asr),
+      hasFallbackVoice: true,
+      lines: [{ start: 0, end: 1, zh: "回落音色", fallbackVoice: true }],
+    });
+    const before = ctx.state.messages.length;
+    click("btn-interpret");
+    await until(
+      () => ctx.state.messages.length > before && ctx.state.interpretPending[17] === undefined,
+      "fallback archive asks for text model",
+    );
+    assert.equal(host.ops("start").length, 0);
+    assert.equal(ctx.state.view, "chat");
+    assert.match(ctx.state.messages.at(-1)?.text || "", /未配置文本模型/);
+    assert.doesNotMatch($("save-status").textContent, /语音转写|ASR/);
+
+    // 3. Clean current-version archive replays without needing a text model or ASR.
+    await seedAudioArchive(dom.window, {
+      processingVersion: dubArchiveVersion(settings.asr),
+      hasFallbackVoice: false,
+      lines: [{ start: 0, end: 1, zh: "当前干净归档" }],
+    });
+    click("btn-interpret");
+    await until(() => host.ops("start").length === 1, "clean current archive replays");
+    assert.equal(host.ops("start")[0].tabId, 17);
+    assert.equal(ctx.state.view, "chat");
+    assert.doesNotMatch($("save-status").textContent, /语音转写|ASR/);
   } finally { ctx.close(); }
 });
 

@@ -24,7 +24,7 @@ import { syncPackToLibrary, videoIdentity } from "../lib/library.js";
 import { completeChat, estimateTokens } from "../lib/openai.js";
 import { dubArchiveVersion } from "../lib/interpret-policy.js";
 import { loadTimelineArchive } from "../lib/timeline-archive.js";
-import { isAsrReady, isModelReady, isTtsReady, resolveModel } from "../lib/storage.js";
+import { isModelReady, isTtsReady, resolveModel } from "../lib/storage.js";
 import { summarizeTranscript } from "../lib/summarize-transcript.js";
 import { captureFramesViaBrowser } from "../lib/video-article-capture.js";
 import { runVideoToArticle } from "../lib/video-article-pipeline.js";
@@ -299,12 +299,12 @@ async function canStartInterpret(tab, { subtitleOnly = false } = {}) {
     pushError("缓存已清除或过期，请重新加入队列");
     return false;
   }
-  const asrReady = isAsrReady(state.settings.asr);
-  if (asrReady && isModelReady(state.settings.text)) return true;
-  const ttsOn = isTtsReady(state.settings.tts);
-  if (await loadTimelineArchive(tab.url, { requireAudio: ttsOn, ...(ttsOn ? { processingVersion: dubArchiveVersion(state.settings.asr), allowFallbackVoice: false } : {}) })) return true;
-  if (!asrReady) needAsrSettings("按声音同传需要先配置语音转写（ASR）");
-  else pushError(needModelMessage("text"));
+  // Subtitle-first interpretation runs without ASR when the video carries captions;
+  // runPlannedInterpret checks source.subtitles before requiring ASR.
+  if (isModelReady(state.settings?.text)) return true;
+  const ttsOn = isTtsReady(state.settings?.tts);
+  if (await loadTimelineArchive(tab.url, { requireAudio: ttsOn, ...(ttsOn ? { processingVersion: dubArchiveVersion(state.settings?.asr), allowFallbackVoice: false } : {}) })) return true;
+  pushError(needModelMessage("text"));
   return false;
 }
 
