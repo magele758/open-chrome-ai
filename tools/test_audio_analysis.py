@@ -1,8 +1,11 @@
+import array
 import contextlib
 import importlib.util
 import json
+import math
 import os
 from pathlib import Path
+import struct
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -50,6 +53,129 @@ def patch_modules(overrides):
                 sys.modules.pop(name, None)
             else:
                 sys.modules[name] = previous
+
+
+class _FakeAudioArray:
+    """Minimal 1-D stand-in for the numpy ops used by analyze() on CPU."""
+
+    def __init__(self, data, kind='float32'):
+        self._data = list(data)
+        self._kind = kind
+
+    def astype(self, dtype):
+        if dtype != 'float32':
+            raise ValueError(f'unsupported dtype {dtype!r}')
+        return _FakeAudioArray((float(value) for value in self._data), kind='float32')
+
+    def tobytes(self):
+        if self._kind == 'int16':
+            packed = array.array('h', (int(value) for value in self._data))
+            if sys.byteorder != 'little':
+                packed.byteswap()
+            return packed.tobytes()
+        return b''.join(struct.pack('<f', float(value)) for value in self._data)
+
+    def __len__(self):
+        return len(self._data)
+
+    def __getitem__(self, key):
+        if isinstance(key, slice):
+            return _FakeAudioArray(self._data[key], kind=self._kind)
+        return self._data[key]
+
+    def __iter__(self):
+        return iter(self._data)
+
+    def __truediv__(self, scalar):
+        return _FakeAudioArray((value / scalar for value in self._data), kind='float32')
+
+    def __mul__(self, other):
+        if isinstance(other, _FakeAudioArray):
+            return _FakeAudioArray(
+                (left * right for left, right in zip(self._data, other._data)),
+                kind=self._kind,
+            )
+        return _FakeAudioArray((value * other for value in self._data), kind=self._kind)
+
+
+def _stdlib_numpy():
+    def frombuffer(buffer, dtype='<i2'):
+        if dtype not in ('<i2', 'int16'):
+            raise ValueError(f'unsupported dtype {dtype!r}')
+        samples = array.array('h')
+        samples.frombytes(buffer)
+        if sys.byteorder != 'little':
+            samples.byteswap()
+        return _FakeAudioArray(samples, kind='int16')
+
+    def concatenate(chunks):
+        data = []
+        kind = 'float32'
+        for chunk in chunks:
+            data.extend(chunk)
+            kind = getattr(chunk, '_kind', kind)
+        return _FakeAudioArray(data, kind=kind)
+
+    def mean(values):
+        data = list(values)
+        return sum(data) / len(data) if data else 0.0
+
+    def sqrt(value):
+        if isinstance(value, _FakeAudioArray):
+            return _FakeAudioArray((math.sqrt(item) for item in value), kind=value._kind)
+        return math.sqrt(value)
+
+    def maximum(values):
+        return max(values)
+
+    def absolute(values):
+        if isinstance(values, _FakeAudioArray):
+            return _FakeAudioArray((abs(item) for item in values), kind=values._kind)
+        return abs(values)
+
+    return SimpleNamespace(
+        frombuffer=frombuffer,
+        concatenate=concatenate,
+        mean=mean,
+        sqrt=sqrt,
+        max=maximum,
+        abs=absolute,
+    )
+
+
+def _stdlib_torch():
+    def from_numpy(audio):
+        length = len(audio)
+        tensor = SimpleNamespace(shape=(length,))
+
+        def unsqueeze(dim):
+            if dim != 0:
+                raise ValueError(f'unsupported unsqueeze dim {dim}')
+            return SimpleNamespace(shape=(1, length))
+
+        tensor.unsqueeze = unsqueeze
+        return tensor
+
+    return SimpleNamespace(
+        from_numpy=from_numpy,
+        set_num_threads=lambda *_args, **_kwargs: None,
+        set_num_interop_threads=lambda *_args, **_kwargs: None,
+    )
+
+
+@contextlib.contextmanager
+def audio_runtime():
+    """Use real numpy/torch when present; otherwise stub the analyze() import surface."""
+    if HAS_AUDIO_DEPS:
+        yield
+        return
+    with patch_modules({
+        'numpy': _stdlib_numpy(),
+        'torch': _stdlib_torch(),
+        'soundfile': None,
+    }):
+        yield
+
 
 class TimelineTest(unittest.TestCase):
     def test_speakers_overlap_and_gaps(self):
@@ -141,6 +267,7 @@ class DefaultPartialWindowTest(unittest.TestCase):
         self.root = Path(temporary)
         self.progress = self.root / 'analysis.json'
         self.enterContext(patch('audio_analysis.Path.home', return_value=self.root))
+        self.enterContext(audio_runtime())
 
     def fake_diarizer(self, opening, full, opening_samples):
         def infer(request):
@@ -151,7 +278,6 @@ class DefaultPartialWindowTest(unittest.TestCase):
             )))
         return infer
 
-    @needs_audio_deps
     def test_default_sixty_second_window_emits_partial_on_ninety_second_multispeaker_audio(self):
         write_mono_wav(self.root / 'part-00000.wav', 90)
         opening = [turn(0, 25, 'SPEAKER_00'), turn(25, 60, 'SPEAKER_01')]
@@ -189,7 +315,6 @@ class DefaultPartialWindowTest(unittest.TestCase):
         self.assertEqual(collapsed, ['SPEAKER_00', 'SPEAKER_01', 'SPEAKER_02'])
         self.assertEqual(stages[-1], final)
 
-    @needs_audio_deps
     def test_partial_window_env_and_argument_still_override_default(self):
         write_mono_wav(self.root / 'part-00000.wav', 90)
         opening_two = [turn(0, 1, 'SPEAKER_00'), turn(1, 2, 'SPEAKER_01')]
@@ -217,7 +342,6 @@ class DefaultPartialWindowTest(unittest.TestCase):
         self.assertEqual(seen[0], 2 * 16000)
         self.assertEqual(seen[-1], 90 * 16000)
 
-    @needs_audio_deps
     def test_duration_at_or_below_seventy_five_seconds_skips_default_partial(self):
         write_mono_wav(self.root / 'part-00000.wav', 75)
         seen = []
