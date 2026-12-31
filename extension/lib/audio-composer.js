@@ -528,6 +528,7 @@ async function readMediaArchive(videoId, { lockHeld = false } = {}) {
     compactAudioBlob,
     hasAudio: Boolean(audioBlob?.size > 100) || mapped,
     hasCompactAudio: Boolean(compactAudioBlob?.size > 100),
+    hasFallbackVoice: Boolean(item.hasFallbackVoice || (Array.isArray(item.lines) && item.lines.some(line => Boolean(line?.fallbackVoice)))),
     remainingDays,
     isValid: true,
   };

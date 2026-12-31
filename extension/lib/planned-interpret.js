@@ -988,6 +988,7 @@ export async function runPlannedInterpret(opts) {
           duration: source?.duration || 0,
           compactDuration: compactAudio.duration,
           lines: archiveLines,
+          hasFallbackVoice: archiveLines.some(l => Boolean(l.fallbackVoice)),
           cues: linesToCaptions(snapshot).cues,
           compactCues: compactAudio.cues,
           compactAudioBlob: compactAudio.blob,
@@ -1233,8 +1234,10 @@ export async function runPlannedInterpret(opts) {
     const resplitRevisions = new WeakMap();
     const resplitWaiters = new Set();
     let resplitAborted = false;
+    let flushStreamQueue = () => {};
     const notifyResplit = () => {
       for (const wake of [...resplitWaiters]) wake();
+      flushStreamQueue();
     };
     const hasPendingResplit = () => resplitQueue.length > 0 || activeResplitItems.size > 0;
     const earliestResplitAfter = t => {
@@ -1524,6 +1527,36 @@ export async function runPlannedInterpret(opts) {
             line.speaker = resolved.speaker;
             line.overlap = resolved.overlap;
             if (changed && prefetched?.line === line) prefetched = null;
+          }
+        } else if (inFlight) {
+          const resolved = resolveLineSpeakerFromSpans(line, plan.spans);
+          const nextSpeaker = resolved?.speaker || line.speaker;
+          const refSpeakerMismatch = Boolean(
+            inFlight.refMeta && nextSpeaker && !isLocalSpeaker(nextSpeaker) && (() => {
+              const refAttr = subtitleSpeaker(inFlight.refMeta, plan.spans, 0);
+              const refOwner = refAttr.speaker && !refAttr.speaker.startsWith('unassigned:')
+                ? refAttr.speaker
+                : refAttr.dominantSpeaker;
+              return Boolean(refOwner && refOwner !== nextSpeaker);
+            })()
+          );
+          const refEvicted = Boolean(
+            (inFlight.speaker && !isLocalSpeaker(inFlight.speaker) && evictedSpeakers.has(inFlight.speaker))
+            || (nextSpeaker && !isLocalSpeaker(nextSpeaker) && inFlight.speaker === nextSpeaker && evictedSpeakers.has(nextSpeaker))
+            || (sharedVoiceEvicted && inFlight.usedSharedVoice && (!nextSpeaker || isLocalSpeaker(nextSpeaker) || refSpeakerMismatch))
+            || (Boolean(opts.generateFull) && inFlight.usedSharedVoice && refSpeakerMismatch)
+          );
+          if (refEvicted) {
+            if (resolved) {
+              line.speaker = resolved.speaker;
+              line.overlap = resolved.overlap;
+            }
+            inFlight.superseded = true;
+            inFlight.requeue = true;
+            inFlight.controller.abort(new DOMException('Reference evicted by diarization', 'AbortError'));
+            pending.add(line.id);
+            invalidated++;
+            if (prefetched?.line === line) prefetched = null;
           }
         }
         kept.push(line);
@@ -2057,17 +2090,36 @@ export async function runPlannedInterpret(opts) {
       let refKey = configuredKey;
       const unknownVoice = isUnassignedSpeaker(line.speaker);
       let usedFallbackVoice = false;
+      let usedSharedVoice = false;
+      let refMeta = null;
       const referenceStart = Date.now();
       const timbre = (async () => {
         let referenceBlob;
         if (unknownVoice) {
           referenceBlob = await videoVoice(line);
+          if (referenceBlob && referenceBlob === sharedVoice) {
+            usedSharedVoice = true;
+            refMeta = sharedVoiceMeta;
+          }
+          if (!isLineCoveredByDiarization(line) || diarizationFailed || currentDiarizedHorizon <= 0) {
+            usedFallbackVoice = true;
+          }
         } else {
           referenceBlob = await extractKnownSpeakerRef(line.speaker, line);
-          if (!referenceBlob) usedFallbackVoice = true;
+          if (referenceBlob) {
+            refMeta = references.get(line.speaker) || null;
+          } else {
+            usedFallbackVoice = true;
+          }
         }
         emit({ type: 'metric', stage: 'reference', durationMs: Date.now() - referenceStart });
-        referenceBlob ||= configuredBlob || (unknownVoice ? null : await videoVoice());
+        if (!referenceBlob) {
+          referenceBlob = configuredBlob || (unknownVoice ? null : await videoVoice());
+          if (referenceBlob && referenceBlob === sharedVoice) {
+            usedSharedVoice = true;
+            refMeta = sharedVoiceMeta;
+          }
+        }
         if (referenceBlob) {
           if (!refKeys.has(referenceBlob)) refKeys.set(referenceBlob, await dubBlobKey(referenceBlob));
           refKey = refKeys.get(referenceBlob);
@@ -2078,7 +2130,7 @@ export async function runPlannedInterpret(opts) {
       const emotionKey = emotionBlob ? await dubBlobKey(emotionBlob) : 'none';
       const key = await dubKey({ source: plan.sourceKey, line, tts: ttsAudioIdentity(settings.tts), reference: refKey, emotion: emotionKey,
         background: Boolean(plan.background), version: INTERPRET_VERSION });
-      return { prepared: await readPreparedAudio(key), stableAudioKey, referenceBlob, refKey, key, emotionBlob, emotionKey, usedFallbackVoice, speakerUsed, overlapUsed };
+      return { prepared: await readPreparedAudio(key), stableAudioKey, referenceBlob, refKey, key, emotionBlob, emotionKey, usedFallbackVoice, usedSharedVoice, refMeta, speakerUsed, overlapUsed };
     };
     const prefetchInputs = line => {
       if (!line || !ttsOn || line.translationStatus === 'failed') return;
@@ -2116,7 +2168,12 @@ export async function runPlannedInterpret(opts) {
       }
       if (isSuperseded()) return null;
       let { prepared } = inputs;
-      const { archived, stableAudioKey, referenceBlob, refKey, key, emotionBlob, emotionKey, usedFallbackVoice } = inputs;
+      const { archived, stableAudioKey, referenceBlob, refKey, key, emotionBlob, emotionKey, usedFallbackVoice, usedSharedVoice, refMeta, speakerUsed } = inputs;
+      if (inFlight) {
+        inFlight.speaker = speakerUsed;
+        inFlight.usedSharedVoice = Boolean(usedSharedVoice);
+        inFlight.refMeta = refMeta || null;
+      }
       // One GPU synthesis at a time; hide next-line I/O beneath that request.
       if (ttsConcurrency === 1) {
         const following = lines.filter(l => pending.has(l.id));
@@ -2266,14 +2323,28 @@ export async function runPlannedInterpret(opts) {
     };
     const activeWorkers = new Set();
     const productionAbort = new AbortController();
-    const streamQueueOrder = [], streamResolved = new Map();
-    const flushStreamQueue = () => {
-      while (streamQueueOrder.length && streamResolved.has(streamQueueOrder[0])) {
-        const token = streamQueueOrder.shift();
-        const resolved = streamResolved.get(token);
-        streamResolved.delete(token);
-        if (resolved?.segment) void streamPlayer.enqueue(resolved.segment);
+    const streamPendingSegments = [];
+    const hasEarlierStreamWork = start => {
+      if (earliestResplitAfter(0) < start - 1e-3) return true;
+      for (const item of lines) {
+        if (item.start < start - 1e-3 && (pending.has(item.id) || inFlightProduction.has(item.id))) return true;
       }
+      return false;
+    };
+    flushStreamQueue = () => {
+      if (!isStreamMode || !streamPlayer || !ttsOn) return;
+      streamPendingSegments.sort((a, b) => a.start - b.start || a.end - b.end);
+      while (streamPendingSegments.length) {
+        const next = streamPendingSegments[0];
+        if (hasEarlierStreamWork(next.start)) break;
+        streamPendingSegments.shift();
+        void streamPlayer.enqueue(next);
+      }
+    };
+    const enqueueStreamSegment = segment => {
+      if (!segment || !isStreamMode || !streamPlayer || !ttsOn) return;
+      streamPendingSegments.push(segment);
+      flushStreamQueue();
     };
     const abortProduction = () => productionAbort.abort(signal.reason);
     if (signal.aborted) abortProduction(); else signal.addEventListener('abort', abortProduction, { once: true });
@@ -2343,11 +2414,10 @@ export async function runPlannedInterpret(opts) {
           if (line.translationStatus === 'failed') {
             ready.set(line.id, { ...line, slotEnd: line.end, fallbackOriginal: true });
             emit({ type: 'dub_gap', start: line.start, end: line.end, reason: line.failureReason });
+            flushStreamQueue();
             continue;
           }
           const streaming = isStreamMode && streamPlayer && ttsOn;
-          const token = {};
-          if (streaming) streamQueueOrder.push(token);
           const inFlight = { line, controller: new AbortController(), superseded: false };
           inFlightProduction.set(line.id, inFlight);
           const worker = (async () => {
@@ -2357,7 +2427,10 @@ export async function runPlannedInterpret(opts) {
               if (!productionFailure) { productionFailure = error; productionAbort.abort(error); notifyAnalysis(); notifyResplit(); }
             } finally {
               if (inFlightProduction.get(line.id) === inFlight) inFlightProduction.delete(line.id);
-              if (streaming) { streamResolved.set(token, segment ? { segment } : null); flushStreamQueue(); }
+              if (streaming) {
+                if (segment) enqueueStreamSegment(segment);
+                else flushStreamQueue();
+              }
             }
           })().finally(() => activeWorkers.delete(worker));
           activeWorkers.add(worker);
@@ -2426,9 +2499,10 @@ export async function runPlannedInterpret(opts) {
           }
           if (inFlight.superseded || !lines.includes(line)) continue;
           const segment = await produceLine(line, signal, prefetchedInput, currentPlayhead, inFlight);
-          if (segment) void streamPlayer.enqueue(segment);
+          if (segment) enqueueStreamSegment(segment);
         } finally {
           if (inFlightProduction.get(line.id) === inFlight) inFlightProduction.delete(line.id);
+          flushStreamQueue();
         }
       }
       if (activeWorkers.size) await Promise.allSettled([...activeWorkers]);

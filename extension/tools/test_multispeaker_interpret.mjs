@@ -7,6 +7,7 @@ import { createInterpretHost } from '../lib/interpret-host.js';
 import { INTERPRET_EVENT, INTERPRET_VIDEO } from '../lib/interpret-messages.js';
 import { INTERPRET_VERSION, dubArchiveVersion, ttsAudioIdentity } from '../lib/interpret-policy.js';
 import { preprocessAudio } from '../lib/preprocess-audio.js';
+import { loadTimelineArchive } from '../lib/timeline-archive.js';
 import { videoIdentity } from '../lib/library.js';
 import { installMemoryIndexedDB } from './idb_mem.mjs';
 import { gate, settings, source, until } from './interpret-test-harness.mjs';
@@ -659,4 +660,212 @@ async function generate(name, {
   assert.equal(requests.find(([text]) => text === '欢迎')[1], 'SPEECH@4', 'final music classification evicts shared video voice');
 }
 
-console.log('PASS multispeaker interpretation: staged diarization, live/in-TTS/cached re-split, voice recovery, entrypoint & baseline upgrade handling, reference revalidation');
+// P0-1 probe: preprocessAudio diarization timeout marks archive hasFallbackVoice=true,
+// normal playback rejects it, and a later preprocessAudio with full A/B/A diarization regenerates it.
+{
+  const name = 'p0-1-preprocess-timeout-fallback-archive';
+  const targetUrl = url(name);
+  const id = videoIdentity(targetUrl);
+  const row = { id, url: targetUrl, title: 'P0-1', media: { duration: 12 } };
+  const runSettings = { ...settings, asr: {} };
+  let opens = 0, ttsCalls = 0;
+  const runPreprocess = async (analyzeImpl, extra = {}) => {
+    const reqs = [];
+    await preprocessAudio(row, runSettings, () => {}, AbortSignal.timeout(5000), {
+      openSource: async () => {
+        opens++;
+        return source(subtitles, 12, {
+          analyze: analyzeImpl,
+          slice: async (start, seconds) => {
+            const turn = spans.find(s => s.start <= start && start < s.end);
+            return { start, seconds, end: start + seconds, blob: new Blob([`${turn.speaker}@${start}`]) };
+          },
+        });
+      },
+      getTtsRef: async () => ({ buffer: new TextEncoder().encode('FIXED'), type: 'audio/wav' }),
+      voiceRef: async b => b,
+      chat: async (_, { messages }) => {
+        const { current } = JSON.parse(messages[1].content);
+        if (!current) return '';
+        return JSON.stringify({ lines: current.map(c => ({ ids: [c.id], zh: translations.get(c.src) })) });
+      },
+      synthesizeTts: async (_, text, { referenceBlob }) => {
+        ttsCalls++;
+        reqs.push([text, await referenceBlob?.text()]);
+        return { blob: wav };
+      },
+      ...extra,
+    });
+    return reqs;
+  };
+  const firstReqs = await runPreprocess(() => new Promise(() => {}), { diarizationWaitMs: 10 });
+  assert.equal(firstReqs.length, 1);
+  const fallbackArchive = await loadFullMediaArchive(id);
+  assert.equal(fallbackArchive?.lines?.some(l => l.fallbackVoice), true, 'timed-out archive marks fallbackVoice on lines');
+  assert.equal(fallbackArchive?.hasFallbackVoice, true, 'timed-out archive records hasFallbackVoice=true');
+  assert.equal(await loadTimelineArchive(targetUrl, { requireAudio: true }), null, 'normal audio playback rejects fallback-voice archive');
+
+  opens = 0; ttsCalls = 0;
+  const secondReqs = await runPreprocess(async () => diarized);
+  assert.ok(opens > 0 && ttsCalls >= 3, 'second preprocessAudio regenerates instead of reusing fallback archive');
+  assert.deepEqual(secondReqs, [['你好', 'A@0'], ['欢迎', 'B@4'], ['回来。', 'A@0']]);
+  const cleanArchive = await loadFullMediaArchive(id);
+  assert.equal(cleanArchive?.hasFallbackVoice, false, 'diarized archive clears hasFallbackVoice');
+  assert.equal(cleanArchive?.lines?.length, 3);
+  assert.ok(await loadTimelineArchive(targetUrl, { requireAudio: true }), 'normal audio playback accepts clean multi-speaker archive');
+}
+
+// P0-2 probe: when a revision evicts a speaker's cached reference while a single-speaker line
+// of that speaker is mid-TTS, discard the obsolete B@0 output and re-synthesize with clean A@4.
+{
+  const name = 'p0-2-inflight-evicted-reference';
+  const rev1 = {
+    duration: 12, stage: 'partial',
+    spans: [
+      { start: 0, end: 4, kind: 'speech', speaker: 'A' },
+      { start: 4, end: 8, kind: 'speech', speaker: 'A' },
+      { start: 8, end: 12, kind: 'unknown', speaker: null },
+    ],
+  };
+  const rev2 = {
+    duration: 12, stage: 'complete', complete: true,
+    spans: [
+      { start: 0, end: 4, kind: 'speech', speaker: 'B' },
+      { start: 4, end: 8, kind: 'speech', speaker: 'A' },
+      { start: 8, end: 12, kind: 'speech', speaker: 'B' },
+    ],
+  };
+  const caps = [
+    { id: 'e0', start: 0, end: 4, src: 'Hello.' },
+    { id: 'e1', start: 4, end: 8, src: 'welcome' },
+    { id: 'e2', start: 8, end: 12, src: 'back.' },
+  ];
+  const finish = gate();
+  const midTts = gate();
+  let update;
+  const requests = [];
+  const published = [];
+  let welcomeAttempt = 0;
+  const result = await runPlannedInterpret({
+    tabId: 1, sourceUrl: url(name), audioOnly: true, generateFull: true, ttsConcurrency: 1,
+    signal: AbortSignal.timeout(5000), settings: { ...settings, asr: {} },
+    video: async () => ({ ok: true }),
+    openSource: async () => source(caps, 12, {
+      analyze: ({ onUpdate }) => { update = onUpdate; onUpdate(rev1); return finish.promise; },
+      slice: async (start, seconds) => ({
+        start, seconds, end: start + seconds,
+        blob: new Blob([start < 4 ? `B@${start}` : start < 8 ? `A@${start}` : `B@${start}`]),
+      }),
+    }),
+    getTtsRef: async () => ({ buffer: new TextEncoder().encode('FIXED'), type: 'audio/wav' }),
+    voiceRef: async b => b,
+    chat: async (_, { messages }) => {
+      const { current } = JSON.parse(messages[1].content);
+      if (!current) return '';
+      return JSON.stringify({ lines: current.map(c => ({ ids: [c.id], zh: translations.get(c.src) })) });
+    },
+    synthesizeTts: async (_, text, { referenceBlob, signal }) => {
+      const ref = await referenceBlob?.text();
+      requests.push([text, ref]);
+      if (text === '欢迎' && ++welcomeAttempt === 1) {
+        update(rev2);
+        finish.release(rev2);
+        if (signal?.aborted) throw signal.reason;
+        await Promise.race([
+          midTts.promise,
+          new Promise((_, reject) => signal?.addEventListener('abort', () => reject(signal.reason), { once: true })),
+        ]);
+      }
+      return { blob: wav };
+    },
+    onEvent: event => {
+      if (event.type === 'dub_segment') published.push([event.segment.zh, event.segment.speaker]);
+    },
+  });
+  midTts.release();
+  assert.equal(result.complete, true);
+  const welcomeReqs = requests.filter(([text]) => text === '欢迎');
+  assert.equal(welcomeReqs.at(-1)?.[1], 'A@4', 'in-flight line whose reference was evicted must re-synthesize with clean A@4');
+  const saved = await archive(name);
+  const savedWelcome = saved?.lines?.find(l => l.zh === '欢迎');
+  assert.equal(savedWelcome?.speaker, 'A');
+  assert.equal(Boolean(savedWelcome?.fallbackVoice), false);
+  assert.equal(published.filter(([zh]) => zh === '欢迎').length, 1, 'obsolete B@0 attempt must not be published');
+}
+
+// P0-3 probe: concurrent streaming playback (ttsConcurrency=2 + streamPlayback) stays strictly ordered
+// [0, 4, 8, 12] when an in-flight 0..12s merged line is re-split while the 12s line finishes first.
+{
+  const name = 'p0-3-concurrent-stream-resplit-order';
+  const spans16 = [
+    { kind: 'speech', speaker: 'A', start: 0, end: 4 },
+    { kind: 'speech', speaker: 'B', start: 4, end: 8 },
+    { kind: 'speech', speaker: 'A', start: 8, end: 12 },
+    { kind: 'speech', speaker: 'B', start: 12, end: 16 },
+  ];
+  const subs16 = [
+    { id: 's0', start: 0, end: 4, src: 'Hello' },
+    { id: 's1', start: 4, end: 8, src: 'welcome' },
+    { id: 's2', start: 8, end: 12, src: 'back.' },
+    { id: 's3', start: 12, end: 16, src: 'End.' },
+  ];
+  const trans16 = new Map([...translations, ['End.', '结束。']]);
+  const full16 = { duration: 16, stage: 'complete', complete: true, spans: spans16 };
+  const finish = gate();
+  const abort = new AbortController();
+  let update;
+  let startedMerged = false, startedEnd = false, triggeredSplit = false;
+  const enqueuedStarts = [];
+  const mockStreamPlayer = {
+    enqueue: async seg => { enqueuedStarts.push(seg.start); },
+    getCurrentSourceTime: () => 0,
+    getScheduledSourceTime: () => 0,
+    stop: () => {},
+  };
+  const running = runPlannedInterpret({
+    tabId: 1, sourceUrl: url(name), streamPlayback: true, generateFull: true, ttsConcurrency: 2,
+    streamPlayer: mockStreamPlayer,
+    signal: abort.signal,
+    settings: { ...settings, asr: {}, tts: { ...settings.tts, preparationMode: 'progressive', contextMode: 'sentence', playbackMode: 'stream', concurrency: 2 } },
+    video: async () => ({ ok: true, currentTime: 0, duration: 16, paused: true, readyState: 4, playbackRate: 1, silenced: true }),
+    openSource: async () => source(subs16, 16, {
+      analyze: ({ onUpdate }) => { update = onUpdate; return finish.promise; },
+      slice: async (start, seconds) => {
+        const turn = spans16.find(s => s.start <= start && start < s.end) || spans16[0];
+        return { start, seconds, end: start + seconds, blob: new Blob([`${turn.speaker}@${start}`]) };
+      },
+    }),
+    getTtsRef: async () => ({ buffer: new TextEncoder().encode('FIXED'), type: 'audio/wav' }),
+    voiceRef: async b => b,
+    chat: async (_, { messages }) => {
+      const { current } = JSON.parse(messages[1].content);
+      if (!current) return '';
+      return JSON.stringify({ lines: current.map(c => ({ ids: [c.id], zh: trans16.get(c.src) || c.src })) });
+    },
+    synthesizeTts: async (_, text, { signal }) => {
+      if (text === '你好，欢迎回来。') {
+        startedMerged = true;
+        if (startedEnd && !triggeredSplit) { triggeredSplit = true; update(full16); finish.release(full16); }
+        await new Promise((resolve, reject) => {
+          const t = setTimeout(resolve, 150);
+          signal?.addEventListener('abort', () => { clearTimeout(t); reject(signal.reason); }, { once: true });
+        });
+      } else if (text === '结束。') {
+        startedEnd = true;
+        if (startedMerged && !triggeredSplit) { triggeredSplit = true; update(full16); finish.release(full16); }
+      }
+      return { blob: wav };
+    },
+  });
+  const outcome = running.then(v => ({ v }), e => ({ e }));
+  try {
+    await until(() => enqueuedStarts.length >= 4, 5000);
+    assert.deepEqual(enqueuedStarts.slice(0, 4), [0, 4, 8, 12], 'concurrent stream playback must remain chronologically ordered after mid-flight re-split');
+  } finally {
+    finish.release(full16);
+    abort.abort();
+    await outcome;
+  }
+}
+
+console.log('PASS multispeaker interpretation: staged diarization, live/in-TTS/cached re-split, voice recovery, entrypoint & baseline upgrade handling, reference revalidation, P0-1/2/3 probes');

@@ -737,7 +737,9 @@ async function assertQueueDeleted(client, id) {
         started.push(row.id);
         await processing.promise;
         return preprocessAudio(row, options, progress, signal, {
-          openSource: async () => source(subtitles, 38), chat,
+          openSource: async () => source(subtitles, 38, {
+            analyze: async () => ({ duration: 38, spans: [{ start: 0, end: 38, kind: 'speech', speaker: 'SPEAKER_00' }] }),
+          }), chat,
           voiceRef: async () => wav, getTtsRef: async () => null,
           synthesizeTts: async () => ({ blob: wav }), audioDuration: async () => 1,
           diarizationWaitMs: 0,
