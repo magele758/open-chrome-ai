@@ -1540,10 +1540,16 @@ export async function runPlannedInterpret(opts) {
               return Boolean(refOwner && refOwner !== nextSpeaker);
             })()
           );
+          const knownSpeakerReassigned = Boolean(
+            inFlight.speaker && !isLocalSpeaker(inFlight.speaker)
+            && nextSpeaker && !isLocalSpeaker(nextSpeaker)
+            && inFlight.speaker !== nextSpeaker
+          );
           const refEvicted = Boolean(
-            (inFlight.speaker && !isLocalSpeaker(inFlight.speaker) && evictedSpeakers.has(inFlight.speaker))
+            knownSpeakerReassigned
+            || (inFlight.speaker && !isLocalSpeaker(inFlight.speaker) && evictedSpeakers.has(inFlight.speaker))
             || (nextSpeaker && !isLocalSpeaker(nextSpeaker) && inFlight.speaker === nextSpeaker && evictedSpeakers.has(nextSpeaker))
-            || (sharedVoiceEvicted && inFlight.usedSharedVoice && (!nextSpeaker || isLocalSpeaker(nextSpeaker) || refSpeakerMismatch))
+            || (sharedVoiceEvicted && inFlight.usedSharedVoice && (Boolean(opts.generateFull) || !nextSpeaker || isLocalSpeaker(nextSpeaker) || refSpeakerMismatch))
             || (Boolean(opts.generateFull) && inFlight.usedSharedVoice && refSpeakerMismatch)
           );
           if (refEvicted) {
@@ -2089,6 +2095,7 @@ export async function runPlannedInterpret(opts) {
 
       let refKey = configuredKey;
       const unknownVoice = isUnassignedSpeaker(line.speaker);
+      const diarizedBefore = isLineCoveredByDiarization(line) && !diarizationFailed && currentDiarizedHorizon > 0;
       let usedFallbackVoice = false;
       let usedSharedVoice = false;
       let refMeta = null;
@@ -2101,7 +2108,7 @@ export async function runPlannedInterpret(opts) {
             usedSharedVoice = true;
             refMeta = sharedVoiceMeta;
           }
-          if (!isLineCoveredByDiarization(line) || diarizationFailed || currentDiarizedHorizon <= 0) {
+          if (!diarizedBefore || !isLineCoveredByDiarization(line) || diarizationFailed || currentDiarizedHorizon <= 0) {
             usedFallbackVoice = true;
           }
         } else {
@@ -2153,9 +2160,23 @@ export async function runPlannedInterpret(opts) {
         if (isSuperseded()) return null;
         if (!inputs) {
           const evictionBefore = refEvictionEpoch;
+          const revBefore = analysisRevision;
           const preparedInputs = await prepareAudioInputs(line);
           if (isSuperseded()) return null;
-          if (refEvictionEpoch !== evictionBefore || line.speaker !== preparedInputs.speakerUsed || Boolean(line.overlap) !== preparedInputs.overlapUsed) {
+          const resolvedAfter = analysisRevision !== revBefore && plan.spans.length
+            ? resolveLineSpeakerFromSpans(line, plan.spans)
+            : null;
+          const speakerDrifted = Boolean(
+            resolvedAfter && (
+              resolvedAfter.speaker !== preparedInputs.speakerUsed
+              || Boolean(resolvedAfter.overlap) !== preparedInputs.overlapUsed
+            )
+          );
+          if (refEvictionEpoch !== evictionBefore || line.speaker !== preparedInputs.speakerUsed || Boolean(line.overlap) !== preparedInputs.overlapUsed || speakerDrifted) {
+            if (resolvedAfter) {
+              line.speaker = resolvedAfter.speaker;
+              line.overlap = resolvedAfter.overlap;
+            }
             continue;
           }
           inputs = preparedInputs;
@@ -2325,9 +2346,10 @@ export async function runPlannedInterpret(opts) {
     const productionAbort = new AbortController();
     const streamPendingSegments = [];
     const hasEarlierStreamWork = start => {
-      if (earliestResplitAfter(0) < start - 1e-3) return true;
+      const floor = Math.max(0, Number(opts.startAt) || 0);
+      if (earliestResplitAfter(floor) < start - 1e-3) return true;
       for (const item of lines) {
-        if (item.start < start - 1e-3 && (pending.has(item.id) || inFlightProduction.has(item.id))) return true;
+        if (item.end > floor + 1e-3 && item.start < start - 1e-3 && (pending.has(item.id) || inFlightProduction.has(item.id))) return true;
       }
       return false;
     };
@@ -2480,6 +2502,7 @@ export async function runPlannedInterpret(opts) {
         if (line.translationStatus === 'failed') {
           ready.set(line.id, { ...line, slotEnd: line.end, fallbackOriginal: true });
           emit({ type: 'dub_gap', start: line.start, end: line.end, reason: line.failureReason });
+          flushStreamQueue();
           continue;
         }
         const inFlight = { line, controller: new AbortController(), superseded: false };
@@ -2536,8 +2559,12 @@ export async function runPlannedInterpret(opts) {
         await speaker(wantOriginalAudio()).catch(() => {});
 
         const allProduced = pending.size === 0 && activeWorkers.size === 0 && inFlightProduction.size === 0 && !hasPendingResplit() && ready.size >= lines.length && (progressive ? coveredUntil(playhead) >= source.duration : true);
-        if (allProduced) await saveCompletedPlan();
+        if (allProduced) {
+          flushStreamQueue();
+          await saveCompletedPlan();
+        }
         if (allProduced && !streamPlayer.streamClosed) {
+          flushStreamQueue();
           streamPlayer.closeStream();
         }
 
